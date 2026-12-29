@@ -1,0 +1,201 @@
+namespace maat.views
+
+priv fn charted(
+    workspace: maat.workspace.Workspace,
+    scope: maat.workspace.RoadmapScope,
+    detail: Option<maat.diagram.TimelineDetail>,
+) -> Roadmap fails { maat.diagram.DiagramError, maat.plan.InvalidDate, ViewError } {
+    roadmap(workspace, scope, detail, today()?, prefix()?)?
+}
+
+priv fn chart_text(
+    workspace: maat.workspace.Workspace,
+    scope: maat.workspace.RoadmapScope,
+    detail: Option<maat.diagram.TimelineDetail>,
+) -> str fails { maat.diagram.DiagramError, maat.plan.InvalidDate, ViewError } {
+    charted(workspace, scope, detail)?.svg.text().to_owned()
+}
+
+priv fn theme_scope(raw: str) -> maat.workspace.RoadmapScope fails { maat.plan.InvalidPlanId } {
+    .Theme(maat.plan.ThemeId.parse(raw)?)
+}
+
+priv fn milestone_scope(raw: str) -> maat.workspace.RoadmapScope fails { maat.plan.InvalidPlanId } {
+    .Milestone(maat.plan.MilestoneId.parse(raw)?)
+}
+
+// 読み上げの文は図の項目の状態・期間・件数・注意を含むので、描いた内容をここで確かめる
+priv fn told(text: str, subject: str) -> str {
+    for part in text.split("。") {
+        if part.contains(subject) { return part.clone() }
+    }
+    ""
+}
+
+test "a year long plan is drawn down to epics and a narrower one down to tasks" {
+    let workspace = planned()?
+    let whole = charted(workspace, .All, .None)?
+    assert whole.detail == .Epics
+    assert whole.omitted == Omitted { epics: 0, tasks: 0, milestones: 0, dependencies: 0 }
+    assert whole.hidden_tasks_without_epic == 1
+    assert has_id(whole.svg.text(), "epic:extension")
+    assert !has_id(whole.svg.text(), "task:define-limit")
+    let theme = charted(workspace, theme_scope("lending")?, .None)?
+    assert theme.detail == .Tasks
+    assert theme.hidden_tasks_without_epic == 0
+    assert charted(workspace, .All, .Some(.Tasks))?.detail == .Tasks
+    assert charted(workspace, theme_scope("lending")?, .Some(.Epics))?.detail == .Epics
+}
+
+test "epics show the domain's state, period, count and attention" {
+    let text = chart_text(planned()?, .All, .None)?
+    assert told(text, "エピック 貸出の延長、") == "エピック 貸出の延長、2026年12月7日から2027年4月9日まで、進行中、1/5、注意あり、テーマは貸出体験の改善"
+    assert told(text, "エピック 予約の上限の変更、").contains("完了、3/3、テーマは")
+    assert told(text, "エピック 返却期限の通知、").contains("日付は未定、未着手、0/3、注意あり")
+    assert told(text, "エピック 旧システムの停止、").contains("日付は未定、未着手、0/3")
+    assert told(text, "エピック 電話での予約受付の終了、").contains("日付は未定、中止、テーマは")
+    assert told(text, "エピック 返却ポストの拡張、").contains("日付は未定、未着手、注意あり")
+    assert told(text, "エピック 自動貸出機の導入、").contains("2026年12月1日開始、終了は未定、進行中、1/5、注意あり")
+}
+
+test "tasks carry their own marks and an epic only its own" {
+    let text = chart_text(planned()?, .All, .Some(.Tasks))?
+    assert told(text, "タスク 予約の有無を判定する、").contains("進行中、注意あり")
+    assert !told(text, "タスク 延長の条件を決める、").contains("注意あり")
+    assert told(text, "タスク 電話受付の終了を掲示する、").contains("注意あり")
+    assert !told(text, "エピック 貸出の延長、").contains("注意あり")
+    assert told(text, "エピック 返却期限の通知、").contains("注意あり")
+}
+
+test "themes are ordered by when they start" {
+    let text = chart_text(planned()?, .All, .None)?
+    let names: [str; 4] = ["予約の見直し", "基盤の移行", "窓口業務の効率化", "貸出体験の改善"]
+    let at: u64 = 0
+    for name in names {
+        let found = text.find_from("テーマ $name。", at)?
+        at = found
+    }
+}
+
+test "epic precedence comes from tasks, once for each pair and never for a cycle" {
+    let text = chart_text(planned()?, .All, .None)?
+    assert text.contains("貸出の延長の後に返却期限の通知。")
+    assert count_of(text, "貸出の延長の後に返却期限の通知。") == 1
+    assert text.contains("会員情報の移行の後に旧システムの停止。")
+    assert !text.contains("自動貸出機の導入の後に会員情報の移行")
+    assert !text.contains("会員情報の移行の後に自動貸出機の導入")
+    let tasks = chart_text(planned()?, .All, .Some(.Tasks))?
+    assert tasks.contains("延長の条件を決めるの後に延長の画面を作る。")
+    assert !tasks.contains("貸出の延長の後に返却期限の通知")
+}
+
+test "a theme and a milestone narrow the chart" {
+    let workspace = planned()?
+    let theme = chart_text(workspace, theme_scope("counter")?, .None)?
+    assert has_id(theme, "epic:self-lend")
+    assert has_id(theme, "epic:self-return")
+    assert has_id(theme, "task:lend-order")
+    assert has_id(theme, "milestone:terminal")
+    assert !has_id(theme, "milestone:spring")
+    assert !has_id(theme, "epic:extension")
+    assert !has_id(theme, "task:phone-poster")
+    assert theme.contains("ロードマップ: 窓口業務の効率化")
+    let spring = chart_text(workspace, milestone_scope("spring")?, .None)?
+    assert has_id(spring, "milestone:spring")
+    assert has_id(spring, "epic:extension")
+    assert has_id(spring, "task:extend-release")
+    assert !has_id(spring, "milestone:launch")
+    assert !has_id(spring, "epic:migration")
+    assert !has_id(spring, "task:lend-order")
+}
+
+test "a task that names its own milestone leaves its epic's milestone" {
+    let plan = plan_text().replace("task extend-release \"延長の公開\" {\n", "task extend-release \"延長の公開\" {\n  milestone launch\n")
+    let workspace = planned_from(planned_core(), plan)?
+    assert !has_id(chart_text(workspace, milestone_scope("spring")?, .None)?, "task:extend-release")
+    let launch = chart_text(workspace, milestone_scope("launch")?, .Some(.Tasks))?
+    assert has_id(launch, "task:extend-release")
+    assert has_id(launch, "epic:extension")
+    assert !has_id(launch, "task:define-limit")
+}
+
+test "an empty plan and unknown items explain why" {
+    let empty = maat.workspace.Workspace.empty()
+    assert refused(empty, .Roadmap(.All))? == .Nothing(.Plan)
+    assert refused(empty, .Roadmap(theme_scope("lending")?))? is .Refused(_)
+    assert task_list(empty, .All, today()?)?.is_empty()
+    assert plan_attentions(empty, today()?).is_empty()
+}
+
+test "the roadmap is deterministic and render draws the default detail" {
+    let workspace = planned()?
+    let first = chart_text(workspace, .All, .None)?
+    assert chart_text(workspace, .All, .None)? == first
+    let history: Vec<maat.core.HistoryRecord> = []
+    assert shown(workspace, history, .Roadmap(.All))? == shown(workspace, history, .Roadmap(.All))?
+}
+
+priv fn bulk(themes: u64, epics: u64, tasks: u64, milestones: u64, after: u64) -> maat.workspace.Workspace fails { maat.workspace.SourceFault } {
+    let plan: str = "plan\n\n"
+    for i in 0..themes { plan.push("theme g$i \"テーマ$i\"\n") }
+    for i in 0..epics {
+        plan.push("epic e$i \"エピック$i\" {\n")
+        if themes > 0 { plan.push("  theme g${i % themes}\n") }
+        plan.push("}\n")
+    }
+    for i in 0..milestones {
+        plan.push("milestone m$i \"節目$i\" due 2027-${two_digits(1 + i / 28)}-${two_digits(1 + i % 28)}\n")
+    }
+    // 番号が小さいほど古く、先頭の10件だけが完了している
+    for i in 0..tasks {
+        let month = 1 + i / 28
+        let day = 1 + i % 28
+        let date: str = "2027-${two_digits(month)}-${two_digits(day)}"
+        let state: str = if i < 10 { "done $date" } else { "" }
+        plan.push("task t$i \"タスク$i\" $state {\n")
+        if epics > 0 { plan.push("  epic e${i % epics}\n") }
+        plan.push("  start $date\n  due $date\n")
+        let count = std.num.min(after, i)
+        if count > 0 {
+            let before: Vec<str> = ["t${i - 1 - k}" for k in 0..count]
+            plan.push("  after ${std.text.join(before, ", ")}\n")
+        }
+        plan.push("}\n")
+    }
+    planned_from(planned_core(), plan)?
+}
+
+priv fn two_digits(value: u64) -> str { if value < 10 { "0$value" } else { "$value" } }
+
+test "tasks and links beyond the renderer limits drop the old finished ones first" {
+    let workspace = bulk(1, 2, 160, 0, 3)?
+    let drawn = charted(workspace, .All, .Some(.Tasks))?
+    assert drawn.omitted.tasks == 10
+    assert drawn.omitted.epics == 0
+    assert drawn.omitted.dependencies == 144
+    assert !has_id(drawn.svg.text(), "task:t0")
+    assert !has_id(drawn.svg.text(), "task:t9")
+    assert has_id(drawn.svg.text(), "task:t10")
+    assert has_id(drawn.svg.text(), "task:t159")
+}
+
+test "epics, themes and milestones beyond the limits are counted" {
+    let crowded = charted(bulk(1, 65, 65, 0, 0)?, .All, .Some(.Epics))?
+    assert crowded.omitted.epics == 5
+    assert !has_id(crowded.svg.text(), "epic:e0")
+    assert has_id(crowded.svg.text(), "epic:e10")
+    let themed = charted(bulk(25, 25, 25, 0, 0)?, .All, .Some(.Tasks))?
+    assert themed.omitted.epics == 5
+    assert themed.omitted.tasks == 5
+    let marked = charted(bulk(0, 0, 0, 35, 0)?, .All, .None)?
+    assert marked.omitted.milestones == 5
+    assert has_id(marked.svg.text(), "milestone:m0")
+    assert !has_id(marked.svg.text(), "milestone:m34")
+}
+
+test "items too far from today are left out so that the period fits" {
+    let plan = "plan\n\nmilestone old \"過去\" due 1990-01-01\nmilestone near \"直近\" due 2027-01-01\nmilestone far \"遠い先\" due 2060-01-01\n"
+    let drawn = charted(planned_from(planned_core(), plan)?, .All, .None)?
+    assert drawn.omitted.milestones == 2
+    assert has_id(drawn.svg.text(), "milestone:near")
+}

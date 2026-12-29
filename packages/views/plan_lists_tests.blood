@@ -1,0 +1,100 @@
+namespace maat.views
+
+priv fn rows_of(
+    workspace: maat.workspace.Workspace,
+    scope: maat.workspace.TaskScope,
+) -> Vec<TaskRow> fails { maat.plan.InvalidDate, ViewError } {
+    task_list(workspace, scope, today()?)?
+}
+
+priv fn ids(rows: Vec<TaskRow>) -> str { std.text.join([r.id.as_str().to_owned() for r in rows], " ") }
+
+priv fn row_of(rows: Vec<TaskRow>, id: str) -> TaskRow fails { NotFound } {
+    for row in rows {
+        if row.id.as_str() == id { return row.clone() }
+    }
+    fail NotFound {}
+}
+
+priv fn messages(row: TaskRow) -> str { std.text.join([a.message.clone() for a in row.attentions], " / ") }
+
+test "the list puts attention first, then progress, then the nearest due date" {
+    let rows = rows_of(planned()?, .All)?
+    assert rows.len() == 26
+    let attention = "extend-check extend-screen notice-text phone-poster extend-test lend-guide notice-send extend-release notice-stop lend-train"
+    let doing = "lend-order migrate-program"
+    let startable = "report-switch"
+    let waiting = "rehearsal lend-install cutover stop-plan stop-confirm"
+    let finished = "limit-survey inventory limit-change limit-notice define-limit lend-select"
+    assert ids(rows) == "$attention $doing $startable $waiting $finished phone-guide phone-script"
+}
+
+test "a row carries its names, blockers, readiness and attention" {
+    let rows = rows_of(planned()?, .All)?
+    let test_row = row_of(rows, "extend-test")?
+    assert test_row.name.as_str() == "延長の受け入れテスト"
+    assert test_row.epic.is_some()
+    assert test_row.theme.is_some()
+    assert std.text.join([t.name.as_str().to_owned() for t in test_row.waiting_on], " ") == "延長の画面を作る 予約の有無を判定する"
+    assert !test_row.ready
+    assert messages(test_row) == "問い「予約が入っている本の延長を認めるか」が未決定です / 先行タスク「延長の画面を作る」の期限より前に開始する予定です"
+    assert messages(row_of(rows, "extend-check")?).contains("期限の2026-12-25を過ぎています")
+    assert messages(row_of(rows, "extend-release")?).contains("期限がマイルストーン「春の公開」の2027-03-31より後です")
+    assert messages(row_of(rows, "lend-guide")?) == "先行タスク「貸出機を設置する」が完了していません"
+    assert messages(row_of(rows, "notice-text")?) == "決定「延滞した会員の貸出を止めるか」が見直し中です"
+    assert messages(row_of(rows, "phone-poster")?) == "問い「電話での予約受付を終了するか」は取り下げられています"
+    assert row_of(rows, "phone-poster")?.epic.is_none()
+    let install = row_of(rows, "lend-install")?
+    assert !install.ready
+    assert row_of(rows, "report-switch")?.ready
+    assert row_of(rows, "define-limit")?.attentions.is_empty()
+}
+
+test "the list narrows to an epic or a question" {
+    let workspace = planned()?
+    let epic = rows_of(workspace, .Epic(maat.plan.EpicId.parse("hold-limit")?))?
+    assert ids(epic) == "limit-survey limit-change limit-notice"
+    let basis = rows_of(workspace, .Question(question("phone-reservation")?))?
+    assert ids(basis) == "phone-poster"
+    let ghost: maat.workspace.TaskScope = .Epic(maat.plan.EpicId.parse("ghost")?)
+    let day = today()?
+    assert (try task_list(workspace, ghost, day)).is_err()
+}
+
+test "every kind of attention names what to check" {
+    let found = plan_attentions(planned()?, today()?)
+    let text = std.text.join(["${n.name}|${n.message}" for n in found], "\n")
+    assert text.contains("返却期限の通知|決定「延滞した会員の貸出を止めるか」が見直し中です")
+    assert text.contains("返却ポストの拡張|決定を実行するタスクがありません")
+    assert text.contains("通知をメールに統一するか|決定を実行するエピックとタスクがありません")
+    assert found.any({ n => n.attention is .BasisNeedsReview { .. } })
+    assert found.any({ n => n.attention is .BasisConsidering { .. } })
+    assert found.any({ n => n.attention is .BasisWithdrawn { .. } })
+    assert found.any({ n => n.attention is .WaitingOnPredecessor { .. } })
+    assert found.any({ n => n.attention is .Overdue { .. } })
+    assert found.any({ n => n.attention is .DueAfterMilestone { .. } })
+    assert found.any({ n => n.attention is .StartsBeforePredecessorDue { .. } })
+    assert found.any({ n => n.attention is .EpicNeedsReview { .. } })
+    assert found.any({ n => n.attention is .EpicWithoutTasks(_) })
+    assert found.any({ n => n.attention is .DecisionWithoutWork(_) })
+}
+
+test "the decision tree tells which epic carries the decision out" {
+    let workspace = planned()?
+    let history: Vec<maat.core.HistoryRecord> = []
+    let review = shown(workspace, history, .DecisionTree(question("overdue-block")?))?
+    assert review.contains("エピック「返却期限の通知」0/3")
+    assert review.contains("class=\"mt-alert-text\"")
+    let twice = shown(workspace, history, .DecisionTree(question("self-checkout")?))?
+    assert twice.contains("エピック「自動貸出機の導入」1/5 ほか1件")
+    let open = shown(workspace, history, .DecisionTree(question("extension-scope")?))?
+    assert !open.contains("エピック「")
+}
+
+test "inconsistencies include references that only the plan makes" {
+    let workspace = planned()?
+    let history: Vec<maat.core.HistoryRecord> = []
+    let found = shown(workspace, history, .Inconsistencies)?
+    assert found.contains("エピック「自動貸出機の導入」が参照していますが、定義がありません")
+    assert found.contains("タスク「電話受付の終了を掲示する」が参照していますが、定義がありません")
+}
