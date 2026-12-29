@@ -125,6 +125,7 @@ pub struct HostedSummary { priv turn: Turn }
 
 pub service HostedTurns {
     fn open(token: TurnToken, utterance: maat.core.Prose);
+    fn standing(phase: Option<maat.core.Phase>);
     fn accepts(token: TurnToken) -> bool;
     fn call(token: TurnToken, invocation: ToolInvocation) -> Option<ToolOutcome>;
     fn close(token: TurnToken) -> HostedSummary;
@@ -145,6 +146,9 @@ pub layer HostedTurns.Live: HostedTurns needs { AgentDesk, ReplyFeed, Backoff, T
         std.sync.Shared.with_mutex(state, { mut s =>
             s.active = .Some(Hosting { token: token.clone(), turn: begun(), utterance: utterance.clone() })
         })
+    }
+    fn standing(phase: Option<maat.core.Phase>) {
+        std.sync.Shared.with_mutex(state, { mut s => placed(mut s, phase) })
     }
     fn accepts(token: TurnToken) -> bool {
         if std.sync.Shared.with_mutex(revoked, { mut flag => flag }) { return false }
@@ -170,6 +174,14 @@ pub layer HostedTurns.Live: HostedTurns needs { AgentDesk, ReplyFeed, Backoff, T
     fn cancelled() -> bool {
         std.sync.Shared.with_mutex(stop, { mut flag => flag })
     }
+}
+
+priv fn placed(mut hosted: Hosted, phase: Option<maat.core.Phase>) {
+    let taken = std.mem.take(mut hosted.active)
+    let .Some(found) = move taken else { return }
+    let hosting = move found
+    hosting.turn = standing_at(hosting.turn.clone(), phase)
+    hosted.active = .Some(hosting)
 }
 
 priv fn holds(hosted: Hosted, token: TurnToken) -> bool {
@@ -243,6 +255,17 @@ priv fn run_tool(
             let (next, text) = handle(move turn, invocation.request, utterance ?? placeholder())
             let failed = next.views.len() == before
             finished(move next, text, failed)
+        },
+        .Ask(_) => {
+            let (next, text) = handle(move turn, invocation.request, utterance ?? placeholder())
+            let failed = next.asked.is_none()
+            // 外部のセッションには回答が届かないことを伝える
+            let told = if utterance.is_none() && !failed {
+                "maat の画面に問いを示しました。画面での回答は、この会話には届きません。"
+            } else {
+                text.clone()
+            }
+            finished(move next, told, failed)
         },
         .Unreadable { .. } | .Unoffered => {
             let (next, text) = handle(move turn, invocation.request, utterance ?? placeholder())
@@ -347,7 +370,8 @@ pub fn respond_hosted(
     fails { AppError }
 {
     let utterance = prompt.text().to_owned()
-    let history = conversation()?
+    let turns = kept_turns()?
+    let history = recounted(conversation()?, turns)
     let (snapshot, today) = patient_sight()?
     let seed = Identifiers.next_message_id() catch {
         error => fail AppError.Store(error.clone()),
@@ -358,6 +382,7 @@ pub fn respond_hosted(
     let ended = false
     let failure: Option<HostedFailure> = .None
     HostedTurns.open(token, utterance)
+    HostedTurns.standing(standing_phase(turns))
     HostedAgent.respond(
         request,
         { event =>

@@ -86,12 +86,33 @@ import type { tasks, TaskStatus } from "./plan.maat";
 export const state: (typeof tasks)["extend-api"]["status"] = "in-progress" satisfies TaskStatus;
 ```
 
+中心の DSL のファイルは、工程と預かりも公開します。
+
+- `Phase`: 工程の語の型
+- `parked` と `ParkedId`: 預かりの一覧と識別子の型
+
+工程を書いた問いは、`phase` を持ちます。預かりは `phase` と `status` を持ちます。`status` は `"held"` `"taken"` `"dropped"` のいずれかです。
+
+図の内容の DSL のファイルは、次の名前を公開します。
+
+- `figures`: 図の一覧
+- `FigureId` と `FigureItemId`: 図と項目の識別子の型
+
+図は `kind` `items` `focus` `pairs` `elements` `requirements` を持ちます。`items` の各項目は、参照する項目を `refs` に持ちます。`elements` と `requirements` は別のファイルを指すので、文字列になります。content mapper は題名と名称を JSDoc に出力し、そのほかの本文を公開しません。
+
+```ts
+import type { figures } from "./figures.maat";
+
+export const voice: (typeof figures)["extension-voices"]["items"]["waiter"]["id"] = "waiter";
+```
+
 ## `.maat` の中の検査
 
 content mapper は、次の3つを `.maat` の型エラーにします。
 
 - content mapper は、`assess` の基準の識別子を、同じ問いの基準への参照として出力します。問いにない基準は、型エラーになります。エディターは、この参照を定義ジャンプ、参照の検索、改名の対象にします。
 - content mapper は、DSL が拒否する重複を、2つ目の記述の位置の型エラー TS2344 にします。対象は、識別子、決定、参照、関連、属性、値、操作、評価の重複です。content mapper は、重複した2つ目の定義を、公開する一覧に含めません。
+- content mapper は、次の参照を同じファイルの定義への参照として出力します。対象は預かりの `taken` の問いと図の中の項目です。定義がない識別子は、型エラーになります。
 - content mapper は、計画の DSL の `theme`、`epic`、`milestone`、`after` を、同じファイルの定義への参照として出力します。定義がない識別子は、型エラーになります。エディターは、この参照も定義ジャンプ、参照の検索、改名の対象にします。
 
 ## 見直しが必要な決定

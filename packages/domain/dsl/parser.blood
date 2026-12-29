@@ -25,6 +25,7 @@ pub fn parse(source: maat.dsl.lexer.Source) -> maat.dsl.tree.Tree fails { maat.d
     let requirements: Vec<maat.dsl.tree.RequirementBlock> = []
     let questions: Vec<maat.dsl.tree.QuestionBlock> = []
     let decisions: Vec<maat.dsl.tree.DecisionBlock> = []
+    let parked: Vec<maat.dsl.tree.ParkedBlock> = []
     while !at_kind(cursor, .End) {
         if at_word(cursor, "requirement") {
             requirements.push(requirement_block(mut cursor, mut notes)?)
@@ -32,12 +33,14 @@ pub fn parse(source: maat.dsl.lexer.Source) -> maat.dsl.tree.Tree fails { maat.d
             questions.push(question_block(mut cursor, mut notes)?)
         } else if at_word(cursor, "decision") {
             decisions.push(decision_block(mut cursor, mut notes)?)
+        } else if at_word(cursor, "parked") {
+            parked.push(parked_block(mut cursor, mut notes)?)
         } else {
-            fail unexpected(cursor, one_of(["requirement", "question", "decision"]))
+            fail unexpected(cursor, one_of(["requirement", "question", "decision", "parked"]))
         }
     }
     keep_end(mut notes, cursor, .EndOfFile)
-    maat.dsl.tree.Tree { requirements, questions, decisions, notes }
+    maat.dsl.tree.Tree { requirements, questions, decisions, parked, notes }
 }
 
 priv fn requirement_block(
@@ -78,12 +81,17 @@ priv fn question_block(
     let alternatives: Vec<maat.dsl.tree.AlternativeLine> = []
     let assumptions: Vec<maat.dsl.tree.AssumptionLine> = []
     let evidence: Vec<maat.dsl.tree.EvidenceLine> = []
+    let phase: Option<maat.dsl.tree.Name<maat.core.Phase>> = .None
     while !at_kind(cursor, .CloseBrace) {
         let line = cursor.at
         if at_word(cursor, "requirement") && requirement.is_none() {
             keyword(mut cursor, "requirement")?
             requirement = .Some(requirement_id(mut cursor)?)
             keep(mut notes, cursor, .QuestionRequirement(id.value.clone()), line)
+        } else if at_word(cursor, "phase") && phase.is_none() {
+            keyword(mut cursor, "phase")?
+            phase = .Some(phase_name(mut cursor)?)
+            keep(mut notes, cursor, .QuestionPhase(id.value.clone()), line)
         } else if at_word(cursor, "criterion") {
             let item = criterion_line(mut cursor)?
             keep(mut notes, cursor, .Criterion(id.value.clone(), item.id.value.clone()), line)
@@ -117,7 +125,80 @@ priv fn question_block(
         alternatives,
         assumptions,
         evidence,
+        phase,
     }
+}
+
+priv fn parked_block(
+    mut cursor: Cursor,
+    mut notes: Vec<maat.dsl.Note<maat.dsl.Anchor>>,
+) -> maat.dsl.tree.ParkedBlock fails { maat.dsl.lexer.SyntaxError } {
+    let from = cursor.at
+    let start = keyword(mut cursor, "parked")?
+    let id = parked_id(mut cursor)?
+    let content = display_name(mut cursor)?
+    open_brace(mut cursor)?
+    keep(mut notes, cursor, .ParkedOpen(id.value.clone()), from)
+    let phase: Option<maat.dsl.tree.Name<maat.core.Phase>> = .None
+    let utterance: Option<maat.dsl.tree.Literal<maat.core.Prose>> = .None
+    let state: maat.dsl.tree.ParkedState = .Held
+    while !at_kind(cursor, .CloseBrace) {
+        let line = cursor.at
+        let held = state == .Held
+        if phase.is_none() && at_word(cursor, "phase") {
+            keyword(mut cursor, "phase")?
+            phase = .Some(phase_name(mut cursor)?)
+            keep(mut notes, cursor, .ParkedPhase(id.value.clone()), line)
+        } else if utterance.is_none() && at_word(cursor, "said") {
+            keyword(mut cursor, "said")?
+            utterance = .Some(prose(mut cursor)?)
+            keep(mut notes, cursor, .ParkedUtterance(id.value.clone()), line)
+        } else if held && at_word(cursor, "taken") {
+            let taken = keyword(mut cursor, "taken")?
+            // 問いの識別子は同じ行にある場合だけ読む。次の行の語は別の項目である
+            let asked: Option<maat.dsl.tree.Name<maat.core.QuestionId>> = .None
+            if current_kind(cursor) is .Word(_) && current_span(cursor).line == taken.line {
+                asked = .Some(question_id(mut cursor)?)
+            }
+            state = .Taken(asked)
+            keep(mut notes, cursor, .ParkedState(id.value.clone()), line)
+        } else if held && at_word(cursor, "dropped") {
+            keyword(mut cursor, "dropped")?
+            state = .Dropped(prose(mut cursor)?)
+            keep(mut notes, cursor, .ParkedState(id.value.clone()), line)
+        } else {
+            fail unexpected(cursor, one_of(["phase", "said", "taken", "dropped", "}"]))
+        }
+    }
+    let .Some(found) = phase.clone() else { fail unexpected(cursor, one_of(["phase"])) }
+    let close = cursor.at
+    let end = close_brace(mut cursor, ["}"])?
+    keep(mut notes, cursor, .ParkedClose(id.value.clone()), close)
+    maat.dsl.tree.ParkedBlock { span: joined(start, end), id, content, phase: found, utterance, state }
+}
+
+priv fn phase_name(mut cursor: Cursor) -> maat.dsl.tree.Name<maat.core.Phase> fails { maat.dsl.lexer.SyntaxError } {
+    for phase in maat.core.Phase.all() {
+        if !at_word(cursor, phase_word(phase).as_str()) { continue }
+        let span = current_span(cursor)
+        advance(mut cursor)
+        return maat.dsl.tree.Name { value: phase, span }
+    }
+    let words: Vec<maat.dsl.lexer.Lexeme> = [phase_word(p) for p in maat.core.Phase.all()]
+    fail unexpected(cursor, .OneOf(words))
+}
+
+pub fn phase_word(phase: maat.core.Phase) -> maat.dsl.lexer.Lexeme {
+    let word = match phase {
+        .Planning => "planning",
+        .Analysis => "analysis",
+        .Definition => "definition",
+        .Design => "design",
+        .Roadmap => "roadmap",
+        .Testing => "testing",
+        .Operation => "operation",
+    }
+    maat.dsl.lexer.Lexeme.from_str(word)
 }
 
 priv fn criterion_line(mut cursor: Cursor) -> maat.dsl.tree.CriterionLine fails { maat.dsl.lexer.SyntaxError } {
@@ -361,6 +442,13 @@ priv fn question_id(mut cursor: Cursor) -> maat.dsl.tree.Name<maat.core.Question
     let (word, span) = next_word(mut cursor)?
     let raw = word.as_str().to_owned()
     let parsed = (try maat.core.QuestionId.parse(raw)).ok()
+    named(word, span, move parsed)?
+}
+
+priv fn parked_id(mut cursor: Cursor) -> maat.dsl.tree.Name<maat.core.ParkedId> fails { maat.dsl.lexer.SyntaxError } {
+    let (word, span) = next_word(mut cursor)?
+    let raw = word.as_str().to_owned()
+    let parsed = (try maat.core.ParkedId.parse(raw)).ok()
     named(word, span, move parsed)?
 }
 

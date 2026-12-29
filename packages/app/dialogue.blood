@@ -37,8 +37,9 @@ pub fn respond(
     fails { AppError }
 {
     let utterance = prompt.text().to_owned()
-    let history = conversation()?
-    let turn = begun()
+    let turns = kept_turns()?
+    let history = recounted(conversation()?, turns)
+    let turn = standing_at(begun(), standing_phase(turns))
     while !turn.closed {
         turn = advance(move turn, history, utterance)
     }
@@ -63,6 +64,7 @@ priv fn concluded(
         .Err(cause) => return unsaved(turn, move failure, cause),
     }
     let record = TurnRecord.new(prompt.id().to_owned(), reply.id().to_owned(), turn.applied.clone(), turn.views.clone(), failure.clone())
+        .with_asked(turn.asked.clone())
     let kept = try TurnStore.keep(record)
     match move kept {
         .Ok(_) => .Saved(record),
@@ -71,7 +73,7 @@ priv fn concluded(
 }
 
 priv fn unsaved(turn: Turn, move failure: Option<maat.core.Prose>, cause: StoreError) -> TurnResult {
-    .Unsaved { applied: turn.applied.clone(), views: turn.views.clone(), failure, cause: cause.clone() }
+    .Unsaved { applied: turn.applied.clone(), views: turn.views.clone(), failure, asked: turn.asked.clone(), cause: cause.clone() }
 }
 
 priv fn advance(
@@ -96,11 +98,33 @@ priv fn advance(
         .Err(_) => return halted(move next),
     }
     let exchanges: Vec<ToolExchange> = []
+    let question: Option<ToolCall> = .None
+    let declined = next.declined
     for call in answer.calls {
         if next.closed { break }
+        // 同じ応答の変更をすべて適用してから問いを示す
+        if call.request is .Ask(_) {
+            if question.is_none() {
+                question = .Some(call.clone())
+            } else {
+                let refusal = "問いは1回の応答で1つだけ示せます。この問いは示していません。"
+                exchanges.push(ToolExchange { call: call.clone(), result: refusal })
+            }
+            continue
+        }
         let (after, result) = handle(move next, call.request, utterance)
         next = after
         exchanges.push(ToolExchange { call: call.clone(), result })
+    }
+    if question is .Some(call) && !next.closed {
+        if next.declined != declined {
+            let refusal = "変更を適用できなかったため、問いを示していません。変更を直してから ask を呼び直してください。"
+            exchanges.push(ToolExchange { call: call.clone(), result: refusal })
+        } else {
+            let (after, result) = handle(move next, call.request, utterance)
+            next = after
+            exchanges.push(ToolExchange { call: call.clone(), result })
+        }
     }
     exchanging(move next, ToolRound { text: answer.text.clone(), exchanges })
 }
@@ -182,6 +206,7 @@ priv fn handle(
     match request {
         .Propose { reason, operations } => propose(move turn, reason, operations, utterance),
         .Show(view) => show(move turn, view),
+        .Ask(question) => put_question(move turn, question),
         .Read => {
             let found = try read_model()
             match move found {
@@ -275,6 +300,29 @@ priv fn show(move turn: Turn, view: maat.workspace.ViewRequest) -> (Turn, str) n
     }
 }
 
+priv fn put_question(move turn: Turn, question: maat.workspace.Prompt) -> (Turn, str) needs { AgentDesk, ReplyFeed, Backoff } {
+    let found = try patient_look()
+    let snapshot = match move found {
+        .Ok(snapshot) => snapshot,
+        .Err(error) => return (broken(move turn, error_text(error)), ""),
+    }
+    let checked = try question.check(snapshot.workspace(), turn.standing)
+    match checked {
+        .Ok(_) => {
+            let asked = maat.workspace.Asked { prompt: question.clone(), version: snapshot.version() }
+            ReplyFeed.publish(.Asked(asked.clone()))
+            (asking(move turn, asked), "問いを示しました。ツールも文章も足さずに、応答を終えてください。")
+        },
+        .Err(violation) => (turn, "問いを示せません。理由: ${prompt_violation_text(violation)}"),
+    }
+}
+
+priv fn kept_turns() -> Vec<TurnRecord> needs { TurnStore } fails { AppError } {
+    TurnStore.turns() catch {
+        error => fail AppError.Store(error.clone()),
+    }
+}
+
 priv fn patient_look() -> Snapshot needs { AgentDesk, Backoff } fails { AppError } {
     loop (waited: u64 = 0) {
         let found = try AgentDesk.look()
@@ -326,9 +374,11 @@ priv fn sources_of(snapshot: Snapshot) -> maat.history.Sources {
     let decisions = maat.dsl.Document.new(snapshot.workspace().decisions().to_owned(), [])
     let elements = maat.dsl.Document.new(snapshot.workspace().elements().to_owned(), [])
     let plan = maat.dsl.Document.new(snapshot.workspace().plan().to_owned(), [])
+    let figures = maat.dsl.Document.new(snapshot.workspace().figures().to_owned(), [])
     maat.history.Sources.new(
         maat.dsl.printer.render(decisions),
         maat.dsl.printer.render_rdra(elements),
         maat.dsl.printer.render_plan(plan),
+        maat.dsl.printer.render_figures(figures),
     )
 }

@@ -1,0 +1,123 @@
+namespace maat.spec.focus
+
+priv const CORE: str = "requirement extend \"延長したい\" {\n}\n\nquestion scope \"延長を認めるか\" {\n  requirement extend\n  option once \"1回だけ認める\" { affects member }\n  evidence log \"窓口の記録\"\n}\n"
+
+priv const FIGURES: str = "figures\n\nvoices sides \"対立\" {\n  requirements extend\n  voice borrower \"借りている会員\" \"読みたい\" {\n    evidence log\n  }\n}\n"
+
+priv fn start() -> maat.workspace.Workspace fails { maat.workspace.SourceFault } {
+    let sources = maat.history.Sources.new(
+        maat.dsl.lexer.Source.from_str(CORE),
+        maat.dsl.lexer.Source.from_str("method rdra\n\nactor member \"会員\"\n"),
+        maat.dsl.lexer.Source.from_str(""),
+        maat.dsl.lexer.Source.from_str(FIGURES),
+    )
+    let manuscript = maat.workspace.Manuscript.read(sources)?
+    manuscript.workspace().to_owned()
+}
+
+priv fn prose(text: str) -> maat.core.Prose fails { maat.core.BlankText } { maat.core.Prose.parse(text)? }
+
+priv fn label(text: str) -> maat.core.DisplayName fails { maat.core.BlankText } { maat.core.DisplayName.parse(text)? }
+
+priv fn asked_id() -> maat.core.QuestionId fails { maat.core.InvalidId } { maat.core.QuestionId.parse("scope")? }
+
+priv fn sides() -> maat.figure.FigureId fails { maat.figure.InvalidFigureId } { maat.figure.FigureId.parse("sides")? }
+
+priv fn apply(
+    workspace: maat.workspace.Workspace,
+    operations: Vec<maat.workspace.Operation>,
+) -> maat.workspace.Workspace fails { maat.core.BlankText, maat.workspace.ChangeSetRefusal, maat.workspace.ApplyRefusal } {
+    let change = maat.workspace.ChangeSet.new(operations.clone(), prose("整理")?, prose("発言")?)?
+    let (next, _) = workspace.apply(change, maat.core.Timestamp.from_millis(1))?
+    next
+}
+
+priv fn fault_of(workspace: maat.workspace.Workspace, operation: maat.workspace.Operation) -> maat.workspace.OperationFault fails {
+    maat.core.BlankText,
+    maat.workspace.ChangeSetRefusal,
+    NotFound,
+} {
+    let change = maat.workspace.ChangeSet.new([operation.clone()], prose("整理")?, prose("発言")?)?
+    let outcome = try workspace.apply(change, maat.core.Timestamp.from_millis(1))
+    let .Some(refusal) = outcome.err() else { fail NotFound {} }
+    refusal.fault.clone()
+}
+
+test "figures, phases and held topics do not ask for a review of a decision" {
+    let resolution = maat.core.Resolution.new(maat.core.OptionId.parse("once")?, prose("理由")?, prose("代償")?)
+    let (decided, _) = start()?.decide(asked_id()?, resolution, maat.core.Timestamp.from_millis(1))?
+    let topic = maat.core.ParkedTopic { id: maat.core.ParkedId.parse("count")?, content: label("持ち方")?, phase: .Design }
+    let next = apply(decided, [.SetPhase { question: asked_id()?, phase: .Some(.Definition) }, .AddParked(topic), .RemoveFigure(sides()?)])?
+    let .Some(decision) = next.decisions().decision(asked_id()?) else { assert false; return }
+    assert decision.status() == .Decided
+    assert next.figures() == maat.figure.Figures.empty()
+    assert next.decisions().entries()[0].question().phase() == .Some(.Definition)
+}
+
+test "a requirement or evidence used by a figure cannot be removed" {
+    let workspace = start()?
+    let log = maat.core.EvidenceId.parse("log")?
+    let .Figures(.InUse { .. }) = fault_of(workspace, .RemoveEvidence { question: asked_id()?, evidence: log })? else { assert false; return }
+    let other = apply(workspace, [.AddRequirement(maat.core.Requirement.new(maat.core.RequirementId.parse("other")?, prose("別")?, [])?)])?
+    let moved = apply(other, [.ReviseQuestion { question: asked_id()?, title: label("認めるか")?, requirement: maat.core.RequirementId.parse("other")? }])?
+    let extend = maat.core.RequirementId.parse("extend")?
+    let .Figures(.InUse { .. }) = fault_of(moved, .RemoveRequirement(extend))? else { assert false; return }
+}
+
+test "a replacement keeps the kind of a figure" {
+    let workspace = start()?
+    let table: maat.figure.Content = .Table(maat.figure.DecisionTable {})
+    let figure = maat.figure.Figure.new(sides()?, label("表")?, [], [], [], table)?
+    let .Figures(.KindChanged(_)) = fault_of(workspace, .ReplaceFigure(figure.clone()))? else { assert false; return }
+    let .Figures(.Duplicate(_)) = fault_of(workspace, .AddFigure(figure))? else { assert false; return }
+}
+
+priv fn prompt(
+    phase: maat.core.Phase,
+    question: str,
+    move choices: Vec<maat.workspace.Choice>,
+    move figure: Option<maat.workspace.Attachment>,
+    move topic: Option<maat.core.QuestionId>,
+) -> maat.workspace.Prompt fails { maat.core.BlankText, maat.workspace.PromptViolation } {
+    maat.workspace.Prompt.new(phase, prose(question)?, move choices, move figure, move topic, .None)?
+}
+
+priv fn choice(name: str, option: str) -> maat.workspace.Choice fails { maat.core.BlankText, maat.core.InvalidId } {
+    let draft = maat.workspace.DecisionDraft { option: maat.core.OptionId.parse(option)? }
+    maat.workspace.Choice { label: label(name)?, draft: .Some(draft) }
+}
+
+test "a prompt asks one question in one sentence with at most four choices" {
+    let two = try maat.workspace.Prompt.new(.Analysis, prose("延長しますか。それとも返しますか")?, [], .None, .None, .None)
+    assert two.err() == .Some(.NotOneSentence(.Question))
+    let lines = try maat.workspace.Prompt.new(.Analysis, prose("一つ\n二つ")?, [], .None, .None, .None)
+    assert lines.err() == .Some(.NotOneSentence(.Question))
+    let long = try maat.workspace.Prompt.new(.Analysis, prose(std.text.repeat("あ", 81))?, [], .None, .None, .None)
+    assert long.err() == .Some(.TooLong(.Question))
+    let five: Vec<maat.workspace.Choice> = []
+    for i in 0..5 { five.push(maat.workspace.Choice { label: label("案$i")? }) }
+    let many = try maat.workspace.Prompt.new(.Analysis, prose("どれですか")?, five, .None, .None, .None)
+    assert many.err() == .Some(.TooManyChoices)
+    let drafted = try maat.workspace.Prompt.new(.Analysis, prose("どれですか")?, [choice("案", "once")?], .None, .None, .None)
+    assert drafted.err() == .Some(.DraftWithoutTopic)
+    assert prompt(.Analysis, "どれですか？", [], .None, .None)?.choices().is_empty()
+}
+
+test "a prompt is checked against the model and the phase it moves from" {
+    let workspace = start()?
+    let drafted = prompt(.Definition, "認めますか", [choice("認める", "once")?], .None, .Some(asked_id()?))?
+    drafted.check(workspace, .None)?
+    drafted.check(workspace, .Some(.Definition))?
+    let moved = try drafted.check(workspace, .Some(.Analysis))
+    assert moved.err() == .Some(.MissingMoveReason { from: .Analysis, to: .Definition })
+    let missing = prompt(.Definition, "認めますか", [choice("認める", "ghost")?], .None, .Some(asked_id()?))?
+    assert (try missing.check(workspace, .None)).err() == .Some(.UnknownOption(maat.core.OptionId.parse("ghost")?))
+    let attached: maat.workspace.Attachment = .Figure { figure: sides()?, focus: [maat.figure.FigureItemId.parse("borrower")?] }
+    prompt(.Analysis, "どちらですか", [], .Some(attached), .None)?.check(workspace, .None)?
+    let lost: maat.workspace.Attachment = .Figure { figure: sides()?, focus: [maat.figure.FigureItemId.parse("ghost")?] }
+    let pointing = prompt(.Analysis, "どちらですか", [], .Some(lost), .None)?
+    assert (try pointing.check(workspace, .None)).is_err()
+    let resolution = maat.core.Resolution.new(maat.core.OptionId.parse("once")?, prose("理由")?, prose("代償")?)
+    let (decided, _) = workspace.decide(asked_id()?, resolution, maat.core.Timestamp.from_millis(1))?
+    assert (try drafted.check(decided, .None)).err() == .Some(.TopicNotConsidering(asked_id()?))
+}

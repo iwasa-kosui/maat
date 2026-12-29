@@ -1,0 +1,147 @@
+namespace maat.mapper
+
+priv struct Declared {
+    id: maat.dsl.tree.Name<maat.figure.FigureItemId>
+    kind: str
+    label: str
+    refs: Vec<maat.dsl.tree.Name<maat.figure.FigureItemId>>
+}
+
+pub fn figures(tree: maat.figure.dsl.Tree, source: str) -> Virtual {
+    let out = Virtual.new()
+    out.mark_repeats(maat.dsl.assembler.figure_repeats(tree))
+    for index in 0..tree.figures.len() { figure_items(mut out, index, tree.figures[index]) }
+    out.line("export declare const figures: {")
+    for shadowed in [false, true] {
+        for index in 0..tree.figures.len() {
+            let head = tree.figures[index].head.clone()
+            let .Some(table) = out.slot("figures", head.id.span, shadowed) else { continue }
+            figure_member(mut out, table, index, tree.figures[index])
+            if shadowed { out.line("};") }
+        }
+        if !shadowed { out.line("};") }
+    }
+    out.line("export type FigureId = keyof typeof figures;")
+    out.write("export type FigureItemId = never")
+    for index in 0..tree.figures.len() { out.write(" | keyof typeof f${index}items") }
+    out.line(";")
+    out.finish(source)
+    out
+}
+
+priv fn figure_items(mut out: Virtual, index: u64, block: maat.figure.dsl.FigureBlock) {
+    let table_name = "f${index}items"
+    let items = declared_of(block)
+    let defined = maat.figure.dsl.declared_items(block)
+    out.line("declare const $table_name: {")
+    for shadowed in [false, true] {
+        for item in items {
+            let .Some(table) = out.slot(table_name, item.id.span, shadowed) else { continue }
+            member(mut out, table, item.kind, item.id.value.as_str().to_owned(), item.id.span, item.label)
+            out.write("    readonly refs: ")
+            item_references(mut out, table_name, item.refs, defined)
+            out.line(";")
+            out.line("  };")
+            if shadowed { out.line("};") }
+        }
+        if !shadowed { out.line("};") }
+    }
+}
+
+priv fn item_references(
+    mut out: Virtual,
+    table: str,
+    refs: Vec<maat.dsl.tree.Name<maat.figure.FigureItemId>>,
+    defined: Vec<maat.dsl.tree.Name<maat.figure.FigureItemId>>,
+) {
+    out.write("readonly [")
+    for i in 0..refs.len() {
+        if i > 0 { out.write(", ") }
+        let name = refs[i].clone()
+        let known = defined.any({ d => d.value == name.value })
+        target(mut out, table, name.value.as_str(), name.span, known)
+    }
+    out.write("]")
+}
+
+priv fn figure_member(mut out: Virtual, table: str, index: u64, block: maat.figure.dsl.FigureBlock) {
+    let head = block.head.clone()
+    let kind = figure_word(block.body)
+    member(mut out, table, kind, head.id.value.as_str().to_owned(), head.id.span, head.title.value.as_str())
+    let items = "f${index}items"
+    let defined = maat.figure.dsl.declared_items(block)
+    out.line("    readonly items: typeof $items;")
+    out.write("    readonly focus: ")
+    item_references(mut out, items, head.focus, defined)
+    out.line(";")
+    let pairs: Vec<maat.figure.dsl.PairLine> = match block.body {
+        .Robustness(body) => body.links.clone(),
+        .Voices(body) => body.clashes.clone(),
+        .Journey(_) | .Blueprint(_) | .Table(_) => [],
+    }
+    out.write("    readonly pairs: readonly [")
+    for i in 0..pairs.len() {
+        if i > 0 { out.write(", ") }
+        item_references(mut out, items, [pairs[i].first.clone(), pairs[i].second.clone()], defined)
+    }
+    out.line("];")
+    // 要素と要求と根拠は別のファイルにあるので、文字列として公開する
+    out.write("    readonly elements: readonly [")
+    for i in 0..head.elements.len() {
+        if i > 0 { out.write(", ") }
+        out.name(head.elements[i].value.as_str(), head.elements[i].span, FEATURES_WITHOUT_RENAME)
+    }
+    out.line("];")
+    out.write("    readonly requirements: readonly [")
+    for i in 0..head.requirements.len() {
+        if i > 0 { out.write(", ") }
+        out.name(head.requirements[i].value.as_str(), head.requirements[i].span, FEATURES_WITHOUT_RENAME)
+    }
+    out.line("];")
+    out.line("  };")
+}
+
+priv fn figure_word(body: maat.figure.dsl.Body) -> str {
+    let kind: maat.figure.FigureKind = match body {
+        .Journey(_) => .Journey,
+        .Blueprint(_) => .Blueprint,
+        .Table(_) => .Table,
+        .Robustness(_) => .Robustness,
+        .Voices(_) => .Voices,
+    }
+    maat.figure.dsl.figure_kind_word(kind).as_str().to_owned()
+}
+
+priv fn declared(
+    id: maat.dsl.tree.Name<maat.figure.FigureItemId>,
+    kind: str,
+    move label: str,
+    move refs: Vec<maat.dsl.tree.Name<maat.figure.FigureItemId>>,
+) -> Declared {
+    Declared { id: id.clone(), kind: kind.clone(), label, refs }
+}
+
+priv fn declared_of(block: maat.figure.dsl.FigureBlock) -> Vec<Declared> {
+    match block.body {
+        .Journey(body) => [declared(s.id, "stage", s.name.value.as_str().to_owned(), []) for s in body.stages],
+        .Blueprint(body) => {
+            let found = [declared(s.id, "stage", s.name.value.as_str().to_owned(), []) for s in body.stages]
+            for item in body.items {
+                let refs: Vec<maat.dsl.tree.Name<maat.figure.FigureItemId>> = [item.stage.clone()]
+                for next in item.next { refs.push(next.clone()) }
+                found.push(declared(item.id, "item", item.name.value.as_str().to_owned(), move refs))
+            }
+            found
+        },
+        .Table(body) => {
+            let found = [declared(c.id, "condition", c.name.value.as_str().to_owned(), []) for c in body.conditions]
+            for rule in body.rules {
+                let refs = [c.condition.clone() for c in rule.cells]
+                found.push(declared(rule.id, "rule", rule.id.value.as_str().to_owned(), move refs))
+            }
+            found
+        },
+        .Robustness(body) => [declared(n.id, "node", n.name.value.as_str().to_owned(), []) for n in body.nodes],
+        .Voices(body) => [declared(v.id, "voice", v.party.value.as_str().to_owned(), []) for v in body.voices],
+    }
+}

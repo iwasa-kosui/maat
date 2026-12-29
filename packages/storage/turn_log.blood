@@ -28,6 +28,30 @@ priv struct WireTurn {
     applied: Vec<u64>
     views: Vec<WireView>
     failure: str
+    asked: Option<WireAsked>
+}
+
+@derive(std.Json)
+priv struct WireChoice {
+    label: str
+    note: Option<str>
+    option: Option<str>
+    reason: Option<str>
+    accepted: Option<str>
+}
+
+@derive(std.Json)
+priv struct WireAsked {
+    version: u64
+    phase: str
+    question: str
+    choices: Vec<WireChoice>
+    view: Option<WireView>
+    view_focus: Vec<str>
+    figure: Option<str>
+    figure_focus: Vec<str>
+    topic: Option<str>
+    reason: Option<str>
 }
 
 priv fn read_turns(root: str) -> Vec<maat.app.TurnRecord> needs { std.sys.Fs } fails { maat.app.StoreError } {
@@ -59,6 +83,8 @@ priv fn encode_turn(turn: maat.app.TurnRecord) -> str {
     let views: Vec<WireView> = [wire_view(found) for found in turn.views()]
     let failure = ""
     if turn.failure() is .Some(reason) { failure.push(reason.as_str()) }
+    let asked: Option<WireAsked> = .None
+    if turn.asked() is .Some(found) { asked = .Some(wire_asked(found)) }
     std.json.encode(WireTurn {
         format: FORMAT,
         prompt: turn.prompt().as_str().to_owned(),
@@ -66,6 +92,7 @@ priv fn encode_turn(turn: maat.app.TurnRecord) -> str {
         applied,
         views,
         failure,
+        asked,
     })
 }
 
@@ -78,13 +105,112 @@ priv fn decode_turn(line: str) -> maat.app.TurnRecord fails { Unreadable } {
     for found in wire.views { views.push(view_of(found)?) }
     let failure: Option<maat.core.Prose> = .None
     if !wire.failure.is_empty() { failure = .Some(prose(wire.failure)?) }
+    let asked: Option<maat.workspace.Asked> = .None
+    if wire.asked is .Some(found) { asked = .Some(asked_of(found)?) }
     maat.app.TurnRecord.new(
         maat.app.MessageId.from_str(wire.prompt),
         maat.app.MessageId.from_str(wire.reply),
         move applied,
         move views,
         move failure,
-    )
+    ).with_asked(move asked)
+}
+
+priv fn wire_asked(asked: maat.workspace.Asked) -> WireAsked {
+    let prompt = asked.prompt.clone()
+    let view: Option<WireView> = .None
+    let view_focus: Vec<str> = []
+    let figure: Option<str> = .None
+    let figure_focus: Vec<str> = []
+    if prompt.figure() is .Some(attached) {
+        match attached {
+            .View { request, focus } => {
+                view = .Some(wire_view(request))
+                view_focus = [e.as_str().to_owned() for e in focus]
+            },
+            .Figure { figure: id, focus } => {
+                figure = .Some(id.as_str().to_owned())
+                figure_focus = [i.as_str().to_owned() for i in focus]
+            },
+        }
+    }
+    let topic: Option<str> = .None
+    if prompt.topic() is .Some(id) { topic = .Some(id.as_str().to_owned()) }
+    let reason: Option<str> = .None
+    if prompt.reason() is .Some(text) { reason = .Some(text.as_str().to_owned()) }
+    WireAsked {
+        version: asked.version.to_u64(),
+        phase: maat.dsl.parser.phase_word(prompt.phase()).as_str().to_owned(),
+        question: prompt.question().as_str().to_owned(),
+        choices: [wire_choice(c) for c in prompt.choices()],
+        view,
+        view_focus,
+        figure,
+        figure_focus,
+        topic,
+        reason,
+    }
+}
+
+priv fn wire_choice(choice: maat.workspace.Choice) -> WireChoice {
+    let note: Option<str> = .None
+    if choice.note is .Some(text) { note = .Some(text.as_str().to_owned()) }
+    let option: Option<str> = .None
+    let reason: Option<str> = .None
+    let accepted: Option<str> = .None
+    if choice.draft is .Some(draft) {
+        option = .Some(draft.option.as_str().to_owned())
+        if draft.reason is .Some(text) { reason = .Some(text.as_str().to_owned()) }
+        if draft.accepted is .Some(text) { accepted = .Some(text.as_str().to_owned()) }
+    }
+    WireChoice { label: choice.label.as_str().to_owned(), note, option, reason, accepted }
+}
+
+priv fn asked_of(wire: WireAsked) -> maat.workspace.Asked fails { Unreadable } {
+    let phase: Option<maat.core.Phase> = .None
+    for found in maat.core.Phase.all() {
+        if maat.dsl.parser.phase_word(found).as_str() == wire.phase { phase = .Some(found) }
+    }
+    let .Some(phase) = phase else { fail Unreadable {} }
+    let choices: Vec<maat.workspace.Choice> = []
+    for choice in wire.choices { choices.push(choice_of(choice)?) }
+    let figure: Option<maat.workspace.Attachment> = .None
+    if wire.view is .Some(view) {
+        let focus: Vec<maat.core.ElementRef> = []
+        for raw in wire.view_focus { focus.push(stored_element(raw)?) }
+        figure = .Some(.View { request: view_of(view)?, focus })
+    } else if wire.figure is .Some(raw) {
+        let id = maat.figure.FigureId.parse(raw) catch { _invalid => fail Unreadable {} }
+        let focus: Vec<maat.figure.FigureItemId> = []
+        for item in wire.figure_focus {
+            focus.push(maat.figure.FigureItemId.parse(item) catch { _invalid => fail Unreadable {} })
+        }
+        figure = .Some(.Figure { figure: id, focus })
+    }
+    let topic: Option<maat.core.QuestionId> = .None
+    if wire.topic is .Some(raw) { topic = .Some(stored_question(raw)?) }
+    let reason: Option<maat.core.Prose> = .None
+    if wire.reason is .Some(text) { reason = .Some(prose(text)?) }
+    let prompt = maat.workspace.Prompt.new(phase, prose(wire.question)?, move choices, move figure, move topic, move reason) catch {
+        _refused => fail Unreadable {},
+    }
+    maat.workspace.Asked { prompt, version: maat.history.Sequence.from_u64(wire.version) }
+}
+
+priv fn choice_of(wire: WireChoice) -> maat.workspace.Choice fails { Unreadable } {
+    let label = maat.core.DisplayName.parse(wire.label) catch { _blank => fail Unreadable {} }
+    let note: Option<maat.core.Prose> = .None
+    if wire.note is .Some(text) { note = .Some(prose(text)?) }
+    let draft: Option<maat.workspace.DecisionDraft> = .None
+    if wire.option is .Some(raw) {
+        let option = maat.core.OptionId.parse(raw) catch { _invalid => fail Unreadable {} }
+        let reason: Option<maat.core.Prose> = .None
+        if wire.reason is .Some(text) { reason = .Some(prose(text)?) }
+        let accepted: Option<maat.core.Prose> = .None
+        if wire.accepted is .Some(text) { accepted = .Some(prose(text)?) }
+        draft = .Some(maat.workspace.DecisionDraft { option, reason, accepted })
+    }
+    maat.workspace.Choice { label, note, draft }
 }
 
 priv fn plain_view(view: str, id: view str) -> WireView { WireView { view: view.clone(), id: id.to_owned(), origins: [], limit: 0 } }

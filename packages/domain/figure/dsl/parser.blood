@@ -1,0 +1,587 @@
+namespace maat.dsl.parser
+
+pub fn parse_figures(source: maat.dsl.lexer.Source) -> maat.figure.dsl.Tree fails { maat.dsl.lexer.SyntaxError } {
+    let cursor = open_cursor(source)?
+    let notes: Vec<maat.dsl.Note<maat.figure.dsl.Anchor>> = []
+    keyword(mut cursor, "figures")?
+    keep(mut notes, cursor, .Header, 0)
+    let figures: Vec<maat.figure.dsl.FigureBlock> = []
+    while !at_kind(cursor, .End) {
+        let found: Option<maat.figure.FigureKind> = .None
+        for kind in maat.figure.dsl.figure_kinds() {
+            if at_word(cursor, maat.figure.dsl.figure_kind_word(kind).as_str()) { found = .Some(kind) }
+        }
+        let .Some(kind) = found else {
+            fail unexpected(cursor, one_of(["journey", "blueprint", "table", "robustness", "voices"]))
+        }
+        figures.push(figure_block(mut cursor, mut notes, kind)?)
+    }
+    keep_end(mut notes, cursor, .EndOfFile)
+    maat.figure.dsl.Tree { figures, notes }
+}
+
+priv struct Lines {
+    tense: Option<maat.figure.Tense>
+    persona: Option<maat.figure.dsl.PersonaLine>
+    element: Option<maat.dsl.tree.Name<maat.core.ElementRef>>
+    result: Option<maat.dsl.tree.Literal<maat.core.DisplayName>>
+    usecases: Vec<maat.dsl.tree.Name<maat.core.ElementRef>>
+    journey_stages: Vec<maat.figure.dsl.JourneyStageBlock>
+    stages: Vec<maat.figure.dsl.StageLine>
+    items: Vec<maat.figure.dsl.ItemBlock>
+    conditions: Vec<maat.figure.dsl.ConditionLine>
+    rules: Vec<maat.figure.dsl.RuleBlock>
+    nodes: Vec<maat.figure.dsl.NodeBlock>
+    voices: Vec<maat.figure.dsl.VoiceBlock>
+    pairs: Vec<maat.figure.dsl.PairLine>
+}
+
+priv fn figure_block(
+    mut cursor: Cursor,
+    mut notes: Vec<maat.dsl.Note<maat.figure.dsl.Anchor>>,
+    kind: maat.figure.FigureKind,
+) -> maat.figure.dsl.FigureBlock fails { maat.dsl.lexer.SyntaxError } {
+    let from = cursor.at
+    let start = current_span(cursor)
+    advance(mut cursor)
+    let id = figure_id(mut cursor)?
+    let title = display_name(mut cursor)?
+    open_brace(mut cursor)?
+    keep(mut notes, cursor, .Open(id.value.clone()), from)
+    let head = maat.figure.dsl.Head { id, title, focus: [], elements: [], requirements: [] }
+    let lines = Lines {
+        tense: .None,
+        persona: .None,
+        element: .None,
+        result: .None,
+        usecases: [],
+        journey_stages: [],
+        stages: [],
+        items: [],
+        conditions: [],
+        rules: [],
+        nodes: [],
+        voices: [],
+        pairs: [],
+    }
+    let owner = head.id.value.clone()
+    while !at_kind(cursor, .CloseBrace) {
+        let line = cursor.at
+        if head.focus.is_empty() && at_word(cursor, "focus") {
+            advance(mut cursor)
+            head.focus = item_list(mut cursor)?
+            keep(mut notes, cursor, .Line(owner.clone(), .Focus), line)
+        } else if head.elements.is_empty() && at_word(cursor, "elements") {
+            advance(mut cursor)
+            head.elements = elements(mut cursor)?
+            keep(mut notes, cursor, .Line(owner.clone(), .Elements), line)
+        } else if head.requirements.is_empty() && at_word(cursor, "requirements") {
+            advance(mut cursor)
+            head.requirements.push(requirement_id(mut cursor)?)
+            while at_kind(cursor, .Comma) {
+                advance(mut cursor)
+                head.requirements.push(requirement_id(mut cursor)?)
+            }
+            keep(mut notes, cursor, .Line(owner.clone(), .Requirements), line)
+        } else {
+            match kind {
+                .Journey => journey_line(mut cursor, mut notes, owner, mut lines)?,
+                .Blueprint => blueprint_line(mut cursor, mut notes, owner, mut lines)?,
+                .Table => table_line(mut cursor, mut notes, owner, mut lines)?,
+                .Robustness => robustness_line(mut cursor, mut notes, owner, mut lines)?,
+                .Voices => voices_line(mut cursor, mut notes, owner, mut lines)?,
+            }
+        }
+    }
+    let tense: maat.figure.Tense = .AsIs
+    if lines.tense is .Some(written) { tense = written }
+    let body: maat.figure.dsl.Body = match kind {
+        .Journey => {
+            let .Some(persona) = lines.persona.clone() else { fail unexpected(cursor, one_of(["persona"])) }
+            .Journey(maat.figure.dsl.JourneyBody { tense, persona: persona.clone(), stages: lines.journey_stages.clone() })
+        },
+        .Blueprint => .Blueprint(maat.figure.dsl.BlueprintBody { tense, stages: lines.stages.clone(), items: lines.items.clone() }),
+        .Table => .Table(maat.figure.dsl.TableBody {
+            element: lines.element.clone(),
+            result: lines.result.clone(),
+            conditions: lines.conditions.clone(),
+            rules: lines.rules.clone(),
+        }),
+        .Robustness => .Robustness(maat.figure.dsl.RobustnessBody {
+            usecases: lines.usecases.clone(),
+            nodes: lines.nodes.clone(),
+            links: lines.pairs.clone(),
+        }),
+        .Voices => .Voices(maat.figure.dsl.VoicesBody { voices: lines.voices.clone(), clashes: lines.pairs.clone() }),
+    }
+    let close = cursor.at
+    let end = close_brace(mut cursor, ["}"])?
+    keep(mut notes, cursor, .Close(owner.clone()), close)
+    maat.figure.dsl.FigureBlock { span: joined(start, end), head, body }
+}
+
+priv fn tense_line(
+    mut cursor: Cursor,
+    mut notes: Vec<maat.dsl.Note<maat.figure.dsl.Anchor>>,
+    owner: maat.figure.FigureId,
+    mut lines: Lines,
+) fails { maat.dsl.lexer.SyntaxError } {
+    let line = cursor.at
+    advance(mut cursor)
+    if at_word(cursor, "as-is") {
+        lines.tense = .Some(.AsIs)
+    } else if at_word(cursor, "to-be") {
+        lines.tense = .Some(.ToBe)
+    } else {
+        fail unexpected(cursor, one_of(["as-is", "to-be"]))
+    }
+    advance(mut cursor)
+    keep(mut notes, cursor, .Line(owner.clone(), .Tense), line)
+}
+
+priv fn journey_line(
+    mut cursor: Cursor,
+    mut notes: Vec<maat.dsl.Note<maat.figure.dsl.Anchor>>,
+    owner: maat.figure.FigureId,
+    mut lines: Lines,
+) fails { maat.dsl.lexer.SyntaxError } {
+    let line = cursor.at
+    if lines.tense.is_none() && at_word(cursor, "tense") {
+        tense_line(mut cursor, mut notes, owner, mut lines)?
+    } else if lines.persona.is_none() && at_word(cursor, "persona") {
+        advance(mut cursor)
+        let name = display_name(mut cursor)?
+        let situation = prose(mut cursor)?
+        lines.persona = .Some(maat.figure.dsl.PersonaLine { name, situation })
+        keep(mut notes, cursor, .Line(owner.clone(), .Persona), line)
+    } else if at_word(cursor, "stage") {
+        lines.journey_stages.push(journey_stage(mut cursor, mut notes, owner)?)
+    } else {
+        fail unexpected(cursor, one_of(["focus", "elements", "requirements", "tense", "persona", "stage", "}"]))
+    }
+}
+
+priv fn journey_stage(
+    mut cursor: Cursor,
+    mut notes: Vec<maat.dsl.Note<maat.figure.dsl.Anchor>>,
+    owner: maat.figure.FigureId,
+) -> maat.figure.dsl.JourneyStageBlock fails { maat.dsl.lexer.SyntaxError } {
+    let from = cursor.at
+    advance(mut cursor)
+    let id = item_id(mut cursor)?
+    let name = display_name(mut cursor)?
+    let braced = at_kind(cursor, .OpenBrace)
+    if braced { open_brace(mut cursor)? }
+    keep(mut notes, cursor, .ItemOpen(owner.clone(), id.value.clone()), from)
+    let block = maat.figure.dsl.JourneyStageBlock {
+        id,
+        name,
+        actions: [],
+        touchpoints: [],
+        thoughts: [],
+        feeling: .None,
+        pains: [],
+        opportunities: [],
+        grounding: .Guess,
+    }
+    if !braced { return block }
+    let grounded = false
+    while !at_kind(cursor, .CloseBrace) {
+        let line = cursor.at
+        let item = block.id.value.clone()
+        if at_word(cursor, "action") {
+            advance(mut cursor)
+            block.actions.push(prose(mut cursor)?)
+            keep(mut notes, cursor, .ItemLine(owner.clone(), item.clone(), .Action, ordinal(block.actions.len())), line)
+        } else if at_word(cursor, "touchpoint") {
+            advance(mut cursor)
+            block.touchpoints.push(prose(mut cursor)?)
+            keep(mut notes, cursor, .ItemLine(owner.clone(), item.clone(), .Touchpoint, ordinal(block.touchpoints.len())), line)
+        } else if at_word(cursor, "thought") {
+            advance(mut cursor)
+            block.thoughts.push(prose(mut cursor)?)
+            keep(mut notes, cursor, .ItemLine(owner.clone(), item.clone(), .Thought, ordinal(block.thoughts.len())), line)
+        } else if block.feeling.is_none() && at_word(cursor, "feeling") {
+            advance(mut cursor)
+            block.feeling = .Some(feeling(mut cursor)?)
+            keep(mut notes, cursor, .ItemLine(owner.clone(), item.clone(), .Feeling, .first()), line)
+        } else if at_word(cursor, "pain") {
+            advance(mut cursor)
+            block.pains.push(prose(mut cursor)?)
+            keep(mut notes, cursor, .ItemLine(owner.clone(), item.clone(), .Pain, ordinal(block.pains.len())), line)
+        } else if at_word(cursor, "opportunity") {
+            advance(mut cursor)
+            block.opportunities.push(prose(mut cursor)?)
+            keep(mut notes, cursor, .ItemLine(owner.clone(), item.clone(), .Opportunity, ordinal(block.opportunities.len())), line)
+        } else if !grounded && at_grounding(cursor) {
+            block.grounding = grounding_line(mut cursor)?
+            grounded = true
+            keep(mut notes, cursor, .ItemLine(owner.clone(), item.clone(), .Grounding, .first()), line)
+        } else {
+            fail unexpected(cursor, one_of(["action", "touchpoint", "thought", "feeling", "pain", "opportunity", "evidence", "source", "guess", "}"]))
+        }
+    }
+    close_item(mut cursor, mut notes, owner, block.id.value)?
+    block
+}
+
+priv fn blueprint_line(
+    mut cursor: Cursor,
+    mut notes: Vec<maat.dsl.Note<maat.figure.dsl.Anchor>>,
+    owner: maat.figure.FigureId,
+    mut lines: Lines,
+) fails { maat.dsl.lexer.SyntaxError } {
+    let line = cursor.at
+    if lines.tense.is_none() && at_word(cursor, "tense") {
+        tense_line(mut cursor, mut notes, owner, mut lines)?
+    } else if at_word(cursor, "stage") {
+        advance(mut cursor)
+        let id = item_id(mut cursor)?
+        let name = display_name(mut cursor)?
+        keep(mut notes, cursor, .ItemOpen(owner.clone(), id.value.clone()), line)
+        lines.stages.push(maat.figure.dsl.StageLine { id, name })
+    } else if at_word(cursor, "item") {
+        lines.items.push(blueprint_item(mut cursor, mut notes, owner)?)
+    } else {
+        fail unexpected(cursor, one_of(["focus", "elements", "requirements", "tense", "stage", "item", "}"]))
+    }
+}
+
+priv fn blueprint_item(
+    mut cursor: Cursor,
+    mut notes: Vec<maat.dsl.Note<maat.figure.dsl.Anchor>>,
+    owner: maat.figure.FigureId,
+) -> maat.figure.dsl.ItemBlock fails { maat.dsl.lexer.SyntaxError } {
+    let from = cursor.at
+    advance(mut cursor)
+    let id = item_id(mut cursor)?
+    let name = display_name(mut cursor)?
+    open_brace(mut cursor)?
+    keep(mut notes, cursor, .ItemOpen(owner.clone(), id.value.clone()), from)
+    let stage: Option<maat.dsl.tree.Name<maat.figure.FigureItemId>> = .None
+    let layer: Option<maat.figure.Layer> = .None
+    let duration: Option<maat.dsl.tree.Literal<maat.core.Prose>> = .None
+    let marks: Vec<maat.figure.Mark> = []
+    let next: Vec<maat.dsl.tree.Name<maat.figure.FigureItemId>> = []
+    let grounding: maat.figure.dsl.GroundingLine = .Guess
+    let grounded = false
+    let item = id.value.clone()
+    while !at_kind(cursor, .CloseBrace) {
+        let line = cursor.at
+        if stage.is_none() && at_word(cursor, "stage") {
+            advance(mut cursor)
+            stage = .Some(item_id(mut cursor)?)
+            keep(mut notes, cursor, .ItemLine(owner.clone(), item.clone(), .StageRef, .first()), line)
+        } else if layer.is_none() && at_word(cursor, "layer") {
+            advance(mut cursor)
+            layer = .Some(layer_name(mut cursor)?)
+            keep(mut notes, cursor, .ItemLine(owner.clone(), item.clone(), .Layer, .first()), line)
+        } else if duration.is_none() && at_word(cursor, "duration") {
+            advance(mut cursor)
+            duration = .Some(prose(mut cursor)?)
+            keep(mut notes, cursor, .ItemLine(owner.clone(), item.clone(), .Duration, .first()), line)
+        } else if !marks.contains(.FailureProne) && at_word(cursor, "failure-prone") {
+            advance(mut cursor)
+            marks.push(.FailureProne)
+            keep(mut notes, cursor, .ItemLine(owner.clone(), item.clone(), .FailureProne, .first()), line)
+        } else if !marks.contains(.Wait) && at_word(cursor, "wait") {
+            advance(mut cursor)
+            marks.push(.Wait)
+            keep(mut notes, cursor, .ItemLine(owner.clone(), item.clone(), .Wait, .first()), line)
+        } else if next.is_empty() && at_word(cursor, "next") {
+            advance(mut cursor)
+            next = item_list(mut cursor)?
+            keep(mut notes, cursor, .ItemLine(owner.clone(), item.clone(), .Next, .first()), line)
+        } else if !grounded && at_grounding(cursor) {
+            grounding = grounding_line(mut cursor)?
+            grounded = true
+            keep(mut notes, cursor, .ItemLine(owner.clone(), item.clone(), .Grounding, .first()), line)
+        } else {
+            fail unexpected(cursor, one_of(["stage", "layer", "duration", "failure-prone", "wait", "next", "evidence", "source", "guess", "}"]))
+        }
+    }
+    let .Some(placed) = stage.clone() else { fail unexpected(cursor, one_of(["stage"])) }
+    let .Some(level) = layer else { fail unexpected(cursor, one_of(["layer"])) }
+    close_item(mut cursor, mut notes, owner, id.value)?
+    maat.figure.dsl.ItemBlock { id, name, stage: placed.clone(), layer: level, duration, marks, next, grounding }
+}
+
+priv fn table_line(
+    mut cursor: Cursor,
+    mut notes: Vec<maat.dsl.Note<maat.figure.dsl.Anchor>>,
+    owner: maat.figure.FigureId,
+    mut lines: Lines,
+) fails { maat.dsl.lexer.SyntaxError } {
+    let line = cursor.at
+    if lines.element.is_none() && at_word(cursor, "condition-element") {
+        advance(mut cursor)
+        lines.element = .Some(element_ref(mut cursor)?)
+        keep(mut notes, cursor, .Line(owner.clone(), .ConditionElement), line)
+    } else if lines.result.is_none() && at_word(cursor, "result") {
+        advance(mut cursor)
+        lines.result = .Some(display_name(mut cursor)?)
+        keep(mut notes, cursor, .Line(owner.clone(), .Result), line)
+    } else if at_word(cursor, "condition") {
+        advance(mut cursor)
+        let id = item_id(mut cursor)?
+        let name = display_name(mut cursor)?
+        keyword(mut cursor, "values")?
+        let values = name_list(mut cursor)?
+        keep(mut notes, cursor, .ItemOpen(owner.clone(), id.value.clone()), line)
+        lines.conditions.push(maat.figure.dsl.ConditionLine { id, name, values })
+    } else if at_word(cursor, "rule") {
+        lines.rules.push(table_rule(mut cursor, mut notes, owner)?)
+    } else {
+        fail unexpected(cursor, one_of(["focus", "elements", "requirements", "condition-element", "result", "condition", "rule", "}"]))
+    }
+}
+
+priv fn table_rule(
+    mut cursor: Cursor,
+    mut notes: Vec<maat.dsl.Note<maat.figure.dsl.Anchor>>,
+    owner: maat.figure.FigureId,
+) -> maat.figure.dsl.RuleBlock fails { maat.dsl.lexer.SyntaxError } {
+    let from = cursor.at
+    advance(mut cursor)
+    let id = item_id(mut cursor)?
+    let braced = at_kind(cursor, .OpenBrace)
+    if braced { open_brace(mut cursor)? }
+    keep(mut notes, cursor, .ItemOpen(owner.clone(), id.value.clone()), from)
+    let block = maat.figure.dsl.RuleBlock { id, cells: [], verdict: .Undecided, grounding: .Guess }
+    if !braced { return block }
+    let settled = false
+    let grounded = false
+    while !at_kind(cursor, .CloseBrace) {
+        let line = cursor.at
+        let item = block.id.value.clone()
+        if at_word(cursor, "when") {
+            advance(mut cursor)
+            let condition = item_id(mut cursor)?
+            let value = display_name(mut cursor)?
+            block.cells.push(maat.figure.dsl.CellLine { condition, value })
+            keep(mut notes, cursor, .ItemLine(owner.clone(), item.clone(), .When, ordinal(block.cells.len())), line)
+        } else if !settled && at_word(cursor, "then") {
+            advance(mut cursor)
+            block.verdict = .Decided(prose(mut cursor)?.value.clone())
+            settled = true
+            keep(mut notes, cursor, .ItemLine(owner.clone(), item.clone(), .Then, .first()), line)
+        } else if !settled && at_word(cursor, "undecided") {
+            advance(mut cursor)
+            settled = true
+            keep(mut notes, cursor, .ItemLine(owner.clone(), item.clone(), .Then, .first()), line)
+        } else if !grounded && at_grounding(cursor) {
+            block.grounding = grounding_line(mut cursor)?
+            grounded = true
+            keep(mut notes, cursor, .ItemLine(owner.clone(), item.clone(), .Grounding, .first()), line)
+        } else {
+            fail unexpected(cursor, one_of(["when", "then", "undecided", "evidence", "source", "guess", "}"]))
+        }
+    }
+    close_item(mut cursor, mut notes, owner, block.id.value)?
+    block
+}
+
+priv fn robustness_line(
+    mut cursor: Cursor,
+    mut notes: Vec<maat.dsl.Note<maat.figure.dsl.Anchor>>,
+    owner: maat.figure.FigureId,
+    mut lines: Lines,
+) fails { maat.dsl.lexer.SyntaxError } {
+    let line = cursor.at
+    if lines.usecases.is_empty() && at_word(cursor, "usecases") {
+        advance(mut cursor)
+        lines.usecases = elements(mut cursor)?
+        keep(mut notes, cursor, .Line(owner.clone(), .Usecases), line)
+    } else if at_word(cursor, "node") {
+        lines.nodes.push(robustness_node(mut cursor, mut notes, owner)?)
+    } else if at_word(cursor, "link") {
+        lines.pairs.push(pair_line(mut cursor, mut notes, owner)?)
+    } else {
+        fail unexpected(cursor, one_of(["focus", "elements", "requirements", "usecases", "node", "link", "}"]))
+    }
+}
+
+priv fn robustness_node(
+    mut cursor: Cursor,
+    mut notes: Vec<maat.dsl.Note<maat.figure.dsl.Anchor>>,
+    owner: maat.figure.FigureId,
+) -> maat.figure.dsl.NodeBlock fails { maat.dsl.lexer.SyntaxError } {
+    let from = cursor.at
+    advance(mut cursor)
+    let id = item_id(mut cursor)?
+    let kind = node_kind(mut cursor)?
+    let name = display_name(mut cursor)?
+    let braced = at_kind(cursor, .OpenBrace)
+    if braced { open_brace(mut cursor)? }
+    keep(mut notes, cursor, .ItemOpen(owner.clone(), id.value.clone()), from)
+    let block = maat.figure.dsl.NodeBlock { id, kind, name, attributes: [], information: .None, grounding: .Guess }
+    if !braced { return block }
+    let grounded = false
+    while !at_kind(cursor, .CloseBrace) {
+        let line = cursor.at
+        let item = block.id.value.clone()
+        if block.attributes.is_empty() && at_word(cursor, "attributes") {
+            advance(mut cursor)
+            block.attributes = name_list(mut cursor)?
+            keep(mut notes, cursor, .ItemLine(owner.clone(), item.clone(), .Attributes, .first()), line)
+        } else if block.information.is_none() && at_word(cursor, "information") {
+            advance(mut cursor)
+            block.information = .Some(element_ref(mut cursor)?)
+            keep(mut notes, cursor, .ItemLine(owner.clone(), item.clone(), .Information, .first()), line)
+        } else if !grounded && at_grounding(cursor) {
+            block.grounding = grounding_line(mut cursor)?
+            grounded = true
+            keep(mut notes, cursor, .ItemLine(owner.clone(), item.clone(), .Grounding, .first()), line)
+        } else {
+            fail unexpected(cursor, one_of(["attributes", "information", "evidence", "source", "guess", "}"]))
+        }
+    }
+    close_item(mut cursor, mut notes, owner, block.id.value)?
+    block
+}
+
+priv fn voices_line(
+    mut cursor: Cursor,
+    mut notes: Vec<maat.dsl.Note<maat.figure.dsl.Anchor>>,
+    owner: maat.figure.FigureId,
+    mut lines: Lines,
+) fails { maat.dsl.lexer.SyntaxError } {
+    if at_word(cursor, "voice") {
+        lines.voices.push(voice_block(mut cursor, mut notes, owner)?)
+    } else if at_word(cursor, "clash") {
+        lines.pairs.push(pair_line(mut cursor, mut notes, owner)?)
+    } else {
+        fail unexpected(cursor, one_of(["focus", "elements", "requirements", "voice", "clash", "}"]))
+    }
+}
+
+priv fn voice_block(
+    mut cursor: Cursor,
+    mut notes: Vec<maat.dsl.Note<maat.figure.dsl.Anchor>>,
+    owner: maat.figure.FigureId,
+) -> maat.figure.dsl.VoiceBlock fails { maat.dsl.lexer.SyntaxError } {
+    let from = cursor.at
+    advance(mut cursor)
+    let id = item_id(mut cursor)?
+    let party = display_name(mut cursor)?
+    let words = prose(mut cursor)?
+    let braced = at_kind(cursor, .OpenBrace)
+    if braced { open_brace(mut cursor)? }
+    keep(mut notes, cursor, .ItemOpen(owner.clone(), id.value.clone()), from)
+    let block = maat.figure.dsl.VoiceBlock { id, party, words, grounding: .Guess }
+    if !braced { return block }
+    if at_grounding(cursor) {
+        let line = cursor.at
+        block.grounding = grounding_line(mut cursor)?
+        keep(mut notes, cursor, .ItemLine(owner.clone(), block.id.value.clone(), .Grounding, .first()), line)
+    }
+    if !at_kind(cursor, .CloseBrace) { fail unexpected(cursor, one_of(["evidence", "source", "guess", "}"])) }
+    close_item(mut cursor, mut notes, owner, block.id.value)?
+    block
+}
+
+priv fn pair_line(
+    mut cursor: Cursor,
+    mut notes: Vec<maat.dsl.Note<maat.figure.dsl.Anchor>>,
+    owner: maat.figure.FigureId,
+) -> maat.figure.dsl.PairLine fails { maat.dsl.lexer.SyntaxError } {
+    let line = cursor.at
+    advance(mut cursor)
+    let first = item_id(mut cursor)?
+    let second = item_id(mut cursor)?
+    keep(mut notes, cursor, .Pair(owner.clone(), first.value.clone(), second.value.clone()), line)
+    maat.figure.dsl.PairLine { first, second }
+}
+
+priv fn close_item(
+    mut cursor: Cursor,
+    mut notes: Vec<maat.dsl.Note<maat.figure.dsl.Anchor>>,
+    owner: maat.figure.FigureId,
+    item: maat.figure.FigureItemId,
+) fails { maat.dsl.lexer.SyntaxError } {
+    let close = cursor.at
+    close_brace(mut cursor, ["}"])?
+    keep(mut notes, cursor, .ItemClose(owner.clone(), item.clone()), close)
+}
+
+priv fn ordinal(count: u64) -> maat.figure.dsl.Ordinal {
+    let found = maat.figure.dsl.Ordinal.first()
+    for _ in 1..count { found = found.next() }
+    found
+}
+
+priv fn at_grounding(cursor: Cursor) -> bool {
+    at_word(cursor, "evidence") || at_word(cursor, "source") || at_word(cursor, "guess")
+}
+
+priv fn grounding_line(mut cursor: Cursor) -> maat.figure.dsl.GroundingLine fails { maat.dsl.lexer.SyntaxError } {
+    if at_word(cursor, "evidence") {
+        advance(mut cursor)
+        .Evidence(evidence_id(mut cursor)?)
+    } else if at_word(cursor, "source") {
+        advance(mut cursor)
+        .Source(prose(mut cursor)?)
+    } else {
+        advance(mut cursor)
+        .Guess
+    }
+}
+
+priv fn feeling(mut cursor: Cursor) -> maat.figure.Feeling fails { maat.dsl.lexer.SyntaxError } {
+    for found in maat.figure.dsl.feelings() {
+        if !at_word(cursor, maat.figure.dsl.feeling_word(found).as_str()) { continue }
+        advance(mut cursor)
+        return found
+    }
+    fail unexpected(cursor, one_of(["-2", "-1", "0", "1", "2"]))
+}
+
+priv fn layer_name(mut cursor: Cursor) -> maat.figure.Layer fails { maat.dsl.lexer.SyntaxError } {
+    for found in maat.figure.Layer.all() {
+        if !at_word(cursor, maat.figure.dsl.layer_word(found).as_str()) { continue }
+        advance(mut cursor)
+        return found
+    }
+    fail unexpected(cursor, one_of(["artifact", "customer", "frontstage", "backstage", "support"]))
+}
+
+priv fn node_kind(mut cursor: Cursor) -> maat.figure.NodeKind fails { maat.dsl.lexer.SyntaxError } {
+    for found in maat.figure.dsl.node_kinds() {
+        if !at_word(cursor, maat.figure.dsl.node_kind_word(found).as_str()) { continue }
+        advance(mut cursor)
+        return found
+    }
+    fail unexpected(cursor, one_of(["actor", "boundary", "control", "entity"]))
+}
+
+priv fn item_list(mut cursor: Cursor) -> Vec<maat.dsl.tree.Name<maat.figure.FigureItemId>> fails { maat.dsl.lexer.SyntaxError } {
+    let found = [item_id(mut cursor)?]
+    while at_kind(cursor, .Comma) {
+        advance(mut cursor)
+        found.push(item_id(mut cursor)?)
+    }
+    found
+}
+
+priv fn name_list(mut cursor: Cursor) -> Vec<maat.dsl.tree.Literal<maat.core.DisplayName>> fails { maat.dsl.lexer.SyntaxError } {
+    let found = [display_name(mut cursor)?]
+    while at_kind(cursor, .Comma) {
+        advance(mut cursor)
+        found.push(display_name(mut cursor)?)
+    }
+    found
+}
+
+priv fn figure_id(mut cursor: Cursor) -> maat.dsl.tree.Name<maat.figure.FigureId> fails { maat.dsl.lexer.SyntaxError } {
+    let (word, span) = next_word(mut cursor)?
+    let raw = word.as_str().to_owned()
+    let parsed = (try maat.figure.FigureId.parse(raw)).ok()
+    named(word, span, move parsed)?
+}
+
+priv fn item_id(mut cursor: Cursor) -> maat.dsl.tree.Name<maat.figure.FigureItemId> fails { maat.dsl.lexer.SyntaxError } {
+    let (word, span) = next_word(mut cursor)?
+    let raw = word.as_str().to_owned()
+    let parsed = (try maat.figure.FigureItemId.parse(raw)).ok()
+    named(word, span, move parsed)?
+}

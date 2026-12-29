@@ -1,0 +1,102 @@
+namespace maat.spec.figure
+
+priv fn source(text: str) -> maat.history.Sources {
+    let core = "requirement extend \"延長したい\" {\n}\n\nquestion scope \"延長を認めるか\" {\n  requirement extend\n  option once \"1回だけ認める\"\n  evidence log \"窓口の記録\"\n}\n"
+    maat.history.Sources.new(
+        maat.dsl.lexer.Source.from_str(core),
+        maat.dsl.lexer.Source.from_str(""),
+        maat.dsl.lexer.Source.from_str(""),
+        maat.dsl.lexer.Source.from_str(text),
+    )
+}
+
+priv fn read(text: str) -> maat.workspace.Manuscript fails { maat.workspace.SourceFault } {
+    maat.workspace.Manuscript.read(source(text))?
+}
+
+priv fn figures_of(text: str) -> maat.figure.Figures fails { maat.workspace.SourceFault } {
+    let manuscript = read(text)?
+    manuscript.workspace().figures().to_owned()
+}
+
+priv fn printed(text: str) -> str fails { maat.workspace.SourceFault } {
+    let manuscript = read(text)?
+    let written = manuscript.write()
+    written.figures().as_str().to_owned()
+}
+
+priv fn refused(text: str) -> maat.workspace.SourceFault fails { NotFound } {
+    let outcome = try read(text)
+    let .Some(fault) = outcome.err() else { fail NotFound {} }
+    fault.clone()
+}
+
+priv const EVERY_KIND: str = "figures\n\njourney visit \"来館の体験\" {\n  focus extend\n  elements member\n  requirements extend\n  tense to-be\n  persona \"会員\" \"平日は来られない\"\n  stage extend \"延長する\" {\n    action \"家から申し込む\"\n    action \"結果を見る\"\n    touchpoint \"画面\"\n    thought \"楽になった\"\n    feeling -2\n    pain \"往復する\"\n    opportunity \"知らせる\"\n    evidence log\n  }\n}\n\nblueprint flow \"延長の流れ\" {\n  tense as-is\n  stage apply \"申し込む\"\n  item ask \"申し込む\" {\n    stage apply\n    layer customer\n    next answer\n    guess\n  }\n  item answer \"電話を受ける\" {\n    stage apply\n    layer frontstage\n    duration \"5分\"\n    failure-prone\n    wait\n    source \"窓口の声\"\n  }\n}\n\ntable rule \"延長の条件\" {\n  focus open\n  condition-element can-extend\n  result \"延長\"\n  condition held \"予約がある\" values \"いいえ\", \"はい\"\n  condition count \"回数\" values \"0回\", \"1回以上\"\n  rule free {\n    when held \"いいえ\"\n    then \"できる\"\n    guess\n  }\n  rule open {\n    when held \"はい\"\n    when count \"0回\"\n    undecided\n    guess\n  }\n}\n\nrobustness parts \"受け持ち\" {\n  usecases extend-loan\n  node member actor \"会員\" {\n    guess\n  }\n  node screen boundary \"延長画面\" {\n    guess\n  }\n  node loan entity \"貸出\" {\n    attributes \"延長回数\"\n    information loan\n    guess\n  }\n  link member screen\n}\n\nvoices sides \"対立\" {\n  voice borrower \"借りている会員\" \"読みたい\" {\n    guess\n  }\n  voice waiter \"待つ会員\" \"早く回して\" {\n    guess\n  }\n  clash borrower waiter\n}\n"
+
+test "every kind of figure is read and written in the same form" {
+    assert printed(EVERY_KIND)? == EVERY_KIND
+    let figures = figures_of(EVERY_KIND)?
+    assert figures.figures().len() == 5
+}
+
+test "comments stay on their lines and an item without a mark is a guess" {
+    let loose = "# 先頭\nfigures\nvoices sides \"対立\" {\n  # 借りる側\n  voice borrower \"借りている会員\" \"読みたい\" # 窓口で聞いた\n}\n"
+    let written = printed(loose)?
+    assert written.contains("# 先頭\nfigures")
+    assert written.contains("  # 借りる側\n  # 窓口で聞いた\n") || written.contains("  # 借りる側\n  voice borrower")
+    assert written.contains("# 窓口で聞いた")
+    assert written.contains("    guess\n")
+    assert printed(written)? == written
+}
+
+test "a directory without figures reads as empty and writes no file content" {
+    assert figures_of("")? == maat.figure.Figures.empty()
+    assert printed("")? == ""
+}
+
+test "broken references inside a figure are refused at their position" {
+    let focus = refused("figures\nvoices s \"対立\" {\n  focus ghost\n}\n")?
+    assert focus.file == .Figures
+    assert focus.span.line.to_u64() == 3
+    let item = "voice a \"会員\" \"声\"\n"
+    let twice = refused("figures\nvoices s \"対立\" {\n  $item  $item}\n")?
+    assert twice.span.line.to_u64() == 4
+    let evidence = refused("figures\nvoices s \"対立\" {\n  voice a \"会員\" \"声\" { evidence ghost }\n}\n")?
+    let .Figures(.Unknown(.Evidence(_))) = evidence.reason else { assert false; return }
+    assert evidence.span.line.to_u64() == 3
+    let value = refused("figures\ntable t \"表\" {\n  condition c \"条件\" values \"はい\"\n  rule r { when c \"いいえ\" }\n}\n")?
+    let .Figures(.Unknown(.Value { .. })) = value.reason else { assert false; return }
+    let attributes = refused("figures\nrobustness r \"図\" {\n  node a actor \"会員\" { attributes \"名前\" }\n}\n")?
+    let .Figures(.NotEntity { .. }) = attributes.reason else { assert false; return }
+}
+
+priv fn table_of(text: str) -> maat.figure.DecisionTable fails { maat.workspace.SourceFault, NotFound } {
+    let figures = figures_of(text)?
+    let .Table(table) = figures.figures()[0].content() else { fail NotFound {} }
+    table.clone()
+}
+
+test "a decision table reports combinations without a rule and rules that disagree" {
+    let table = table_of("figures\ntable t \"表\" {\n  condition a \"甲\" values \"はい\", \"いいえ\"\n  condition b \"乙\" values \"0\", \"1\"\n  rule yes { when a \"はい\" then \"できる\" }\n  rule zero { when b \"0\" then \"できない\" }\n  rule open { when a \"はい\" undecided }\n}\n")?
+    let gaps = table.gaps()
+    assert gaps.len() == 1
+    assert [c.value.as_str().to_owned() for c in gaps[0]] == ["いいえ", "1"]
+    let clashes = table.contradictions()
+    assert clashes.len() == 1
+    assert clashes[0].first.as_str() == "yes"
+    assert clashes[0].second.as_str() == "zero"
+}
+
+test "a table with too many combinations is refused" {
+    let text = "figures\ntable t \"表\" {\n"
+    for i in 0..10 { text.push("  condition c$i \"条件\" values \"a\", \"b\"\n") }
+    text.push("}\n")
+    let fault = refused(text)?
+    let .Figures(.TooManyCombinations(_)) = fault.reason else { assert false; return }
+}
+
+test "robustness links that skip a role are reported, not refused" {
+    let text = "figures\nrobustness r \"図\" {\n  node a actor \"会員\"\n  node b boundary \"画面\"\n  node c control \"判定\"\n  node e entity \"貸出\"\n  link a b\n  link b c\n  link c e\n  link a c\n  link b e\n  link a e\n}\n"
+    let findings = figures_of(text)?.findings()
+    assert findings.len() == 3
+}

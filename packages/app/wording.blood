@@ -12,6 +12,16 @@ pub fn describe_model(
     out.push(model.rdra().as_str())
     out.push("\n## 計画の DSL\n")
     out.push(model.plan().as_str())
+    out.push("\n## 図の内容の DSL\n")
+    out.push(model.figures().as_str())
+    out.push("\n## 図の内容の検査\n")
+    let checks = findings_in(model.figures())
+    if checks.is_empty() { out.push("なし\n") }
+    for found in checks {
+        out.push("- ")
+        out.push(finding_text(found))
+        out.push("\n")
+    }
     out.push("\n## 不整合\n")
     if inconsistencies.is_empty() { out.push("なし\n") }
     for found in inconsistencies {
@@ -59,7 +69,7 @@ priv fn inconsistency_text(found: maat.rdra.Inconsistency) -> str {
         .InformationWithoutUsecase(element) => "情報 ${element.as_str()} を参照するユースケースがありません",
         .TransitionWithoutUsecase { from, to } => "状態遷移 ${from.as_str()} から ${to.as_str()} に契機のユースケースがありません",
         .TransitionOutsideStateModel { from, to } => "状態遷移 ${from.as_str()} から ${to.as_str()} に状態モデルに属さない状態があります",
-        .UndefinedInCore(element) => "要求、選択肢、エピック、タスクのいずれかが参照する ${element.as_str()} は定義されていません",
+        .UndefinedInCore(element) => "要求、選択肢、エピック、タスク、図のいずれかが参照する ${element.as_str()} は定義されていません",
     }
 }
 
@@ -124,6 +134,7 @@ priv fn refusal_text(refusal: maat.workspace.ApplyRefusal) -> str {
         .Decisions(violation) => decision_violation_text(violation),
         .Elements(violation) => element_violation_text(violation),
         .Plan(violation) => plan_violation_text(violation),
+        .Figures(violation) => figure_violation_text(violation),
     }
     "operations の ${refusal.operation.to_u64()} 番目（1始まり）の操作が拒否されました。理由: $reason"
 }
@@ -138,6 +149,7 @@ priv fn subject_text(subject: maat.core.Subject) -> str {
         .Assumption(id) => "前提 ${id.as_str()}",
         .Evidence(id) => "根拠 ${id.as_str()}",
         .Element(id) => "要素 ${id.as_str()}",
+        .Parked(id) => "預かり ${id.as_str()}",
     }
 }
 
@@ -155,6 +167,7 @@ priv fn decision_violation_text(violation: maat.core.Violation) -> str {
             "選択肢 ${option.as_str()} は問い ${question.as_str()} の採用案のため削除できません",
         .CriterionInUse { question, criterion, option } =>
             "基準 ${criterion.as_str()} は問い ${question.as_str()} の選択肢 ${option.as_str()} に評価が残っているため削除できません",
+        .ParkedSettled(id) => "預かり ${id.as_str()} は、取り上げ済みか不要になった項目です",
     }
 }
 
@@ -240,5 +253,102 @@ priv fn view_refusal_text(refusal: maat.workspace.ViewRefusal) -> str {
         .NoOrigin => "起点の要素を1件以上指定してください",
         .NoDistance => "最大の距離は1以上を指定してください",
         .UnknownPlanItem(subject) => "${plan_subject_text(subject)} は存在しません",
+    }
+}
+
+pub fn phase_label(phase: maat.core.Phase) -> str {
+    match phase {
+        .Planning => "企画",
+        .Analysis => "要求分析",
+        .Definition => "要件定義",
+        .Design => "設計",
+        .Roadmap => "開発計画",
+        .Testing => "テスト",
+        .Operation => "運用",
+    }.clone()
+}
+
+priv fn asked_text(asked: maat.workspace.Asked) -> str {
+    let out = "（このとき画面に示した問い。工程は${phase_label(asked.prompt.phase())}）\n${asked.prompt.question().as_str()}"
+    let labels: Vec<str> = [c.label.as_str().to_owned() for c in asked.prompt.choices()]
+    if !labels.is_empty() { out.push("\n選択肢: ${std.text.join(labels, "、")}") }
+    out
+}
+
+priv fn findings_in(source: maat.dsl.lexer.Source) -> Vec<maat.figure.Finding> {
+    if source.as_str().trim().is_empty() { return [] }
+    let parsed = try maat.dsl.parser.parse_figures(source)
+    let .Some(tree) = (move parsed).ok() else { return [] }
+    let assembled = try maat.dsl.assembler.assemble_figures(tree)
+    let .Some(document) = (move assembled).ok() else { return [] }
+    document.model().findings()
+}
+
+priv fn cell_words(cells: Vec<maat.figure.Cell>) -> str {
+    std.text.join(["${c.condition.as_str()}=${c.value.as_str()}" for c in cells], "、")
+}
+
+priv fn finding_text(found: maat.figure.Finding) -> str {
+    match found {
+        .Gap { figure, cells } => "表 ${figure.as_str()} には、${cell_words(cells)} に当てはまる規則がありません",
+        .Contradiction { figure, contradiction } =>
+            "表 ${figure.as_str()} の規則 ${contradiction.first.as_str()} と ${contradiction.second.as_str()} は、${cell_words(contradiction.cells)} で結果が異なります",
+        .ForbiddenLink { figure, link } =>
+            "図 ${figure.as_str()} の ${link.first.as_str()} と ${link.second.as_str()} は、ロバストネス図の規則ではつなげません",
+    }
+}
+
+priv fn figure_subject_text(subject: maat.figure.FigureSubject) -> str {
+    match subject {
+        .Figure(id) => "図 ${id.as_str()}",
+        .Item { figure, item } => "図 ${figure.as_str()} の項目 ${item.as_str()}",
+        .Value { figure, item, value } => "図 ${figure.as_str()} の条件 ${item.as_str()} の値「${value.as_str()}」",
+        .Element { figure, element } => "図 ${figure.as_str()} の要素 ${element.as_str()}",
+        .Requirement(id) => "要求 ${id.as_str()}",
+        .Evidence(id) => "根拠 ${id.as_str()}",
+    }
+}
+
+pub fn figure_violation_text(violation: maat.figure.FigureViolation) -> str {
+    match violation {
+        .Duplicate(subject) => "${figure_subject_text(subject)} が重複しています",
+        .Unknown(subject) => "${figure_subject_text(subject)} は存在しません",
+        .InUse { subject, by } => "${figure_subject_text(subject)} は図 ${by.as_str()} が参照しているため削除できません",
+        .KindChanged(id) => "図 ${id.as_str()} の種類は置換で変更できません",
+        .SelfLink { figure, item } => "図 ${figure.as_str()} の項目 ${item.as_str()} は、自身とは結べません",
+        .NoValues { figure, item } => "表 ${figure.as_str()} の条件 ${item.as_str()} に値がありません",
+        .TooManyCombinations(id) => "表 ${id.as_str()} の条件の組み合わせは512件までです",
+        .NotEntity { figure, item } =>
+            "図 ${figure.as_str()} の ${item.as_str()} はエンティティではないので、属性と情報を指定できません",
+    }
+}
+
+priv fn prompt_part_text(part: maat.workspace.PromptPart) -> str {
+    match part {
+        .Question => "問いの文（1文で80文字まで）",
+        .Reason => "工程を移る理由（1文で100文字まで）",
+        .Label => "選択肢の題名（30文字まで）",
+        .Note => "選択肢の補足（60文字まで）",
+    }.clone()
+}
+
+pub fn prompt_violation_text(violation: maat.workspace.PromptViolation) -> str {
+    match violation {
+        .NotOneSentence(part) => "${prompt_part_text(part)} は、改行のない1文にしてください",
+        .TooLong(part) => "${prompt_part_text(part)} が長すぎます",
+        .TooManyChoices => "選択肢は4件までです",
+        .RepeatedChoice(label) => "選択肢「${label.as_str()}」が重複しています",
+        .RepeatedOption(option) => "中心の選択肢 ${option.as_str()} が重複しています",
+        .DraftWithoutTopic => "選択肢に option_id を指定する場合は、question_id も指定してください",
+        .UnknownTopic(question) => "問い ${question.as_str()} は存在しません",
+        .UnknownOption(option) => "選択肢 ${option.as_str()} は指定した問いにありません",
+        .TopicNotConsidering(question) =>
+            "問い ${question.as_str()} は検討中ではないので、選択肢から決定に進めません。option_id を外してください",
+        .MissingMoveReason { from, to } =>
+            "工程を${phase_label(from)}から${phase_label(to)}に移すので、move_reason に理由を1文で指定してください",
+        .View(refusal) => view_refusal_text(refusal),
+        .UnknownElement(element) => "要素 ${element.as_str()} は存在しません",
+        .UnknownFigure(figure) => "図 ${figure.as_str()} は存在しません",
+        .UnknownItem(item) => "図に項目 ${item.as_str()} はありません",
     }
 }

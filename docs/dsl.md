@@ -1,6 +1,11 @@
 # maat の DSL
 
-maat のモデルは `.maat` ファイルに書きます。利用者は、要求と決定を書く中心の DSL と、RDRA の要素を書く手法の DSL と、計画を書く DSL を、別のファイルに書きます。
+maat のモデルは `.maat` ファイルに書きます。利用者は、次の4つの DSL を別のファイルに書きます。
+
+- `decisions.maat`: 要求と決定と預かりを書く中心の DSL
+- `rdra.maat`: RDRA の要素を書く手法の DSL
+- `plan.maat`: 計画を書く DSL
+- `figures.maat`: 図の内容を書く DSL
 
 ## 共通の書き方
 
@@ -43,6 +48,7 @@ decision extension-scope decided {
 `question` は問いを定義します。ブロックには次の行を書きます。
 
 - `requirement`: 問いが答える要求。必須です
+- `phase`: 問いを扱う工程。任意です
 - `criterion`: 比較の基準
 - `option`: 選択肢。`affects` には、選択肢が影響する手法の要素を書きます。`assess` には、比較の基準ごとの評価を書きます
 - `assumption`: 前提。末尾に `unverified` `verified` `falsified` のいずれかを書きます
@@ -70,6 +76,155 @@ decision extension-scope decided {
 - `decided`: `adopt` `reason` `accept` を書きます
 - `needs-review`: `decided` の3行と `cause` を書きます。`cause` は `cause changed element loan` の形で、変更か削除と、その対象を示します。変更は `changed`、削除は `removed` です。対象の種類は `element` `requirement` `question` `assumption` `evidence` `option` です。`question` は、問いの表示名の変更を示します。`option` は、採用案の表示名、`affects`、評価のいずれかの変更と、採用案の削除を示します。評価の追加は、この変更に含みません
 - `withdrawn`: `reason` だけを書きます
+
+### 工程
+
+工程は、次の語で書きます。
+
+- 企画: `planning`
+- 要求分析: `analysis`
+- 要件定義: `definition`
+- 設計: `design`
+- 開発計画: `roadmap`
+- テスト: `testing`
+- 運用: `operation`
+
+利用者は、問いの工程を `phase analysis` の形で書きます。工程の変更は、決定の状態を変えません。
+
+### 預かり
+
+`parked` は、いまの工程と違うために預かった話を定義します。
+
+```
+parked extension-count "延長回数の持ち方" {
+  phase design
+  said "貸出テーブルに延長回数のカラムを足すだけじゃない?"
+}
+```
+
+ブロックには次の行を書きます。
+
+- `phase`: この話を取り上げる工程。必須です
+- `said`: 利用者の元の発言。任意です
+- `taken`: 取り上げた印。同じ行に関連する問いの識別子を書けます
+- `dropped "理由"`: 不要になった印
+
+`taken` と `dropped` の行がない項目は、預かり中です。エージェントは、預かり中の項目だけを取り上げるか不要にできます。システムは、預かりを問いと決定の後ろに出力します。
+
+## 図の内容の DSL
+
+ファイルの先頭に `figures` を書きます。
+
+```
+figures
+
+voices extension-voices "予約が入っている本の延長" {
+  focus waiter
+  requirements extend-online
+  voice borrower "借りている会員" "もうちょっと読みたい" {
+    guess
+  }
+  voice waiter "予約して待っている会員" "早く回してほしい" {
+    evidence reserver-voices
+  }
+  clash borrower waiter
+}
+```
+
+図は `種類 識別子 "題名" { }` の形で定義します。種類は `journey` `blueprint` `table` `robustness` `voices` の5つです。
+
+どの図にも、次の行を書けます。
+
+- `focus`: 注目させる項目の識別子
+- `elements`: 関係する RDRA の要素
+- `requirements`: 関係する要求
+
+段階や項目の識別子は、1つの図の中で一意です。
+
+### 根拠と推測
+
+利用者は、次の項目に根拠の行を1つ書けます。対象は段階・ブループリントの項目・規則・ロバストネス図の項目・声です。
+
+- `evidence 根拠の識別子`: 中心の DSL の根拠
+- `source "出どころ"`: 出どころの短い文
+- `guess`: 推測
+
+行がない項目は推測です。システムは、推測の項目に `guess` を出力します。
+
+### カスタマージャーニーマップ
+
+`journey` には、次の行を書きます。
+
+- `tense`: 現状は `as-is`、これからの姿は `to-be` です。省くと現状です
+- `persona "名称" "状況"`: 人物像。必須です
+- `stage 識別子 "名称" { }`: 段階
+
+段階には `action` `touchpoint` `thought` `pain` `opportunity` を繰り返し書けます。`feeling` には `-2` から `2` の整数を1つ書けます。
+
+### サービスブループリント
+
+`blueprint` には `tense` と `stage 識別子 "名称"` と `item 識別子 "名称" { }` を書きます。項目には次の行を書きます。
+
+- `stage`: 属する段階。必須です
+- `layer`: 層。必須です
+- `duration "時間"`: 所要時間
+- `failure-prone`: 失敗しやすい箇所
+- `wait`: 待ちが生じる箇所
+- `next`: つながる項目
+
+層の語は次の5つです。
+
+- `artifact`: 客が目にする物
+- `customer`: 客の行動
+- `frontstage`: 窓口の対応
+- `backstage`: 裏側の作業
+- `support`: 支える仕組み
+
+### デシジョンテーブル
+
+`table` には次の行を書きます。
+
+- `condition-element`: 対応する RDRA の条件
+- `result "名称"`: 結果の名称
+- `condition 識別子 "名称" values "値", "値"`: 条件と取りうる値
+- `rule 識別子 { }`: 規則
+
+規則には `when 条件の識別子 "値"` と `then "結果"` を書きます。結果が決まっていない規則には `undecided` を書きます。規則に書かない条件は、どの値にも当てはまります。
+
+システムは、どの規則にも当てはまらない組み合わせを抜けとして報告します。システムは、同じ組み合わせで結果が異なる規則を矛盾として報告します。条件の値の組み合わせは512件までです。
+
+### ロバストネス図
+
+`robustness` には次の行を書きます。
+
+- `usecases`: 対応するユースケース
+- `node 識別子 種類 "名称" { }`: 項目。種類は `actor` `boundary` `control` `entity` です
+- `link 識別子 識別子`: 接続
+
+エンティティには `attributes "属性"` と `information 要素の識別子` を書けます。
+
+システムは、次の組み合わせ以外の接続を違反として報告します。システムは、違反がある図も読み込みます。
+
+- アクターとバウンダリ
+- バウンダリとコントロール
+- コントロールとコントロール
+- コントロールとエンティティ
+
+### 要望の対立
+
+`voices` には `voice 識別子 "立場" "声"` と `clash 識別子 識別子` を書きます。
+
+### 図の内容の検査
+
+システムは、次の内容を拒否します。
+
+- 重複した図と項目の識別子
+- 図の中にない項目への参照
+- 中心の DSL にない要求と根拠への参照
+- 条件にない値を書いた規則
+- エンティティでない項目の属性と情報
+
+利用者やエージェントは、図が参照している要求と根拠を削除できません。システムは定義のない手法の要素への参照を拒否せず、不整合として報告します。システムは、図の内容と RDRA の要素の種類の一致を検査しません。
 
 ## 計画の DSL
 
