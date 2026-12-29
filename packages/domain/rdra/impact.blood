@@ -13,7 +13,7 @@ pub fn Reached.distance(reached: Reached) -> Distance { reached.distance }
 
 pub fn Reached.path(reached: Reached) -> view Vec<maat.core.ElementRef> { reached.path }
 
-@derive(Copy, std.Eq, std.Show)
+@derive(Copy, std.Eq, std.Ord, std.Show)
 priv enum Heading {
     Down,
     Up,
@@ -26,26 +26,13 @@ priv struct Edge {
     heading: Heading
 }
 
-// 親へ上って届いた要素からは子へ下りない。下りると兄弟へ広がる
-@derive(Copy, std.Eq, std.Show)
-priv enum Approach {
-    Open,
-    FromChild,
-}
-
-priv struct Arrival {
-    at: maat.core.ElementRef
-    approach: Approach
-    path: Vec<maat.core.ElementRef>
-}
-
 pub fn Model.impact(model: Model, origins: Vec<maat.core.ElementRef>, limit: Distance) -> Vec<Reached> {
     let edges = edges_of(model)
     let starts = origins.clone()
     starts.sort_by { a, b => a.cmp(b) }
     let results: Vec<Reached> = []
     for origin in starts {
-        for found in spread(model, edges, origin, limit) {
+        for found in spread(model, edges, openings(model, edges, origin, limit), .None, limit) {
             if starts.contains(found.element) { continue }
             let at = (results.find_index { r => r.element == found.element })
             if at is .Some(index) {
@@ -59,40 +46,85 @@ pub fn Model.impact(model: Model, origins: Vec<maat.core.ElementRef>, limit: Dis
     results
 }
 
-priv fn spread(model: Model, edges: Vec<Edge>, origin: maat.core.ElementRef, limit: Distance) -> Vec<Reached> {
-    let seen: Vec<maat.core.ElementRef> = [origin.clone()]
-    let frontier: Vec<Arrival> = [Arrival { at: origin.clone(), approach: .Open, path: [origin.clone()] }]
-    let results: Vec<Reached> = []
-    let steps: u64 = 0
-    while steps < limit.steps && !frontier.is_empty() {
-        steps += 1
-        let next: Vec<Arrival> = []
-        for arrival in frontier {
-            for edge in edges {
-                if edge.from != arrival.at || seen.contains(edge.to) { continue }
-                if arrival.approach == .FromChild && edge.heading == .Down { continue }
-                if model.resolve(edge.to) is .None { continue }
-                let approach: Approach = if edge.heading == .Up { .FromChild } else { .Open }
-                let path = arrival.path.clone()
-                path.push(edge.to.clone())
-                let at = (next.find_index { a => a.at == edge.to })
-                if at is .Some(index) {
-                    if next[index].approach == .FromChild && approach == .Open {
-                        next[index] = Arrival { at: edge.to.clone(), approach, path }
-                    }
-                } else {
-                    next.push(Arrival { at: edge.to.clone(), approach, path })
+// 子から上っただけの親は開かない。下りると兄弟へ広がる
+priv fn openings(model: Model, edges: Vec<Edge>, origin: maat.core.ElementRef, limit: Distance) -> Vec<Reached> {
+    let parents: Vec<maat.core.ElementRef> = []
+    for edge in edges {
+        if edge.heading == .Down && edge.from != origin && !parents.contains(edge.from) { parents.push(edge.from.clone()) }
+    }
+    let opened: Vec<Reached> = [Reached { element: origin.clone(), distance: Distance { steps: 0 }, path: [origin.clone()] }]
+    let changed = true
+    while changed {
+        changed = false
+        for parent in parents {
+            let around = spread(model, edges, opened, .Some(parent.clone()), limit)
+            let .Some(found) = (around.find_index { r => r.element == parent }) else { continue }
+            let entry = around[found].clone()
+            let at = (opened.find_index { o => o.element == parent })
+            if at is .Some(index) {
+                if entry.distance.steps < opened[index].distance.steps {
+                    opened[index] = entry.clone()
+                    changed = true
                 }
+            } else {
+                opened.push(entry.clone())
+                changed = true
             }
         }
-        next.sort_by { a, b => a.at.cmp(b.at) }
-        for arrival in next {
-            seen.push(arrival.at.clone())
-            results.push(Reached { element: arrival.at.clone(), distance: Distance { steps }, path: arrival.path.clone() })
+    }
+    opened
+}
+
+// blocked の要素は入り方を記録するだけで、その先へは進まない
+priv fn spread(
+    model: Model,
+    edges: Vec<Edge>,
+    opened: Vec<Reached>,
+    blocked: Option<maat.core.ElementRef>,
+    limit: Distance,
+) -> Vec<Reached> {
+    let results: Vec<Reached> = [opened[0].clone()]
+    let steps: u64 = 0
+    while steps < limit.steps && (results.any({ r => r.distance.steps == steps }) || opened.any({ o => o.distance.steps >= steps })) {
+        let level: Vec<Reached> = []
+        for reached in results {
+            if reached.distance.steps == steps { level.push(reached.clone()) }
         }
-        frontier = next
+        let parents: Vec<Reached> = []
+        for opening in opened {
+            let around = blocked is .Some(element) && opening.path.contains(element)
+            let from = opening.clone()
+            if around {
+                let .Some(found) = (results.find_index { r => r.element == opening.element }) else { continue }
+                from = results[found].clone()
+            }
+            if from.distance.steps == steps { parents.push(from.clone()) }
+        }
+        steps += 1
+        for from in level { follow(model, edges, from, false, blocked, mut results) }
+        for from in parents { follow(model, edges, from, true, blocked, mut results) }
     }
     results
+}
+
+priv fn follow(
+    model: Model,
+    edges: Vec<Edge>,
+    from: Reached,
+    downward: bool,
+    blocked: Option<maat.core.ElementRef>,
+    mut results: Vec<Reached>,
+) {
+    if blocked == .Some(from.element.clone()) { return }
+    for edge in edges {
+        if edge.from != from.element || (edge.heading == .Down) != downward { continue }
+        if edge.heading == .Up && blocked == .Some(edge.to.clone()) { continue }
+        if from.path.contains(edge.to) || results.any({ r => r.element == edge.to }) { continue }
+        if model.resolve(edge.to) is .None { continue }
+        let path = from.path.clone()
+        path.push(edge.to.clone())
+        results.push(Reached { element: edge.to.clone(), distance: Distance { steps: from.distance.steps + 1 }, path })
+    }
 }
 
 priv fn edges_of(model: Model) -> Vec<Edge> {
@@ -118,6 +150,7 @@ priv fn edges_of(model: Model) -> Vec<Edge> {
             }
         }
     }
+    edges.sort_by { a, b => a.from.cmp(b.from).then(a.to.cmp(b.to)).then(a.heading.cmp(b.heading)) }
     edges
 }
 
