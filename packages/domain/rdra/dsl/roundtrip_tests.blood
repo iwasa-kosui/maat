@@ -1,0 +1,136 @@
+namespace maat.spec.rdra
+
+test "every element and relation is written canonically" {
+    assert stable(everything())? == everything()
+}
+
+test "the canonical source exercises every rule of the table" {
+    let model = model_of(everything())?
+    for rule in maat.rdra.Rule.table() {
+        let found = false
+        for node in model.nodes() {
+            if node.element().kind() != rule.source { continue }
+            for link in node.links() {
+                for (family, target) in link_targets(link) {
+                    let .Some(element) = model.resolve(target) else { continue }
+                    if family == rule.family && element.kind() == rule.target { found = true }
+                }
+            }
+        }
+        assert found
+    }
+}
+
+priv fn link_targets(link: maat.rdra.Link) -> Vec<(maat.rdra.Family, maat.core.ElementRef)> {
+    match link {
+        .Contain { child, .. } => [(maat.rdra.Family.Contain, child.clone())],
+        .Use { target, .. } => [(maat.rdra.Family.Use, target.clone())],
+        .Access { information, .. } => [(maat.rdra.Family.Access, information.clone())],
+        .Next { activity, .. } => [(maat.rdra.Family.Next, activity.clone())],
+        .Transit { state, trigger } => {
+            let found: Vec<(maat.rdra.Family, maat.core.ElementRef)> = [(maat.rdra.Family.Transit, state.clone())]
+            if trigger is .Some(usecase) { found.push((maat.rdra.Family.Trigger, usecase.clone())) }
+            found
+        },
+    }
+}
+
+test "every element kind is covered by the canonical source" {
+    let model = model_of(everything())?
+    for kind in maat.rdra.dsl.kinds() {
+        assert model.nodes().any({ n => n.element().kind() == kind })
+    }
+}
+
+test "the design example is accepted and settles" {
+    let printed = stable(design_example())?
+    let model = model_of(printed)?
+    assert model == model_of(design_example())?
+    assert model.nodes().len() == 5
+    assert model.resolve(id("extend-loan")?).is_some()
+}
+
+test "layout differences are normalised" {
+    let loose = "method   rdra usecase u \"u\"{information i update,create screen s}\r\n\r\n\ninformation i \"i\"{}screen s \"s\"\nstate a \"a\"initial final{}"
+    let text = """
+        method rdra
+
+        usecase u "u" {
+          information i create, update
+          screen s
+        }
+
+        information i "i"
+
+        screen s "s"
+
+        state a "a" initial final
+        """
+    text.push("\n")
+    assert stable(loose)? == text
+}
+
+test "a condition may name its targets by kind" {
+    let text = source("condition c \"c\" { variation v state-model m }\nvariation v \"v\"\nstate-model m \"m\"")
+    let printed = stable(text)?
+    assert printed.contains("  uses v\n  uses m\n")
+    let missing = stable(source("condition c \"c\" { variation gone }"))?
+    assert missing.contains("  uses gone\n")
+}
+
+test "Japanese text and escapes survive" {
+    let text = source("information i \"「貸出」\\\"情報\\\"\" { description \"一行目\\n二行目\" attribute \"期限 #1\" }")
+    let model = model_of(stable(text)?)?
+    let .Some(element) = model.resolve(id("i")?) else { assert false; return }
+    assert element.name().as_str() == "「貸出」\"情報\""
+    let .Some(description) = element.description() else { assert false; return }
+    assert description.as_str() == "一行目\n二行目"
+}
+
+test "comments are kept where they were written" {
+    let text = """
+        # ファイルの先頭
+        method rdra # 手法の横
+
+        # 会員の前
+        actor member "会員" # 会員の横
+
+        usecase u "u" { # 見出しの横
+          # 説明の前
+          description "d" # 説明の横
+          information i create # 情報の横
+          # 閉じ括弧の前
+        } # 閉じ括弧の横
+
+        information i "i" {
+          attribute "a" # 属性の横
+        }
+
+        variation v "v" {
+          # 値の前
+          "x" # 値の横
+        }
+
+        screen s "s" {
+          # 中身のない要素
+        }
+
+        state a "a" {
+          to a # 遷移の横
+        }
+
+        # ファイルの末尾
+        """
+    text.push("\n")
+    assert stable(text)? == text
+}
+
+test "comments of lines that left the model are moved to the end" {
+    let text = source("usecase u \"u\" {\n  # 消える行\n  screen s # 横\n}\nscreen s \"s\"")
+    let document = load(text)?
+    let model = document.model().to_owned()
+    let changed = model.unrelate(id("u")?, maat.rdra.Link.Use { expected: .Kind(.Screen), target: id("s")? }.key())?
+    let moved = print(maat.dsl.Document.new(move changed, document.notes().to_owned()))
+    assert moved.ends_with("screen s \"s\"\n\n# 消える行\n# 横\n")
+    assert stable(moved)? == moved
+}

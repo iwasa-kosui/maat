@@ -1,0 +1,178 @@
+namespace maat.rdra
+
+@derive(std.Eq, std.Show)
+pub struct Node {
+    priv element: Element
+    priv links: Vec<Link>
+}
+
+pub fn Node.element(node: Node) -> view Element { node.element }
+
+pub fn Node.links(node: Node) -> view Vec<Link> { node.links }
+
+@derive(std.Eq, std.Show)
+pub struct Model { priv nodes: Vec<Node> }
+
+pub fn Model.empty() -> Model { Model { nodes: [] } }
+
+pub fn Model.nodes(model: Model) -> view Vec<Node> { model.nodes }
+
+pub fn Model.resolve(model: Model, id: maat.core.ElementRef) -> Option<Element> {
+    for node in model.nodes {
+        if node.element.id == id { return .Some(node.element.clone()) }
+    }
+    .None
+}
+
+pub fn Model.add(move model: Model, move element: Element) -> Model fails { Violation } {
+    if model.resolve(element.id) is .Some(_) { fail .DuplicateElement(element.id.clone()) }
+    let next = move model
+    next.nodes.push(Node { element, links: [] })
+    require_valid(next)?
+    next
+}
+
+pub fn Model.replace(move model: Model, move element: Element) -> Model fails { Violation } {
+    let at = node_at(model, element.id)?
+    let next = move model
+    next.nodes[at].element = element
+    require_valid(next)?
+    next
+}
+
+pub fn Model.remove(move model: Model, id: maat.core.ElementRef) -> Model fails { Violation } {
+    let at = node_at(model, id)?
+    let next = move model
+    let kept: Vec<Node> = []
+    for index in 0..next.nodes.len() {
+        if index != at { kept.push(next.nodes[index].clone()) }
+    }
+    next.nodes = kept
+    next
+}
+
+pub fn Model.relate(move model: Model, move relation: Relation) -> Model fails { Violation } {
+    let at = node_at(model, relation.source)?
+    let source = model.nodes[at].element.kind()
+    let link = canonical(source, relation.link)
+    require_permitted(model, source, link)?
+    let key = link.key()
+    if model.nodes[at].links.any({ l => l.key() == key }) {
+        fail .DuplicateRelation { source: relation.source.clone(), target: key.target.clone() }
+    }
+    if link is .Contain { kind, child } { require_orphan(model, kind, child)? }
+    let next = move model
+    next.nodes[at].links.push(link.clone())
+    match link {
+        .Contain { kind, child } => {
+            if kind == .State { require_one_state_model(next, child)? }
+        },
+        .Transit { .. } => require_one_state_model(next, relation.source)?,
+        _ => {},
+    }
+    next
+}
+
+pub fn Model.unrelate(move model: Model, source: maat.core.ElementRef, key: LinkKey) -> Model fails { Violation } {
+    let at = node_at(model, source)?
+    let found = link_at(model, at, key)?
+    let next = move model
+    let kept: Vec<Link> = []
+    for index in 0..next.nodes[at].links.len() {
+        if index != found { kept.push(next.nodes[at].links[index].clone()) }
+    }
+    next.nodes[at].links = kept
+    next
+}
+
+pub fn Model.amend(move model: Model, move relation: Relation) -> Model fails { Violation } {
+    let at = node_at(model, relation.source)?
+    let key = relation.link.key()
+    let found = link_at(model, at, key)?
+    let next = move model.unrelate(relation.source, key)?.relate(move relation)?
+    let count = next.nodes[at].links.len()
+    let ordered: Vec<Link> = []
+    for index in 0..count {
+        if index == found { ordered.push(next.nodes[at].links[count - 1].clone()) }
+        if index + 1 < count { ordered.push(next.nodes[at].links[index].clone()) }
+    }
+    next.nodes[at].links = ordered
+    next
+}
+
+priv fn node_at(model: Model, id: maat.core.ElementRef) -> u64 fails { Violation } {
+    for index in 0..model.nodes.len() {
+        if model.nodes[index].element.id == id { return index }
+    }
+    fail .UnknownElement(id.clone())
+}
+
+priv fn link_at(model: Model, at: u64, key: LinkKey) -> u64 fails { Violation } {
+    for index in 0..model.nodes[at].links.len() {
+        if model.nodes[at].links[index].key() == key { return index }
+    }
+    fail .UnknownRelation { source: model.nodes[at].element.id.clone(), target: key.target.clone() }
+}
+
+priv fn canonical(source: ElementKind, link: Link) -> Link {
+    if source == .Condition && link is .Use { expected: .Kind(kind), target } && permits(.Use, source, kind) {
+        return .Use { expected: .Measure, target: target.clone() }
+    }
+    link.clone()
+}
+
+priv fn require_permitted(model: Model, source: ElementKind, link: Link) fails { Violation } {
+    for end in ends(link) {
+        if end.expected == .Measure && source != .Condition {
+            fail .NotAllowed { family: end.family, source, target: .Variation }
+        }
+        for target in expected_kinds(end.expected) {
+            if !permits(end.family, source, target) { fail .NotAllowed { family: end.family, source, target } }
+        }
+        if model.resolve(end.id) is .Some(found) && !expected_kinds(end.expected).contains(found.kind()) {
+            fail .KindMismatch { target: end.id.clone(), expected: end.expected, found: found.kind() }
+        }
+    }
+}
+
+priv fn require_valid(model: Model) fails { Violation } {
+    for node in model.nodes {
+        let source = node.element.kind()
+        for link in node.links {
+            require_permitted(model, source, link)?
+            if canonical(source, link) != link {
+                fail .NotAllowed { family: .Use, source, target: .Variation }
+            }
+        }
+    }
+}
+
+priv fn require_orphan(model: Model, kind: ElementKind, child: maat.core.ElementRef) fails { Violation } {
+    if parent_of(model, kind, child) is .Some(parent) {
+        fail .SecondParent { child: child.clone(), parent: parent.clone() }
+    }
+}
+
+priv fn parent_of(model: Model, kind: ElementKind, child: maat.core.ElementRef) -> Option<maat.core.ElementRef> {
+    for node in model.nodes {
+        for link in node.links {
+            if link is .Contain { kind: found, child: id } && found == kind && id == child {
+                return .Some(node.element.id.clone())
+            }
+        }
+    }
+    .None
+}
+
+priv fn require_one_state_model(model: Model, touched: maat.core.ElementRef) fails { Violation } {
+    for node in model.nodes {
+        for link in node.links {
+            let .Transit { state, .. } = link else { continue }
+            let from = node.element.id.clone()
+            if from != touched && state != touched { continue }
+            let .Some(left) = parent_of(model, .State, from) else { continue }
+            let .Some(right) = parent_of(model, .State, state) else { continue }
+            if left != right { fail .DifferentStateModels { from, to: state.clone() } }
+        }
+    }
+}
