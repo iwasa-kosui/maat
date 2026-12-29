@@ -68,6 +68,15 @@ priv fn parts(mut out: Virtual, index: u64, block: maat.dsl.tree.QuestionBlock) 
                 out.name(item.affects[i].value.as_str(), item.affects[i].span, FEATURES_WITHOUT_RENAME)
             }
             out.line("];")
+            out.write("    readonly assessed: readonly [")
+            let assessed = in_criteria_order(out, block.criteria, item.assessments)
+            for i in 0..assessed.len() {
+                if i > 0 { out.write(", ") }
+                let name = assessed[i].clone()
+                let measured = block.criteria.any({ c => c.id.value == name.value })
+                referred(mut out, "q${index}criteria", name.value.as_str(), name.span, measured)
+            }
+            out.line("];")
             out.line("  };")
             if shadowed { out.line("};") }
         }
@@ -111,6 +120,27 @@ priv fn referred(mut out: Virtual, table: str, id: str, span: maat.dsl.lexer.Spa
     } else {
         id_of(mut out, table, id, span)
     }
+}
+
+// maat は保存時に評価を基準の順へ並べ替えるので、書いた順で出すと同じモデルの型が変わる
+priv fn in_criteria_order(
+    out: Virtual,
+    criteria: Vec<maat.dsl.tree.CriterionLine>,
+    written: Vec<maat.dsl.tree.AssessmentLine>,
+) -> Vec<maat.dsl.tree.Name<maat.core.CriterionId>> {
+    let ordered: Vec<maat.dsl.tree.Name<maat.core.CriterionId>> = []
+    for criterion in criteria {
+        if out.repeats(criterion.id.span) { continue }
+        for item in written {
+            if item.criterion.value != criterion.id.value || out.repeats(item.criterion.span) { continue }
+            ordered.push(item.criterion.clone())
+        }
+    }
+    for item in written {
+        let defined = criteria.any({ c => c.id.value == item.criterion.value })
+        if !defined || out.repeats(item.criterion.span) { ordered.push(item.criterion.clone()) }
+    }
+    ordered
 }
 
 priv fn assumption_status(status: maat.core.AssumptionStatus) -> str {
@@ -169,12 +199,19 @@ priv fn decisions(mut out: Virtual, tree: maat.dsl.tree.Tree) {
             match block.body {
                 .Decided(lines) => {
                     out.line("    readonly status: \"decided\";")
-                    adopted(mut out, asked, lines)
+                    adopted(mut out, asked, lines.adopt.value.as_str(), lines.adopt.span)
                 },
                 .NeedsReview { previous, cause } => {
                     out.line("    readonly status: \"needs-review\";")
-                    adopted(mut out, asked, previous)
-                    review_cause(mut out, tree.questions, cause)
+                    let id = previous.adopt.value.as_str()
+                    // 見直し中の決定は、採用案を選択肢から削除しても maat が読み込める
+                    let offered: Option<u64> = if asked is .Some(index) && offers(tree.questions[index], previous.adopt.value) {
+                        .Some(index)
+                    } else {
+                        .None
+                    }
+                    adopted(mut out, offered, id, previous.adopt.span)
+                    review_cause(mut out, tree, asked, cause)
                 },
                 .Withdrawn(_) => out.line("    readonly status: \"withdrawn\";"),
             }
@@ -201,19 +238,27 @@ priv fn question_index(blocks: Vec<maat.dsl.tree.QuestionBlock>, id: maat.core.Q
     .None
 }
 
-priv fn adopted(mut out: Virtual, asked: Option<u64>, lines: maat.dsl.tree.ResolutionLines) {
-    let id = lines.adopt.value.as_str()
+priv fn offers(block: maat.dsl.tree.QuestionBlock, option: maat.core.OptionId) -> bool {
+    block.alternatives.any({ o => o.id.value == option })
+}
+
+// 問いが未定義なら question の参照が型エラーになるので、採用案は検査しない
+priv fn adopted(mut out: Virtual, options: Option<u64>, id: str, span: maat.dsl.lexer.Span) {
     out.write("    readonly adopted: ")
-    // 問いが未定義なら question の参照が型エラーになるので、採用案は検査しない
-    if asked is .Some(index) {
-        id_of(mut out, "q${index}options", id, lines.adopt.span)
+    if options is .Some(index) {
+        id_of(mut out, "q${index}options", id, span)
     } else {
-        out.name(id, lines.adopt.span, FEATURES_WITHOUT_RENAME)
+        out.name(id, span, FEATURES_WITHOUT_RENAME)
     }
     out.line(";")
 }
 
-priv fn review_cause(mut out: Virtual, asked: Vec<maat.dsl.tree.QuestionBlock>, cause: maat.dsl.tree.CauseLine) {
+priv fn review_cause(
+    mut out: Virtual,
+    tree: maat.dsl.tree.Tree,
+    asked: Option<u64>,
+    cause: maat.dsl.tree.CauseLine,
+) {
     let (change, target) = match cause.change {
         .Changed(target) => ("changed", target.clone()),
         .Removed(target) => ("removed", target.clone()),
@@ -223,39 +268,43 @@ priv fn review_cause(mut out: Virtual, asked: Vec<maat.dsl.tree.QuestionBlock>, 
         .Requirement(id) => ("requirement", id.as_str().to_owned()),
         .Assumption(id) => ("assumption", id.as_str().to_owned()),
         .Evidence(id) => ("evidence", id.as_str().to_owned()),
+        .Question(id) => ("question", id.as_str().to_owned()),
+        .Alternative(id) => ("option", id.as_str().to_owned()),
     }
     out.write("    readonly cause: { readonly change: \"$change\"; readonly target: \"$kind\"; readonly id: ")
-    match cause.change {
-        .Changed(.Requirement(_)) => id_of(mut out, "requirements", id, cause.target),
-        .Changed(.Assumption(wanted)) => {
-            for index in 0..asked.len() {
-                if asked[index].assumptions.any({ a => a.id.value == wanted }) {
-                    id_of(mut out, "q${index}assumptions", id, cause.target)
-                    break
-                }
-            } else {
-                undefined(mut out, id, cause.target)
-            }
-        },
-        .Changed(.Evidence(wanted)) => {
-            for index in 0..asked.len() {
-                if asked[index].evidence.any({ e => e.id.value == wanted }) {
-                    id_of(mut out, "q${index}evidence", id, cause.target)
-                    break
-                }
-            } else {
-                undefined(mut out, id, cause.target)
-            }
-        },
-        .Changed(.Element(_)) => out.name(id, cause.target, FEATURES_WITHOUT_RENAME),
-        .Removed(_) => out.name(id, cause.target, FEATURES_WITHOUT_RENAME),
+    if cause_table(tree, asked, cause.change) is .Some(table) {
+        id_of(mut out, table, id, cause.target)
+    } else {
+        out.name(id, cause.target, FEATURES_WITHOUT_RENAME)
     }
     out.line(" };")
 }
 
-// 空の型を引くと、定義のない識別子が型エラーになる
-priv fn undefined(mut out: Virtual, id: str, span: maat.dsl.lexer.Span) {
-    out.write("({})[")
-    out.name(id, span, FEATURES_ALL)
-    out.write("]")
+// 対象を後で削除しても maat は読み込めるので、定義のない対象は参照にしない
+priv fn cause_table(tree: maat.dsl.tree.Tree, asked: Option<u64>, change: maat.core.Change) -> Option<str> {
+    let .Changed(target) = change else { return .None }
+    match target {
+        .Requirement(wanted) => {
+            if tree.requirements.any({ r => r.id.value == wanted }) { return .Some("requirements") }
+        },
+        .Question(wanted) => {
+            if question_index(tree.questions, wanted).is_some() { return .Some("questions") }
+        },
+        // 選択肢の識別子は問いの中で一意なので、決定の問いの選択肢を引く
+        .Alternative(wanted) => {
+            if asked is .Some(index) && offers(tree.questions[index], wanted) { return .Some("q${index}options") }
+        },
+        .Assumption(wanted) => {
+            for index in 0..tree.questions.len() {
+                if tree.questions[index].assumptions.any({ a => a.id.value == wanted }) { return .Some("q${index}assumptions") }
+            }
+        },
+        .Evidence(wanted) => {
+            for index in 0..tree.questions.len() {
+                if tree.questions[index].evidence.any({ e => e.id.value == wanted }) { return .Some("q${index}evidence") }
+            }
+        },
+        .Element(_) => {},
+    }
+    .None
 }

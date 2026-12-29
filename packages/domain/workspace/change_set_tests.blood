@@ -42,7 +42,7 @@ priv fn alternative(id: str, name: str, affects: Vec<maat.core.ElementRef>) -> m
     maat.core.BlankText,
     maat.core.Violation,
 } {
-    maat.core.Alternative.new(option(id)?, label(name)?, affects.clone())?
+    maat.core.Alternative.new(option(id)?, label(name)?, affects.clone(), [])?
 }
 
 priv fn applied(before: maat.workspace.Workspace, operations: Vec<maat.workspace.Operation>) -> maat.workspace.Workspace fails {
@@ -214,4 +214,91 @@ test "a cause naming an option survives printing and parsing" {
     let text = maat.dsl.printer.render(maat.dsl.Document.new(stale.decisions().to_owned(), [])).as_str().to_owned()
     assert text.contains("cause changed option reject")
     assert maat.spec.model(text)? == stale.decisions()
+}
+
+priv fn criterion(raw: str) -> maat.core.CriterionId fails { maat.core.InvalidId } { maat.core.CriterionId.parse(raw)? }
+
+priv fn assessment(raw: str, text: str) -> maat.core.Assessment fails { maat.core.InvalidId, maat.core.BlankText } {
+    maat.core.Assessment.new(criterion(raw)?, prose(text)?)
+}
+
+priv fn assess(id: str, text: str) -> maat.workspace.Operation fails { maat.core.InvalidId, maat.core.BlankText } {
+    .AddAssessment { question: question()?, alternative: option(id)?, assessment: assessment("fairness", text)? }
+}
+
+priv fn reassess(id: str, text: str) -> maat.workspace.Operation fails { maat.core.InvalidId, maat.core.BlankText } {
+    .ReplaceAssessment { question: question()?, alternative: option(id)?, assessment: assessment("fairness", text)? }
+}
+
+priv fn unassess(id: str) -> maat.workspace.Operation fails { maat.core.InvalidId } {
+    .RemoveAssessment { question: question()?, alternative: option(id)?, criterion: criterion("fairness")? }
+}
+
+priv fn assessed_decision() -> maat.workspace.Workspace fails { maat.workspace.SourceFault } {
+    workspace_of(maat.spec.example().replace(
+        "\"認めない\" { affects can-extend }",
+        "\"認めない\" {\n    affects can-extend\n    assess fairness \"延びない\"\n  }",
+    ))?
+}
+
+priv fn statement_of(workspace: maat.workspace.Workspace, id: str) -> Option<str> fails { maat.core.InvalidId } {
+    let wanted = option(id)?
+    for alternative in workspace.decisions().entries()[0].question().alternatives() {
+        if alternative.id() != wanted { continue }
+        if alternative.assessment(criterion("fairness")?) is .Some(found) { return .Some(found.statement().as_str().to_owned()) }
+    }
+    .None
+}
+
+test "adding an assessment to a decided question leaves the decision decided" {
+    for id in ["reject", "allow-once"] {
+        let (next, records) = decided()?.apply(change([assess(id, "延びる")?])?, at())?
+        assert records.is_empty()
+        assert statement_of(next, id)? == .Some("延びる")
+    }
+}
+
+test "changing or removing an assessment of the adopted option marks the decision for review" {
+    for operation in [reassess("reject", "少し延びる")?, unassess("reject")?] {
+        let (next, records) = assessed_decision()?.apply(change([operation.clone()])?, at())?
+        assert records.len() == 1
+        let .Some(decision) = next.decisions().decision(question()?) else { assert false; return }
+        let .NeedsReview(state) = decision else { assert false; return }
+        assert state.cause() == .Changed(.Alternative(option("reject")?))
+        assert records[0].outcome() == .Resolved(state.previous().to_owned())
+    }
+}
+
+test "assessments of an option that was not adopted do not mark the decision" {
+    let open = applied(assessed_decision()?, [assess("allow-once", "延びる")?])?
+    for operation in [reassess("allow-once", "大きく延びる")?, unassess("allow-once")?] {
+        let (_, records) = open.apply(change([operation.clone()])?, at())?
+        assert records.is_empty()
+    }
+}
+
+test "assessment operations refuse what is missing or repeated" {
+    let target: maat.core.Subject = .Assessment { option: option("reject")?, criterion: criterion("fairness")? }
+    let fault = refusal(assessed_decision()?, [assess("reject", "二つ目")?])?.fault
+    assert fault == .Decisions(.Duplicate(target.clone()))
+    assert refusal(decided()?, [reassess("reject", "無い")?])?.fault == .Decisions(.Unknown(target.clone()))
+    assert refusal(decided()?, [unassess("reject")?])?.fault == .Decisions(.Unknown(target))
+    assert refusal(decided()?, [assess("ghost", "無い")?])?.fault == .Decisions(.Unknown(.Alternative(option("ghost")?)))
+    let stray: maat.workspace.Operation = .AddAssessment {
+        question: question()?,
+        alternative: option("reject")?,
+        assessment: assessment("ghost", "無い")?,
+    }
+    assert refusal(decided()?, [stray])?.fault == .Decisions(.Unknown(.Criterion(criterion("ghost")?)))
+}
+
+test "a criterion keeps its assessments through a rename and cannot be removed while assessed" {
+    let remove: maat.workspace.Operation = .RemoveCriterion { question: question()?, criterion: criterion("fairness")? }
+    assert refusal(assessed_decision()?, [remove.clone()])?.fault ==
+        .Decisions(.CriterionInUse { question: question()?, criterion: criterion("fairness")?, option: option("reject")? })
+    let renamed = maat.core.Criterion.new(criterion("fairness")?, label("公平さ")?)
+    let next = applied(assessed_decision()?, [.ReplaceCriterion { question: question()?, criterion: renamed }])?
+    assert statement_of(next, "reject")? == .Some("延びない")
+    let cleared = applied(assessed_decision()?, [unassess("reject")?, remove])?
+    assert cleared.decisions().entries()[0].question().criteria().is_empty()
 }

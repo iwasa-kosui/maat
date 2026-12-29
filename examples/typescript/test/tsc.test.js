@@ -35,20 +35,16 @@ const cases = [
     "test/fixtures/references",
     [
       "test/fixtures/references/model.maat:11:10 TS2339",
+      "test/fixtures/references/model.maat:16:29 TS2339",
       "test/fixtures/references/model.maat:3:15 TS2339",
       "test/fixtures/references/model.maat:7:9 TS2339",
     ],
   ],
   ["test/fixtures/positions", ["test/fixtures/positions/model.maat:5:36 TS2339"]],
   ["test/fixtures/causes", []],
-  [
-    "test/fixtures/undefined-causes",
-    [
-      "test/fixtures/undefined-causes/model.maat:14:28 TS2339",
-      "test/fixtures/undefined-causes/model.maat:21:26 TS2339",
-      "test/fixtures/undefined-causes/model.maat:7:29 TS2339",
-    ],
-  ],
+  ["test/fixtures/undefined-causes", []],
+  ["test/fixtures/removed-adopted", []],
+  ["test/fixtures/assessed-order", []],
   [
     "test/fixtures/duplicates",
     ["model.maat", "rdra.maat"].flatMap((name) => marked(`test/fixtures/duplicates/${name}`, "TS2344")).sort(),

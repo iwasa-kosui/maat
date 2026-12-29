@@ -10,3 +10,4 @@ export const status: (typeof decisions)["extension-scope"]["status"] = "decided"
 
 export type Title = (typeof questions)["extension-scope"]["id"];
 export const usecase: (typeof usecases)["extend-loan"]["id"] = "extend-loan";
+export const assessed: (typeof questions)["extension-scope"]["options"]["reject"]["assessed"] = ["fairness"];

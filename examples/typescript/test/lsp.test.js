@@ -75,6 +75,8 @@ test("language server", { timeout: 60000 }, async (t) => {
     ["requirement", "r-one", 'requirement r-one "'],
     ["assumption", "a-one", "assumption a-one"],
     ["evidence", "e-one", "evidence e-one"],
+    ["question", "q-source", "question q-source"],
+    ["option", "o-seven", "option o-seven"],
   ]) {
     await t.test(`a changed ${kind} in a cause follows its definition`, async () => {
       const cause = positionOf(causes, `cause changed ${kind} ${id}`, id);
@@ -89,6 +91,24 @@ test("language server", { timeout: 60000 }, async (t) => {
       for (const list of [places(references), edits(renamed)]) assert.ok(list.includes(used), `${used} is not in ${list}`);
     });
   }
+
+  await t.test("an assessed criterion follows its definition", async () => {
+    const definition = 'criterion fairness "';
+    const uses = ['assess fairness "予約者の待ち時間は', 'assess fairness "予約者の待ち時間が'].map((line) => {
+      const { line: row, character } = positionOf(library, line, "fairness", 0);
+      return `${library}:${row}:${character}-${character + "fairness".length}`;
+    });
+    const defined = positionOf(library, definition, "fairness", 0);
+    const found = await server.at("textDocument/definition", library, positionOf(library, 'assess fairness "', "fairness"));
+    assert.deepEqual(places(found), [`${library}:${defined.line}:${defined.character}-${defined.character + "fairness".length}`]);
+
+    const position = positionOf(library, definition, "fairness");
+    const references = await server.at("textDocument/references", library, position, { context: { includeDeclaration: true } });
+    const renamed = await server.at("textDocument/rename", library, position, { newName: "waiting" });
+    for (const list of [places(references), edits(renamed)]) {
+      for (const used of uses) assert.ok(list.includes(used), `${used} is not in ${list}`);
+    }
+  });
 
   await t.test("a removed requirement in a cause is not renamed", async () => {
     const found = await server.at("textDocument/definition", causes, positionOf(causes, "cause removed", "r-gone"));
