@@ -18,18 +18,38 @@ export const excluded = (state, question, option) => Boolean(gateOf(state, quest
 
 export const blocked = (gate) => Boolean(gate && (gate.forbidden.length || gate.unconfirmed.length || gate.unjudged.length));
 
-// 入力した逸脱の理由は、決定の操作まで画面に保持する
-export const reasonOf = (ui, question, slot) => ui.deviations.get(question + ":" + slot.cite.id) ?? slot.reason;
+// 別の案を選んでも理由を持ち越さないように、選択肢ごとに保持する
+const reasonKey = (question, option, slot) => `${question}:${option}:${slot.cite.id}`;
+
+export const reasonOf = (ui, question, option, slot) => ui.deviations.get(reasonKey(question, option, slot)) ?? slot.reason;
 
 export const deviationsOf = (ui, state, question, option) =>
-  (gateOf(state, question, option)?.deviations || []).map((slot) => ({ constraint: slot.cite.id, reason: reasonOf(ui, question, slot) }));
+  (gateOf(state, question, option)?.deviations || []).map((slot) => ({ constraint: slot.cite.id, reason: reasonOf(ui, question, option, slot) }));
+
+export function forgetReasons(ui, question) {
+  for (const key of [...ui.deviations.keys()]) if (key.startsWith(question + ":")) ui.deviations.delete(key);
+}
+
+// 確認した版を送り、確認の後に変わったモデルへの取り込みをサーバーに拒否させる
+export function importRequest(preview, choices) {
+  const chosen = (value) => [...choices].filter(([, found]) => found === value).map(([id]) => id);
+  return { version: preview.version, source: preview.source, replace: chosen("replace"), keep: chosen("keep") };
+}
 
 export const gateSignature = (state, ui) => [state.rulings, ui.exempting && [ui.exempting.question, ui.exempting.constraint]];
+
+export const audiences = (constraints) => [...new Set(constraints.map((constraint) => constraint.audience).filter(Boolean))].sort();
+
+// null はすべて、空文字列は対象者の指定がない制約を表す
+export const addressed = (constraints, audience) =>
+  audience === null ? constraints : constraints.filter((constraint) => constraint.audience === audience);
+
+const audienceText = (cite) => cite.audience ? " · 対象者 " + cite.audience : "";
 
 const rule = (cite, ...extra) => h("li", { class: cite.verified ? "rule" : "rule unchecked" },
   h("span", { class: "level" }, cite.level),
   h("span", {}, h("span", {}, cite.statement),
-    h("small", {}, cite.verified ? "出典 " + cite.source : "出典 " + cite.source + " · 未確認"),
+    h("small", {}, (cite.verified ? "出典 " + cite.source : "出典 " + cite.source + " · 未確認") + audienceText(cite)),
     ...extra));
 
 export function applied(state, question, ui, actions, prefix) {
@@ -80,11 +100,11 @@ export function gate(state, question, option, ui, actions, prefix) {
     found.unjudged.map((item) => finding(`案「${item.option}」の適合を判定していません`, item.cite,
       exemption(question, item.cite, ui, actions, `${prefix}:unjudged:${item.option}`))),
     found.deviations.map((slot) => {
-      const key = `${prefix}:deviation:${slot.cite.id}`;
+      const key = `${prefix}:deviation:${option}:${slot.cite.id}`;
       return h("li", { class: "finding" },
         h("p", {}, h("strong", {}, "推奨からの逸脱です"), h("span", {}, slot.cite.statement), h("small", {}, `${slot.cite.level} · 出典 ${slot.cite.source}`)),
         h("label", {}, "逸脱の理由",
-          h("textarea", { rows: "2", "data-key": key, value: reasonOf(ui, question, slot), oninput: (event) => ui.deviations.set(question + ":" + slot.cite.id, event.target.value) })));
+          h("textarea", { rows: "2", "data-key": key, value: reasonOf(ui, question, option, slot), oninput: (event) => ui.deviations.set(reasonKey(question, option, slot), event.target.value) })));
     }),
   ].flat();
   return items.length ? h("ul", { class: "findings", "aria-label": "制約の確認" }, items) : null;
@@ -113,12 +133,13 @@ function addForm(ui, actions) {
     field("出典の文書名", form, "document", { required: true }),
     field("出典の節や条", form, "section", { required: true }),
     field("出典の URL", form, "url", { type: "url", placeholder: "任意" }),
+    field("対象者", form, "audience", { placeholder: "任意。誰に対する要求か" }),
     field("適用対象の要素", form, "elements", { placeholder: "任意。識別子をカンマで区切る" }),
     field("適用対象の要求", form, "requirements", { placeholder: "任意。識別子をカンマで区切る" }),
     h("div", { class: "actions" }, h("button", { type: "submit", class: "button primary", "data-key": "constraint-add", disabled: ui.working }, "追加")));
 }
 
-const SIDES = [["statement", "内容"], ["kind", "種別"], ["level", "強さ"], ["source", "出典"], ["url", "URL"], ["state", "確認の状態"], ["targets", "適用対象"]];
+const SIDES = [["statement", "内容"], ["kind", "種別"], ["audience", "対象者"], ["level", "強さ"], ["source", "出典"], ["url", "URL"], ["state", "確認の状態"], ["targets", "適用対象"]];
 const STATUSES = { added: "追加", unchanged: "変更なし", conflicting: "内容が異なります" };
 
 function sideBySide(entry) {
@@ -135,9 +156,10 @@ function sideBySide(entry) {
   }));
 }
 
-function preview(ui, actions) {
+function preview(state, ui, actions) {
   const found = ui.importForm.preview;
   if (!found) return null;
+  const stale = found.version !== state.version;
   const unresolved = found.entries.some((entry) => entry.status === "conflicting" && !ui.importForm.choices.has(entry.id));
   const pick = (entry, value, text) => h("label", { class: "pick" },
     h("input", { type: "radio", name: "conflict:" + entry.id, "data-key": `import:${entry.id}:${value}`, checked: ui.importForm.choices.get(entry.id) === value, onchange: () => actions.resolveImport(entry.id, value) }),
@@ -148,7 +170,8 @@ function preview(ui, actions) {
       sideBySide(entry),
       entry.status === "conflicting" && h("div", { class: "actions" }, pick(entry, "replace", "変更後に置き換える"), pick(entry, "keep", "変更前を残す"))))),
     h("div", { class: "actions" },
-      h("button", { type: "button", class: "button primary", "data-key": "constraint-import", disabled: ui.working || unresolved, onclick: actions.importConstraints }, "取り込む"),
+      h("button", { type: "button", class: "button primary", "data-key": "constraint-import", disabled: ui.working || unresolved || stale, onclick: actions.importConstraints }, "取り込む"),
+      stale && h("span", { class: "hint-line", role: "alert" }, "モデルが更新されました。もう一度「内容を確認」を実行してください"),
       unresolved && h("span", { class: "hint-line" }, "内容が異なる制約の扱いを選択してください")));
 }
 
@@ -159,6 +182,7 @@ function card(constraint, ui, actions) {
     h("p", { class: "statement" }, h("span", { class: "level" }, constraint.level), h("span", {}, constraint.statement)),
     h("dl", { class: "facts" },
       h("dt", {}, "種別"), h("dd", {}, constraint.kind),
+      constraint.audience ? [h("dt", {}, "対象者"), h("dd", {}, constraint.audience)] : null,
       h("dt", {}, "出典"), h("dd", {}, constraint.url ? h("a", { href: constraint.url, target: "_blank", rel: "noreferrer" }, constraint.source) : constraint.source),
       h("dt", {}, "確認の状態"), h("dd", {}, constraint.state),
       targets.length ? [h("dt", {}, "適用対象"), h("dd", {}, targets.join("、"))] : null,
@@ -174,22 +198,36 @@ function card(constraint, ui, actions) {
         : h("button", { type: "button", class: "button quiet", "data-key": "delete-ask:" + constraint.id, onclick: () => actions.askDelete(constraint.id) }, "削除")));
 }
 
+function audienceFilter(state, ui, actions) {
+  const named = audiences(state.constraints);
+  if (!named.length) return null;
+  const options = [["all", "すべて"], ...named.map((name) => ["is:" + name, name]), ["is:", "指定なし"]];
+  const select = h("select", { "data-key": "audience-filter", onchange: (event) => actions.filterAudience(event.target.value === "all" ? null : event.target.value.slice(3)) },
+    options.map(([value, text]) => h("option", { value }, text)));
+  select.value = ui.audience === null ? "all" : "is:" + ui.audience;
+  return h("label", { class: "audience" }, "対象者で絞り込む", select);
+}
+
 const fold = (ui, actions, name, title, content) => h("details", { class: "fold", open: ui.folds.has(name) },
   h("summary", { "data-key": "fold:" + name, onclick: (event) => { event.preventDefault(); actions.toggleFold(name); } }, title),
   ui.folds.has(name) ? content() : null);
 
 export function renderConstraints(container, state, ui, actions) {
-  const signature = ["constraints", state.constraints, ui.working, ui.deleting, [...ui.folds], ui.importForm.preview, [...ui.importForm.choices]];
+  // 絞り込んだ対象者の制約がなくなった場合は、すべてを表示する
+  if (ui.audience !== null && !addressed(state.constraints, ui.audience).length) ui.audience = null;
+  const shown = addressed(state.constraints, ui.audience);
+  const signature = ["constraints", ui.audience, state.version, state.constraints, ui.working, ui.deleting, [...ui.folds], ui.importForm.preview, [...ui.importForm.choices]];
   render(container, signature, () => [
+    audienceFilter(state, ui, actions),
     state.constraints.length
-      ? h("ul", { class: "rule-list" }, state.constraints.map((constraint) => card(constraint, ui, actions)))
+      ? h("ul", { class: "rule-list" }, shown.map((constraint) => card(constraint, ui, actions)))
       : h("p", { class: "empty" }, "制約はありません"),
     fold(ui, actions, "add", "制約を追加", () => addForm(ui, actions)),
     fold(ui, actions, "import", "制約をまとめて取り込む", () => h("div", { class: "rule-form" },
       field("制約の定義を貼り付けてください", ui.importForm, "source", { rows: "8", spellcheck: "false" }),
       h("div", { class: "actions" },
         h("button", { type: "button", class: "button", "data-key": "constraint-preview", disabled: ui.working, onclick: actions.previewImport }, "内容を確認")),
-      preview(ui, actions))),
+      preview(state, ui, actions))),
   ]);
 }
 "##

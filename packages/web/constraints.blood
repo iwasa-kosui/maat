@@ -13,6 +13,7 @@ priv struct WireConstraint {
     kind: str
     source: str
     url: str
+    audience: str
     level: str
     verified: bool
     state: str
@@ -26,6 +27,7 @@ priv struct WireCite {
     id: str
     statement: str
     source: str
+    audience: str
     level: str
     verified: bool
 }
@@ -73,9 +75,15 @@ priv fn cite_of(constraint: maat.core.Constraint) -> WireCite {
         id: content.id().as_str().to_owned(),
         statement: content.statement().as_str().to_owned(),
         source: maat.views.source_label(content.citation().to_owned()),
+        audience: audience_of(content),
         level: maat.views.strength_label(content.strength()),
         verified: constraint.verification() == .Verified,
     }
+}
+
+priv fn audience_of(content: maat.core.ConstraintContent) -> str {
+    if content.audience() is .Some(audience) { return audience.as_str().to_owned() }
+    ""
 }
 
 priv fn cite_in(bearing: maat.core.Bearing, id: maat.core.ConstraintId) -> Option<WireCite> {
@@ -85,19 +93,16 @@ priv fn cite_in(bearing: maat.core.Bearing, id: maat.core.ConstraintId) -> Optio
     .None
 }
 
-priv fn recorded_deviations(decision: maat.core.Decision) -> Vec<maat.core.Deviation> {
-    let resolution: Option<maat.core.Resolution> = .None
+// 逸脱の理由は採用案についての理由なので、resolution も返して採用案と照合する
+priv fn recorded_resolution(decision: maat.core.Decision) -> Option<maat.core.Resolution> {
+    let found: Option<maat.core.Resolution> = .None
     match decision {
-        .Decided(state) => resolution = .Some(state.resolution().to_owned()),
-        .NeedsReview(state) => resolution = .Some(state.previous().to_owned()),
+        .Decided(state) => found = .Some(state.resolution().to_owned()),
+        .NeedsReview(state) => found = .Some(state.previous().to_owned()),
         .Drafted(state) => {
-            if state.origin() is .UnderReview { previous, .. } { resolution = .Some(previous.clone()) }
+            if state.origin() is .UnderReview { previous, .. } { found = .Some(previous.clone()) }
         },
         .Considering(_) | .Withdrawn(_) => {},
-    }
-    let found: Vec<maat.core.Deviation> = []
-    if resolution is .Some(value) {
-        for deviation in value.deviations() { found.push(deviation.clone()) }
     }
     found
 }
@@ -106,7 +111,7 @@ priv fn gate_of(
     bearing: maat.core.Bearing,
     question: maat.core.Question,
     option: maat.core.OptionId,
-    recorded: Vec<maat.core.Deviation>,
+    recorded: Option<maat.core.Resolution>,
 ) -> WireGate {
     let gate = WireGate { forbidden: [], unconfirmed: [], unjudged: [], deviations: [] }
     for hurdle in bearing.hurdles(question, option) {
@@ -124,8 +129,10 @@ priv fn gate_of(
             },
             .Deviates(id) => {
                 let reason = ""
-                for deviation in recorded {
-                    if deviation.constraint() == id { reason = deviation.reason().as_str().to_owned() }
+                if recorded is .Some(resolution) && resolution.adopted() == option {
+                    for deviation in resolution.deviations() {
+                        if deviation.constraint() == id { reason = deviation.reason().as_str().to_owned() }
+                    }
                 }
                 if cite_in(bearing, id) is .Some(cite) { gate.deviations.push(WireSlot { cite: cite.clone(), reason }) }
             },
@@ -146,6 +153,7 @@ priv fn narrowing_word(narrowing: maat.core.Narrowing) -> str {
     match narrowing {
         .Open => "",
         .Determined(_) => "制約により確定",
+        .Unsettled(_) => "残る案は確認が必要",
         .NoneConforms => "適合する案なし",
     }.clone()
 }
@@ -157,7 +165,7 @@ priv fn wire_rulings(workspace: maat.workspace.Workspace) -> Vec<WireRuling> {
         let question = entry.question().to_owned()
         let bearing = model.bearing(question)
         if bearing.constraints().is_empty() && bearing.waived().is_empty() { continue }
-        let recorded = recorded_deviations(entry.decision().to_owned())
+        let recorded = recorded_resolution(entry.decision().to_owned())
         let options: Vec<WireRuledOption> = []
         for alternative in question.alternatives() {
             let gate = gate_of(bearing, question, alternative.id().to_owned(), recorded)
@@ -205,6 +213,7 @@ priv fn wire_constraint(workspace: maat.workspace.Workspace, constraint: maat.co
         kind: maat.views.constraint_kind_label(content.kind()),
         source: maat.views.source_label(citation),
         url,
+        audience: audience_of(content),
         level: maat.views.strength_label(content.strength()),
         verified: constraint.verification() == .Verified,
         state: maat.views.verification_label(constraint.verification()),
@@ -227,6 +236,7 @@ priv struct WireAddConstraint {
     document: str
     section: str
     url: str
+    audience: str
     level: str
     elements: str
     requirements: str
@@ -270,6 +280,7 @@ priv struct WireSide {
     kind: str
     source: str
     url: str
+    audience: str
     level: str
     state: str
     targets: str
@@ -338,7 +349,9 @@ priv fn added_content(wire: WireAddConstraint) -> maat.core.ConstraintContent fa
         requirements.push(maat.core.RequirementId.parse(raw) catch { _invalid => fail bad_input("適用対象の要求の識別子が正しくありません") })
     }
     let citation = maat.core.Citation.new(named(wire.document, "出典の文書名")?, named(wire.section, "出典の節や条")?, move address)
-    maat.core.ConstraintContent.new(
+    let audience: Option<maat.core.DisplayName> = .None
+    if !wire.audience.trim().is_empty() { audience = .Some(named(wire.audience, "対象者")?) }
+    let built = maat.core.ConstraintContent.new(
         constraint_id(wire.id)?,
         prose(wire.statement, "内容")?,
         found_kind,
@@ -347,6 +360,7 @@ priv fn added_content(wire: WireAddConstraint) -> maat.core.ConstraintContent fa
         move elements,
         move requirements,
     ) catch { _repeated => fail bad_input("適用対象が重複しています") }
+    built.addressed(move audience)
 }
 
 priv fn fragment_of(source: str) -> Vec<maat.core.Constraint> fails { Refusal } {
@@ -406,6 +420,7 @@ priv fn side_of(constraint: maat.core.Constraint) -> WireSide {
         kind: maat.views.constraint_kind_label(content.kind()),
         source: maat.views.source_label(citation),
         url,
+        audience: audience_of(content),
         level: maat.views.strength_label(content.strength()),
         state: maat.views.verification_label(constraint.verification()),
         targets: std.text.join(targets, "、"),

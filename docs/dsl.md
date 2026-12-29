@@ -74,6 +74,7 @@ question loopback-port "ポート番号をどう照合するか" {
 - `kind`: 種別。必須です。`standard` `law` `internal-rule` `contract` `technical` のいずれかです
 - `source "文書名" section "節や条"`: 出典。必須です
 - `url`: 出典の URL。任意です。`http://` か `https://` で始めます
+- `audience "対象者"`: 誰に対する要求か。任意です。認可サーバーやクライアントのように書きます
 - `level`: 強さ。必須です。`must` `must-not` `should` `should-not` `may` `unspecified` のいずれかです
 - `verified` か `unverified`: 出典の確認の状態。必須です
 - `applies`: 適用対象の要素。任意です
@@ -89,7 +90,7 @@ question loopback-port "ポート番号をどう照合するか" {
 - `satisfies 識別子 "理由"`: 制約に適合します。理由は任意です。理由は同じ行に書きます
 - `violates 識別子 "理由"`: 制約に違反します。理由は必須です
 
-決定のブロックには `deviate 識別子 "理由"` を書けます。この行は、推奨か非推奨の制約に反する案を採用した理由です。`needs-review` のブロックにも同じ行を書けます。
+決定のブロックには `deviate 識別子 "理由"` を書けます。この行は、推奨か非推奨の制約に反する案を採用した理由です。`needs-review` のブロックにも同じ行を書けます。システムは、1つのブロックの中にある同じ制約の2つ目の `deviate` の行を拒否します。
 
 利用者が制約を削除すると、システムは適合・違反・指定・適用外の行も削除します。システムは、決定の `deviate` の行を決定の記録として残します。
 

@@ -7,7 +7,7 @@ import { renderCard, renderHistory, renderRecords } from "./chat.js";
 import { focusModel, place, renderDrafts, renderFocus, renderHeld, unplace } from "./focus.js";
 import { heading, renderList, renderMenu, renderPhases } from "./menu.js";
 import { editOf, reviewDrafts } from "./review.js";
-import { deviationsOf, renderConstraints } from "./constraints.js";
+import { deviationsOf, forgetReasons, importRequest, renderConstraints } from "./constraints.js";
 import { planActions, renderPlanHead, renderPlanNotices, renderPlanStage, startPlan } from "./plan.js";
 
 const $ = (id) => document.getElementById(id);
@@ -70,7 +70,8 @@ const ui = {
   exempting: null,
   deleting: null,
   folds: new Set(),
-  addForm: { id: "", statement: "", kind: "standard", level: "must", document: "", section: "", url: "", elements: "", requirements: "" },
+  addForm: { id: "", statement: "", kind: "standard", level: "must", document: "", section: "", url: "", audience: "", elements: "", requirements: "" },
+  audience: null,
   importForm: { source: "", preview: null, choices: new Map() },
   figure: { key: "", query: "", content: null },
 };
@@ -415,6 +416,8 @@ async function load() {
   if (ticket !== loads) return;
   if (alerted.source === "load") fail(null);
   const previous = state?.question?.id;
+  const topic = state?.focus.asked?.topic;
+  if (topic && topic !== next.focus.asked?.topic) forgetReasons(ui, topic);
   state = next;
   plan = planned;
   adopt(state.agent);
@@ -424,6 +427,7 @@ async function load() {
     ui.previous = undefined;
   }
   if (state.question?.id !== previous) {
+    if (previous) forgetReasons(ui, previous);
     resetForm();
     takeDraft(state.question?.draft);
     ui.questionId = state.question?.id || "";
@@ -613,14 +617,17 @@ const actions = {
     paint();
   },
   decide() {
-    const deviations = deviationsOf(ui, state, state.question.id, ui.pick);
-    operate("/api/decide", { question: state.question.id, option: ui.pick, reason: ui.reason, accepted: ui.accepted, deviations });
+    const question = state.question.id;
+    const deviations = deviationsOf(ui, state, question, ui.pick);
+    operate("/api/decide", { question, option: ui.pick, reason: ui.reason, accepted: ui.accepted, deviations })
+      .then((done) => done && forgetReasons(ui, question));
   },
   withdraw: () => operate("/api/withdraw", { question: state.question.id, reason: ui.withdrawReason }),
-  reaffirm: () => operate("/api/reaffirm", {
-    question: state.question.id,
-    deviations: deviationsOf(ui, state, state.question.id, state.question.resolution.option),
-  }),
+  async reaffirm() {
+    const question = state.question.id;
+    const deviations = deviationsOf(ui, state, question, state.question.resolution.option);
+    if (await operate("/api/reaffirm", { question, deviations })) forgetReasons(ui, question);
+  },
   verifyConstraint: (constraint) => operate("/api/constraint/verify", { constraint }, false),
   async removeConstraint(constraint) {
     if (await operate("/api/constraint/remove", { constraint }, false)) ui.deleting = null;
@@ -641,13 +648,17 @@ const actions = {
     paint();
   },
   revokeExemption: (question, constraint) => operate("/api/constraint/revoke", { question, constraint }, false),
+  filterAudience(audience) {
+    ui.audience = audience;
+    paint();
+  },
   toggleFold(name) {
     if (!ui.folds.delete(name)) ui.folds.add(name);
     paint();
   },
   async addConstraint() {
     if (!(await operate("/api/constraint/add", { ...ui.addForm }, false))) return;
-    for (const name of ["id", "statement", "document", "section", "url", "elements", "requirements"]) ui.addForm[name] = "";
+    for (const name of ["id", "statement", "document", "section", "url", "audience", "elements", "requirements"]) ui.addForm[name] = "";
     ui.folds.delete("add");
     paint();
   },
@@ -667,11 +678,9 @@ const actions = {
     ui.importForm.choices.set(id, value);
     paint();
   },
-  // 確認した内容と取り込む内容を一致させるため、確認した時点の定義を送る
   async importConstraints() {
-    const chosen = (value) => [...ui.importForm.choices].filter(([, found]) => found === value).map(([id]) => id);
-    const source = ui.importForm.preview.source;
-    if (!(await operate("/api/constraint/import", { source, replace: chosen("replace"), keep: chosen("keep") }, false))) return;
+    const request = importRequest(ui.importForm.preview, ui.importForm.choices);
+    if (!(await operate("/api/constraint/import", request, false))) return;
     Object.assign(ui.importForm, { source: "", preview: null });
     ui.folds.delete("import");
     paint();
@@ -697,6 +706,7 @@ const actions = {
     const deviations = deviationsOf(ui, state, asked.topic, choice.draft.option);
     const done = await operate("/api/decide", { question: asked.topic, option: choice.draft.option, reason, accepted, deviations }, false);
     if (!done) return;
+    forgetReasons(ui, asked.topic);
     ui.confirm = null;
     ui.notified = null;
     if (state.agent.configured) await send(`「${choice.label}」を採用しました。次に進んでください。`, asked);
@@ -760,7 +770,10 @@ const actions = {
       document.querySelector(".fault")?.scrollIntoView({ block: "center" });
       return;
     }
-    for (const draft of drafts) ui.edits.delete(draft.question);
+    for (const draft of drafts) {
+      ui.edits.delete(draft.question);
+      forgetReasons(ui, draft.question);
+    }
     if (review.key) ui.closedReview = review.key;
     ui.review = null;
     ui.notified = null;
