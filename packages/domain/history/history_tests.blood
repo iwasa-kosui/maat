@@ -1,0 +1,68 @@
+namespace maat.spec.history
+
+priv fn sources(decisions: str, rdra: str) -> maat.history.Sources {
+    maat.history.Sources.new(maat.dsl.lexer.Source.from_str(decisions), maat.dsl.lexer.Source.from_str(rdra))
+}
+
+priv fn at_version(raw: u64) -> maat.history.Sequence { maat.history.Sequence.from_u64(raw) }
+
+priv fn changed() -> maat.history.Action fails { maat.core.BlankText } {
+    .ChangeSet { reason: maat.core.Prose.parse("理由")?, utterance: maat.core.Prose.parse("発言")? }
+}
+
+priv fn trail_of(actions: Vec<maat.history.Action>) -> maat.history.Trail fails { maat.history.BrokenTrail } {
+    let trail = maat.history.Trail.of([])?
+    for action in actions {
+        let next = "${trail.version().to_u64() + 1}"
+        let record = trail.next_record(maat.core.Timestamp.from_millis(1), action.clone(), trail.sources(), sources(next, next), [])
+        let records = trail.records().to_owned()
+        records.push(record)
+        trail = maat.history.Trail.of(move records)?
+    }
+    trail
+}
+
+priv fn refused(trail: maat.history.Trail, target: u64) -> maat.history.UndoRefusal fails { NotFound } {
+    let outcome = try trail.sources_to_undo(at_version(target))
+    let .Some(error) = outcome.err() else { fail NotFound {} }
+    error
+}
+
+test "each file is settled against the latest record" {
+    let before = maat.history.Digests.of(sources("a", "b"))
+    let after = sources("A", "B")
+    assert maat.history.reconcile(before, after, sources("A", "B")) == .Consistent
+    assert maat.history.reconcile(before, after, sources("a", "b")) == .Interrupted(sources("A", "B"))
+    assert maat.history.reconcile(before, after, sources("A", "b")) == .Interrupted(sources("A", "B"))
+    assert maat.history.reconcile(before, after, sources("x", "B")) == .Edited(sources("x", "B"))
+    assert maat.history.reconcile(before, after, sources("x", "b")) == .Edited(sources("x", "B"))
+}
+
+test "files without a history are a manual edit unless they are empty" {
+    let trail = maat.history.Trail.of([])?
+    assert trail.reconcile(maat.history.Sources.empty()) == .Consistent
+    assert trail.reconcile(sources("x", "")) == .Edited(sources("x", ""))
+}
+
+test "records must be numbered from one without gaps" {
+    let records = trail_of([changed()?, changed()?])?.records().to_owned()
+    let outcome = try maat.history.Trail.of([records[1].clone()])
+    assert outcome.err() == .Some(maat.history.BrokenTrail { expected: at_version(1) })
+}
+
+test "undo returns the files from before the target, from the last change set backwards" {
+    let trail = trail_of([changed()?, changed()?, .Undo(at_version(2))])?
+    assert trail.sources_to_undo(at_version(1))? == maat.history.Sources.empty()
+    assert refused(trail, 2)? == .AlreadyUndone(at_version(2))
+    let two = trail_of([changed()?, changed()?])?
+    assert two.sources_to_undo(at_version(2))? == sources("1", "1")
+    assert refused(two, 1)? == .LaterChangeSet(at_version(2))
+}
+
+test "undo is refused across a decision or a manual edit" {
+    assert refused(trail_of([changed()?, .HumanDecision, changed()?])?, 1)? == .HumanDecisionBetween(at_version(2))
+    assert refused(trail_of([changed()?, .ManualEdit])?, 1)? == .ManualEditBetween(at_version(2))
+    assert refused(trail_of([changed()?, .ManualEdit])?, 2)? == .NotChangeSet(at_version(2))
+    assert refused(trail_of([changed()?])?, 5)? == .Unknown(at_version(5))
+    assert trail_of([changed()?, .HumanDecision, changed()?])?.sources_to_undo(at_version(3))? == sources("2", "2")
+}

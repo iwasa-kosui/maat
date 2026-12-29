@@ -1,0 +1,306 @@
+namespace maat.storage.spec
+
+priv layer FailRename(leaf: str): std.sys.Fs needs { std.sys.Fs } {
+    fn rename_os(r#from: std.path.OsPath, to: std.path.OsPath) fails { std.sys.IoError } {
+        if to.ends_with_bytes(std.bytes.of_str(leaf)) { fail std.sys.IoError { kind: .Denied, path: leaf.clone() } }
+        std.sys.Fs.rename_os(r#from, to)?
+    }
+    ..
+}
+
+priv fn prose(text: str) -> maat.core.Prose fails { maat.core.BlankText } { maat.core.Prose.parse(text)? }
+
+priv fn label(text: str) -> maat.core.DisplayName fails { maat.core.BlankText } { maat.core.DisplayName.parse(text)? }
+
+priv fn question_id() -> maat.core.QuestionId fails { maat.core.InvalidId } { maat.core.QuestionId.parse("scope")? }
+
+priv fn element_id() -> maat.core.ElementRef fails { maat.core.InvalidId } { maat.core.ElementRef.parse("member")? }
+
+priv fn at_version(raw: u64) -> maat.history.Sequence { maat.history.Sequence.from_u64(raw) }
+
+priv fn actor(name: str) -> maat.rdra.Element fails { maat.core.InvalidId, maat.core.BlankText } {
+    maat.rdra.Element.new(element_id()?, label(name)?, .None, .Actor)
+}
+
+priv fn change(operations: Vec<maat.workspace.Operation>) -> maat.workspace.ChangeSet fails {
+    maat.core.BlankText,
+    maat.workspace.ChangeSetRefusal,
+} {
+    maat.workspace.ChangeSet.new(operations.clone(), prose("整理する")?, prose("延長の扱いを\n決めたい")?)?
+}
+
+priv fn setup() -> maat.workspace.ChangeSet fails {
+    maat.core.InvalidId,
+    maat.core.BlankText,
+    maat.core.Violation,
+    maat.workspace.ChangeSetRefusal,
+} {
+    let requirement_id = maat.core.RequirementId.parse("extend")?
+    let option_id = maat.core.OptionId.parse("reject")?
+    let requirement = maat.core.Requirement.new(requirement_id.clone(), prose("会員は「延長」したい")?, [element_id()?])?
+    let option = maat.core.Alternative.new(option_id, label("認めない")?, [element_id()?])?
+    let question = maat.core.Question.new(question_id()?, label("延長を認めるか")?, requirement_id, [], [option.clone()], [], [])?
+    change([.AddElement(actor("会員")?), .AddRequirement(requirement), .AddQuestion(question)])?
+}
+
+priv fn resolution() -> maat.core.Resolution fails { maat.core.InvalidId, maat.core.BlankText } {
+    maat.core.Resolution.new(maat.core.OptionId.parse("reject")?, prose("待ち時間を優先する")?, prose("延長できない")?)
+}
+
+priv fn text_of(path: str) -> str needs { std.sys.Fs } fails { std.sys.IoError, std.Malformed } {
+    std.sys.Fs.read_text(path)?
+}
+
+priv fn put(path: str, text: str) needs { std.sys.Fs } fails { std.sys.IoError } {
+    std.sys.Fs.write(path, std.bytes.of_str(text))?
+}
+
+priv fn append_raw(path: str, bytes: [u8]) needs { std.sys.Fs } fails { std.sys.IoError } {
+    let fd = std.sys.Fs.open(path, std.sys.OpenHow.Append)?
+    defer std.sys.Fs.close_quiet(move fd)
+    std.sys.Fs.write_all(fd, bytes)?
+}
+
+priv fn seed(root: str) needs { std.sys.Fs, std.sys.Clock } fails {
+    maat.app.AppError,
+    maat.app.StoreError,
+    maat.core.InvalidId,
+    maat.core.BlankText,
+    maat.core.Violation,
+    maat.workspace.ChangeSetRefusal,
+} {
+    provide { maat.storage.Directory(root), maat.storage.SystemTime } {
+        let _ = maat.app.apply_change_set(at_version(0), setup()?)?
+        let _ = maat.app.decide(at_version(1), question_id()?, resolution()?)?
+    }
+}
+
+priv fn reopen(root: str) -> maat.app.Snapshot needs { std.sys.Fs, std.sys.Clock } fails { maat.app.AppError, maat.app.StoreError } {
+    provide { maat.storage.Directory(root), maat.storage.SystemTime } { maat.app.open()? }
+}
+
+priv fn history(root: str) -> maat.history.Trail needs { std.sys.Fs } fails { maat.app.StoreError } {
+    provide { maat.storage.Directory(root) } { maat.app.HistoryStore.trail()? }
+}
+
+priv fn open_error(root: str) -> maat.app.AppError needs { std.sys.Fs, std.sys.Clock } fails { maat.app.StoreError, NotFound } {
+    provide { maat.storage.Directory(root), maat.storage.SystemTime } {
+        let outcome = try maat.app.open()
+        let .Some(error) = outcome.err() else { fail NotFound {} }
+        error.clone()
+    }
+}
+
+test "a reopened directory restores the models and keeps Japanese text" {
+    provide { std.sys.Host } {
+        let dir = std.r#test.TempDir.with_prefix("maat-storage")?
+        defer dir.close()?
+        let root = dir.path()
+        seed(root)?
+        let snapshot = reopen(root)?
+        assert snapshot.version() == at_version(2)
+        assert snapshot.workspace().decisions().requirements()[0].statement().as_str() == "会員は「延長」したい"
+        assert snapshot.workspace().elements().resolve(element_id()?).is_some()
+        let records = history(root)?.records().to_owned()
+        assert records.len() == 2
+        assert records[1].transitions().len() == 1
+        assert records[1].action() == .HumanDecision
+        let .ChangeSet { utterance, .. } = records[0].action() else { assert false; return }
+        assert utterance.as_str() == "延長の扱いを\n決めたい"
+        assert text_of("$root/history.jsonl")?.lines().len() == 2
+        assert text_of("$root/decisions.maat")?.contains("待ち時間を優先する")
+    }
+}
+
+priv fn stop_while_replacing(root: str, leaf: str) needs { std.sys.Fs, std.sys.Clock } fails {
+    maat.app.StoreError,
+    maat.core.InvalidId,
+    maat.core.BlankText,
+    maat.core.Violation,
+    maat.workspace.ChangeSetRefusal,
+    NotFound,
+} {
+    provide { FailRename(leaf) } {
+        provide { maat.storage.Directory(root), maat.storage.SystemTime } {
+            let outcome = try maat.app.apply_change_set(at_version(0), setup()?)
+            let .Some(error) = outcome.err() else { fail NotFound {} }
+            let .CommittedButNotWritten { .. } = error else { fail NotFound {} }
+        }
+    }
+}
+
+test "a stop just after the append is completed on the next start" {
+    provide { std.sys.Host } {
+        let dir = std.r#test.TempDir.with_prefix("maat-storage")?
+        defer dir.close()?
+        let root = dir.path()
+        stop_while_replacing(root, "decisions.maat")?
+        assert !std.sys.Fs.exists("$root/decisions.maat")?
+        assert !std.sys.Fs.exists("$root/rdra.maat")?
+        assert reopen(root)?.version() == at_version(1)
+        let after = history(root)?.records()[0].after().to_owned()
+        assert text_of("$root/decisions.maat")? == after.decisions().as_str()
+        assert text_of("$root/rdra.maat")? == after.rdra().as_str()
+    }
+}
+
+test "a stop between the two replacements is completed on the next start" {
+    provide { std.sys.Host } {
+        let dir = std.r#test.TempDir.with_prefix("maat-storage")?
+        defer dir.close()?
+        let root = dir.path()
+        stop_while_replacing(root, "rdra.maat")?
+        assert std.sys.Fs.exists("$root/decisions.maat")?
+        assert !std.sys.Fs.exists("$root/rdra.maat")?
+        assert reopen(root)?.version() == at_version(1)
+        assert history(root)?.records().len() == 1
+        assert text_of("$root/rdra.maat")? == history(root)?.records()[0].after().rdra().as_str()
+    }
+}
+
+test "a last line cut inside a character is set aside and truncated" {
+    provide { std.sys.Host } {
+        let dir = std.r#test.TempDir.with_prefix("maat-storage")?
+        defer dir.close()?
+        let root = dir.path()
+        seed(root)?
+        let path = "$root/history.jsonl"
+        let complete = text_of(path)?
+        let torn = std.bytes.of_str("{\"format\":1,\"reason\":\"途")
+        torn.truncate(torn.len() - 1)
+        append_raw(path, torn)?
+        assert reopen(root)?.version() == at_version(2)
+        assert text_of(path)? == complete
+        let aside = std.sys.Fs.read("$path.torn")?
+        assert aside.len() == torn.len() + 1
+    }
+}
+
+test "a broken line in the middle keeps the directory closed" {
+    provide { std.sys.Host } {
+        let dir = std.r#test.TempDir.with_prefix("maat-storage")?
+        defer dir.close()?
+        let root = dir.path()
+        seed(root)?
+        let path = "$root/history.jsonl"
+        let damaged = text_of(path)?.replace("\"human-decision\"", "\"unheard-of\"")
+        let lines: str = "{broken}\n$damaged"
+        put(path, lines)?
+        assert open_error(root)? == .Store(.CorruptHistory { line: 1 })
+        assert text_of(path)? == lines
+        put(path, damaged)?
+        assert open_error(root)? == .Store(.CorruptHistory { line: 2 })
+    }
+}
+
+test "a record of an unknown format is refused" {
+    provide { std.sys.Host } {
+        let dir = std.r#test.TempDir.with_prefix("maat-storage")?
+        defer dir.close()?
+        let root = dir.path()
+        put("$root/history.jsonl", "{\"format\":2}\n")?
+        assert open_error(root)? == .Store(.UnsupportedFormat { line: 1, format: 2 })
+    }
+}
+
+test "a manual edit of a file is appended and marks the decision for review" {
+    provide { std.sys.Host } {
+        let dir = std.r#test.TempDir.with_prefix("maat-storage")?
+        defer dir.close()?
+        let root = dir.path()
+        seed(root)?
+        let path = "$root/rdra.maat"
+        let text = text_of(path)?
+        put(path, text.replace("会員", "利用者"))?
+        let snapshot = reopen(root)?
+        assert snapshot.version() == at_version(3)
+        assert snapshot.transitions().len() == 1
+        assert history(root)?.records()[2].action() == .ManualEdit
+        assert text_of("$root/decisions.maat")?.contains("cause changed element member")
+        assert reopen(root)?.version() == at_version(3)
+    }
+}
+
+test "a syntax error leaves the file as it is and reports where it is" {
+    provide { std.sys.Host } {
+        let dir = std.r#test.TempDir.with_prefix("maat-storage")?
+        defer dir.close()?
+        let root = dir.path()
+        seed(root)?
+        put("$root/rdra.maat", "method rdra\nactr member\n")?
+        let error = open_error(root)?
+        let .Unreadable(fault) = error else { assert false; return }
+        assert fault.file == .Rdra
+        assert fault.span.line.to_u64() == 2
+        assert text_of("$root/rdra.maat")? == "method rdra\nactr member\n"
+        assert history(root)?.records().len() == 2
+    }
+}
+
+priv fn second_opening(root: str) -> maat.app.StoreError needs { std.sys.Fs } fails { NotFound } {
+    let outcome = try history(root)
+    let .Some(error) = outcome.err() else { fail NotFound {} }
+    error.clone()
+}
+
+test "a directory is opened once at a time and can be opened again after release" {
+    provide { std.sys.Host } {
+        let dir = std.r#test.TempDir.with_prefix("maat-storage")?
+        defer dir.close()?
+        let root = dir.path()
+        provide { maat.storage.Directory(root) } {
+            assert second_opening(root)? == .Locked
+        }
+        assert std.sys.Fs.exists("$root/.maat.lock")?
+        assert history(root)?.records().is_empty()
+    }
+}
+
+test "one use case holds the directory at a time" {
+    provide { std.sys.Host } {
+        let dir = std.r#test.TempDir.with_prefix("maat-storage")?
+        defer dir.close()?
+        provide { maat.storage.Directory(dir.path()), maat.storage.SystemTime } {
+            maat.app.HistoryStore.reserve()?
+            let outcome = try maat.app.open()
+            let .Some(error) = outcome.err() else { assert false; return }
+            assert error == .Store(.Busy)
+            maat.app.HistoryStore.release()
+            assert maat.app.open()?.version() == at_version(0)
+        }
+    }
+}
+
+test "files are not replaced over content that changed since it was read" {
+    provide { std.sys.Host } {
+        let dir = std.r#test.TempDir.with_prefix("maat-storage")?
+        defer dir.close()?
+        let root = dir.path()
+        put("$root/decisions.maat", "# 編集中\n")?
+        provide { maat.storage.Directory(root) } {
+            let next = maat.history.Sources.new(maat.dsl.lexer.Source.from_str("# 次\n"), maat.dsl.lexer.Source.from_str(""))
+            let outcome = try maat.app.ModelStore.replace(maat.history.Sources.empty(), next)
+            assert outcome.err() == .Some(.Diverged)
+        }
+        assert text_of("$root/decisions.maat")? == "# 編集中\n"
+    }
+}
+
+test "the conversation keeps Japanese utterances and drops a torn last line" {
+    provide { std.sys.Host } {
+        let dir = std.r#test.TempDir.with_prefix("maat-storage")?
+        defer dir.close()?
+        let root = dir.path()
+        provide { maat.storage.Directory(root), maat.storage.SystemTime, maat.storage.RandomIds } {
+            let first = maat.app.say(.Person, prose("延長を\n考えたい")?)?
+            append_raw("$root/conversation.jsonl", std.bytes.of_str("{\"format\""))?
+            let second = maat.app.say(.Agent, prose("問いを整理します")?)?
+            let messages = maat.app.conversation()?
+            assert messages.len() == 2
+            assert messages[0] == first && messages[1] == second
+            assert first.id() != second.id()
+            assert first.id().as_str().len() == 32
+        }
+        assert std.sys.Fs.exists("$root/conversation.jsonl.torn")?
+    }
+}

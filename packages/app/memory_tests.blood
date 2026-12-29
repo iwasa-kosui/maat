@@ -1,0 +1,120 @@
+namespace maat.app.spec
+
+priv struct State {
+    files: maat.history.Sources
+    records: Vec<maat.history.Record>
+    messages: Vec<maat.app.Message>
+    reserved: bool
+    broken_append: bool
+    broken_replace: bool
+    ticks: u64
+    ids: u64
+}
+
+pub service Probe {
+    fn files() -> maat.history.Sources;
+    fn edit(files: maat.history.Sources);
+    fn records() -> Vec<maat.history.Record>;
+    fn break_append(broken: bool);
+    fn break_replace(broken: bool);
+    fn hold();
+}
+
+pub layer Probe.Memory: maat.app.ModelStore, maat.app.HistoryStore, maat.app.ConversationStore, maat.app.Timekeeper, maat.app.Identifiers, Probe {
+    let state: std.sync.Shared<std.sync.Mutex<State>> = std.sync.Shared.new_mutex<State>(blank())
+
+    fn load() -> maat.history.Sources fails { maat.app.StoreError } {
+        std.sync.Shared.with_mutex(state, { mut s => s.files.clone() })
+    }
+    fn replace(expected: maat.history.Sources, next: maat.history.Sources) fails { maat.app.StoreError } {
+        std.sync.Shared.with_mutex(state, { mut s => swap_files(mut s, expected, next)? })
+    }
+    fn reserve() fails { maat.app.StoreError } {
+        std.sync.Shared.with_mutex(state, { mut s => take_turn(mut s)? })
+    }
+    fn release() {
+        std.sync.Shared.with_mutex(state, { mut s => s.reserved = false })
+    }
+    fn trail() -> maat.history.Trail fails { maat.app.StoreError } {
+        let records = std.sync.Shared.with_mutex(state, { mut s => s.records.clone() })
+        maat.history.Trail.of(move records) catch {
+            _broken => fail maat.app.StoreError.OutOfOrder,
+        }
+    }
+    fn append(record: maat.history.Record) fails { maat.app.StoreError } {
+        std.sync.Shared.with_mutex(state, { mut s => push_record(mut s, record)? })
+    }
+    fn transcript() -> Vec<maat.app.Message> fails { maat.app.StoreError } {
+        std.sync.Shared.with_mutex(state, { mut s => s.messages.clone() })
+    }
+    fn record(message: maat.app.Message) fails { maat.app.StoreError } {
+        std.sync.Shared.with_mutex(state, { mut s => s.messages.push(message.clone()) })
+    }
+    fn now() -> maat.core.Timestamp {
+        std.sync.Shared.with_mutex(state, { mut s => tick(mut s) })
+    }
+    fn next_message_id() -> maat.app.MessageId fails { maat.app.StoreError } {
+        std.sync.Shared.with_mutex(state, { mut s => number(mut s) })
+    }
+    fn files() -> maat.history.Sources {
+        std.sync.Shared.with_mutex(state, { mut s => s.files.clone() })
+    }
+    fn edit(files: maat.history.Sources) {
+        std.sync.Shared.with_mutex(state, { mut s => s.files = files.clone() })
+    }
+    fn records() -> Vec<maat.history.Record> {
+        std.sync.Shared.with_mutex(state, { mut s => s.records.clone() })
+    }
+    fn break_append(broken: bool) {
+        std.sync.Shared.with_mutex(state, { mut s => s.broken_append = broken })
+    }
+    fn break_replace(broken: bool) {
+        std.sync.Shared.with_mutex(state, { mut s => s.broken_replace = broken })
+    }
+    fn hold() {
+        std.sync.Shared.with_mutex(state, { mut s => s.reserved = true })
+    }
+}
+
+priv fn blank() -> State {
+    State {
+        files: maat.history.Sources.empty(),
+        records: [],
+        messages: [],
+        reserved: false,
+        broken_append: false,
+        broken_replace: false,
+        ticks: 0,
+        ids: 0,
+    }
+}
+
+priv fn broken() -> maat.app.StoreError { .Unavailable { path: "memory", detail: "broken" } }
+
+priv fn swap_files(mut state: State, expected: maat.history.Sources, next: maat.history.Sources) fails { maat.app.StoreError } {
+    if state.files == next { return }
+    if state.broken_replace { fail broken() }
+    if state.files != expected { fail maat.app.StoreError.Diverged }
+    state.files = next.clone()
+}
+
+priv fn take_turn(mut state: State) fails { maat.app.StoreError } {
+    if state.reserved { fail maat.app.StoreError.Busy }
+    state.reserved = true
+}
+
+priv fn push_record(mut state: State, record: maat.history.Record) fails { maat.app.StoreError } {
+    if state.broken_append { fail broken() }
+    if record.sequence().to_u64() != state.records.len() + 1 { fail maat.app.StoreError.OutOfOrder }
+    state.records.push(record.clone())
+}
+
+priv fn tick(mut state: State) -> maat.core.Timestamp {
+    state.ticks += 1
+    maat.core.Timestamp.from_millis(state.ticks)
+}
+
+priv fn number(mut state: State) -> maat.app.MessageId {
+    state.ids += 1
+    maat.app.MessageId.from_str("m${state.ids}")
+}

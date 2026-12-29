@@ -1,0 +1,48 @@
+namespace maat.storage
+
+priv fn unavailable(error: std.sys.IoError) -> maat.app.StoreError {
+    .Unavailable { path: error.path.clone(), detail: error.kind.message() }
+}
+
+priv fn exists(path: str) -> bool needs { std.sys.Fs } fails { maat.app.StoreError } {
+    std.sys.Fs.exists(path) catch {
+        error => fail unavailable(error),
+    }
+}
+
+priv fn read_bytes(path: str) -> Vec<u8> needs { std.sys.Fs } fails { maat.app.StoreError } {
+    if !exists(path)? { return [] }
+    std.sys.Fs.read(path) catch {
+        error => fail unavailable(error),
+    }
+}
+
+priv fn read_source(path: str) -> maat.dsl.lexer.Source needs { std.sys.Fs } fails { maat.app.StoreError } {
+    let bytes = read_bytes(path)?
+    let text = std.bytes.to_str(bytes) catch {
+        _malformed => fail maat.app.StoreError.Unavailable { path: path.clone(), detail: "not UTF-8" },
+    }
+    maat.dsl.lexer.Source.from_str(text)
+}
+
+priv fn write_file(path: str, text: str) needs { std.sys.Fs } fails { maat.app.StoreError } {
+    std.sys.Fs.write_durable(path, std.bytes.of_str(text), .Stable) catch {
+        error => fail unavailable(error),
+    }
+}
+
+priv fn read_pair(root: str) -> maat.history.Sources needs { std.sys.Fs } fails { maat.app.StoreError } {
+    let decisions = read_source("$root/decisions.maat")?
+    let rdra = read_source("$root/rdra.maat")?
+    maat.history.Sources.new(move decisions, move rdra)
+}
+
+priv fn replace_pair(root: str, expected: maat.history.Sources, next: maat.history.Sources) needs { std.sys.Fs } fails { maat.app.StoreError } {
+    let current = read_pair(root)?
+    let decisions = current.decisions() != next.decisions()
+    let rdra = current.rdra() != next.rdra()
+    if decisions && current.decisions() != expected.decisions() { fail .Diverged }
+    if rdra && current.rdra() != expected.rdra() { fail .Diverged }
+    if decisions { write_file("$root/decisions.maat", next.decisions().as_str())? }
+    if rdra { write_file("$root/rdra.maat", next.rdra().as_str())? }
+}

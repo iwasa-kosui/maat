@@ -1,0 +1,127 @@
+namespace maat.app
+
+priv struct Session {
+    trail: maat.history.Trail
+    sources: maat.history.Sources
+    manuscript: maat.workspace.Manuscript
+    absorbed: Vec<maat.core.HistoryRecord>
+}
+
+priv fn claim() needs { HistoryStore } fails { AppError } {
+    HistoryStore.reserve() catch {
+        error => fail AppError.Store(error.clone()),
+    }
+}
+
+priv fn read_trail() -> maat.history.Trail needs { HistoryStore } fails { AppError } {
+    HistoryStore.trail() catch {
+        error => fail AppError.Store(error.clone()),
+    }
+}
+
+priv fn load_sources() -> maat.history.Sources needs { ModelStore } fails { AppError } {
+    ModelStore.load() catch {
+        error => fail AppError.Store(error.clone()),
+    }
+}
+
+priv fn replace_sources(expected: maat.history.Sources, next: maat.history.Sources) needs { ModelStore } fails { AppError } {
+    ModelStore.replace(expected, next) catch {
+        error => fail AppError.Store(error.clone()),
+    }
+}
+
+priv fn parse_sources(sources: maat.history.Sources) -> maat.workspace.Manuscript fails { AppError } {
+    maat.workspace.Manuscript.read(sources) catch {
+        fault => fail AppError.Unreadable(fault.clone()),
+    }
+}
+
+priv fn synchronize() -> Session needs { ModelStore, HistoryStore, Timekeeper } fails { AppError } {
+    let trail = read_trail()?
+    let actual = load_sources()?
+    match trail.reconcile(actual) {
+        .Consistent => resume(move trail, move actual)?,
+        .Interrupted(completed) => {
+            let manuscript = parse_sources(completed)?
+            replace_sources(actual, completed)?
+            Session { trail: trail.clone(), sources: completed.clone(), manuscript, absorbed: [] }
+        },
+        .Edited(edited) => absorb_edit(move trail, move actual, edited.clone())?,
+    }
+}
+
+priv fn resume(move trail: maat.history.Trail, move sources: maat.history.Sources) -> Session fails { AppError } {
+    let manuscript = parse_sources(sources)?
+    Session { trail, sources, manuscript, absorbed: [] }
+}
+
+priv fn absorb_edit(
+    move trail: maat.history.Trail,
+    move actual: maat.history.Sources,
+    move edited: maat.history.Sources,
+) -> Session needs { ModelStore, HistoryStore, Timekeeper } fails { AppError } {
+    let manuscript = parse_sources(edited)?
+    let previous = parse_sources(trail.sources())?
+    // 確定済みで未反映の置換を先に終える。残すと次の起動でそのファイルが手作業の編集に見える
+    replace_sources(actual, edited)?
+    let at = Timekeeper.now()
+    let (reviewed, transitions) = maat.workspace.Workspace.absorb(
+        previous.workspace().to_owned(),
+        manuscript.workspace().to_owned(),
+        at,
+    )
+    let unchanged = reviewed == manuscript.workspace()
+    let next = manuscript.with_workspace(move reviewed)
+    let after = if unchanged { edited.clone() } else { with_decisions(edited, next.write()) }
+    let record = trail.next_record(at, .ManualEdit, edited, after.clone(), transitions.clone())
+    let grown = persist(move trail, edited, record)?
+    Session { trail: grown, sources: after, manuscript: next, absorbed: transitions }
+}
+
+// 見直しの判定が変えるのは決定だけなので、手で編集された手法のファイルは書き直さない
+priv fn with_decisions(edited: maat.history.Sources, written: maat.history.Sources) -> maat.history.Sources {
+    maat.history.Sources.new(written.decisions().to_owned(), edited.rdra().to_owned())
+}
+
+priv fn persist(
+    move trail: maat.history.Trail,
+    current: maat.history.Sources,
+    record: maat.history.Record,
+) -> maat.history.Trail needs { ModelStore, HistoryStore } fails { AppError } {
+    HistoryStore.append(record) catch {
+        error => fail AppError.Store(error.clone()),
+    }
+    ModelStore.replace(current, record.after()) catch {
+        error => fail AppError.CommittedButNotWritten { version: record.sequence(), cause: error.clone() },
+    }
+    let records = trail.records().to_owned()
+    records.push(record.clone())
+    maat.history.Trail.of(move records) catch {
+        _broken => fail AppError.Store(.OutOfOrder),
+    }
+}
+
+priv fn synchronize_at(expected: maat.history.Sequence) -> Session needs { ModelStore, HistoryStore, Timekeeper } fails { AppError } {
+    let session = synchronize()?
+    let actual = session.trail.version()
+    if actual != expected { fail AppError.Conflict { expected, actual } }
+    session
+}
+
+priv fn commit(
+    move session: Session,
+    at: maat.core.Timestamp,
+    move action: maat.history.Action,
+    move workspace: maat.workspace.Workspace,
+    move after: maat.history.Sources,
+    move transitions: Vec<maat.core.HistoryRecord>,
+) -> Snapshot needs { ModelStore, HistoryStore } fails { AppError } {
+    let record = session.trail.next_record(at, action, session.sources, after, transitions.clone())
+    let _ = persist(session.trail.clone(), session.sources, record)?
+    Snapshot.new(record.sequence(), workspace, transitions)
+}
+
+priv fn rendered(manuscript: maat.workspace.Manuscript, workspace: maat.workspace.Workspace) -> maat.history.Sources {
+    manuscript.clone().with_workspace(workspace.clone()).write()
+}
