@@ -9,33 +9,66 @@ pub layer Directory(root: str): maat.app.ModelStore, maat.app.HistoryStore, maat
     // 書き込み中の行を別のスレッドの読み込みが切り詰めないようにする
     let journal: std.sync.Shared<std.sync.Mutex<bool>> = std.sync.Shared.new_mutex<bool>(false)
 
-    fn load() -> maat.history.Sources fails { maat.app.StoreError } { read_pair(root)? }
+    fn load() -> maat.history.Found fails { maat.app.StoreError } {
+        std.sync.Shared.with_mutex(journal, { mut lost => require_settled(lost)? })
+        read_found(root)?
+    }
     fn replace(expected: maat.history.Sources, next: maat.history.Sources) fails { maat.app.StoreError } {
+        std.sync.Shared.with_mutex(journal, { mut lost => require_settled(lost)? })
         replace_pair(root, expected, next)?
     }
     fn reserve() fails { maat.app.StoreError } {
+        std.sync.Shared.with_mutex(journal, { mut lost => require_settled(lost)? })
         std.sync.Shared.with_mutex(busy, { mut taken => take_turn(mut taken)? })
     }
     fn release() {
         std.sync.Shared.with_mutex(busy, { mut taken => taken = false })
     }
     fn trail() -> maat.history.Trail fails { maat.app.StoreError } {
-        std.sync.Shared.with_mutex(journal, { mut _held => read_history(root)? })
+        std.sync.Shared.with_mutex(journal, { mut lost =>
+            require_settled(lost)?
+            read_history(root)?
+        })
     }
     fn append(record: maat.history.Record) fails { maat.app.StoreError } {
-        std.sync.Shared.with_mutex(journal, { mut _held => append_record(root, record)? })
+        std.sync.Shared.with_mutex(journal, { mut lost =>
+            require_settled(lost)?
+            append_record(root, record) catch {
+                error => {
+                    if error is .Indeterminate { .. } { lost = true }
+                    fail error
+                },
+            }
+        })
     }
     fn applied() -> Option<maat.history.Sequence> fails { maat.app.StoreError } {
-        std.sync.Shared.with_mutex(journal, { mut _held => read_applied(root)? })
+        std.sync.Shared.with_mutex(journal, { mut lost =>
+            require_settled(lost)?
+            read_applied(root)?
+        })
     }
     fn mark_applied(sequence: maat.history.Sequence) fails { maat.app.StoreError } {
-        std.sync.Shared.with_mutex(journal, { mut _held => write_applied(root, sequence)? })
+        std.sync.Shared.with_mutex(journal, { mut lost =>
+            require_settled(lost)?
+            write_applied(root, sequence)?
+        })
     }
     fn transcript() -> Vec<maat.app.Message> fails { maat.app.StoreError } {
-        std.sync.Shared.with_mutex(journal, { mut _held => read_conversation(root)? })
+        std.sync.Shared.with_mutex(journal, { mut lost =>
+            require_settled(lost)?
+            read_conversation(root)?
+        })
     }
     fn record(message: maat.app.Message) fails { maat.app.StoreError } {
-        std.sync.Shared.with_mutex(journal, { mut _held => append_message(root, message)? })
+        std.sync.Shared.with_mutex(journal, { mut lost =>
+            require_settled(lost)?
+            append_message(root, message) catch {
+                error => {
+                    if error is .Indeterminate { .. } { lost = true }
+                    fail error
+                },
+            }
+        })
     }
 }
 
@@ -53,6 +86,10 @@ priv fn lock_directory(root: str) -> std.os.Fd needs { std.sys.Fs } fails { maat
             fail maat.app.StoreError.Unavailable { path: path.clone(), detail: kind.message() }
         },
     }
+}
+
+priv fn require_settled(lost: bool) fails { maat.app.StoreError } {
+    if lost { fail .ReopenRequired }
 }
 
 priv fn take_turn(mut taken: bool) fails { maat.app.StoreError } {
