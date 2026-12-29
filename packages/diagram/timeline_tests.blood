@@ -1,0 +1,495 @@
+namespace maat.diagram
+
+const TL_TODAY: i64 = 20817
+
+priv fn tl_day(value: i64) -> Option<Day> fails { DiagramError } {
+    if value == 0 { return .None }
+    .Some(Day.new(value)?)
+}
+
+priv fn tl_empty(detail: TimelineDetail) -> Timeline fails { DiagramError } {
+    Timeline { today: Day.new(TL_TODAY)?, detail, themes: [], epics: [], tasks: [], milestones: [], dependencies: [] }
+}
+
+priv fn tl_theme(id: str, text: str) -> Theme fails { DiagramError } { Theme { id: GroupId.new(id)?, label: label(text)? } }
+
+priv fn tl_epic(id: str, text: str, theme: str, start: i64, end: i64) -> Epic fails { DiagramError } {
+    let owner: Option<GroupId> = .None
+    if !theme.is_empty() { owner = .Some(GroupId.new(theme)?) }
+    Epic { id: NodeId.new(id)?, label: label(text)?, theme: owner, start: tl_day(start)?, end: tl_day(end)?, status: .NotStarted, attention: false, count: .None }
+}
+
+priv fn tl_task(id: str, text: str, epic: str, start: i64, due: i64) -> Task fails { DiagramError } {
+    let owner: Option<NodeId> = .None
+    if !epic.is_empty() { owner = .Some(NodeId.new(epic)?) }
+    Task { id: NodeId.new(id)?, label: label(text)?, note: .None, epic: owner, start: tl_day(start)?, due: tl_day(due)?, status: .NotStarted, attention: false }
+}
+
+priv fn tl_milestone(id: str, text: str, date: i64) -> Milestone fails { DiagramError } {
+    Milestone { id: NodeId.new(id)?, label: label(text)?, date: tl_day(date)? }
+}
+
+priv fn tl_link(id: str, from: str, to: str) -> Dependency fails { DiagramError } {
+    Dependency { id: EdgeId.new(id)?, from: NodeId.new(from)?, to: NodeId.new(to)? }
+}
+
+priv fn tl_apart(drawn: TimelineLayout) -> bool {
+    let words: Vec<Frame> = []
+    let shapes: Vec<Frame> = []
+    let holders: Vec<u64> = []
+    for bar in drawn.bars {
+        if bar.inside {
+            if !bar.frame.encloses(bar.label.frame) { return false }
+            holders.push(words.len())
+        } else if bar.frame.overlaps(bar.label.frame) {
+            return false
+        }
+        words.push(bar.label.frame)
+        shapes.push(bar.frame)
+    }
+    for band in drawn.bands {
+        words.push(band.label.frame)
+        if band.frame is .Some(frame) { shapes.push(frame) }
+    }
+    for part in drawn.headings {
+        words.push(part.label.frame)
+    }
+    for milestone in drawn.milestones {
+        words.push(milestone.label.frame)
+        shapes.push(milestone.mark)
+    }
+    for tick in drawn.ticks {
+        if tick.label is .Some(text) { words.push(text.frame) }
+        if tick.year is .Some(text) { words.push(text.frame) }
+    }
+    for card in drawn.cards {
+        if !card.frame.encloses(card.label.frame) { return false }
+        words.push(card.frame)
+    }
+    for i in 0..words.len() {
+        if !drawn.canvas.encloses(words[i]) { return false }
+        for j in i + 1..words.len() {
+            if words[i].overlaps(words[j]) { return false }
+        }
+        for j in 0..shapes.len() {
+            if words[i].overlaps(shapes[j]) && !holders.contains(i) { return false }
+        }
+    }
+    for i in 0..shapes.len() {
+        if !drawn.canvas.encloses(shapes[i]) { return false }
+        for j in i + 1..shapes.len() {
+            if shapes[i].overlaps(shapes[j]) { return false }
+        }
+    }
+    true
+}
+
+priv fn tl_bar(drawn: TimelineLayout, id: NodeId) -> Frame {
+    for bar in drawn.bars {
+        if bar.id == id { return bar.frame }
+    }
+    frame_of(0, 0, 0, 0)
+}
+
+priv fn tl_wired(drawn: TimelineLayout) -> bool {
+    let words: Vec<Frame> = []
+    for bar in drawn.bars {
+        words.push(bar.label.frame)
+    }
+    for band in drawn.bands {
+        words.push(band.label.frame)
+    }
+    for part in drawn.headings {
+        words.push(part.label.frame)
+    }
+    for link in drawn.links {
+        let count = link.points.len()
+        if count < 2 { return false }
+        let from = tl_bar(drawn, link.from)
+        let to = tl_bar(drawn, link.to)
+        if link.points[0].x != from.right() || !touches_side(from, link.points[0]) { return false }
+        if link.points[count - 1].x != to.x || !touches_side(to, link.points[count - 1]) { return false }
+        for i in 1..count {
+            let a = link.points[i - 1]
+            let b = link.points[i]
+            if a.x != b.x && a.y != b.y { return false }
+            if !drawn.canvas.covers(b) { return false }
+            for frame in words {
+                if crosses_inside(a, b, frame) { return false }
+            }
+        }
+    }
+    true
+}
+
+priv fn tl_clean(drawn: TimelineLayout) -> bool { tl_apart(drawn) && tl_wired(drawn) }
+
+priv fn tl_next(mut state: u64, below: u64) -> u64 {
+    state = (state * 1103515245 + 12345) % 2147483648
+    (state / 65536) % below
+}
+
+priv fn tl_scrambled(seed: u64, detail: TimelineDetail, tasks: u64, epics: u64, days: u64) -> Timeline fails { DiagramError } {
+    let state = seed * 2654435761 % 2147483648
+    let input = tl_empty(detail)?
+    let themes: u64 = 3
+    for i in 0..themes {
+        input.themes.push(tl_theme("g$i", "テーマ$i")?)
+    }
+    let long = "図書館の利用者情報を外部の統合認証基盤へ引き継ぐための例外処理を整理する"
+    for i in 0..epics {
+        let start = TL_TODAY + tl_next(mut state, days).to_i64() - (days / 2).to_i64()
+        let end = start + tl_next(mut state, days / 3 + 1).to_i64()
+        let shape = tl_next(mut state, 8)
+        let owner = tl_next(mut state, themes + 1)
+        let theme = if owner == themes { "" } else { "g$owner" }
+        let epic = tl_epic("e$i", "エピック$i", theme, if shape == 1 || shape == 3 { 0 } else { start }, if shape == 2 || shape == 3 { 0 } else { end })?
+        if shape == 7 { epic.label = label(long)? }
+        epic.attention = tl_next(mut state, 3) == 0
+        if tl_next(mut state, 3) == 0 { epic.count = .Some(label("3/8")?) }
+        input.epics.push(move epic)
+    }
+    for i in 0..tasks {
+        let start = TL_TODAY + tl_next(mut state, days).to_i64() - (days / 2).to_i64()
+        let due = start + tl_next(mut state, days / 6 + 1).to_i64()
+        let shape = tl_next(mut state, 10)
+        let owner = tl_next(mut state, epics + 1)
+        let epic = if owner == epics { "" } else { "e$owner" }
+        let task = tl_task("k$i", "予約の有無を判定する$i", epic, if shape == 1 || shape == 3 { 0 } else { start }, if shape == 2 || shape == 3 { 0 } else { due })?
+        if shape == 8 { task.label = label("公開")? }
+        if shape == 9 { task.label = label(long)? }
+        let status = tl_next(mut state, 4)
+        task.status = if status == 0 { .NotStarted } else if status == 1 { .InProgress } else if status == 2 { .Done } else { .Cancelled }
+        task.attention = tl_next(mut state, 4) == 0
+        input.tasks.push(move task)
+    }
+    for i in 0..6u64 {
+        let date = TL_TODAY + tl_next(mut state, days / 8 + 1).to_i64()
+        input.milestones.push(tl_milestone("m$i", "新システムの公開$i", if i == 5 { 0 } else { date })?)
+    }
+    let prefix = if detail == .Tasks { "k" } else { "e" }
+    let ends = if detail == .Tasks { tasks } else { epics }
+    for i in 0..ends {
+        let from = tl_next(mut state, ends)
+        let to = tl_next(mut state, ends)
+        input.dependencies.push(tl_link("d$i", "$prefix$from", "$prefix$to")?)
+    }
+    input
+}
+
+test "a timeline without entries says so" {
+    for detail in [TimelineDetail.Epics, TimelineDetail.Tasks] {
+        let drawn = tl_empty(detail)?.layout()?
+        assert tl_clean(drawn)
+        assert drawn.ticks.is_empty()
+        let text = drawn.to_svg(options("空")?)
+        assert text.text().starts_with("<svg ")
+        assert text.text().contains("項目はありません")
+        assert text.text().ends_with("</svg>")
+    }
+}
+
+test "days turn into calendar dates across leap years and new year" {
+    assert date_text(0) == "1970年1月1日"
+    assert date_text(11016) == "2000年2月29日"
+    assert date_text(21243) == "2028年2月29日"
+    assert date_text(21244) == "2028年3月1日"
+    assert date_text(47541) == "2100年3月1日"
+    assert date_text(MAX_DAY) == "9999年12月31日"
+    for day in 20000i64..22000 {
+        let date = civil_of(day)
+        assert day_of_civil(date.year, date.month, date.day) == day
+    }
+    assert weekday_of(20815) == 0
+}
+
+test "ticks fall on real days, mondays and first days of months" {
+    let days = tick_days(TickScale { unit: .Days, every: 1 }, 21242, 21244)
+    assert days.len() == 3
+    assert tick_text(.Days, days[1]) == "2/29"
+    let weeks = tick_days(TickScale { unit: .Weeks, every: 1 }, TL_TODAY, TL_TODAY + 14)
+    assert weeks[0] == 20822
+    assert tick_text(.Weeks, weeks[0]) == "1/4"
+    let months = tick_days(TickScale { unit: .Months, every: 1 }, 20815, 20822 + 90)
+    assert months[0] == 20819
+    assert tick_text(.Months, months[1]) == "2月"
+    let quarters = tick_days(TickScale { unit: .Quarters, every: 3 }, 20605, TL_TODAY + 200)
+    assert tick_text(.Quarters, quarters[0]) == "7月"
+    assert tick_text(.Quarters, quarters[2]) == "1月"
+}
+
+test "the tick unit follows the length of the period" {
+    let expected: [(i64, TickUnit); 5] = [(10, .Days), (50, .Weeks), (300, .Months), (900, .Quarters), (3000, .Years)]
+    for i in 0..5 {
+        let length = expected[i].0
+        let input = tl_empty(.Tasks)?
+        input.tasks.push(tl_task("a", "作業", "", TL_TODAY, TL_TODAY + length)?)
+        let drawn = input.layout()?
+        assert drawn.unit == .Some(expected[i].1)
+        assert drawn.ticks.len() > 1
+        assert tl_clean(drawn)
+    }
+}
+
+test "the year is written where it changes" {
+    let input = tl_empty(.Tasks)?
+    input.tasks.push(tl_task("a", "年末年始の作業", "", TL_TODAY - 3, TL_TODAY + 6)?)
+    let drawn = input.render(options("年"))?
+    assert drawn.text().contains(">2026年</text>")
+    assert drawn.text().contains(">2027年</text>")
+    assert drawn.text().contains(">12/31</text>")
+    assert drawn.text().contains(">1/1</text>")
+}
+
+test "a one day task keeps a visible bar with its name beside it" {
+    let input = tl_empty(.Tasks)?
+    input.tasks.push(tl_task("a", "公開作業の立ち会い", "", TL_TODAY, TL_TODAY)?)
+    input.tasks.push(tl_task("b", "長い作業", "", TL_TODAY, TL_TODAY + 400)?)
+    let drawn = input.layout()?
+    assert drawn.bars[0].frame.width.to_i64() == MIN_BAR
+    assert !drawn.bars[0].inside
+    assert drawn.bars[0].label.frame.x > drawn.bars[0].frame.right()
+    assert drawn.bars[1].inside
+    assert tl_clean(drawn)
+}
+
+test "a missing date is a faded dashed stub" {
+    let input = tl_empty(.Tasks)?
+    input.tasks.push(tl_task("a", "開始だけ", "", TL_TODAY, 0)?)
+    input.tasks.push(tl_task("b", "期限だけ", "", 0, TL_TODAY)?)
+    let drawn = input.layout()?
+    assert drawn.bars[0].frame.width.to_i64() == OPEN_STUB
+    assert drawn.bars[1].frame.width.to_i64() == OPEN_STUB
+    assert drawn.bars[0].frame.x < drawn.bars[1].frame.right()
+    assert tl_clean(drawn)
+    let text = drawn.to_svg(options("片方")?)
+    assert text.text().contains("mask=\"url(#t1-fade-end)\"")
+    assert text.text().contains("mask=\"url(#t1-fade-start)\"")
+    assert text.text().contains("mt-todo mt-open")
+}
+
+test "undated items are cards under the axis" {
+    let input = tl_empty(.Tasks)?
+    input.themes.push(tl_theme("g", "窓口業務")?)
+    input.epics.push(tl_epic("e", "自動貸出機", "g", 0, 0)?)
+    for i in 0..7u64 {
+        input.tasks.push(tl_task("k$i", "日付のない作業", "e", 0, 0)?)
+    }
+    input.milestones.push(tl_milestone("m", "全館での運用開始", 0)?)
+    let drawn = input.layout()?
+    assert drawn.bars.is_empty() && drawn.bands.is_empty() && drawn.ticks.is_empty()
+    assert drawn.cards.len() == 9
+    assert tl_clean(drawn)
+    let text = drawn.to_svg(options("未定")?)
+    assert text.text().contains("日付が未定")
+    assert text.text().contains("マイルストーン 全館での運用開始、日付は未定")
+}
+
+test "overdue items and milestones widen the axis" {
+    let input = tl_empty(.Tasks)?
+    input.tasks.push(tl_task("a", "期限を過ぎた作業", "", TL_TODAY - 400, TL_TODAY - 300)?)
+    input.milestones.push(tl_milestone("m", "過ぎた節目", TL_TODAY - 500)?)
+    let drawn = input.layout()?
+    assert tl_clean(drawn)
+    let .Some(today) = drawn.today else { assert false
+        return }
+    assert drawn.bars[0].frame.right() < today
+    assert drawn.milestones[0].mark.x < drawn.bars[0].frame.x
+    assert today.to_i64() <= PLOT_RIGHT
+}
+
+test "the epic level draws epics as bars and no tasks" {
+    let input = tl_empty(.Epics)?
+    input.themes.push(tl_theme("g", "貸出")?)
+    input.epics.push(tl_epic("e1", "延長", "g", TL_TODAY, TL_TODAY + 90)?)
+    input.epics.push(tl_epic("e2", "通知", "", TL_TODAY + 100, TL_TODAY + 200)?)
+    input.tasks.push(tl_task("k", "画面を作る", "e1", TL_TODAY, TL_TODAY + 5)?)
+    input.dependencies.push(tl_link("d", "e1", "e2")?)
+    let drawn = input.layout()?
+    assert drawn.bars.len() == 2
+    assert drawn.bands.is_empty()
+    assert drawn.links.len() == 1
+    assert drawn.headings.len() == 2
+    assert tl_clean(drawn)
+    assert !drawn.to_svg(options("エピック")?).text().contains("画面を作る")
+}
+
+test "the task level puts a thin band above the tasks of an epic" {
+    let input = tl_empty(.Tasks)?
+    input.themes.push(tl_theme("g", "貸出")?)
+    input.epics.push(tl_epic("e1", "延長", "g", TL_TODAY, TL_TODAY + 30)?)
+    input.tasks.push(tl_task("k1", "画面を作る", "e1", TL_TODAY, TL_TODAY + 5)?)
+    input.tasks.push(tl_task("k2", "手順書", "", TL_TODAY, TL_TODAY + 5)?)
+    let drawn = input.layout()?
+    assert drawn.bands.len() == 1
+    let .Some(band) = drawn.bands[0].frame else { assert false
+        return }
+    assert band.height.to_i64() == BAND_HEIGHT
+    assert band.bottom() < drawn.bars[0].frame.y
+    assert drawn.headings.len() == 2
+    assert tl_clean(drawn)
+}
+
+test "a successor that starts first is marked as a conflict" {
+    let input = tl_empty(.Tasks)?
+    input.tasks.push(tl_task("a", "先行", "", TL_TODAY + 10, TL_TODAY + 20)?)
+    input.tasks.push(tl_task("b", "後続", "", TL_TODAY, TL_TODAY + 30)?)
+    input.tasks.push(tl_task("c", "次の作業", "", TL_TODAY + 40, TL_TODAY + 50)?)
+    input.dependencies.push(tl_link("x", "a", "b")?)
+    input.dependencies.push(tl_link("y", "a", "c")?)
+    let drawn = input.layout()?
+    assert drawn.links[0].conflict
+    assert !drawn.links[1].conflict
+    assert tl_clean(drawn)
+    assert drawn.to_svg(options("順序")?).text().contains("class=\"mt-edge mt-conflict\" data-id=\"x\"")
+}
+
+test "nearby milestones are stacked" {
+    let input = tl_empty(.Tasks)?
+    input.tasks.push(tl_task("a", "作業", "", TL_TODAY, TL_TODAY + 90)?)
+    for i in 0..MAX_MILESTONES {
+        input.milestones.push(tl_milestone("m$i", "移行の判定会議$i", TL_TODAY + (i / 3 + 30).to_i64())?)
+    }
+    let drawn = input.layout()?
+    assert drawn.milestones.len() == MAX_MILESTONES
+    assert tl_clean(drawn)
+}
+
+test "a long japanese name is shortened on screen and read in full" {
+    let name = "図書館の利用者情報を外部の統合認証基盤へ引き継ぐための例外処理を整理して関係者の合意を得る"
+    let input = tl_empty(.Tasks)?
+    input.tasks.push(tl_task("a", name, "", TL_TODAY + 20, TL_TODAY + 30)?)
+    input.tasks.push(tl_task("b", "短い", "", TL_TODAY, TL_TODAY + 30)?)
+    let drawn = input.layout()?
+    assert drawn.bars[0].label.lines[0].ends_with("…")
+    assert tl_clean(drawn)
+    let text = drawn.to_svg(options("長い")?)
+    assert text.text().contains("タスク $name、2027年1月19日から2027年1月29日まで、未着手")
+}
+
+test "scrambled timelines stay clean at both levels" {
+    for seed in 0..16u64 {
+        let detail: TimelineDetail = if seed % 2 == 0 { .Tasks } else { .Epics }
+        let days: u64 = if seed % 4 < 2 { 60 } else { 900 }
+        let drawn = tl_scrambled(seed, detail, 24, 8, days)?.layout()?
+        assert tl_clean(drawn)
+    }
+}
+
+test "the largest accepted timeline stays clean" {
+    let input = tl_scrambled(5, .Tasks, MAX_TASKS, MAX_EPICS, 3000)?
+    for i in input.themes.len()..MAX_THEMES {
+        input.themes.push(tl_theme("g$i", "追加のテーマ")?)
+    }
+    for i in input.milestones.len()..MAX_MILESTONES {
+        input.milestones.push(tl_milestone("m$i", "節目", TL_TODAY + i.to_i64())?)
+    }
+    for i in input.dependencies.len()..MAX_DEPENDENCIES {
+        input.dependencies.push(tl_link("d$i", "k${i % MAX_TASKS}", "k${(i * 7 + 3) % MAX_TASKS}")?)
+    }
+    assert tl_clean(input.layout()?)
+}
+
+test "the same timeline gives the same output" {
+    let first = tl_scrambled(9, .Tasks, 30, 8, 200)?.render(options("決定性"))?
+    let second = tl_scrambled(9, .Tasks, 30, 8, 200)?.render(options("決定性"))?
+    assert first.text() == second.text()
+}
+
+test "every entry is named, identified and escaped" {
+    let hostile = "<script>\"x\" & 'y'</script>"
+    let input = tl_empty(.Tasks)?
+    input.themes.push(tl_theme("\"><g", hostile)?)
+    input.epics.push(tl_epic("<e>", hostile, "\"><g", TL_TODAY, TL_TODAY + 3)?)
+    let task = tl_task("<k>", hostile, "<e>", TL_TODAY, TL_TODAY + 3)?
+    task.status = .InProgress
+    task.attention = true
+    input.tasks.push(move task)
+    input.milestones.push(tl_milestone("<m>", hostile, TL_TODAY)?)
+    let drawn = input.render(options(hostile))?
+    assert !drawn.text().contains("<script")
+    assert drawn.text().contains("role=\"img\"")
+    assert drawn.text().contains("<title id=\"t1-title\">&lt;script&gt;")
+    assert drawn.text().contains("data-id=\"&quot;&gt;&lt;g\"")
+    assert drawn.text().contains("data-id=\"&lt;k&gt;\"")
+    assert drawn.text().contains("data-id=\"&lt;m&gt;\"")
+    assert drawn.text().contains("2026年12月30日から2027年1月2日まで、進行中、注意あり")
+    let source = "${drawn.text()}"
+    let references = source.split("url(")
+    for i in 1..references.len() {
+        assert references[i].starts_with("#t1-")
+    }
+}
+
+priv fn tl_refusal(input: Timeline) -> str {
+    let _ = input.layout() catch {
+        error => return "${error}"
+    }
+    ""
+}
+
+test "broken references, duplicates and periods are refused" {
+    let twice = tl_empty(.Tasks)?
+    twice.epics.push(tl_epic("a", "A", "", 0, 0)?)
+    twice.tasks.push(tl_task("a", "B", "", 0, 0)?)
+    assert tl_refusal(twice).contains("DuplicateNode")
+    let themes = tl_empty(.Tasks)?
+    themes.themes = [tl_theme("g", "A")?, tl_theme("g", "B")?]
+    assert tl_refusal(themes).contains("DuplicateGroup")
+    let themeless = tl_empty(.Tasks)?
+    themeless.epics.push(tl_epic("e", "A", "none", 0, 0)?)
+    assert tl_refusal(themeless).contains("UnknownGroup")
+    let orphan = tl_empty(.Tasks)?
+    orphan.tasks.push(tl_task("k", "A", "none", 0, 0)?)
+    assert tl_refusal(orphan).contains("UnknownEpic")
+    let reversed = tl_empty(.Tasks)?
+    reversed.tasks.push(tl_task("k", "A", "", TL_TODAY, TL_TODAY - 1)?)
+    assert tl_refusal(reversed).contains("InvalidPeriod")
+    let dangling = tl_empty(.Tasks)?
+    dangling.dependencies.push(tl_link("d", "a", "b")?)
+    assert tl_refusal(dangling).contains("UnknownNode")
+    let repeated = tl_empty(.Tasks)?
+    repeated.tasks.push(tl_task("k", "A", "", 0, 0)?)
+    repeated.dependencies = [tl_link("d", "k", "k")?, tl_link("d", "k", "k")?]
+    assert tl_refusal(repeated).contains("DuplicateEdge")
+}
+
+test "a day outside the calendar is refused" {
+    for value in [-1i64, MAX_DAY + 1] {
+        let made = try Day.new(value)
+        assert made.is_err()
+    }
+}
+
+test "timeline limits are typed errors" {
+    let themes = tl_empty(.Tasks)?
+    for i in 0..=MAX_THEMES {
+        themes.themes.push(tl_theme("g$i", "A")?)
+    }
+    assert tl_refusal(themes).contains("Theme")
+    let epics = tl_empty(.Tasks)?
+    for i in 0..=MAX_EPICS {
+        epics.epics.push(tl_epic("e$i", "A", "", 0, 0)?)
+    }
+    assert tl_refusal(epics).contains("Epic")
+    let tasks = tl_empty(.Tasks)?
+    for i in 0..=MAX_TASKS {
+        tasks.tasks.push(tl_task("k$i", "A", "", 0, 0)?)
+    }
+    assert tl_refusal(tasks).contains("Task")
+    let milestones = tl_empty(.Tasks)?
+    for i in 0..=MAX_MILESTONES {
+        milestones.milestones.push(tl_milestone("m$i", "A", 0)?)
+    }
+    assert tl_refusal(milestones).contains("Milestone")
+    let links = tl_empty(.Tasks)?
+    for i in 0..=MAX_DEPENDENCIES {
+        links.dependencies.push(tl_link("d$i", "a", "b")?)
+    }
+    assert tl_refusal(links).contains("Dependency")
+    let period = tl_empty(.Tasks)?
+    period.tasks.push(tl_task("k", "A", "", TL_TODAY, TL_TODAY + MAX_PERIOD_DAYS.to_i64())?)
+    assert tl_clean(period.layout()?)
+    period.tasks.push(tl_task("j", "B", "", TL_TODAY - 1, 0)?)
+    assert tl_refusal(period).contains("Period")
+}

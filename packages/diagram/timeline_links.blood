@@ -1,0 +1,178 @@
+namespace maat.diagram
+
+const LINK_STUB: i64 = 6
+const LINK_ENTRY: i64 = 8
+const LINK_UNDER: i64 = 9
+const GUTTER: i64 = 12
+const TEXT_PENALTY: i64 = 100000
+
+priv struct LinkSpace {
+    words: Vec<Frame>
+    solids: Vec<Frame>
+    uprights: Vec<Upright>
+}
+
+priv struct Upright {
+    x: i64
+    top: i64
+    bottom: i64
+    from: NodeId
+    to: NodeId
+}
+
+priv fn crossing(frames: Vec<Frame>, box: Frame) -> u64 {
+    let count: u64 = 0
+    for frame in frames {
+        if frame.overlaps(box) { count += 1 }
+    }
+    count
+}
+
+// A crossed text outweighs any detour. Lines of one source or one target may share a trunk.
+priv fn upright_cost(space: LinkSpace, x: i64, a: i64, b: i64, from: NodeId, to: NodeId) -> i64 {
+    let top = std.num.min(a, b)
+    let bottom = std.num.max(a, b)
+    if top == bottom { return 0 }
+    let box = frame_of(x - 2, top, 4, bottom - top)
+    let cost = crossing(space.words, box).to_i64() * TEXT_PENALTY + crossing(space.solids, box).to_i64() * 60
+    for other in space.uprights {
+        if other.from == from || other.to == to { continue }
+        if dist(other.x, x) < 6 && other.top < bottom && top < other.bottom { cost += 40 }
+    }
+    cost
+}
+
+priv fn free_column(space: LinkSpace, move preferred: Vec<i64>, low: i64, high: i64, a: i64, b: i64, from: NodeId, to: NodeId) -> (i64, i64) {
+    let goal = preferred[0]
+    let span = frame_of(low, std.num.min(a, b), std.num.max(1, high - low), std.num.max(1, dist(a, b)))
+    for set in 0..2 {
+        let frames = if set == 0 { space.words.view_of() } else { space.solids.view_of() }
+        for frame in frames {
+            if !frame.overlaps(span) { continue }
+            preferred.push(frame.x.value - 6)
+            preferred.push(frame.right().value + 6)
+        }
+    }
+    let best = goal
+    let lowest = std.i64.MAX
+    for x in preferred {
+        if x < low || x > high { continue }
+        let detour = dist(x, goal) / 4
+        if detour >= lowest { continue }
+        let cost = upright_cost(space, x, a, b, from, to) + detour
+        if cost < lowest {
+            lowest = cost
+            best = x
+        }
+    }
+    (best, lowest)
+}
+
+priv fn tidy(points: Vec<Point>) -> Vec<Point> {
+    let out: Vec<Point> = []
+    for point in points {
+        if !out.is_empty() && out[out.len() - 1] == point { continue }
+        while out.len() >= 2 {
+            let a = out[out.len() - 2]
+            let b = out[out.len() - 1]
+            if !((a.x == b.x && b.x == point.x) || (a.y == b.y && b.y == point.y)) { break }
+            out.truncate(out.len() - 1)
+        }
+        if !out.is_empty() && out[out.len() - 1] == point { continue }
+        out.push(point)
+    }
+    out
+}
+
+priv fn route_dependency(space: LinkSpace, p: Frame, beside: bool, s: Frame, from: NodeId, to: NodeId) -> Vec<Point> {
+    let ex = p.right().value
+    let middle = p.y.value + p.height.value / 2
+    // Text beside the source sits at mid-height, so the line leaves just under it.
+    let ey = if beside { middle + LINK_UNDER } else { middle }
+    let sx = s.x.value
+    let sy = s.y.value + s.height.value / 2
+    let near = ex + LINK_STUB
+    let entry = sx - LINK_ENTRY
+    if near <= entry {
+        let (x, cost) = free_column(space, [entry, near, entry - 8, near + 10], near, entry, ey, sy, from, to)
+        if cost < TEXT_PENALTY {
+            return tidy([point_of(ex, ey), point_of(x, ey), point_of(x, sy), point_of(sx, sy)])
+        }
+    }
+    let down = s.y > p.y
+    let leave = if down { p.y.value - BAR_TOP + LANE_HEIGHT } else { p.y.value - BAR_TOP }
+    let arrive = if down { s.y.value - BAR_TOP } else { s.y.value - BAR_TOP + LANE_HEIGHT }
+    let middle_x = entry
+    if leave != arrive {
+        let (x, _) = free_column(space, [entry, near, entry - 10, GUTTER], GUTTER, TIMELINE_WIDTH - GUTTER, leave, arrive, from, to)
+        middle_x = x
+    }
+    tidy([
+        point_of(ex, ey),
+        point_of(near, ey),
+        point_of(near, leave),
+        point_of(middle_x, leave),
+        point_of(middle_x, arrive),
+        point_of(entry, arrive),
+        point_of(entry, sy),
+        point_of(sx, sy),
+    ])
+}
+
+priv fn starts_early(plan: TlPlan, from: NodeId, to: NodeId) -> bool {
+    let .Some(before) = find_item(plan, from) else { return false }
+    let .Some(after) = find_item(plan, to) else { return false }
+    let .Some(start) = plan.items[after].start else { return false }
+    if plan.items[before].start is .Some(day) { return start.value < day.value }
+    if plan.items[before].end is .Some(day) { return start.value < day.value }
+    false
+}
+
+priv fn place_dependencies(
+    timeline: Timeline,
+    plan: TlPlan,
+    bars: Vec<PlacedBar>,
+    bands: Vec<PlacedBand>,
+    headings: Vec<PlacedHeading>,
+) -> Vec<PlacedDependency> {
+    let space = LinkSpace { words: [], solids: [], uprights: [] }
+    for bar in bars {
+        space.words.push(bar.label.frame)
+        space.solids.push(bar.frame)
+    }
+    for band in bands {
+        space.words.push(band.label.frame)
+        if band.frame is .Some(frame) { space.solids.push(frame) }
+    }
+    for part in headings {
+        space.words.push(part.label.frame)
+    }
+    let out: Vec<PlacedDependency> = []
+    for link in timeline.dependencies {
+        if link.from == link.to { continue }
+        let .Some(source) = find_bar(bars, link.from) else { continue }
+        let .Some(target) = find_bar(bars, link.to) else { continue }
+        if bars[source].epic != bars[target].epic { continue }
+        let points = route_dependency(space, bars[source].frame, !bars[source].inside, bars[target].frame, link.from, link.to)
+        for i in 1..points.len() {
+            let a = points[i - 1]
+            let b = points[i]
+            if a.x != b.x { continue }
+            space.uprights.push(Upright {
+                x: a.x.value,
+                top: std.num.min(a.y.value, b.y.value),
+                bottom: std.num.max(a.y.value, b.y.value),
+                from: link.from.clone(),
+                to: link.to.clone(),
+            })
+        }
+        out.push(PlacedDependency {
+            id: link.id.clone(),
+            from: link.from.clone(),
+            to: link.to.clone(),
+            conflict: starts_early(plan, link.from, link.to),
+            points,
+        })
+    }
+    out
+}
