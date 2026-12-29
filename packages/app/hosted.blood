@@ -93,6 +93,10 @@ pub fn HostedFailure.message(failure: HostedFailure) -> str {
 @derive(std.Eq, std.Show)
 pub enum HostedEvent {
     Text(str),
+    /// ツールの呼び出し。文章の区切りになる
+    Tool,
+    /// ask の呼び出し
+    Asking,
     Revoked,
     Finished,
     Failed(HostedFailure),
@@ -129,6 +133,8 @@ pub service HostedTurns {
     fn accepts(token: TurnToken) -> bool;
     fn call(token: TurnToken, invocation: ToolInvocation) -> Option<ToolOutcome>;
     fn close(token: TurnToken) -> HostedSummary;
+    // ツールの実行を待たずに読めるように、状態とは別に持つ
+    fn accepted() -> u64;
     fn cancel();
     fn revoke();
     fn rearm();
@@ -140,9 +146,11 @@ pub layer HostedTurns.Live: HostedTurns needs { AgentDesk, ReplyFeed, Backoff, T
     // 中止の確認がツールの実行を待たないように、状態のロックと分ける
     let stop: std.sync.Shared<std.sync.Mutex<bool>> = std.sync.Shared.new_mutex<bool>(false)
     let revoked: std.sync.Shared<std.sync.Mutex<bool>> = std.sync.Shared.new_mutex<bool>(false)
+    let shown: std.sync.Shared<std.sync.Mutex<u64>> = std.sync.Shared.new_mutex<u64>(0)
 
     fn open(token: TurnToken, utterance: maat.core.Prose) {
         std.sync.Shared.with_mutex(revoked, { mut flag => flag = false })
+        std.sync.Shared.with_mutex(shown, { mut count => count = 0 })
         std.sync.Shared.with_mutex(state, { mut s =>
             s.active = .Some(Hosting { token: token.clone(), turn: begun(), utterance: utterance.clone() })
         })
@@ -156,7 +164,13 @@ pub layer HostedTurns.Live: HostedTurns needs { AgentDesk, ReplyFeed, Backoff, T
     }
     fn call(token: TurnToken, invocation: ToolInvocation) -> Option<ToolOutcome> {
         if std.sync.Shared.with_mutex(revoked, { mut flag => flag }) { return .None }
-        std.sync.Shared.with_mutex(state, { mut s => called(mut s, token, invocation) })
+        let outcome = std.sync.Shared.with_mutex(state, { mut s => called(mut s, token, invocation) })
+        let found = std.sync.Shared.with_mutex(state, { mut s => accepted_in(s) })
+        std.sync.Shared.with_mutex(shown, { mut count => count = found })
+        outcome
+    }
+    fn accepted() -> u64 {
+        std.sync.Shared.with_mutex(shown, { mut count => count })
     }
     fn close(token: TurnToken) -> HostedSummary {
         std.sync.Shared.with_mutex(state, { mut s => closing(mut s, token) })
@@ -184,6 +198,11 @@ priv fn placed(mut hosted: Hosted, phase: Option<maat.core.Phase>) {
     hosted.active = .Some(hosting)
 }
 
+priv fn accepted_in(hosted: Hosted) -> u64 {
+    if hosted.active is .Some(hosting) { return hosting.turn.accepted }
+    0
+}
+
 priv fn holds(hosted: Hosted, token: TurnToken) -> bool {
     if hosted.active is .Some(hosting) { return hosting.token == token }
     false
@@ -197,7 +216,9 @@ priv fn called(mut hosted: Hosted, token: TurnToken, invocation: ToolInvocation)
         hosted.active = .Some(hosting)
         return .None
     }
-    let (turn, outcome) = within_budget(hosting.turn.clone(), invocation, hosting.utterance)
+    let counted = hosting.turn.clone()
+    if attempts_ask(invocation.request) { counted = attempting(move counted) }
+    let (turn, outcome) = within_budget(move counted, invocation, hosting.utterance)
     hosting.turn = turn
     hosted.active = .Some(hosting)
     .Some(outcome)
@@ -378,7 +399,7 @@ pub fn respond_hosted(
     }
     let token = TurnToken.from_str(seed.as_str().to_owned())
     let request = HostedRequest { history, briefing: briefing_report(snapshot, today), token: token.clone() }
-    let text = ""
+    let speech = silent()
     let ended = false
     let failure: Option<HostedFailure> = .None
     HostedTurns.open(token, utterance)
@@ -388,11 +409,14 @@ pub fn respond_hosted(
         { event =>
             match event {
                 .Text(fragment) => {
-                    if !fragment.is_empty() {
+                    // ask を受け付けた後の文章は、表示も保存もしない
+                    if !fragment.is_empty() && !silenced(speech, HostedTurns.accepted()) {
                         ReplyFeed.publish(.Text(fragment.clone()))
-                        text.push(fragment)
+                        speech = heard(speech.clone(), fragment)
                     }
                 },
+                .Tool => speech = paused(speech.clone()),
+                .Asking => speech = cut(speech.clone()),
                 .Finished => ended = true,
                 .Revoked => HostedTurns.revoke(),
                 .Failed(cause) => failure = .Some(cause.clone()),
@@ -401,7 +425,9 @@ pub fn respond_hosted(
         { => HostedTurns.cancelled() },
     )
     let summary = HostedTurns.close(token)
-    let turn = spoken(summary.turn.clone(), text)
+    let words = remaining(speech, summary.turn.accepted) ?? speech.all.clone()
+    let turn = spoken(summary.turn.clone(), words)
+    if words != speech.all { ReplyFeed.publish(.Restated(turn.text.clone())) }
     if failure is .Some(cause) {
         turn = broken(move turn, cause.message())
     } else if !ended {

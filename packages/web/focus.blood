@@ -15,6 +15,12 @@ priv struct WireChoice {
 }
 
 @derive(std.Json)
+priv struct WireReview {
+    drafts: Vec<str>
+    next: str
+}
+
+@derive(std.Json)
 priv struct WireAsked {
     key: str
     open: bool
@@ -26,6 +32,7 @@ priv struct WireAsked {
     doubts: Vec<WireAssumption>
     figure: str
     highlight: Vec<str>
+    review: Option<WireReview>
 }
 
 @derive(std.Json)
@@ -65,6 +72,7 @@ priv struct WireFocus {
     held: Vec<WireHeld>
     asked: Option<WireAsked>
     resume: Option<WireRow>
+    drafts: Vec<WireProposal>
 }
 
 priv fn phase_code(phase: maat.core.Phase) -> str { maat.dsl.parser.phase_word(phase).as_str().to_owned() }
@@ -106,6 +114,13 @@ priv fn shaped_asked(prompt: maat.workspace.Prompt, key: str, open: bool) -> Wir
     let reason = ""
     if prompt.reason() is .Some(text) { reason = text.as_str().to_owned() }
     let (figure, highlight) = attachment_query(prompt.figure().to_owned())
+    let review: Option<WireReview> = .None
+    if prompt.review() is .Some(found) {
+        review = .Some(WireReview {
+            drafts: [question.as_str().to_owned() for question in found.drafts],
+            next: maat.app.phase_label(found.next),
+        })
+    }
     WireAsked {
         key: key.clone(),
         open,
@@ -117,6 +132,7 @@ priv fn shaped_asked(prompt: maat.workspace.Prompt, key: str, open: bool) -> Wir
         doubts: [],
         figure,
         highlight,
+        review,
     }
 }
 
@@ -131,7 +147,13 @@ priv fn current_asked(workspace: maat.workspace.Workspace, prompt: maat.workspac
         let choice = WireChoice { label: asked.choices[i].label.clone(), note: asked.choices[i].note.clone(), draft: .None }
         if offered[i].draft is .Some(draft) && decidable(workspace, question, draft.option) {
             if asked.choices[i].draft is .Some(found) {
-                choice.draft = .Some(WireDraft { option: found.option.clone(), reason: found.reason.clone(), accepted: found.accepted.clone() })
+                let reason = found.reason.clone()
+                let accepted = found.accepted.clone()
+                if workspace.decisions().decision(question) is .Some(.Drafted(state)) && state.proposal().adopted() == draft.option {
+                    reason = state.proposal().reason().as_str().to_owned()
+                    if state.proposal().cost() is .Stated(cost) { accepted = cost.as_str().to_owned() }
+                }
+                choice.draft = .Some(WireDraft { option: found.option.clone(), reason, accepted })
             }
         }
         choices.push(choice)
@@ -159,6 +181,7 @@ priv fn settled_in(workspace: maat.workspace.Workspace, phase: maat.core.Phase) 
         let adopted = match entry.decision() {
             .Decided(state) => option_label(question, state.resolution().adopted()),
             .NeedsReview(state) => option_label(question, state.previous().adopted()),
+            .Drafted(state) => option_label(question, state.proposal().adopted()),
             .Considering(_) | .Withdrawn(_) => continue,
         }
         found.push(WireSettled {
@@ -171,17 +194,16 @@ priv fn settled_in(workspace: maat.workspace.Workspace, phase: maat.core.Phase) 
     found
 }
 
-// いまの問いがないときに、続ける問いを1つだけ示す。見直しが必要な問いを先にする
-priv fn resumable(workspace: maat.workspace.Workspace) -> Option<WireRow> {
-    for wanted in [maat.core.DecisionStatus.NeedsReview, .Considering] {
-        for entry in workspace.decisions().entries() {
-            if entry.decision().status() != wanted { continue }
-            return .Some(WireRow {
-                id: entry.question().id().as_str().to_owned(),
-                title: entry.question().title().as_str().to_owned(),
-                status: status_code(wanted),
-            })
-        }
+// いまの問いがないときに、続ける問いを1つだけ示す
+priv fn resume_row(workspace: maat.workspace.Workspace) -> Option<WireRow> {
+    let .Some(wanted) = workspace.decisions().resumable() else { return .None }
+    for entry in workspace.decisions().entries() {
+        if entry.question().id() != wanted { continue }
+        return .Some(WireRow {
+            id: wanted.as_str().to_owned(),
+            title: entry.question().title().as_str().to_owned(),
+            status: status_code(entry.decision().status()),
+        })
     }
     .None
 }
@@ -228,8 +250,8 @@ priv fn wire_focus(
     let phase = ""
     if current is .Some(found) { phase = phase_code(found) }
     let resume: Option<WireRow> = .None
-    if !answerable && !busy { resume = resumable(workspace) }
-    WireFocus { phase, phases, held, asked, resume }
+    if !answerable && !busy { resume = resume_row(workspace) }
+    WireFocus { phase, phases, held, asked, resume, drafts: wire_drafts(workspace, trail) }
 }
 
 priv fn figure_refs(workspace: maat.workspace.Workspace) -> Vec<WireFigureRef> {

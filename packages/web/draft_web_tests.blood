@@ -1,0 +1,88 @@
+namespace maat.web
+
+priv const DRAFTED_LIBRARY: str = "\ndecision extension-scope drafted {\n  adopt allow-once\n  reason \"手間を減らす\"\n  said \"1回は延ばしたい\"\n}\n"
+
+priv fn draft_client(port: u16, handle: http.ServerHandle) needs { std.sys.Net } {
+    try {
+        let state = get(port, "/api/workspace")?
+        assert state.body.contains("\"drafts\":[{\"question\":\"extension-scope\"")
+        assert state.body.contains("\"status\":\"drafted\"")
+
+        let costless = post(port, "/api/confirm", "{\"version\":1,\"items\":[{\"question\":\"extension-scope\"}]}")?
+        assert costless.status == 422
+        assert costless.body.contains("\"failures\":[{\"question\":\"extension-scope\",\"message\":\"受け入れる代償を入力してください\"}]")
+        let blank = post(port, "/api/confirm", "{\"version\":1,\"items\":[{\"question\":\"extension-scope\",\"reason\":\" \",\"accepted\":\"遅くなる\"}]}")?
+        assert blank.status == 422
+        assert blank.body.contains("理由を入力してください")
+
+        let confirm = "{\"version\":1,\"items\":[{\"question\":\"extension-scope\",\"accepted\":\"待ち時間が延びる\"}]}"
+        let confirmed = post(port, "/api/confirm", confirm)?
+        assert confirmed.status == 200
+        assert confirmed.body == "{\"version\":2}"
+        assert post(port, "/api/confirm", confirm)?.status == 409
+        let after = get(port, "/api/workspace")?
+        assert after.body.contains("\"drafts\":[]")
+        assert after.body.contains("待ち時間が延びる")
+        assert post(port, "/api/discard", "{\"version\":2,\"question\":\"extension-scope\"}")?.status == 422
+        assert post(port, "/api/undo", "{\"version\":2,\"target\":2}")?.status == 422
+    } catch {
+        std.sys.IoError { .. } => assert false,
+    }
+    handle.shutdown()
+}
+
+priv fn discard_client(port: u16, handle: http.ServerHandle) needs { std.sys.Net } {
+    try {
+        let discarded = post(port, "/api/discard", "{\"version\":1,\"question\":\"extension-scope\"}")?
+        assert discarded.status == 200
+        let after = get(port, "/api/workspace")?
+        assert after.body.contains("\"drafts\":[]")
+        assert after.body.contains("\"status\":\"considering\"")
+    } catch {
+        std.sys.IoError { .. } => assert false,
+    }
+    handle.shutdown()
+}
+
+test "a person confirms or discards drafts through the server" {
+    provide { std.sys.Host, std.tasks.PoolTasks } {
+        for discards in [false, true] {
+            let temp = std.r#test.TempDir.with_prefix("maat-web-drafts")?
+            let root = temp.path()
+            defer std.r#test.TempDir.close_quiet(move temp)
+            seed(root, "$LIBRARY_DECISIONS$DRAFTED_LIBRARY", LIBRARY_RDRA)?
+            provide { maat.storage.Directory(root) } {
+                provide { maat.storage.SystemTime, maat.storage.RandomIds, maat.storage.TurnLog(root), maat.storage.ShortPause } {
+                    check_data()?
+                    let signals = std.sys.Signals.open([.Usr1])?
+                    defer signals.close() ?? ()
+                    provide {
+                        maat.litellm.LiteLlm(offline_agent()?),
+                        maat.app.AgentDesk.Live,
+                        LiveChatDesk,
+                        HubFeed,
+                        http.SseHub.Memory(hub_config()),
+                        http.Ticker.None,
+                        http.WorkerLane.None,
+                        http.PipeLane.None
+                    } {
+                        let (server, handle) = bind(0)?
+                        defer handle.release()
+                        let port = handle.port()
+                        provide {
+                            maat.claude.Companion(.Disabled, .None),
+                            maat.app.HostedTurns.Live,
+                            MaatExchange(site_of(false))
+                        } {
+                            scope {
+                                let client = fork { if discards { discard_client(port, handle) } else { draft_client(port, handle) } }
+                                try { run_server(move server, signals)? } catch { ServeFailure { .. } => assert false }
+                                client.join_ok()
+                            }
+                        }
+                    }
+                }
+            }
+        }
+    }
+}

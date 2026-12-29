@@ -1,0 +1,136 @@
+namespace maat.web
+
+@derive(std.Json)
+priv struct WireProposal {
+    question: str
+    title: str
+    option: str
+    label: str
+    reason: str
+    accepted: str
+    said: str
+    change: str
+    previous: str
+    cause: str
+}
+
+@derive(std.Json)
+priv struct WireConfirmItem {
+    question: str
+    reason: Option<str>
+    accepted: Option<str>
+}
+
+@derive(std.Json)
+priv struct WireConfirm {
+    version: u64
+    items: Vec<WireConfirmItem>
+}
+
+@derive(std.Json)
+priv struct WireFailure {
+    question: str
+    message: str
+}
+
+@derive(std.Json)
+priv struct WireUnconfirmed {
+    error: str
+    code: str
+    failures: Vec<WireFailure>
+}
+
+// 代償をまだ聞いていない案は、空の文字列にする
+priv fn wire_draft_resolution(question: maat.core.Question, proposal: maat.core.Proposal) -> WireResolution {
+    let accepted = ""
+    if proposal.cost() is .Stated(cost) { accepted = cost.as_str().to_owned() }
+    WireResolution {
+        option: proposal.adopted().as_str().to_owned(),
+        label: option_label(question, proposal.adopted()),
+        reason: proposal.reason().as_str().to_owned(),
+        accepted,
+    }
+}
+
+priv fn wire_drafts(workspace: maat.workspace.Workspace, trail: maat.history.Trail) -> Vec<WireProposal> {
+    let found: Vec<WireProposal> = []
+    for draft in workspace.decisions().drafts() {
+        for entry in workspace.decisions().entries() {
+            let question = entry.question()
+            if question.id() != draft.question() { continue }
+            let shown = wire_draft_resolution(question, draft.proposal())
+            let change = ""
+            if draft.change() is .Some(target) { change = cause_text(workspace, trail, question, target) }
+            let previous = ""
+            let cause = ""
+            if draft.origin() is .UnderReview { previous: before, cause: trigger } {
+                previous = option_label(question, before.adopted())
+                cause = cause_text(workspace, trail, question, trigger)
+            }
+            found.push(WireProposal {
+                question: question.id().as_str().to_owned(),
+                title: question.title().as_str().to_owned(),
+                option: shown.option.clone(),
+                label: shown.label.clone(),
+                reason: shown.reason.clone(),
+                accepted: shown.accepted.clone(),
+                said: draft.proposal().utterance().as_str().to_owned(),
+                change,
+                previous,
+                cause,
+            })
+        }
+    }
+    found
+}
+
+priv fn unconfirmed_reply(move failures: Vec<WireFailure>) -> http.Response {
+    let error = "決定の案を確定できませんでした"
+    json_reply(422, std.json.encode(WireUnconfirmed { error, code: "unconfirmed", failures }))
+}
+
+// 送られた値が空の場合は、案の値で補わずに入力を求める
+priv fn entered(raw: Option<str>, label: str) -> Option<maat.core.Prose> fails { Refusal } {
+    let .Some(text) = raw else { return .None }
+    .Some(prose(text, label)?)
+}
+
+priv fn confirm_reply(body: str) -> http.Response
+    needs { maat.app.ModelStore, maat.app.HistoryStore, maat.app.Timekeeper, std.sys.Clock }
+    fails { Refusal }
+{
+    let wire = decode<WireConfirm>(body)?
+    let confirmations: Vec<maat.core.Confirmation> = []
+    let blank: Vec<WireFailure> = []
+    for item in wire.items {
+        let question = question_id(item.question)?
+        let reason = try entered(item.reason, "理由")
+        let accepted = try entered(item.accepted, "受け入れる代償")
+        match move reason {
+            .Ok(found_reason) => match move accepted {
+                .Ok(found_accepted) => confirmations.push(maat.core.Confirmation {
+                    question,
+                    reason: found_reason.clone(),
+                    accepted: found_accepted.clone(),
+                }),
+                .Err(found) => blank.push(WireFailure { question: item.question.clone(), message: found.message.clone() }),
+            },
+            .Err(found) => blank.push(WireFailure { question: item.question.clone(), message: found.message.clone() }),
+        }
+    }
+    if !blank.is_empty() { return unconfirmed_reply(move blank) }
+    let command = Command { expected: maat.history.Sequence.from_u64(wire.version), op: .Confirm(confirmations) }
+    let done = try execute(command)
+    match move done {
+        .Ok(snapshot) => json_reply(200, std.json.encode(WireVersion { version: snapshot.version().to_u64() })),
+        .Err(error) => {
+            if error is .Unconfirmed(.Failed(failures)) {
+                return unconfirmed_reply([
+                    WireFailure { question: f.question.as_str().to_owned(), message: maat.app.confirm_fault_text(f.fault.clone()) }
+                    for f in failures
+                ])
+            }
+            fail app_refusal(error)
+        },
+    }
+}
