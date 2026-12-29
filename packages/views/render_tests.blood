@@ -2,7 +2,7 @@ namespace maat.views
 
 priv fn shown(
     workspace: maat.workspace.Workspace,
-    history: Vec<maat.core.HistoryRecord>,
+    history: Vec<Step>,
     request: maat.workspace.ViewRequest,
 ) -> str fails { maat.diagram.DiagramError, ViewError } {
     match render(workspace, history, request, prefix()?)? {
@@ -15,7 +15,7 @@ priv fn refused(
     workspace: maat.workspace.Workspace,
     request: maat.workspace.ViewRequest,
 ) -> ViewError fails { maat.diagram.DiagramError, NotFound } {
-    let history: Vec<maat.core.HistoryRecord> = []
+    let history: Vec<Step> = []
     let failure = (try render(workspace, history, request, prefix()?)).err()
     let .Some(error) = move failure else { fail NotFound {} }
     error
@@ -38,7 +38,7 @@ test "every request renders after the decision" {
 
 test "every request renders before the decision" {
     let open = undecided()?
-    let history: Vec<maat.core.HistoryRecord> = []
+    let history: Vec<Step> = []
     for sample in samples()? {
         if sample.name == "history" || sample.name == "history-review" {
             assert refused(open, sample.request)? == .Nothing(.History)
@@ -70,7 +70,7 @@ test "the decision tree numbers options and keeps premises on the question" {
     assert !text.contains("assumption:")
     assert text.contains("未確認の前提1件")
     let open = undecided()?
-    let history: Vec<maat.core.HistoryRecord> = []
+    let history: Vec<Step> = []
     let before = shown(open, history, .DecisionTree(question("extension-scope")?))?
     assert before.contains("検討中")
     assert !before.contains("（採用）")
@@ -97,7 +97,7 @@ test "the comparison lists grounds without inventing evaluations" {
 
 test "impact separates the origin, the direct, the indirect and the undefined" {
     let open = undecided()?
-    let history: Vec<maat.core.HistoryRecord> = []
+    let history: Vec<Step> = []
     let text = shown(open, history, .Impact { origins: [ref("can-extend")?], limit: maat.rdra.Distance.from_u64(2) })?
     assert has_id(text, "can-extend")
     assert has_id(text, "extension-limit")
@@ -119,7 +119,7 @@ test "impact separates the origin, the direct, the indirect and the undefined" {
 
 test "impact keeps one line for each reached element and only operation and trigger words" {
     let open = undecided()?
-    let history: Vec<maat.core.HistoryRecord> = []
+    let history: Vec<Step> = []
     let text = shown(open, history, .Impact { origins: [ref("extend-loan")?], limit: maat.rdra.Distance.from_u64(3) })?
     assert count_of(text, "class=\"mt-edge ") == count_of(text, "class=\"mt-node ") - 1
     assert text.contains("参照・更新")
@@ -146,10 +146,10 @@ test "the history shows what each step adopted and why, without repeating the re
     assert history.contains("決定|採用案: 1回だけ認める\n理由: 会員の来館の手間を減らすため\n受け入れる代償: 予約者の待ち時間が延びる場合がある")
     let reason = maat.core.Prose.parse("受付の窓口を減らさないため")?
     let (withdrawn, record) = undecided()?.withdraw(question("extension-scope")?, reason, maat.core.Timestamp.from_millis(0))?
-    assert shown(withdrawn, [record], .DecisionHistory(question("extension-scope")?))?.contains("取り下げの理由: 受付の窓口を減らさないため")
+    assert shown(withdrawn, [Step { record, action: .HumanDecision }], .DecisionHistory(question("extension-scope")?))?.contains("取り下げの理由: 受付の窓口を減らさないため")
     let overdue = question("overdue-block")?
     let old = maat.core.HistoryRecord.restore(maat.core.Timestamp.from_millis(0), overdue.clone(), .Decided, .NeedsReview, .None, .Unrecorded)
-    let review = shown(undecided()?, [old], .DecisionHistory(overdue))?
+    let review = shown(undecided()?, [Step { record: old, action: .ManualEdit }], .DecisionHistory(overdue))?
     assert review.contains("記録なし")
     assert !review.contains("現在")
 }
@@ -164,7 +164,7 @@ test "the further impact is offered only while something lies beyond" {
 
 test "diagrams label their elements in Japanese" {
     let open = undecided()?
-    let history: Vec<maat.core.HistoryRecord> = []
+    let history: Vec<Step> = []
     let flow = shown(open, history, .BusinessFlow(ref("extend-flow")?))?
     for word in ["会員", "受付担当", "担当者未定", "予約なし", "アクティビティ", "開始", "終了"] { assert flow.contains(word) }
     let composite = shown(open, history, .UsecaseComposite(ref("extend-loan")?))?
@@ -243,7 +243,7 @@ priv fn crowded() -> maat.workspace.Workspace fails { maat.workspace.SourceFault
 
 test "views beyond the renderer limits keep the important part and say what was left out" {
     let full = crowded()?
-    let history: Vec<maat.core.HistoryRecord> = []
+    let history: Vec<Step> = []
     let scope = question("q")?
     let tree = shown(full, history, .DecisionTree(scope.clone()))?
     assert has_id(tree, "option:o11")
@@ -263,4 +263,28 @@ test "views beyond the renderer limits keep the important part and say what was 
     assert information.contains("ほか11件を省略")
     let reached = shown(full, history, .Impact { origins: [ref("t0")?], limit: maat.rdra.Distance.from_u64(200) })?
     assert has_id(reached, "omitted:elements")
+}
+
+test "the history tells a reaffirmation from an undo and a manual edit" {
+    let done = settled()?
+    let id = question("extension-scope")?
+    let resolution = maat.core.Resolution.new(
+        maat.core.OptionId.parse("allow-once")?,
+        maat.core.Prose.parse("理由")?,
+        maat.core.Prose.parse("代償")?,
+    )
+    let returned = maat.core.HistoryRecord.restore(
+        maat.core.Timestamp.from_millis(1), id.clone(), .NeedsReview, .Decided, .Some(resolution.clone()), .Resolved(resolution),
+    )
+    let cases: [(maat.history.Action, str); 3] = [
+        (.HumanDecision, "決定を維持|"),
+        (.Undo(maat.history.Sequence.from_u64(1)), "変更の取り消しにより決定済みに変更|"),
+        (.ManualEdit, "手作業の編集により決定済みに変更|"),
+    ]
+    for i in 0..3 {
+        let history: Vec<Step> = [Step { record: returned.clone(), action: cases[i].0.clone() }]
+        let text = shown(done.workspace, history, .DecisionHistory(id.clone()))?
+        assert text.contains(cases[i].1)
+        assert text.contains("決定を維持|") == (i == 0)
+    }
 }

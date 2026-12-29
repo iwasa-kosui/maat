@@ -94,7 +94,7 @@ priv fn check_security(port: u16) needs { std.sys.Net } fails { std.sys.IoError 
     assert page.head.contains("X-Content-Type-Options: nosniff")
     assert page.head.contains("X-Frame-Options: DENY")
     assert page.body.contains("<script type=\"module\" src=\"/assets/main.js\">")
-    for name in ["app.css", "main.js", "api.js", "dom.js", "center.js", "chat.js", "nav.js"] {
+    for name in ["app.css", "main.js", "api.js", "dom.js", "layout.js", "center.js", "chat.js", "nav.js"] {
         let asset = get(port, "/assets/$name")?
         assert asset.status == 200
         assert !asset.body.contains("https://")
@@ -175,6 +175,12 @@ priv fn client_without_agent(port: u16, root: str, handle: http.ServerHandle) ne
         assert state.body.contains("\"assessments\":[\"予約者の待ち時間は延びない\"]")
         let near = get(port, "/api/view?view=impact&origin=member")?
         assert near.body.contains("\"further\":0")
+        let absent = get(port, "/api/workspace?question=missing")?
+        assert absent.status == 404
+        assert absent.body.contains("指定された問いが見つかりません")
+        let wide = get(port, "/api/view?view=impact${std.text.repeat("&origin=member", 51)}")?
+        assert wide.status == 200
+        assert wide.body.contains("\"omitted\":1")
         assert state.body.contains("\"reopen\":false")
         check_broken_input(port)?
         check_views(port)?
@@ -307,7 +313,7 @@ priv fn read_until(fd: std.os.Fd, mut got: std.bytes.Bytes, mark: str) -> bool n
     false
 }
 
-priv fn talk(port: u16) needs { std.sys.Net } fails { std.sys.IoError } {
+priv fn talk(port: u16, root: str) needs { std.sys.Net, std.sys.Fs } fails { std.sys.IoError } {
     let events = std.sys.Net.connect(std.sys.SocketAddr.localhost(port), .None)?
     defer std.sys.Net.close_quiet(move events)
     std.sys.Net.send(events, std.bytes.of_str("GET /api/events HTTP/1.1\r\nHost: 127.0.0.1:$port\r\n\r\n"))?
@@ -325,6 +331,7 @@ priv fn talk(port: u16) needs { std.sys.Net } fails { std.sys.IoError } {
     let stream = got.to_str() ?? ""
     assert stream.contains("event: applied")
     assert stream.contains("event: text")
+    assert stream.contains("\"reply\":1,\"seq\":1")
     assert !stream.contains(SCRIPT_KEY)
 
     let after = get(port, "/api/workspace")?
@@ -338,10 +345,16 @@ priv fn talk(port: u16) needs { std.sys.Net } fails { std.sys.IoError } {
     let undone = get(port, "/api/workspace")?
     assert undone.body.contains("\"undone\":true")
     assert !undone.body.contains("\"undoable\":true")
+    assert undone.body.contains("\"unrecorded\":[]")
+
+    // 対話の記録を失っても、変更は履歴から一覧に出せる
+    std.sys.Fs.remove("$root/turns.jsonl")?
+    let orphaned = get(port, "/api/workspace")?
+    assert orphaned.body.contains("\"unrecorded\":[{\"version\":2")
 }
 
-priv fn dialogue_client(port: u16, handle: http.ServerHandle) needs { std.sys.Net } {
-    try { talk(port)? } catch { std.sys.IoError { .. } => assert false }
+priv fn dialogue_client(port: u16, root: str, handle: http.ServerHandle) needs { std.sys.Net, std.sys.Fs } {
+    try { talk(port, root)? } catch { std.sys.IoError { .. } => assert false }
     handle.shutdown()
 }
 
@@ -375,7 +388,7 @@ test "a dialogue streams over events, applies a change set and can be undone" {
                     let port = handle.port()
                     scope {
                         let model = fork { fake_llm(listener) }
-                        let client = fork { dialogue_client(port, handle) }
+                        let client = fork { dialogue_client(port, root, handle) }
                         try { run_server(move server, signals)? } catch { ServeFailure { .. } => assert false }
                         client.join_ok()
                         model.join_ok()
@@ -468,4 +481,51 @@ priv fn assessed(option: str) -> maat.workspace.Workspace fails { maat.workspace
     let sources = maat.history.Sources.new(maat.dsl.lexer.Source.from_str(core), maat.dsl.lexer.Source.from_str(LIBRARY_RDRA))
     let manuscript = maat.workspace.Manuscript.read(sources)?
     manuscript.workspace().to_owned()
+}
+
+test "the list of changes names branches, triggers and state marks, counting repeats" {
+    let before = modeled("activity a \"受け付ける\" { next b \"在庫あり\" }\nactivity b \"渡す\"\nstate lent \"貸出中\" initial { to done by lend }\nstate done \"返却済み\"\nusecase lend \"貸す\"\nusecase give \"渡す\"\n")?
+    let after = modeled("activity a \"受け付ける\" { next b \"在庫なし\" }\nactivity b \"渡す\"\nstate lent \"貸出中\" { to done by give }\nstate done \"返却済み\" final\nusecase lend \"貸す\"\nusecase give \"渡す\"\n")?
+    let found = differences(before, after)
+    let text = std.text.join([item.detail.clone() for item in found], "／")
+    assert text.contains("次のアクティビティ「渡す（条件: 在庫なし）」を追加")
+    assert text.contains("次のアクティビティ「渡す（条件: 在庫あり）」を削除")
+    assert text.contains("遷移先「返却済み（契機: 渡す）」を追加")
+    assert text.contains("遷移先「返却済み（契機: 貸す）」を削除")
+    assert text.contains("開始・終了の印「開始」を削除")
+    assert text.contains("開始・終了の印「終了」を追加")
+
+    let once = Thing { key: "k", kind: "情報", name: "貸出", facts: [fact("属性", "期限")] }
+    let twice = Thing { key: "k", kind: "情報", name: "貸出", facts: [fact("属性", "期限"), fact("属性", "期限")] }
+    assert changed_detail(once, twice) == "属性「期限」を追加"
+    assert changed_detail(twice, once) == "属性「期限」を削除"
+}
+
+priv fn modeled(rdra: str) -> maat.workspace.Workspace fails { maat.workspace.SourceFault } {
+    let sources = maat.history.Sources.new(maat.dsl.lexer.Source.from_str(""), maat.dsl.lexer.Source.from_str("method rdra\n\n$rdra"))
+    let manuscript = maat.workspace.Manuscript.read(sources)?
+    manuscript.workspace().to_owned()
+}
+
+test "origins beyond the impact limit are dropped and counted on both sides" {
+    let conditions = ""
+    let affected = ""
+    for i in 0..52 {
+        conditions.push("condition c$i \"条件$i\"\n")
+        let separator = if i == 0 { "" } else { ", " }
+        affected.push("${separator}c$i")
+    }
+    let core = "requirement r \"要求\" {\n}\n\nquestion q \"問い\" {\n  requirement r\n  option a \"案\" { affects $affected }\n}\n"
+    let sources = maat.history.Sources.new(maat.dsl.lexer.Source.from_str(core), maat.dsl.lexer.Source.from_str("method rdra\n\n$conditions"))
+    let manuscript = maat.workspace.Manuscript.read(sources)?
+    let workspace = manuscript.workspace().to_owned()
+    let trail = maat.history.Trail.of([])?
+    let question = wire_question(workspace, trail, workspace.decisions().entries()[0].clone())
+    assert question.origins.len() == MAX_IMPACT_ORIGINS
+    assert question.omitted == 2
+
+    let asked = view_of_query("view=impact&omitted=2${std.text.repeat("&origin=c1", 51)}")?
+    assert asked.omitted == 3
+    let linked = view_query(.Impact { origins: [maat.core.ElementRef.parse("c$i")? for i in 0..52], limit: maat.rdra.Distance.from_u64(2) })
+    assert linked.ends_with("&origin=c49&omitted=2")
 }
