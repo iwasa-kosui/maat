@@ -304,3 +304,146 @@ test "the conversation keeps Japanese utterances and drops a torn last line" {
         assert std.sys.Fs.exists("$root/conversation.jsonl.torn")?
     }
 }
+
+priv fn renamed() -> maat.workspace.ChangeSet fails {
+    maat.core.InvalidId,
+    maat.core.BlankText,
+    maat.workspace.ChangeSetRefusal,
+} {
+    change([.ReplaceElement(actor("利用者")?)])?
+}
+
+priv fn rename_actor(root: str) needs { std.sys.Fs, std.sys.Clock } fails {
+    maat.app.AppError,
+    maat.app.StoreError,
+    maat.core.InvalidId,
+    maat.core.BlankText,
+    maat.workspace.ChangeSetRefusal,
+} {
+    provide { maat.storage.Directory(root), maat.storage.SystemTime } {
+        let _ = maat.app.apply_change_set(at_version(2), renamed()?)?
+    }
+}
+
+priv fn mode_of(path: str) -> u64 needs { std.sys.Fs } fails { std.sys.IoError } {
+    std.sys.Fs.stat(path)?.mode.to_u64() & 511
+}
+
+test "a file put back by hand to the previous content is kept as a manual edit" {
+    provide { std.sys.Host } {
+        let dir = std.r#test.TempDir.with_prefix("maat-storage")?
+        defer dir.close()?
+        let root = dir.path()
+        seed(root)?
+        let previous = text_of("$root/rdra.maat")?
+        rename_actor(root)?
+        put("$root/rdra.maat", previous)?
+        assert reopen(root)?.version() == at_version(4)
+        assert text_of("$root/rdra.maat")? == previous
+        assert history(root)?.records()[3].action() == .ManualEdit
+    }
+}
+
+test "a file put back while running is kept and the pending change is refused" {
+    provide { std.sys.Host } {
+        let dir = std.r#test.TempDir.with_prefix("maat-storage")?
+        defer dir.close()?
+        let root = dir.path()
+        seed(root)?
+        let previous = text_of("$root/rdra.maat")?
+        provide { maat.storage.Directory(root), maat.storage.SystemTime } {
+            let _ = maat.app.apply_change_set(at_version(2), renamed()?)?
+            put("$root/rdra.maat", previous)?
+            let outcome = try maat.app.apply_change_set(at_version(3), renamed()?)
+            assert outcome.is_err()
+        }
+        assert text_of("$root/rdra.maat")? == previous
+    }
+}
+
+test "a stop before the applied sequence is written is settled on the next start" {
+    provide { std.sys.Host } {
+        let dir = std.r#test.TempDir.with_prefix("maat-storage")?
+        defer dir.close()?
+        let root = dir.path()
+        seed(root)?
+        let previous = text_of("$root/rdra.maat")?
+        provide { FailRename("applied") } {
+            provide { maat.storage.Directory(root), maat.storage.SystemTime } {
+                let outcome = try maat.app.apply_change_set(at_version(2), renamed()?)
+                assert outcome.is_err()
+            }
+        }
+        assert reopen(root)?.version() == at_version(3)
+        put("$root/rdra.maat", previous)?
+        assert reopen(root)?.version() == at_version(4)
+        assert text_of("$root/rdra.maat")? == previous
+    }
+}
+
+test "a history that ends before the applied sequence keeps the directory closed" {
+    provide { std.sys.Host } {
+        let dir = std.r#test.TempDir.with_prefix("maat-storage")?
+        defer dir.close()?
+        let root = dir.path()
+        seed(root)?
+        put("$root/applied", "9\n")?
+        provide { maat.storage.Directory(root), maat.storage.SystemTime } {
+            let outcome = try maat.app.open()
+            assert outcome.err() == .Some(.AppliedAhead(maat.history.AppliedAhead { applied: at_version(9), last: at_version(2) }))
+        }
+    }
+}
+
+test "without a readable applied sequence an old content still completes the replacement" {
+    provide { std.sys.Host } {
+        for damage in ["", "nine\n", "1"] {
+            let dir = std.r#test.TempDir.with_prefix("maat-storage")?
+            defer dir.close()?
+            let root = dir.path()
+            seed(root)?
+            let previous = text_of("$root/rdra.maat")?
+            rename_actor(root)?
+            put("$root/applied", damage)?
+            put("$root/rdra.maat", previous)?
+            assert reopen(root)?.version() == at_version(3)
+            assert text_of("$root/rdra.maat")?.contains("利用者")
+        }
+    }
+}
+
+test "the private files and a new directory are closed to others" {
+    provide { std.sys.Host } {
+        let dir = std.r#test.TempDir.with_prefix("maat-storage")?
+        defer dir.close()?
+        let root = "${dir.path()}/new/store"
+        seed(root)?
+        append_raw("$root/history.jsonl", std.bytes.of_str("{"))?
+        provide { maat.storage.Directory(root), maat.storage.SystemTime, maat.storage.RandomIds } {
+            let _ = maat.app.say(.Person, prose("延長を考えたい")?)?
+            append_raw("$root/conversation.jsonl", std.bytes.of_str("{"))?
+            let _ = maat.app.conversation()?
+            let _ = maat.app.open()?
+        }
+        for name in ["history.jsonl", "conversation.jsonl", "history.jsonl.torn", "conversation.jsonl.torn", ".maat.lock", "applied"] {
+            assert mode_of("$root/$name")? == 384
+        }
+        assert mode_of(root)? == 448
+        assert mode_of("${dir.path()}/new")? == 448
+        std.sys.Fs.write_durable("${dir.path()}/shared", std.bytes.of_str("x"), .Stable)?
+        assert mode_of("$root/decisions.maat")? == mode_of("${dir.path()}/shared")?
+        assert mode_of("$root/rdra.maat")? == mode_of("${dir.path()}/shared")?
+    }
+}
+
+test "the permissions of an existing directory are left as they are" {
+    provide { std.sys.Host } {
+        let dir = std.r#test.TempDir.with_prefix("maat-storage")?
+        defer dir.close()?
+        let root = "${dir.path()}/shared"
+        std.sys.Fs.create_dir_mode(root, 493)?
+        let before = mode_of(root)?
+        seed(root)?
+        assert mode_of(root)? == before
+    }
+}
