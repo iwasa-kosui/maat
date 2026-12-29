@@ -23,23 +23,51 @@ pub fn main() -> u8 needs { std.sys.Host } {
 }
 
 // 設定がない場合も接続先は使わないが、レイヤーは値を要求するので仮の名前で作る
-priv fn configured_agent() -> AgentSetup needs { std.sys.Env, std.sys.Stdio } fails { StartupFailure } {
+priv fn unused_litellm() -> maat.litellm.Settings fails { StartupFailure } {
+    maat.litellm.Settings.parse(.None, .Some("unconfigured"), .None) catch {
+        _invalid => fail StartupFailure { message: "LiteLLM の既定の設定を作成できません" },
+    }
+}
+
+priv fn disabled_agent(hint: str) -> AgentSetup needs { std.sys.Stdio } fails { StartupFailure } {
+    std.sys.Stdio.eprintln("maat: $hint")
+    AgentSetup { settings: unused_litellm()?, claude: .None, partner: .Disabled, configured: false, hint: hint.clone() }
+}
+
+priv fn configured_agent() -> AgentSetup needs { std.sys.Env, std.sys.Fs, std.sys.Stdio } fails { StartupFailure } {
+    let claude = maat.claude.find_program(std.sys.Env.var("PATH") ?? "", "claude")
+    let choice = maat.claude.choose(std.sys.Env.var("MAAT_AGENT"), std.sys.Env.var("MAAT_LITELLM_MODEL"), claude)
+    match choice {
+        .LiteLlm => litellm_agent()?,
+        .ClaudeCode(program) => {
+            let variables = std.sys.Env.vars()
+            let pass = std.sys.Env.var("MAAT_CLAUDE_API_KEY") == .Some("pass")
+            let connection = maat.claude.connection_of(variables, pass)
+            let settings = maat.claude.Settings.new(program, std.sys.Env.var("MAAT_CLAUDE_MODEL"), variables, pass)
+            let model: Option<str> = .None
+            if std.sys.Env.var("MAAT_CLAUDE_MODEL") is .Some(name) && !name.trim().is_empty() { model = .Some(name.trim()) }
+            AgentSetup { settings: unused_litellm()?, claude: .Some(settings), partner: .ClaudeCode { model, via: connection.via.clone(), ignored: connection.ignored.clone() }, configured: true, hint: "" }
+        },
+        .Disabled(hint) => disabled_agent(hint)?,
+    }
+}
+
+priv fn litellm_agent() -> AgentSetup needs { std.sys.Env, std.sys.Stdio } fails { StartupFailure } {
     let parsed = try maat.litellm.Settings.from_env()
     match move parsed {
-        .Ok(settings) => AgentSetup { settings, configured: true, hint: "" },
+        .Ok(settings) => {
+            let partner: maat.app.Partner = .LiteLlm { model: settings.model().to_owned(), endpoint: settings.endpoint().to_owned().replace("/v1/chat/completions", "") }
+            AgentSetup { settings, claude: .None, partner, configured: true, hint: "" }
+        },
         .Err(error) => {
             let hint = if error == .MissingModel { agent_hint() } else { "LiteLLM の設定に誤りがあります。${error.message()}" }
-            std.sys.Stdio.eprintln("maat: $hint")
-            let settings = maat.litellm.Settings.parse(.None, .Some("unconfigured"), .None) catch {
-                _invalid => fail StartupFailure { message: "LiteLLM の既定の設定を作成できません" },
-            }
-            AgentSetup { settings, configured: false, hint }
+            disabled_agent(hint)?
         },
     }
 }
 
 priv fn agent_hint() -> str {
-    "対話には LiteLLM の設定が必要です。環境変数 MAAT_LITELLM_MODEL を指定してください。必要に応じて MAAT_LITELLM_URL と MAAT_LITELLM_API_KEY も指定して、maat を再起動してください"
+    "LiteLLM と対話するには、環境変数 MAAT_LITELLM_MODEL を指定してください。必要に応じて MAAT_LITELLM_URL と MAAT_LITELLM_API_KEY も指定して、maat を再起動してください"
 }
 
 priv fn start(options: Options) needs { std.sys.Host, std.tasks.Tasks } fails { StartupFailure } {
@@ -56,7 +84,6 @@ priv fn start(options: Options) needs { std.sys.Host, std.tasks.Tasks } fails { 
                     maat.app.AgentDesk.Live,
                     LiveChatDesk,
                     HubFeed,
-                    MaatExchange(site),
                     http.SseHub.Memory(hub_config()),
                     http.Ticker.None,
                     http.WorkerLane.None,
@@ -64,8 +91,13 @@ priv fn start(options: Options) needs { std.sys.Host, std.tasks.Tasks } fails { 
                 } {
                     let (server, handle) = bind(options.port)?
                     defer handle.release()
-                    std.sys.Stdio.eprintln("maat: http://127.0.0.1:${handle.port()} で待ち受けています。終了は Ctrl-C です")
-                    run_server(move server, signals)?
+                    let port = handle.port()
+                    let claude: Option<maat.claude.Settings> = .None
+                    if agent.claude is .Some(found) { claude = .Some(found.clone().with_endpoint("http://127.0.0.1:$port/mcp")) }
+                    provide { maat.claude.Companion(agent.partner.clone(), claude), maat.app.HostedTurns.Live, MaatExchange(site) } {
+                        std.sys.Stdio.eprintln("maat: http://127.0.0.1:$port で待ち受けています。終了は Ctrl-C です")
+                        run_server(move server, signals)?
+                    }
                 }
             }
         }
@@ -83,6 +115,8 @@ priv fn hub_config() -> http.SseHubConfig {
 
 priv struct AgentSetup {
     settings: maat.litellm.Settings
+    claude: Option<maat.claude.Settings>
+    partner: maat.app.Partner
     configured: bool
     hint: str
 }

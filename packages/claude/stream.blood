@@ -1,0 +1,182 @@
+namespace maat.claude
+
+pub struct StreamState {
+    priv streamed: bool
+    priv spoken: bool
+    priv separate: bool
+    priv finished: bool
+    priv fatal: bool
+    priv limited: bool
+    priv failure: Option<maat.app.HostedFailure>
+}
+
+pub fn StreamState.start() -> StreamState {
+    StreamState { streamed: false, spoken: false, separate: false, finished: false, fatal: false, limited: false, failure: .None }
+}
+
+pub fn StreamState.must_stop(state: StreamState) -> bool { state.fatal }
+
+pub fn StreamState.finished(state: StreamState) -> bool { state.finished }
+
+pub struct Advance {
+    pub state: StreamState
+    pub fragments: Vec<str>
+}
+
+pub fn StreamState.read(move state: StreamState, line: str) -> Advance {
+    let fragments: Vec<str> = []
+    let parsed = try std.json.Doc.parse(line)
+    let .Some(doc) = (move parsed).ok() else { return Advance { state, fragments } }
+    let root = doc.root()
+    let kind = text_of(root, "type")
+    let next = move state
+    if kind == "system" && text_of(root, "subtype") == "init" {
+        next = initialized(move next, root)
+    } else if kind == "stream_event" {
+        if !nested(root) && root.get("event") is .Some(event) { next = streamed(move next, event, mut fragments) }
+    } else if kind == "assistant" {
+        if !nested(root) { next = answered(move next, root, mut fragments) }
+    } else if kind == "rate_limit_event" {
+        // この通知の後も別の枠で応答が続くことがあるので、失敗かどうかは最後の結果で判断する
+        if root.get("rate_limit_info") is .Some(info) && text_of(info, "status") == "rejected" { next.limited = true }
+    } else if kind == "result" {
+        next = resulted(move next, root)
+    }
+    Advance { state: next, fragments }
+}
+
+pub fn StreamState.conclusion(state: StreamState, exit: str, diagnostics: str) -> Option<maat.app.HostedFailure> {
+    if state.failure is .Some(found) { return .Some(found.clone()) }
+    if state.finished { return .None }
+    if state.limited { return .Some(.UsageLimit) }
+    if known_failure(diagnostics) is .Some(found) { return .Some(found.clone()) }
+    let detail = shortened(diagnostics.trim())
+    .Some(.Exited(if detail.is_empty() { exit.clone() } else { "$exit: $detail" }))
+}
+
+priv fn text_of(node: std.json.DocNode, key: str) -> str {
+    let .Some(found) = node.get(key) else { return "" }
+    let .Some(text) = found.as_str() else { return "" }
+    text.clone()
+}
+
+priv fn nested(root: std.json.DocNode) -> bool {
+    if root.get("parent_tool_use_id") is .Some(parent) { return !parent.is_null() }
+    false
+}
+
+priv fn failed(move state: StreamState, move failure: maat.app.HostedFailure) -> StreamState {
+    let next = move state
+    if next.failure.is_none() { next.failure = .Some(failure) }
+    next
+}
+
+priv fn aborted(move state: StreamState, move failure: maat.app.HostedFailure) -> StreamState {
+    let next = failed(move state, failure)
+    next.fatal = true
+    next
+}
+
+priv fn initialized(move state: StreamState, root: std.json.DocNode) -> StreamState {
+    let allowed = allowed_tools()
+    if root.get("tools") is .Some(tools) {
+        for index in 0..tools.len() {
+            let .Some(item) = tools.at(index) else { continue }
+            let .Some(name) = item.as_str() else { continue }
+            if !allowed.contains(name.clone()) { return aborted(move state, .ForeignTool(name.clone())) }
+        }
+    }
+    if root.get("mcp_servers") is .Some(servers) {
+        for index in 0..servers.len() {
+            let .Some(server) = servers.at(index) else { continue }
+            let status = text_of(server, "status")
+            if text_of(server, "name") == "maat" && (status == "failed" || status == "needs-auth") {
+                return aborted(move state, .ToolsUnavailable)
+            }
+        }
+    }
+    state
+}
+
+priv fn spoken(move state: StreamState, text: str, mut fragments: Vec<str>) -> StreamState {
+    if text.is_empty() { return state }
+    let next = move state
+    if next.spoken && next.separate { fragments.push("\n\n") }
+    fragments.push(text.clone())
+    next.spoken = true
+    next.separate = false
+    next
+}
+
+priv fn streamed(move state: StreamState, event: std.json.DocNode, mut fragments: Vec<str>) -> StreamState {
+    let kind = text_of(event, "type")
+    let next = move state
+    if kind == "message_start" {
+        next.streamed = false
+        next.separate = true
+        return next
+    }
+    if kind != "content_block_delta" { return next }
+    let .Some(delta) = event.get("delta") else { return next }
+    if text_of(delta, "type") != "text_delta" { return next }
+    next.streamed = true
+    spoken(move next, text_of(delta, "text"), mut fragments)
+}
+
+priv fn answered(move state: StreamState, root: std.json.DocNode, mut fragments: Vec<str>) -> StreamState {
+    let error = text_of(root, "error")
+    if !error.is_empty() { return failed(move state, assistant_failure(error)) }
+    let next = move state
+    if next.streamed {
+        next.streamed = false
+        return next
+    }
+    let .Some(message) = root.get("message") else { return next }
+    let .Some(content) = message.get("content") else { return next }
+    next.separate = true
+    for index in 0..content.len() {
+        let .Some(block) = content.at(index) else { continue }
+        if text_of(block, "type") == "text" { next = spoken(move next, text_of(block, "text"), mut fragments) }
+    }
+    next
+}
+
+priv fn assistant_failure(error: str) -> maat.app.HostedFailure {
+    if error == "authentication_failed" || error == "oauth_org_not_allowed" { return .NotLoggedIn }
+    if error == "rate_limit" || error == "billing_error" { return .UsageLimit }
+    .Upstream(shortened(error))
+}
+
+priv fn resulted(move state: StreamState, root: std.json.DocNode) -> StreamState {
+    let next = move state
+    next.finished = true
+    let erroneous = false
+    if root.get("is_error") is .Some(flag) { erroneous = flag.as_bool() == .Some(true) }
+    let subtype = text_of(root, "subtype")
+    if !erroneous && subtype == "success" {
+        if !next.fatal { next.failure = .None }
+        return next
+    }
+    let detail = text_of(root, "result")
+    if detail.is_empty() { detail = subtype.clone() }
+    let unknown: maat.app.HostedFailure = if next.limited { .UsageLimit } else { .Upstream(shortened(detail)) }
+    let failure: maat.app.HostedFailure = known_failure(detail) ?? unknown
+    failed(move next, move failure)
+}
+
+priv fn known_failure(detail: str) -> Option<maat.app.HostedFailure> {
+    let lower = std.text.ascii_lower_str(detail)
+    for sign in ["/login", "not logged in", "invalid api key", "authentication_error", "oauth token"] {
+        if lower.contains(sign) { return .Some(.NotLoggedIn) }
+    }
+    for sign in ["usage limit", "hit your limit", "rate limit", "rate_limit", "session limit", "credit balance"] {
+        if lower.contains(sign) { return .Some(.UsageLimit) }
+    }
+    .None
+}
+
+priv fn shortened(detail: str) -> str {
+    if detail.len() <= 300 { return detail.clone() }
+    let head: view str = detail[0..detail.floor_char_boundary(300)]
+    head.to_owned()
+}

@@ -1,0 +1,205 @@
+namespace maat.app
+
+// 日本語は1文字が約1トークンになるので、ツールの結果の上限 25,000 トークンに収まる文字数にする
+priv const REPORT_LIMIT: u64 = 20_000
+// 版の案内と続きの案内を足しても上限を超えないように、一覧の本体は短くする
+priv const PAGE_LIMIT: u64 = 19_000
+
+// 版は、提案で版を指定するクライアントにだけ付ける
+pub fn model_report(snapshot: Snapshot, query: ReadQuery) -> str {
+    "版: ${snapshot.version().to_u64()}\npropose_changes の version には、この版を指定してください。\n\n${model_body(snapshot, query)}"
+}
+
+priv fn model_body(snapshot: Snapshot, query: ReadQuery) -> str {
+    if !query.ids.is_empty() { return page(selected_entries(snapshot, query.ids), query.offset) }
+    if query.kind is .None && query.offset == 0 {
+        let full = describe_model(sources_of(snapshot), inconsistencies_of(snapshot))
+        if length_of_text(full) <= PAGE_LIMIT { return full }
+    }
+    let listed = page(listed_entries(snapshot, query.kind), query.offset)
+    "モデルの一覧です。内容は read_model の ids に識別子を指定して読み込んでください。\n\n$listed"
+}
+
+priv struct Listed {
+    heading: str
+    text: str
+}
+
+priv fn listed_entry(heading: str, text: str) -> Listed { Listed { heading: heading.clone(), text: text.clone() } }
+
+priv fn selected_entries(snapshot: Snapshot, ids: Vec<str>) -> Vec<Listed> {
+    let sources = sources_of(snapshot)
+    let found: Vec<Listed> = []
+    for block in blocks_of(sources.decisions().as_str(), ids) { found.push(listed_entry("## 指定した部分の DSL", block)) }
+    for block in blocks_of(sources.rdra().as_str(), ids) { found.push(listed_entry("## 指定した部分の DSL", block)) }
+    found
+}
+
+priv fn listed_entries(snapshot: Snapshot, kind: Option<str>) -> Vec<Listed> {
+    let wanted = ""
+    if kind is .Some(given) { wanted = given.clone() }
+    let everything = wanted.is_empty()
+    let workspace = snapshot.workspace().to_owned()
+    let found: Vec<Listed> = []
+    if everything || wanted == "requirement" {
+        for requirement in workspace.decisions().requirements() {
+            found.push(listed_entry("## 要求", "- ${requirement.id().as_str()} ${abbreviated(requirement.statement().as_str())}\n"))
+        }
+    }
+    if everything || wanted == "question" {
+        for entry in workspace.decisions().entries() {
+            let question = entry.question()
+            found.push(listed_entry("## 問い", "- ${question.id().as_str()} ${abbreviated(question.title().as_str())}\n"))
+        }
+    }
+    for node in workspace.elements().nodes() {
+        let element = node.element()
+        let word = maat.rdra.dsl.kind_word(element.kind())
+        if !(everything || wanted == "element" || wanted == word.as_str()) { continue }
+        found.push(listed_entry("## RDRA の要素", "- ${element.id().as_str()} ${word.as_str()} ${abbreviated(element.name().as_str())}\n"))
+    }
+    if everything || wanted == "inconsistency" {
+        for inconsistency in inconsistencies_of(snapshot) {
+            found.push(listed_entry("## 不整合", "- ${inconsistency_text(inconsistency)}\n"))
+        }
+    }
+    found
+}
+
+priv fn page(entries: Vec<Listed>, offset: u64) -> str {
+    if entries.is_empty() { return "該当する項目はありません。\n" }
+    if offset >= entries.len() { return "指定した位置に項目はありません。全体は ${entries.len()} 件です。\n" }
+    let out = ""
+    let used: u64 = 0
+    let heading = ""
+    let at = offset
+    while at < entries.len() {
+        let piece = if entries[at].heading == heading {
+            entries[at].text.clone()
+        } else {
+            "${entries[at].heading}\n${entries[at].text}"
+        }
+        let size = length_of_text(piece)
+        if used + size > PAGE_LIMIT && at > offset { break }
+        out.push(if size > PAGE_LIMIT { bounded(piece) } else { piece.clone() })
+        used += size
+        heading = entries[at].heading.clone()
+        at += 1
+    }
+    if at < entries.len() {
+        out.push("\n残り ${entries.len() - at} 件です。続きを読むには、offset に $at を指定して read_model を呼んでください。ids と kind は同じ指定にします。\n")
+    }
+    out
+}
+
+priv fn length_of_text(text: str) -> u64 {
+    let count: u64 = 0
+    for _ in text.chars() { count += 1 }
+    count
+}
+
+priv fn bounded(text: str) -> str {
+    if length_of_text(text) <= REPORT_LIMIT { return text.clone() }
+    let out = ""
+    let count: u64 = 0
+    for c in text.chars() {
+        if count == REPORT_LIMIT { break }
+        std.text.push_scalar(mut out, c)
+        count += 1
+    }
+    out.push("\n（長さの上限のため、以降を省略しました。read_model の ids か kind と offset で、必要な部分を指定してください。）")
+    out
+}
+
+priv fn abbreviated(name: str) -> str {
+    let out = ""
+    let count: u64 = 0
+    for c in name.chars() {
+        if count == 40 {
+            out.push("…")
+            break
+        }
+        std.text.push_scalar(mut out, c)
+        count += 1
+    }
+    out
+}
+
+// 正規化した DSL は、行頭の字下げがない行からブロックが始まる
+priv fn blocks_of(source: str, parts: Vec<str>) -> Vec<str> {
+    let found: Vec<str> = []
+    let block = ""
+    let taking = false
+    for line in source.split("\n") {
+        if !line.is_empty() && !line.starts_with(" ") && !line.starts_with("}") {
+            if !block.is_empty() { found.push(block.clone()) }
+            block = ""
+            let words = line.split(" ")
+            taking = words.len() > 1 && parts.contains(words[1])
+        }
+        if taking && !line.is_empty() {
+            block.push(line)
+            block.push("\n")
+        }
+    }
+    if !block.is_empty() { found.push(block.clone()) }
+    found
+}
+
+priv fn applied_report(before: Snapshot, after: Snapshot, operations: Vec<maat.workspace.Operation>) -> str {
+    let counts: Map<str, u64> = Map.new()
+    for operation in operations {
+        let name = operation_name(operation)
+        let count = counts.lookup(name) ?? 0
+        counts.insert(name.clone(), count + 1)
+    }
+    let changes: Vec<str> = []
+    counts.for_each({ name, count => changes.push("$name ${count}件") })
+    let reviews: Vec<str> = []
+    let old = before.workspace().decisions().entries().to_owned()
+    for entry in after.workspace().decisions().entries() {
+        if entry.decision().status() != .NeedsReview { continue }
+        let id = entry.question().id()
+        let already = old.any({ o => o.question().id() == id && o.decision().status() == .NeedsReview })
+        if !already { reviews.push("${entry.question().title().as_str()}（${id.as_str()}）") }
+    }
+    let found: Vec<str> = [inconsistency_text(i) for i in inconsistencies_of(after)]
+    "適用した変更: ${std.text.join(changes, "、")}\n見直しになった決定: ${listed_or_none(reviews)}\n不整合: ${listed_or_none(found)}"
+}
+
+priv fn listed_or_none(items: Vec<str>) -> str {
+    if items.is_empty() { return "なし" }
+    std.text.join(items, "。")
+}
+
+priv fn operation_name(operation: maat.workspace.Operation) -> str {
+    match operation {
+        .AddElement(_) => "要素の追加",
+        .ReplaceElement(_) => "要素の置換",
+        .RemoveElement(_) => "要素の削除",
+        .AddRelation(_) => "関連の追加",
+        .RemoveRelation { .. } => "関連の削除",
+        .AddRequirement(_) => "要求の追加",
+        .ReplaceRequirement(_) => "要求の置換",
+        .RemoveRequirement(_) => "要求の削除",
+        .AddQuestion(_) => "問いの追加",
+        .ReviseQuestion { .. } => "問いの変更",
+        .AddCriterion { .. } => "基準の追加",
+        .ReplaceCriterion { .. } => "基準の置換",
+        .RemoveCriterion { .. } => "基準の削除",
+        .AddAlternative { .. } => "選択肢の追加",
+        .ReplaceAlternative { .. } => "選択肢の置換",
+        .RemoveAlternative { .. } => "選択肢の削除",
+        .AddAssessment { .. } => "評価の追加",
+        .ReplaceAssessment { .. } => "評価の置換",
+        .RemoveAssessment { .. } => "評価の削除",
+        .AddAssumption { .. } => "前提の追加",
+        .ReviseAssumption { .. } => "前提の変更",
+        .VerifyAssumption(_) => "前提の確認",
+        .FalsifyAssumption(_) => "前提の否定",
+        .RemoveAssumption { .. } => "前提の削除",
+        .AddEvidence { .. } => "根拠の追加",
+        .ReplaceEvidence { .. } => "根拠の置換",
+        .RemoveEvidence { .. } => "根拠の削除",
+    }.clone()
+}

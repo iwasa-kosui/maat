@@ -1,0 +1,164 @@
+namespace maat.mcp
+
+priv const PARSE_ERROR: i64 = -32700
+priv const INVALID_REQUEST: i64 = -32600
+priv const METHOD_NOT_FOUND: i64 = -32601
+priv const INVALID_PARAMS: i64 = -32602
+
+pub const MAX_BODY_BYTES: u64 = 1_048_576
+
+@derive(std.Eq, std.Show)
+pub struct McpResponse {
+    pub status: u16
+    pub body: str
+}
+
+pub enum Step {
+    Reply(McpResponse),
+    CallTool { id: str, invocation: maat.app.ToolInvocation },
+}
+
+@derive(std.Json)
+priv struct SuccessBody {
+    jsonrpc: str
+    @std.Json(raw)
+    id: str
+    @std.Json(raw)
+    result: str
+}
+
+@derive(std.Json)
+priv struct ErrorDetail {
+    code: i64
+    message: str
+}
+
+@derive(std.Json)
+priv struct FailureBody {
+    jsonrpc: str
+    @std.Json(raw)
+    id: str
+    error: ErrorDetail
+}
+
+@derive(Copy, std.Json)
+priv struct Empty {}
+
+@derive(std.Json)
+priv struct ServerInfo {
+    name: str
+    version: str
+}
+
+@derive(std.Json)
+priv struct InitializeResult {
+    @std.Json(rename: "protocolVersion")
+    protocol_version: str
+    @std.Json(raw)
+    capabilities: str
+    @std.Json(rename: "serverInfo")
+    server_info: ServerInfo
+    instructions: str
+}
+
+@derive(std.Json)
+priv struct TextContent {
+    @std.Json(rename: "type")
+    kind: str
+    text: str
+}
+
+@derive(std.Json)
+priv struct CallResult {
+    content: Vec<TextContent>
+    @std.Json(rename: "isError")
+    is_error: bool
+}
+
+// 新しい順。JSON-RPC のバッチを必須とする 2025-03-26 以前は扱わない
+pub fn protocol_versions() -> Vec<str> { ["2025-11-25", "2025-06-18"] }
+
+priv fn latest_version() -> str { "2025-11-25" }
+
+priv fn success(id: str, move result: str) -> McpResponse {
+    McpResponse { status: 200, body: std.json.encode(SuccessBody { jsonrpc: "2.0", id: id.clone(), result }) }
+}
+
+priv fn failure(status: u16, id: str, code: i64, message: str) -> McpResponse {
+    let body = std.json.encode(FailureBody { jsonrpc: "2.0", id: id.clone(), error: ErrorDetail { code, message: message.clone() } })
+    McpResponse { status, body }
+}
+
+priv fn invalid(message: str) -> Step { .Reply(failure(400, "null", INVALID_REQUEST, message)) }
+
+priv fn accepted() -> Step { .Reply(McpResponse { status: 202, body: "" }) }
+
+pub fn tool_response(id: str, outcome: maat.app.ToolOutcome) -> McpResponse {
+    success(id, std.json.encode(CallResult { content: [TextContent { kind: "text", text: outcome.text.clone() }], is_error: outcome.failed }))
+}
+
+pub fn receive(version_header: Option<str>, body: [u8]) -> Step {
+    let parsed = try std.json.Doc.parse_bytes(body)
+    let .Some(doc) = (move parsed).ok() else { return .Reply(failure(400, "null", PARSE_ERROR, "JSON を解析できません")) }
+    let root = doc.root()
+    if !root.is_object() { return invalid("要求は1件の JSON-RPC のオブジェクトにしてください") }
+    if member_str(root, "jsonrpc") != .Some("2.0") { return invalid("jsonrpc は 2.0 にしてください") }
+    let .Some(method) = member_str(root, "method") else {
+        if root.get("result").is_some() || root.get("error").is_some() { return accepted() }
+        return invalid("method がありません")
+    }
+    // 版の指定がない要求は、initialize と古いクライアントのために受け付ける
+    if method != "initialize" && version_header is .Some(given) && !protocol_versions().contains(given.clone()) {
+        return invalid("対応していないプロトコルの版です。対応する版は ${std.text.join(protocol_versions(), ", ")} です")
+    }
+    let .Some(id_node) = root.get("id") else { return accepted() }
+    if !(id_node.kind() is .Str | .Number) { return invalid("id は文字列か数値にしてください") }
+    let decoded = try std.bytes.to_str(id_node.raw_bytes())
+    let .Some(id) = (move decoded).ok() else { return invalid("id が UTF-8 ではありません") }
+    if method == "initialize" { return .Reply(initialize(id, root)) }
+    if method == "ping" { return .Reply(success(id, std.json.encode(Empty {}))) }
+    if method == "tools/list" { return .Reply(success(id, tools_result())) }
+    if method == "tools/call" { return tool_call(id, root) }
+    .Reply(failure(200, id, METHOD_NOT_FOUND, "対応していないメソッドです: $method"))
+}
+
+priv fn member_str(node: std.json.DocNode, key: str) -> Option<str> {
+    let .Some(found) = node.get(key) else { return .None }
+    found.as_str()
+}
+
+priv fn initialize(id: str, root: std.json.DocNode) -> McpResponse {
+    let .Some(params) = root.get("params") else { return failure(200, id, INVALID_PARAMS, "params がありません") }
+    let .Some(requested) = member_str(params, "protocolVersion") else {
+        return failure(200, id, INVALID_PARAMS, "params.protocolVersion がありません")
+    }
+    let version = if protocol_versions().contains(requested.clone()) { requested.clone() } else { latest_version() }
+    success(id, std.json.encode(InitializeResult {
+        protocol_version: version,
+        capabilities: "{\"tools\":{}}",
+        server_info: ServerInfo { name: "maat", version: "0.1.0" },
+        instructions: maat.app.instructions(),
+    }))
+}
+
+priv fn tool_call(id: str, root: std.json.DocNode) -> Step {
+    let .Some(params) = root.get("params") else { return .Reply(failure(200, id, INVALID_PARAMS, "params がありません")) }
+    let .Some(name) = member_str(params, "name") else { return .Reply(failure(200, id, INVALID_PARAMS, "params.name がありません")) }
+    let arguments = "{}"
+    let version: Option<maat.history.Sequence> = .None
+    if params.get("arguments") is .Some(given) {
+        if !given.is_object() { return .Reply(failure(200, id, INVALID_PARAMS, "params.arguments はオブジェクトにしてください")) }
+        let decoded = try std.bytes.to_str(given.raw_bytes())
+        let .Some(text) = (move decoded).ok() else { return .Reply(failure(200, id, INVALID_PARAMS, "arguments が UTF-8 ではありません")) }
+        arguments = text.clone()
+        if given.get("version") is .Some(node) {
+            if node.as_u64() is .Some(number) { version = .Some(maat.history.Sequence.from_u64(number)) }
+        }
+    }
+    let request = maat.litellm.tool_request(name, arguments)
+    if request is .Unoffered {
+        let offered = std.text.join([k.name() for k in maat.app.ToolKind.all()], ", ")
+        return .Reply(failure(200, id, INVALID_PARAMS, "Unknown tool: $name。使えるツールは $offered です。決定の操作は人が画面で行います。"))
+    }
+    .CallTool { id: id.clone(), invocation: maat.app.ToolInvocation { request, version } }
+}

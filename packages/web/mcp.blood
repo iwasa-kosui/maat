@@ -1,0 +1,28 @@
+namespace maat.web
+
+// 外部のセッションの変更は対話の状態に含めず、画面の更新だけを通知する
+priv layer SessionFeed: maat.app.ReplyFeed needs { http.SseHub } {
+    fn publish(progress: maat.app.Progress) {
+        match progress {
+            .Text(_) => {},
+            .Applied(version) => announce("applied", std.json.encode(WireVersion { version: version.to_u64() })),
+            .Shown(request) => announce("shown", std.json.encode(WireLink { title: "", query: view_query(request) })),
+        }
+    }
+}
+
+priv fn mcp_reply(host: str, req: http.Request) -> http.Response
+    needs { maat.app.HostedTurns, maat.app.AgentDesk, maat.app.ReplyFeed, maat.app.Backoff, maat.app.ModelStore, maat.app.HistoryStore, maat.app.Timekeeper, http.SseHub }
+    fails { Refusal }
+{
+    require_absent_or_same_origin(host, req.header("origin"))?
+    require_json(req.header("content-type"))?
+    let .Some(caller) = maat.mcp.caller_of(req.header("authorization")) else { fail refusal(401, "unauthorized", "認証ヘッダーが正しくありません") }
+    let version = req.header("mcp-protocol-version")
+    let response = match caller {
+        .Session => provide { maat.app.AgentDesk.Session, SessionFeed } { maat.mcp.serve(.Session, version, req.body_bytes()) },
+        .Dialogue(token) => maat.mcp.serve(.Dialogue(token.clone()), version, req.body_bytes()),
+    }
+    if response.body.is_empty() { return http.Response.text(response.status, "") }
+    json_reply(response.status, response.body.clone())
+}

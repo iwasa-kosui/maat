@@ -1,0 +1,174 @@
+namespace maat.claude
+
+priv struct Replay {
+    state: StreamState
+    text: str
+}
+
+priv fn replay(lines: Vec<str>) -> Replay {
+    let state = StreamState.start()
+    let text = ""
+    for line in lines {
+        let advanced = state.read(line)
+        state = advanced.state
+        for fragment in advanced.fragments { text.push(fragment) }
+    }
+    Replay { state, text }
+}
+
+priv fn delta(text: str) -> str {
+    "{\"type\":\"stream_event\",\"parent_tool_use_id\":null,\"event\":{\"type\":\"content_block_delta\",\"index\":0,\"delta\":{\"type\":\"text_delta\",\"text\":\"$text\"}}}"
+}
+
+priv fn started() -> str { "{\"type\":\"stream_event\",\"event\":{\"type\":\"message_start\"}}" }
+
+priv fn said(text: str) -> str { "{\"type\":\"assistant\",\"message\":{\"content\":[{\"type\":\"text\",\"text\":\"$text\"}]}}" }
+
+priv fn succeeded() -> str { "{\"type\":\"result\",\"subtype\":\"success\",\"is_error\":false,\"result\":\"ok\"}" }
+
+test "fragments are emitted once and messages are separated" {
+    let found = replay([started(), delta("前"), delta("半"), said("前半"), started(), delta("後半"), said("後半"), succeeded()])
+    assert found.text == "前半\n\n後半"
+    assert found.state.finished()
+    assert found.state.conclusion("終了コード 0", "") == .None
+}
+
+test "a complete message is used when no fragment arrived, and unknown events are ignored" {
+    let found = replay([
+        "not json",
+        "{\"type\":\"something_new\",\"payload\":[1]}",
+        "{\"type\":\"stream_event\",\"parent_tool_use_id\":\"t1\",\"event\":{\"type\":\"content_block_delta\",\"delta\":{\"type\":\"text_delta\",\"text\":\"副\"}}}",
+        said("本文"),
+        succeeded(),
+    ])
+    assert found.text == "本文"
+}
+
+test "tools other than maat stop the response" {
+    let allowed = replay(["{\"type\":\"system\",\"subtype\":\"init\",\"tools\":[\"mcp__maat__read_model\"],\"mcp_servers\":[{\"name\":\"maat\",\"status\":\"connected\"}]}"])
+    assert !allowed.state.must_stop()
+    let foreign = replay(["{\"type\":\"system\",\"subtype\":\"init\",\"tools\":[\"mcp__maat__read_model\",\"Bash\"]}"])
+    assert foreign.state.must_stop()
+    assert foreign.state.conclusion("", "") == .Some(.ForeignTool("Bash"))
+    let lost = replay(["{\"type\":\"system\",\"subtype\":\"init\",\"tools\":[],\"mcp_servers\":[{\"name\":\"maat\",\"status\":\"failed\"}]}"])
+    assert lost.state.conclusion("", "") == .Some(.ToolsUnavailable)
+}
+
+test "failures are told apart" {
+    let login = replay(["{\"type\":\"result\",\"subtype\":\"success\",\"is_error\":true,\"result\":\"Invalid API key · Please run /login\"}"])
+    assert login.state.conclusion("", "") == .Some(.NotLoggedIn)
+    let denied = replay([
+        "{\"type\":\"assistant\",\"error\":\"authentication_failed\",\"message\":{\"content\":[]}}",
+        "{\"type\":\"result\",\"subtype\":\"success\",\"is_error\":true,\"result\":\"failed\"}",
+    ])
+    assert denied.state.conclusion("", "") == .Some(.NotLoggedIn)
+    let limited = replay(["{\"type\":\"rate_limit_event\",\"rate_limit_info\":{\"status\":\"rejected\"}}"])
+    assert limited.state.conclusion("", "") == .Some(.UsageLimit)
+    let reached = replay(["{\"type\":\"result\",\"subtype\":\"error_during_execution\",\"is_error\":true,\"result\":\"You've hit your limit\"}"])
+    assert reached.state.conclusion("", "") == .Some(.UsageLimit)
+    let cut = replay([delta("途中")])
+    assert cut.state.conclusion("終了コード 3", "boom\n") == .Some(.Exited("終了コード 3: boom"))
+    assert cut.state.conclusion("終了コード 1", "Not logged in") == .Some(.NotLoggedIn)
+}
+
+test "the arguments carry neither the utterance nor the token" {
+    let settings = Settings.new("claude", .Some("sonnet"), [], false).with_endpoint("http://127.0.0.1:4700/mcp")
+    let found = arguments(settings, "/tmp/x/mcp.json")
+    assert found[0] == "-p"
+    let joined = std.text.join(found, "\n")
+    assert joined.contains("--tools\n\n--strict-mcp-config\n--mcp-config\n/tmp/x/mcp.json")
+    assert joined.contains("--allowedTools\nmcp__maat__propose_changes,mcp__maat__show_view,mcp__maat__read_model")
+    assert joined.contains("--permission-prompts\nnone")
+    assert joined.contains("--setting-sources\n\n")
+    assert joined.contains("--model\nsonnet")
+    for banned in ["--resume", "--bare", "--dangerously-skip-permissions", "Bearer"] {
+        assert !joined.contains(banned)
+    }
+}
+
+test "the environment keeps only what claude needs" {
+    let variables: Vec<(str, str)> = [
+        ("PATH", "/bin"),
+        ("HOME", "/h"),
+        ("ANTHROPIC_API_KEY", "sk-secret"),
+        ("AWS_SECRET_ACCESS_KEY", "x"),
+        ("MAAT_LITELLM_API_KEY", "y"),
+        ("HTTPS_PROXY", "http://proxy:8080"),
+        ("NO_PROXY", "example.com"),
+    ]
+    let kept = passed_environment(variables, false)
+    assert kept.contains("PATH=/bin")
+    assert kept.contains("HOME=/h")
+    assert kept.contains("NO_PROXY=127.0.0.1,localhost,example.com")
+    assert !std.text.join(kept, "\n").contains("sk-secret")
+    assert !std.text.join(kept, "\n").contains("AWS_")
+    assert !std.text.join(kept, "\n").contains("LITELLM")
+    assert passed_environment(variables, true).contains("ANTHROPIC_API_KEY=sk-secret")
+}
+
+test "the partner follows MAAT_AGENT, then LiteLLM, then claude" {
+    let claude: Option<str> = .Some("/bin/claude")
+    assert choose(.None, .None, claude) == .ClaudeCode("/bin/claude")
+    assert choose(.None, .Some("m"), claude) == .LiteLlm
+    assert choose(.Some("claude"), .Some("m"), claude) == .ClaudeCode("/bin/claude")
+    assert choose(.Some("litellm"), .None, claude) == .LiteLlm
+    assert choose(.Some("claude"), .None, .None) is .Disabled(_)
+    assert choose(.Some("other"), .Some("m"), claude) is .Disabled(_)
+    assert choose(.None, .None, .None) is .Disabled(_)
+}
+
+priv fn rejected_notice() -> str { "{\"type\":\"rate_limit_event\",\"rate_limit_info\":{\"status\":\"rejected\"}}" }
+
+test "a successful result cancels failures that did not stop the response" {
+    let limited = replay([rejected_notice(), delta("続行"), succeeded()])
+    assert limited.state.conclusion("", "") == .None
+    let retried = replay(["{\"type\":\"assistant\",\"error\":\"rate_limit\",\"message\":{\"content\":[]}}", delta("続行"), succeeded()])
+    assert retried.state.conclusion("", "") == .None
+}
+
+test "the connection variables travel together with the API key" {
+    let variables: Vec<(str, str)> = [
+        ("ANTHROPIC_API_KEY", "k"),
+        ("ANTHROPIC_BASE_URL", "http://gateway"),
+        ("ANTHROPIC_AUTH_TOKEN", "t"),
+        ("CLAUDE_CODE_USE_BEDROCK", "1"),
+        ("CLAUDE_CODE_USE_VERTEX", "1"),
+        ("CLAUDE_CODE_USE_FOUNDRY", "1"),
+        ("AWS_REGION", "r"),
+        ("ANTHROPIC_VERTEX_PROJECT_ID", "p"),
+        ("ANTHROPIC_FOUNDRY_RESOURCE", "f"),
+    ]
+    let passed = passed_environment(variables, true)
+    for i in 0..variables.len() {
+        assert passed.contains("${variables[i].0}=${variables[i].1}")
+    }
+    let kept = std.text.join(passed_environment(variables, false), "\n")
+    for i in 0..variables.len() {
+        assert !kept.contains(variables[i].0)
+    }
+}
+
+test "a success does not cancel a failure that stopped the response, and a rejected limit explains a failed result" {
+    let foreign = replay(["{\"type\":\"system\",\"subtype\":\"init\",\"tools\":[\"Bash\"]}", succeeded()])
+    assert foreign.state.conclusion("", "") == .Some(.ForeignTool("Bash"))
+    let failed = replay([rejected_notice(), "{\"type\":\"result\",\"subtype\":\"error_during_execution\",\"is_error\":true,\"result\":\"x\"}"])
+    assert failed.state.conclusion("", "") == .Some(.UsageLimit)
+}
+
+test "the connection is reported by variable name only" {
+    let variables: Vec<(str, str)> = [("ANTHROPIC_BASE_URL", "http://user:pw@gateway"), ("CLAUDE_CODE_USE_BEDROCK", "0"), ("AWS_REGION", "r")]
+    assert connection_of(variables, false) == Connection { via: .None, ignored: ["ANTHROPIC_BASE_URL"] }
+    assert connection_of(variables, true) == Connection { via: .Some("ANTHROPIC_BASE_URL"), ignored: [] }
+    assert !std.text.join(passed_environment(variables, true), "\n").contains("AWS_REGION")
+    let token: Vec<(str, str)> = [("ANTHROPIC_AUTH_TOKEN", "t")]
+    assert connection_of(token, true) == Connection { via: .None, ignored: [] }
+    assert connection_of(token, false).ignored == ["ANTHROPIC_AUTH_TOKEN"]
+
+    let elsewhere: maat.app.Partner = .ClaudeCode { model: .None, via: .Some("ANTHROPIC_BASE_URL"), ignored: [] }
+    assert !elsewhere.destination().contains("Anthropic ")
+    assert elsewhere.destination().contains("ANTHROPIC_BASE_URL で指定した接続先")
+    let held: maat.app.Partner = .ClaudeCode { model: .None, via: .None, ignored: ["ANTHROPIC_BASE_URL"] }
+    assert held.destination().contains("Anthropic に送信されます")
+    assert held.notice().contains("ANTHROPIC_BASE_URL")
+    assert held.notice().contains("MAAT_CLAUDE_API_KEY=pass")
+}

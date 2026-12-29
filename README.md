@@ -10,8 +10,10 @@ maat の名前は、エジプト神話で心臓を羽根と天秤にかける女
 ## 必要なもの
 
 - 利用者は、[Blood](https://github.com/anomalyco/blood) 0.0.26 と Clang 16 以降を用意します。
-- 利用者がエージェントと対話する場合は、同じマシンで [LiteLLM](https://github.com/BerriAI/litellm) を起動します。
-- LiteLLM がなくても、利用者は図の閲覧と決定の操作を実行できます。
+- 利用者がエージェントと対話する場合は、同じマシンに次のどちらかを用意します。
+  - ログイン済みの [Claude Code](https://code.claude.com/)
+  - 起動した [LiteLLM](https://github.com/BerriAI/litellm)
+- 対話の相手がなくても、利用者は図の閲覧と決定の操作を実行できます。
 
 ## ビルドと起動
 
@@ -20,8 +22,10 @@ maat の名前は、エジプト神話で心臓を羽根と天秤にかける女
 ```sh
 blood build maat.web.main -o "$HOME/.local/bin/maat"
 mkdir -p ~/my-service
-MAAT_LITELLM_MODEL=<モデル名> "$HOME/.local/bin/maat" ~/my-service
+"$HOME/.local/bin/maat" ~/my-service
 ```
+
+LiteLLM を使う利用者は、環境変数 `MAAT_LITELLM_MODEL` を指定して起動します。
 
 maat は http://127.0.0.1:4700 で待ち受けます。
 利用者は `--port` でポートを変更できます。
@@ -29,9 +33,24 @@ maat は http://127.0.0.1:4700 で待ち受けます。
 
 ## 環境変数
 
-- `MAAT_LITELLM_MODEL`: maat が対話に使うモデル名です。指定がない場合、maat は対話を無効にします。
+- `MAAT_AGENT`: 対話の相手です。値は `claude` か `litellm` です。
+- `MAAT_CLAUDE_MODEL`: maat が Claude Code に指定するモデル名です。指定は任意です。
+- `MAAT_CLAUDE_API_KEY`: 値が `pass` の場合にだけ、maat は API キーと接続先の環境変数をまとめて `claude` に渡します。
+- `MAAT_LITELLM_MODEL`: maat が LiteLLM との対話に使うモデル名です。
 - `MAAT_LITELLM_URL`: LiteLLM の URL です。既定値は `http://127.0.0.1:4000` です。maat は `https://` を受け付けません。
 - `MAAT_LITELLM_API_KEY`: maat が LiteLLM に送る API キーです。指定は任意です。
+
+`MAAT_AGENT` の指定がない場合、maat は次の順で対話の相手を選びます。
+
+1. `MAAT_LITELLM_MODEL` の指定があれば LiteLLM
+2. `PATH` に `claude` があれば Claude Code
+
+maat は、次の場合に対話を無効にします。
+
+- 上のどちらにも当てはまらない場合
+- `MAAT_AGENT` の値が `claude` と `litellm` のどちらでもない場合
+- `MAAT_AGENT` が `claude` で `claude` が見つからない場合
+- LiteLLM を使う設定に誤りがある場合
 
 ## 保存されるファイル
 
@@ -57,5 +76,6 @@ applied
 ## ドキュメント
 
 - [docs/design.md](docs/design.md): 設計の判断
+- [docs/claude.md](docs/claude.md): Claude Code との接続
 - [docs/dsl.md](docs/dsl.md): モデルを書く DSL
 - [docs/content-mapper.md](docs/content-mapper.md): TypeScript から `.maat` を参照する手順

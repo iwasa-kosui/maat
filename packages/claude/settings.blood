@@ -1,0 +1,160 @@
+namespace maat.claude
+
+@derive(Copy, std.Eq, std.Show)
+pub struct Limits {
+    pub silence_ms: u64 = 180_000,
+    pub tick_ms: u64 = 100,
+    pub exit_ms: u64 = 5_000,
+    pub output_bytes: u64 = 33_554_432,
+    pub history_chars: u64 = 60_000,
+}
+
+pub struct Settings {
+    priv program: str
+    priv model: Option<str>
+    priv env: Vec<str>
+    priv scratch_root: str
+    priv endpoint: str
+    priv limits: Limits
+}
+
+pub fn Settings.new(program: str, model: Option<str>, variables: Vec<(str, str)>, pass_api_key: bool) -> Settings {
+    let chosen: Option<str> = .None
+    if model is .Some(name) && !name.trim().is_empty() { chosen = .Some(name.trim()) }
+    let scratch_root = "/tmp"
+    for i in 0..variables.len() {
+        if variables[i].0 == "TMPDIR" && !variables[i].1.is_empty() { scratch_root = variables[i].1.clone() }
+    }
+    Settings {
+        scratch_root,
+        program: program.clone(),
+        model: chosen,
+        env: passed_environment(variables, pass_api_key),
+        endpoint: "",
+        limits: Limits {},
+    }
+}
+
+pub fn Settings.with_endpoint(move settings: Settings, endpoint: str) -> Settings {
+    let next = move settings
+    next.endpoint = endpoint.clone()
+    next
+}
+
+pub fn Settings.with_limits(move settings: Settings, limits: Limits) -> Settings {
+    let next = move settings
+    next.limits = limits
+    next
+}
+
+pub fn Settings.program(settings: Settings) -> view str { settings.program }
+
+priv fn passed_names() -> Vec<str> {
+    [
+        "PATH", "HOME", "USER", "LOGNAME", "SHELL", "TERM", "LANG", "LC_ALL", "LC_CTYPE", "TMPDIR",
+        "XDG_CONFIG_HOME", "CLAUDE_CONFIG_DIR", "CLAUDE_CODE_OAUTH_TOKEN",
+        "HTTP_PROXY", "HTTPS_PROXY", "NO_PROXY", "http_proxy", "https_proxy", "no_proxy",
+        "NODE_EXTRA_CA_CERTS", "SSL_CERT_FILE",
+    ]
+}
+
+priv fn switch_names() -> Vec<str> { ["CLAUDE_CODE_USE_BEDROCK", "CLAUDE_CODE_USE_VERTEX", "CLAUDE_CODE_USE_FOUNDRY"] }
+
+priv fn value_of(variables: Vec<(str, str)>, name: str) -> str {
+    let found = ""
+    for i in 0..variables.len() {
+        if variables[i].0 == name { found = variables[i].1.clone() }
+    }
+    found
+}
+
+priv fn enabled(variables: Vec<(str, str)>, name: str) -> bool {
+    let value = value_of(variables, name)
+    if value.is_empty() { return false }
+    !switch_names().contains(name.clone()) || (value != "0" && !value.eq_ignore_ascii_case("false"))
+}
+
+// クラウドの認証情報は、その提供元を使う場合にだけ渡す
+priv fn connection_names(variables: Vec<(str, str)>) -> Vec<str> {
+    let found: Vec<str> = [
+        "ANTHROPIC_API_KEY", "ANTHROPIC_BASE_URL", "ANTHROPIC_AUTH_TOKEN", "ANTHROPIC_CUSTOM_HEADERS",
+        "ANTHROPIC_MODEL", "ANTHROPIC_SMALL_FAST_MODEL",
+        "ANTHROPIC_DEFAULT_OPUS_MODEL", "ANTHROPIC_DEFAULT_SONNET_MODEL", "ANTHROPIC_DEFAULT_HAIKU_MODEL",
+    ]
+    for name in switch_names() { found.push(name.clone()) }
+    if enabled(variables, "CLAUDE_CODE_USE_BEDROCK") {
+        for name in [
+            "AWS_REGION", "AWS_DEFAULT_REGION", "AWS_PROFILE", "AWS_ACCESS_KEY_ID", "AWS_SECRET_ACCESS_KEY", "AWS_SESSION_TOKEN",
+            "AWS_BEARER_TOKEN_BEDROCK", "AWS_CONFIG_FILE", "AWS_SHARED_CREDENTIALS_FILE",
+            "ANTHROPIC_BEDROCK_BASE_URL", "CLAUDE_CODE_SKIP_BEDROCK_AUTH",
+        ] { found.push(name.clone()) }
+    }
+    if enabled(variables, "CLAUDE_CODE_USE_VERTEX") {
+        for name in [
+            "ANTHROPIC_VERTEX_PROJECT_ID", "ANTHROPIC_VERTEX_BASE_URL", "CLOUD_ML_REGION", "GOOGLE_APPLICATION_CREDENTIALS",
+            "CLOUDSDK_CONFIG", "CLAUDE_CODE_SKIP_VERTEX_AUTH",
+        ] { found.push(name.clone()) }
+    }
+    if enabled(variables, "CLAUDE_CODE_USE_FOUNDRY") {
+        for name in ["ANTHROPIC_FOUNDRY_API_KEY", "ANTHROPIC_FOUNDRY_BASE_URL", "ANTHROPIC_FOUNDRY_RESOURCE", "CLAUDE_CODE_SKIP_FOUNDRY_AUTH"] {
+            found.push(name.clone())
+        }
+    }
+    found
+}
+
+// 値は接続先の情報と認証情報を含むので、変数の名前だけを返す
+@derive(std.Eq, std.Show)
+pub struct Connection {
+    pub via: Option<str>
+    pub ignored: Vec<str>
+}
+
+pub fn connection_of(variables: Vec<(str, str)>, pass_api_key: bool) -> Connection {
+    let destinations = switch_names()
+    destinations.push("ANTHROPIC_BASE_URL")
+    if pass_api_key {
+        let via: Option<str> = .None
+        for name in destinations {
+            if via.is_none() && enabled(variables, name) { via = .Some(name.clone()) }
+        }
+        return Connection { via, ignored: [] }
+    }
+    destinations.push("ANTHROPIC_AUTH_TOKEN")
+    let ignored: Vec<str> = []
+    for name in destinations {
+        if enabled(variables, name) { ignored.push(name.clone()) }
+    }
+    Connection { via: .None, ignored }
+}
+
+// 利用者が気付かないうちに API の課金が発生しないように、API キーは指定された場合だけ渡す
+pub fn passed_environment(variables: Vec<(str, str)>, pass_api_key: bool) -> Vec<str> {
+    let allowed = passed_names()
+    // 鍵と接続先の一方だけを渡すと別の接続先に鍵を送ることがあるので、まとめて渡す
+    if pass_api_key {
+        for name in connection_names(variables) { allowed.push(name.clone()) }
+    }
+    let found: Vec<str> = []
+    let bypass = "127.0.0.1,localhost"
+    let proxied = false
+    for i in 0..variables.len() {
+        let name = variables[i].0.clone()
+        let value = variables[i].1.clone()
+        if !allowed.contains(name) { continue }
+        if name.eq_ignore_ascii_case("NO_PROXY") {
+            if !value.is_empty() { bypass = "127.0.0.1,localhost,$value" }
+            continue
+        }
+        if name.eq_ignore_ascii_case("HTTP_PROXY") || name.eq_ignore_ascii_case("HTTPS_PROXY") { proxied = true }
+        found.push("$name=$value")
+    }
+    // 手元の /mcp への接続がプロキシを経由しないようにする
+    if proxied {
+        found.push("NO_PROXY=$bypass")
+        found.push("no_proxy=$bypass")
+    }
+    // MCP のツールの定義が遅延読み込みになると、組み込みのツールなしでは呼び出せない
+    found.push("ENABLE_TOOL_SEARCH=false")
+    found
+}
