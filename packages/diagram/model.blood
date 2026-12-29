@@ -1,0 +1,227 @@
+namespace maat.diagram
+
+pub const MAX_NODES: u64 = 150
+pub const MAX_EDGES: u64 = 300
+pub const MAX_GROUPS: u64 = 30
+pub const MAX_LANES: u64 = 20
+pub const MAX_ATTRIBUTES: u64 = 30
+
+@derive(Copy, std.Eq, std.Show)
+pub enum Direction {
+    LeftToRight
+    TopToBottom
+}
+
+@derive(Copy, std.Eq, std.Show)
+pub enum Kind {
+    Actor
+    ExternalSystem
+    Business
+    Buc
+    Activity
+    UsageScene
+    UseCase
+    Screen
+    Event
+    Timer
+    Context
+    Information
+    State
+    Condition
+    Variation
+    Requirement
+    Question
+    Option
+    Rationale
+    Premise
+    Start
+    End
+}
+
+@derive(Copy, std.Eq, std.Show)
+pub enum Emphasis {
+    Normal
+    Origin
+    Direct
+    Indirect
+    Unaffected
+    Warning
+    Adopted
+}
+
+@derive(Copy, std.Eq, std.Show)
+pub enum LineStyle {
+    Solid
+    Dashed
+}
+
+pub struct Node {
+    pub id: NodeId
+    pub label: Label
+    pub note: Option<Label>
+    pub kind: Kind
+    pub emphasis: Emphasis
+    pub group: Option<GroupId>
+    pub attributes: Vec<Label>
+}
+
+pub struct Edge {
+    pub id: EdgeId
+    pub from: NodeId
+    pub to: NodeId
+    pub label: Option<Label>
+    pub style: LineStyle
+}
+
+pub struct Group {
+    pub id: GroupId
+    pub label: Label
+}
+
+pub struct Graph {
+    pub direction: Direction
+    pub nodes: Vec<Node>
+    pub edges: Vec<Edge>
+    pub groups: Vec<Group>
+}
+
+pub struct Lane {
+    pub id: LaneId
+    pub label: Label
+}
+
+pub struct Step {
+    pub id: NodeId
+    pub label: Label
+    pub note: Option<Label>
+    pub lane: LaneId
+    pub kind: Kind
+    pub emphasis: Emphasis
+}
+
+pub struct Swimlane {
+    pub direction: Direction
+    pub lanes: Vec<Lane>
+    pub steps: Vec<Step>
+    pub flows: Vec<Edge>
+}
+
+pub struct RenderOptions {
+    pub prefix: IdPrefix
+    pub title: Label
+}
+
+pub fn Graph.layout(graph: Graph) -> Layout fails { DiagramError } {
+    check_count(graph.nodes.len(), .Node, MAX_NODES)?
+    check_count(graph.edges.len(), .Edge, MAX_EDGES)?
+    check_count(graph.groups.len(), .Group, MAX_GROUPS)?
+    let loose = false
+    for node in graph.nodes {
+        if node.group.is_none() { loose = true }
+    }
+    let bands: Vec<BandSpec> = []
+    if loose { bands.push(BandSpec { id: .Loose, label: "" }) }
+    let group_bands: Map<str, u64> = Map.new()
+    for group in graph.groups {
+        if group_bands.contains(group.id.value) { fail .DuplicateGroup { id: group.id.clone() } }
+        group_bands.insert(group.id.value.clone(), bands.len())
+        bands.push(BandSpec { id: .Group(group.id.clone()), label: group.label.value.replace("\n", "") })
+    }
+    let nodes: Vec<NodeSpec> = []
+    let index: Map<str, u64> = Map.new()
+    for node in graph.nodes {
+        if index.contains(node.id.value) { fail .DuplicateNode { id: node.id.clone() } }
+        index.insert(node.id.value.clone(), nodes.len())
+        check_count(node.attributes.len(), .Attribute, MAX_ATTRIBUTES)?
+        let band: u64 = 0
+        if node.group is .Some(group) {
+            let .Some(found) = group_bands.lookup(group.value) else {
+                fail .UnknownGroup { node: node.id.clone(), group: group.clone() }
+            }
+            band = found
+        }
+        let attributes: Vec<str> = []
+        for name in node.attributes {
+            attributes.push(name.value.replace("\n", ""))
+        }
+        nodes.push(NodeSpec {
+            id: node.id.clone(),
+            label: node.label.value.clone(),
+            note: note_text(node.note),
+            kind: node.kind,
+            emphasis: node.emphasis,
+            band,
+            attributes,
+        })
+    }
+    let edges = edge_specs(graph.edges, index)?
+    arrange(graph.direction, nodes, edges, bands, [], false)
+}
+
+pub fn Swimlane.layout(swimlane: Swimlane) -> Layout fails { DiagramError } {
+    check_count(swimlane.steps.len(), .Node, MAX_NODES)?
+    check_count(swimlane.flows.len(), .Edge, MAX_EDGES)?
+    check_count(swimlane.lanes.len(), .Lane, MAX_LANES)?
+    let bands: Vec<BandSpec> = []
+    let lane_bands: Map<str, u64> = Map.new()
+    for lane in swimlane.lanes {
+        if lane_bands.contains(lane.id.value) { fail .DuplicateLane { id: lane.id.clone() } }
+        lane_bands.insert(lane.id.value.clone(), bands.len())
+        bands.push(BandSpec { id: .Lane(lane.id.clone()), label: lane.label.value.clone() })
+    }
+    let nodes: Vec<NodeSpec> = []
+    let index: Map<str, u64> = Map.new()
+    for step in swimlane.steps {
+        if index.contains(step.id.value) { fail .DuplicateNode { id: step.id.clone() } }
+        index.insert(step.id.value.clone(), nodes.len())
+        let .Some(band) = lane_bands.lookup(step.lane.value) else {
+            fail .UnknownLane { step: step.id.clone(), lane: step.lane.clone() }
+        }
+        nodes.push(NodeSpec {
+            id: step.id.clone(),
+            label: step.label.value.clone(),
+            note: note_text(step.note),
+            kind: step.kind,
+            emphasis: step.emphasis,
+            band,
+            attributes: [],
+        })
+    }
+    let edges = edge_specs(swimlane.flows, index)?
+    arrange(swimlane.direction, nodes, edges, bands, [], false)
+}
+
+pub fn Graph.render(graph: Graph, options: RenderOptions) -> Svg fails { DiagramError } {
+    Graph.layout(graph)?.to_svg(options)
+}
+
+pub fn Swimlane.render(swimlane: Swimlane, options: RenderOptions) -> Svg fails { DiagramError } {
+    Swimlane.layout(swimlane)?.to_svg(options)
+}
+
+priv fn check_count(count: u64, subject: Subject, limit: u64) -> () fails { DiagramError } {
+    if count > limit { fail .TooMany { subject, limit: Limit { value: limit } } }
+}
+
+priv fn note_text(note: Option<Label>) -> str {
+    if note is .Some(label) { return label.value.replace("\n", "") }
+    ""
+}
+
+priv fn edge_specs(edges: Vec<Edge>, index: Map<str, u64>) -> Vec<EdgeSpec> fails { DiagramError } {
+    let seen: Set<str> = Set.new()
+    let specs: Vec<EdgeSpec> = []
+    for edge in edges {
+        if !seen.insert(edge.id.value.clone()) { fail .DuplicateEdge { id: edge.id.clone() } }
+        let .Some(from) = index.lookup(edge.from.value) else {
+            fail .UnknownNode { edge: edge.id.clone(), node: edge.from.clone() }
+        }
+        let .Some(to) = index.lookup(edge.to.value) else {
+            fail .UnknownNode { edge: edge.id.clone(), node: edge.to.clone() }
+        }
+        let text: str = ""
+        if edge.label is .Some(label) { text = label.value.clone() }
+        specs.push(EdgeSpec { id: edge.id.clone(), from, to, style: edge.style, label: text })
+    }
+    specs
+}

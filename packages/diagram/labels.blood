@@ -1,0 +1,196 @@
+namespace maat.diagram
+
+const END_ROOM: i64 = 10
+const STEP: i64 = 4
+const PASSES: u64 = 3
+
+@derive(Copy)
+priv struct Tag {
+    edge: u64
+    width: i64
+    height: i64
+    fans_out: bool
+    fans_in: bool
+    pinned: bool
+}
+
+@derive(Copy, std.Eq, std.Ord)
+priv struct LegKey {
+    rank: i64
+    short: i64
+    leg: u64
+}
+
+priv fn ranked_legs(across: bool, path: Vec<Point>, tag: Tag) -> Vec<LegKey> {
+    let keys: Vec<LegKey> = []
+    let legs = path.len() - 1
+    for i in 0..legs {
+        let a = path[i]
+        let b = path[i + 1]
+        let flat = a.y == b.y
+        let rank: i64 = if flat == across { 0 } else { 40 }
+        if tag.fans_out {
+            rank += (legs - 1 - i).to_i64()
+        } else if tag.fans_in {
+            rank += i.to_i64()
+        } else if i > 0 && i + 1 < legs {
+            rank += 0
+        } else if i + 1 == legs {
+            rank += 1
+        } else {
+            rank += 2
+        }
+        let length = dist(a.x.value, b.x.value) + dist(a.y.value, b.y.value)
+        keys.push(LegKey { rank, short: 0 - length, leg: i })
+    }
+    keys.sort_by { a, b => a.cmp(b) }
+    keys
+}
+
+priv fn is_free(frame: Frame, solids: Vec<Frame>, strokes: Vec<Frame>) -> bool {
+    let padded = inset(frame, -3)
+    for solid in solids {
+        if padded.overlaps(solid) { return false }
+    }
+    for stroke in strokes {
+        if frame.overlaps(stroke) { return false }
+    }
+    true
+}
+
+// The middle of the longest stretch that no other line crosses, where a caption reads as centred.
+priv fn clearest(from: i64, to: i64, a: Point, b: Point, strokes: Vec<Frame>) -> i64 {
+    let flat = a.y == b.y
+    let cuts: Vec<i64> = [from, to]
+    for stroke in strokes {
+        let meets = if flat { stroke.y <= a.y && a.y <= stroke.bottom() } else { stroke.x <= a.x && a.x <= stroke.right() }
+        if !meets { continue }
+        let at = if flat { stroke.x.value + stroke.width.value / 2 } else { stroke.y.value + stroke.height.value / 2 }
+        if from < at && at < to { cuts.push(at) }
+    }
+    cuts.sort()
+    let best = from
+    let widest: i64 = 0
+    for i in 1..cuts.len() {
+        if cuts[i] - cuts[i - 1] > widest {
+            widest = cuts[i] - cuts[i - 1]
+            best = (cuts[i] + cuts[i - 1]) / 2
+        }
+    }
+    best
+}
+
+priv fn seek_on_leg(a: Point, b: Point, tag: Tag, paths: Vec<Vec<Point>>, leg: u64, solids: Vec<Frame>) -> Option<Frame> {
+    let flat = a.y == b.y
+    let from = if flat { std.num.min(a.x.value, b.x.value) } else { std.num.min(a.y.value, b.y.value) }
+    let to = if flat { std.num.max(a.x.value, b.x.value) } else { std.num.max(a.y.value, b.y.value) }
+    let along = if flat { tag.width } else { tag.height }
+    let first = from + along / 2 + END_ROOM
+    let last = to - along / 2 - END_ROOM
+    if first > last { return .None }
+    let sweep = inset(stroke_box(a, b, 0), 0 - std.num.max(tag.width, tag.height))
+    let near: Vec<Frame> = []
+    for solid in solids {
+        if sweep.overlaps(solid) { near.push(solid) }
+    }
+    let strokes: Vec<Frame> = []
+    for other in 0..paths.len() {
+        for i in 1..paths[other].len() {
+            if other == tag.edge && i - 1 == leg { continue }
+            let box = stroke_box(paths[other][i - 1], paths[other][i], 2)
+            if sweep.overlaps(box) { strokes.push(box) }
+        }
+    }
+    let middle = clearest(from, to, a, b, strokes)
+    let reach = (to - from) / STEP
+    for k in 0..=2 * reach {
+        let step = (k + 1) / 2 * STEP
+        let t = if k % 2 == 1 { middle - step } else { middle + step }
+        if t < first || t > last { continue }
+        let frame = if flat {
+            frame_of(t - tag.width / 2, a.y.value - tag.height / 2, tag.width, tag.height)
+        } else {
+            frame_of(a.x.value - tag.width / 2, t - tag.height / 2, tag.width, tag.height)
+        }
+        if is_free(frame, near, strokes) { return .Some(frame) }
+    }
+    .None
+}
+
+priv struct Placement {
+    frames: Vec<Frame>
+    stuck: Vec<u64>
+}
+
+priv struct Attempt {
+    frames: Vec<Frame>
+    stuck: Vec<u64>
+}
+
+priv fn place_in_order(across: bool, paths: Vec<Vec<Point>>, tags: Vec<Tag>, solids: Vec<Frame>, order: Vec<u64>) -> Attempt {
+    let stuck: Vec<u64> = []
+    let taken: Vec<Frame> = []
+    for solid in solids {
+        taken.push(solid)
+    }
+    let out: Vec<Frame> = []
+    for _ in 0..tags.len() {
+        out.push(frame_of(0, 0, 0, 0))
+    }
+    for at in order {
+        let tag = tags[at]
+        let path = paths[tag.edge].view_of()
+        let points: Vec<Point> = []
+        for point in path {
+            points.push(point)
+        }
+        let found: Option<Frame> = .None
+        let legs = ranked_legs(across, points, tag)
+        for key in legs {
+            found = seek_on_leg(points[key.leg], points[key.leg + 1], tag, paths, key.leg, taken)
+            if found.is_some() { break }
+        }
+        let chosen = frame_of(0, 0, tag.width, tag.height)
+        if found is .Some(frame) {
+            chosen = frame
+        } else {
+            stuck.push(at)
+            let longest = legs[0]
+            for key in legs {
+                if key.short < longest.short { longest = key }
+            }
+            let a = points[longest.leg]
+            let b = points[longest.leg + 1]
+            chosen = frame_of((a.x.value + b.x.value) / 2 - tag.width / 2, (a.y.value + b.y.value) / 2 - tag.height / 2, tag.width, tag.height)
+        }
+        taken.push(chosen)
+        out[at] = chosen
+    }
+    Attempt { frames: out, stuck }
+}
+
+// A caption that found no room goes first on the next try, ahead of those with more places to go.
+priv fn place_tags(across: bool, paths: Vec<Vec<Point>>, tags: Vec<Tag>, solids: Vec<Frame>) -> Placement {
+    let order: Vec<u64> = []
+    for i in 0..tags.len() {
+        if tags[i].pinned { order.push(i) }
+    }
+    for i in 0..tags.len() {
+        if !tags[i].pinned { order.push(i) }
+    }
+    for _ in 0..PASSES {
+        let attempt = place_in_order(across, paths, tags, solids, order)
+        if attempt.stuck.is_empty() { break }
+        let next: Vec<u64> = attempt.stuck.clone()
+        for at in order {
+            if !attempt.stuck.contains(at) { next.push(at) }
+        }
+        order = next
+    }
+    let last = place_in_order(across, paths, tags, solids, order)
+    let stuck: Vec<u64> = []
+    for at in last.stuck {
+        stuck.push(tags[at].edge)
+    }
+    Placement { frames: last.frames.clone(), stuck }
+}

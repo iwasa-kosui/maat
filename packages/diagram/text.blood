@@ -1,0 +1,179 @@
+namespace maat.diagram
+
+const NO_LINE_START: str = "、。，．,.）)」』】〕］]｝}〉》・：；:;！？!?ー々ゝゞぁぃぅぇぉっゃゅょゎァィゥェォッャュョヮ…‥〜～％%"
+const NO_LINE_END: str = "（(「『【〔［[｛{〈《"
+
+priv fn char_size(c: u32) -> u64 {
+    if c < 0x80 {
+        1
+    } else if c < 0x800 {
+        2
+    } else if c < 0x10000 {
+        3
+    } else {
+        4
+    }
+}
+
+priv fn xml_allowed(c: u32) -> bool {
+    c == 0x9 || c == 0xA || (c >= 0x20 && c < 0x7F) || (c >= 0xA0 && c != 0xFFFE && c != 0xFFFF)
+}
+
+priv fn sanitize(value: str) -> str {
+    let out: str = ""
+    let at: u64 = 0
+    for c in value.chars() {
+        let size = char_size(c)
+        if c == 0x9 {
+            out.push(" ")
+        } else if xml_allowed(c) {
+            out.push(value[at..at + size])
+        }
+        at += size
+    }
+    out
+}
+
+// Glyphs cannot be measured here, so advances are estimates in thousandths of an em.
+priv fn advance(c: u32) -> u64 {
+    if c < 0x80 {
+        if c == 'M' || c == 'W' || c == 'm' || c == 'w' || c == '@' || c == '%' { 900 } else { 600 }
+    } else if c < 0x2000 || (c >= 0xFF61 && c <= 0xFF9F) {
+        600
+    } else {
+        1000
+    }
+}
+
+priv fn measure(value: str) -> u64 {
+    let width: u64 = 0
+    for c in value.chars() {
+        width += advance(c)
+    }
+    width
+}
+
+priv struct Cluster {
+    text: str
+    width: u64
+    spaced: bool
+}
+
+priv fn clusters(value: str, keep_words: bool) -> Vec<Cluster> {
+    let out: Vec<Cluster> = []
+    let at: u64 = 0
+    let glue = false
+    let in_word = false
+    let spaced = false
+    for c in value.chars() {
+        let size = char_size(c)
+        let piece = value[at..at + size]
+        at += size
+        if c == ' ' {
+            spaced = true
+            in_word = false
+            continue
+        }
+        let ascii = c < 0x80
+        let attach = NO_LINE_START.contains(piece) || glue || (keep_words && in_word && ascii)
+        if attach && !out.is_empty() {
+            let last = out.len() - 1
+            if spaced {
+                out[last].text.push(" ")
+                out[last].width += advance(' ')
+            }
+            out[last].text.push(piece)
+            out[last].width += advance(c)
+        } else {
+            out.push(Cluster { text: piece.clone(), width: advance(c), spaced })
+        }
+        glue = NO_LINE_END.contains(piece)
+        in_word = ascii
+        spaced = false
+    }
+    out
+}
+
+priv fn wrap_paragraph(value: str, limit: u64, mut lines: Vec<str>) {
+    let pieces: Vec<Cluster> = []
+    for cluster in clusters(value, true) {
+        if cluster.width > limit {
+            let spaced = cluster.spaced
+            let first = true
+            for part in clusters(cluster.text, false) {
+                pieces.push(Cluster { text: part.text.clone(), width: part.width, spaced: first && spaced })
+                first = false
+            }
+        } else {
+            pieces.push(Cluster { text: cluster.text.clone(), width: cluster.width, spaced: cluster.spaced })
+        }
+    }
+    let line: str = ""
+    let width: u64 = 0
+    for piece in pieces {
+        let gap = if piece.spaced && !line.is_empty() { advance(' ') } else { 0 }
+        if !line.is_empty() && width + gap + piece.width > limit {
+            lines.push(line.clone())
+            line = piece.text.clone()
+            width = piece.width
+        } else {
+            if gap > 0 { line.push(" ") }
+            line.push(piece.text)
+            width += gap + piece.width
+        }
+    }
+    if !line.is_empty() { lines.push(move line) }
+}
+
+const TITLE_FONT: u64 = 13
+const NOTE_FONT: u64 = 11
+
+priv fn line_height(font: u64) -> i64 { (font + 5).to_i64() }
+
+priv fn text_width(value: str, font: u64) -> i64 {
+    ((measure(value) * font + 999) / 1000).to_i64()
+}
+
+priv fn shortened(value: str, font: u64, max_width: u64) -> str {
+    let out: str = ""
+    let at: u64 = 0
+    let room = max_width.to_i64() - text_width("…", font)
+    for c in value.chars() {
+        let size = char_size(c)
+        let next = out.clone()
+        next.push(value[at..at + size])
+        if text_width(next, font) > room { break }
+        out = next
+        at += size
+    }
+    out.push("…")
+    out
+}
+
+priv fn wrapped(value: str, font: u64, max_width: u64) -> Vec<str> {
+    let lines: Vec<str> = []
+    for paragraph in value.split("\n") {
+        wrap_paragraph(paragraph, max_width * 1000 / font, mut lines)
+    }
+    lines
+}
+
+priv fn is_widowed(lines: Vec<str>) -> bool {
+    lines.len() > 1 && measure(lines[lines.len() - 1]) <= 2000
+}
+
+priv fn clamp_lines(value: str, font: u64, max_width: u64, max_lines: u64) -> Vec<str> {
+    let lines = wrapped(value, font, max_width)
+    let narrower = max_width
+    while is_widowed(lines) && narrower > max_width * 3 / 4 {
+        narrower -= font
+        let again = wrapped(value, font, narrower)
+        if again.len() != lines.len() { break }
+        lines = again
+    }
+    if lines.len() > max_lines {
+        lines.truncate(max_lines)
+        lines[max_lines - 1] = shortened(lines[max_lines - 1], font, max_width)
+    }
+    lines
+}
