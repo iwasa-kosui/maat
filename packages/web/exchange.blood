@@ -17,6 +17,8 @@ priv const ROUTE_PLAN: u32 = 14
 priv const ROUTE_CANCEL: u32 = 15
 priv const ROUTE_AGENT: u32 = 16
 priv const ROUTE_MCP: u32 = 17
+priv const ROUTE_CONFIRM: u32 = 18
+priv const ROUTE_DISCARD: u32 = 19
 
 priv const MAX_BODY_BYTES: u64 = 65_536
 
@@ -30,7 +32,10 @@ priv struct Site {
 }
 
 @derive(std.Json)
-priv struct WireSay { text: str }
+priv struct WireSay {
+    text: str
+    session: Option<bool>
+}
 
 @derive(std.Json)
 priv struct WireView {
@@ -75,6 +80,8 @@ priv layer MaatExchange(site: Site): http.Exchange
         add_post(mut b, "/api/withdraw", ROUTE_WITHDRAW)?
         add_post(mut b, "/api/reaffirm", ROUTE_REAFFIRM)?
         add_post(mut b, "/api/reopen", ROUTE_REOPEN)?
+        add_post(mut b, "/api/confirm", ROUTE_CONFIRM)?
+        add_post(mut b, "/api/discard", ROUTE_DISCARD)?
         add_post(mut b, "/api/undo", ROUTE_UNDO)?
         add_get(mut b, "/api/plan", ROUTE_PLAN)?
         add_post(mut b, "/api/task/status", ROUTE_TASK_STATUS)?
@@ -146,13 +153,14 @@ priv fn route(
         let state = try workspace_state(cache, site.project, selected, site.configured, site.hint)
         match move state {
             .Ok(found) => {
-                let .Some(shown) = found else { fail refusal(404, "question-not-found", "指定された問いが見つかりません") }
+                let .Some(shown) = found else { fail refusal(404, "question-not-found", "指定された論点が見つかりません") }
                 .Reply(json_reply(200, std.json.encode(shown)))
             },
             .Err(error) => fail app_refusal(error),
         }
     } else if id == ROUTE_VIEW {
         let query = std.bytes.to_str(req.query()) catch { _malformed => fail bad_view() }
+        if query.starts_with("view=figure&") { return .Reply(figure_reply(query)?) }
         let asked = view_of_query(query)?
         if asked.request is .Roadmap(scope) {
             .Reply(json_reply(200, std.json.encode(roadmap_view(scope, asked.detail)?)))
@@ -165,6 +173,8 @@ priv fn route(
         .Reply(cancel_reply()?)
     } else if id == ROUTE_MESSAGE {
         submit(site, body_text(req)?)?
+    } else if id == ROUTE_CONFIRM {
+        .Reply(confirm_reply(body_text(req)?)?)
     } else {
         let command = command_of(id, body_text(req)?)?
         let done = try execute(command)
@@ -193,6 +203,14 @@ priv fn submit(site: Site, body: str) -> http.Outcome
         fail refusal(409, "busy", "応答を生成中です。完了してから送信してください")
     }
     maat.app.HostedTurns.rearm()
+    // 画面が別のセッションの論点に答えている場合だけ、その論点をチャット履歴に残す
+    if wire.session == .Some(true) && ChatDesk.take_posed() is .Some(posed) {
+        let recorded = try maat.app.record_question(posed.0, posed.1)
+        if move recorded is .Err(error) {
+            ChatDesk.release()
+            fail app_refusal(error)
+        }
+    }
     let heard = try maat.app.hear(text)
     match move heard {
         .Ok(prompt) => ChatDesk.submit(prompt),

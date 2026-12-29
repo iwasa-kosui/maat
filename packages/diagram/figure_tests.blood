@@ -1,0 +1,536 @@
+namespace maat.diagram
+
+priv fn widths() -> Vec<FigureWidth> fails { DiagramError } { [FigureWidth.new(760)?, FigureWidth.new(1080)?] }
+
+priv fn is_numbered(layout: FigureLayout, text: FigureText) -> bool {
+    text.container is .Some(holder) && layout.boxes[holder].role == .Badge
+}
+
+priv fn figure_clean(layout: FigureLayout) -> bool {
+    for i in 0..layout.texts.len() {
+        let text = layout.texts[i]
+        if text.font < 12 || !layout.canvas.encloses(text.frame) { return false }
+        if text.container is .Some(holder) {
+            if !layout.boxes[holder].frame.encloses(text.frame) { return false }
+        }
+        for j in i + 1..layout.texts.len() {
+            if text.frame.overlaps(layout.texts[j].frame) { return false }
+        }
+        for stroke in layout.strokes {
+            // A numbered mark sits on its own line by design.
+            if stroke.key == text.key && is_numbered(layout, text) { continue }
+            for k in 1..stroke.points.len() {
+                if segment_hits(stroke.points[k - 1], stroke.points[k], text.frame) { return false }
+            }
+        }
+    }
+    let solids: Vec<Frame> = []
+    for part in layout.boxes {
+        if !layout.canvas.encloses(part.frame) { return false }
+        if part.role == .Card || part.role == .Symbol || part.role == .Bubble { solids.push(part.frame) }
+    }
+    for i in 0..solids.len() {
+        for j in i + 1..solids.len() {
+            if solids[i].overlaps(solids[j]) && !solids[i].encloses(solids[j]) && !solids[j].encloses(solids[i]) { return false }
+        }
+        for stroke in layout.strokes {
+            for k in 1..stroke.points.len() {
+                if segment_hits(stroke.points[k - 1], stroke.points[k], solids[i]) { return false }
+            }
+        }
+    }
+    true
+}
+
+priv fn boxes_of(layout: FigureLayout, role: FigureRole) -> Vec<FigureBox> {
+    let out: Vec<FigureBox> = []
+    for part in layout.boxes {
+        if part.role == role { out.push(FigureBox { key: part.key.clone(), role: part.role, frame: part.frame }) }
+    }
+    out
+}
+
+priv fn box_of(layout: FigureLayout, role: FigureRole, key: str) -> Frame {
+    for part in layout.boxes {
+        if part.role == role && part.key == key { return part.frame }
+    }
+    frame_of(0, 0, 0, 0)
+}
+
+priv fn shows(layout: FigureLayout, value: str) -> bool {
+    for text in layout.texts {
+        if std.text.join(text.lines, "").contains(value) { return true }
+    }
+    false
+}
+
+priv fn drawn_svg(layout: FigureLayout) -> str fails { DiagramError } {
+    "${layout.to_svg(options("図")?).text()}"
+}
+
+priv fn every_figure(width: FigureWidth) -> Vec<FigureLayout> fails { DiagramError } {
+    [
+        JourneyMap.layout(fx_journey()?, width)?,
+        JourneyMap.layout(fx_journey_full()?, width)?,
+        JourneyMap.layout(fx_journey_small()?, width)?,
+        ServiceBlueprint.layout(fx_blueprint()?, width)?,
+        ServiceBlueprint.layout(fx_blueprint_full()?, width)?,
+        ServiceBlueprint.layout(fx_blueprint_small()?, width)?,
+        DecisionTable.layout(fx_table()?, width)?,
+        DecisionTable.layout(fx_table_full()?, width)?,
+        DecisionTable.layout(fx_table_small()?, width)?,
+        RobustnessDiagram.layout(fx_robustness()?, width)?,
+        RobustnessDiagram.layout(fx_robustness_full()?, width)?,
+        RobustnessDiagram.layout(fx_robustness_small()?, width)?,
+        VoiceConflict.layout(fx_voices()?, width)?,
+        VoiceConflict.layout(fx_voices_full()?, width)?,
+    ]
+}
+
+test "figures have no overlapping or overflowing text at both widths" {
+    for width in widths()? {
+        for layout in every_figure(width)? {
+            assert figure_clean(layout)
+            assert layout.canvas.width.value >= width.to_u64().to_i64()
+        }
+    }
+}
+
+test "only figures with many columns grow past the asked width" {
+    let narrow = FigureWidth.new(760)?
+    assert JourneyMap.layout(fx_journey()?, narrow)?.canvas.width.value == 760
+    assert ServiceBlueprint.layout(fx_blueprint()?, narrow)?.canvas.width.value == 760
+    assert DecisionTable.layout(fx_table()?, narrow)?.canvas.width.value == 760
+    assert RobustnessDiagram.layout(fx_robustness_full()?, narrow)?.canvas.width.value == 760
+    assert VoiceConflict.layout(fx_voices_full()?, narrow)?.canvas.width.value == 760
+    assert JourneyMap.layout(fx_journey_full()?, narrow)?.canvas.width.value > 760
+    assert DecisionTable.layout(fx_table_full()?, narrow)?.canvas.width.value > 760
+}
+
+test "every word is drawn with a figure style of at least 12px" {
+    for layout in every_figure(FigureWidth.new(760)?)? {
+        let source = drawn_svg(layout)?
+        let parts = source.split("<text class=\"")
+        assert parts.len() > 1
+        for i in 1..parts.len() {
+            assert parts[i].starts_with("mt-fx-")
+        }
+        for small in ["font-size:8px", "font-size:9px", "font-size:10px"] {
+            assert !source.contains(small)
+        }
+    }
+}
+
+test "figures are deterministic, named and free of external references" {
+    let first = every_figure(FigureWidth.new(1080)?)?
+    let second = every_figure(FigureWidth.new(1080)?)?
+    for i in 0..first.len() {
+        let source = drawn_svg(first[i])?
+        assert source == drawn_svg(second[i])?
+        assert source.contains("role=\"img\"")
+        assert source.contains("<title id=\"t1-title\">図</title>")
+        assert source.contains("data-id=\"")
+        assert source.contains("#t1 .mt-fx-head")
+        for banned in ["<script", "foreignObject", "href", "@import", " onload"] {
+            assert !source.contains(banned)
+        }
+    }
+}
+
+test "a journey map keeps rows and columns aligned and drops empty rows" {
+    let layout = JourneyMap.layout(fx_journey()?, FigureWidth.new(1080)?)?
+    let columns = boxes_of(layout, .Column)
+    assert columns.len() == 5
+    for i in 1..columns.len() {
+        assert columns[i].frame.width == columns[0].frame.width
+        assert columns[i].frame.y == columns[0].frame.y
+        assert columns[i].frame.x == columns[i - 1].frame.right()
+    }
+    let rows = boxes_of(layout, .Row)
+    assert rows.len() == 7
+    for i in 1..rows.len() {
+        assert rows[i].frame.y == rows[i - 1].frame.bottom()
+    }
+    let small = JourneyMap.layout(fx_journey_small()?, FigureWidth.new(760)?)?
+    let kept = boxes_of(small, .Row)
+    assert kept.len() == 3
+    assert kept[0].key == "行動"
+    assert kept[1].key == "感情"
+    assert kept[2].key == "課題"
+    assert !shows(small, "タッチポイント")
+}
+
+test "a journey map draws feelings, speech, focus and guesses" {
+    let layout = JourneyMap.layout(fx_journey()?, FigureWidth.new(1080)?)?
+    let marks = boxes_of(layout, .Mark)
+    assert marks.len() == 5
+    let lowest = box_of(layout, .Mark, "extend")
+    for mark in marks {
+        assert mark.frame.y <= lowest.y
+    }
+    let source = drawn_svg(layout)?
+    assert source.contains("class=\"mt-focus\"")
+    assert source.contains("class=\"mt-face-focus\"")
+    assert source.contains("class=\"mt-zero\"")
+    assert source.contains("class=\"mt-guess\"")
+    assert source.contains("aria-label=\"段階「延長する」の課題: 往復で1時間かかる\"")
+    assert source.contains("段階「延長する」の感情: 非常に不満（-2）")
+    assert source.contains("段階4「延長する」（注目）")
+    assert source.contains("現状（As-Is）")
+    assert shows(layout, "仮説")
+}
+
+test "a journey map refuses bad counts, ids and focus" {
+    let width = FigureWidth.new(760)?
+    let lone = fx_journey()?
+    lone.stages = [fx_stage("only", "借りる", "", "", "", .None, "", "", "")?]
+    assert (try JourneyMap.layout(lone, width)).is_err()
+    let many = fx_journey()?
+    for i in 0..4 {
+        many.stages.push(fx_stage("more$i", "返す", "", "", "", .None, "", "", "")?)
+    }
+    assert (try JourneyMap.layout(many, width)).is_err()
+    let twice = fx_journey()?
+    twice.stages[1].id = fx_id("borrow")?
+    assert (try JourneyMap.layout(twice, width)).is_err()
+    let lost = fx_journey()?
+    lost.focus = [fx_id("nowhere")?]
+    assert (try JourneyMap.layout(lost, width)).is_err()
+}
+
+test "a blueprint aligns its layers and places the three lines between them" {
+    let layout = ServiceBlueprint.layout(fx_blueprint_full()?, FigureWidth.new(1080)?)?
+    assert box_of(layout, .Card, "see-date").y == box_of(layout, .Card, "call").y
+    assert box_of(layout, .Card, "see-date").height == box_of(layout, .Card, "post").height
+    assert box_of(layout, .Card, "check").y == box_of(layout, .Card, "rewrite").y
+    let lines: Vec<i64> = []
+    for stroke in layout.strokes {
+        if stroke.key.ends_with("ライン") || stroke.key.ends_with("境界線") { lines.push(stroke.points[0].y.value) }
+    }
+    assert lines.len() == 3
+    assert box_of(layout, .Card, "call").bottom().value < lines[0]
+    assert lines[0] < box_of(layout, .Card, "phone").y.value
+    assert box_of(layout, .Card, "web").bottom().value < lines[1]
+    assert lines[1] < box_of(layout, .Card, "check").y.value
+    assert box_of(layout, .Card, "collect").bottom().value < lines[2]
+    assert lines[2] < box_of(layout, .Card, "holds").y.value
+    for name in ["インタラクションライン", "可視境界線", "内部インタラクションライン"] {
+        assert shows(layout, name)
+    }
+}
+
+test "a blueprint explains only the marks it uses and omits missing evidence" {
+    let full = ServiceBlueprint.layout(fx_blueprint_full()?, FigureWidth.new(760)?)?
+    assert shows(full, "失敗ポイント")
+    assert shows(full, "待ち時間")
+    assert shows(full, "未検証の内容")
+    assert shows(full, "所要時間 約3分")
+    let small = ServiceBlueprint.layout(fx_blueprint_small()?, FigureWidth.new(760)?)?
+    assert !shows(small, "失敗ポイント")
+    assert !shows(small, "物的エビデンス")
+    assert shows(small, "サポートプロセス")
+    let source = drawn_svg(full)?
+    assert source.contains("class=\"mt-focus-pane\"")
+    assert source.contains("class=\"mt-pane mt-dash\"")
+    assert source.contains("フロントステージ（段階「延長を申し込む」）: 電話を受ける、所要時間 約3分、待ち時間（注目）")
+    assert source.contains("つながり: 延長を申し込む から 電話を受ける")
+}
+
+test "a blueprint refuses broken references" {
+    let width = FigureWidth.new(760)?
+    let stray = fx_blueprint()?
+    stray.cards[0].stage = fx_id("nowhere")?
+    assert (try ServiceBlueprint.layout(stray, width)).is_err()
+    let dangling = fx_blueprint()?
+    dangling.arrows = [fx_arrow("9", "call", "ghost")?]
+    assert (try ServiceBlueprint.layout(dangling, width)).is_err()
+    let looped = fx_blueprint()?
+    looped.arrows = [fx_arrow("9", "call", "call")?]
+    assert (try ServiceBlueprint.layout(looped, width)).is_err()
+    let lone = fx_blueprint_small()?
+    lone.stages = [fx_step("ask", "申し込む")?]
+    assert (try ServiceBlueprint.layout(lone, width)).is_err()
+}
+
+test "a decision table keeps a grid with double lines between its quadrants" {
+    let layout = DecisionTable.layout(fx_table_full()?, FigureWidth.new(1080)?)?
+    let columns = boxes_of(layout, .Column)
+    assert columns.len() == 12
+    for i in 1..columns.len() {
+        assert columns[i].frame.width == columns[0].frame.width
+        assert columns[i].frame.x == columns[i - 1].frame.right()
+    }
+    let rows = boxes_of(layout, .Row)
+    assert rows.len() == 7
+    assert rows[4].frame.y.value == rows[3].frame.bottom().value + DOUBLE_LINE
+    for cell in boxes_of(layout, .Cell) {
+        let level = false
+        for row in rows {
+            if row.frame.y == cell.frame.y && row.frame.height == cell.frame.height { level = true }
+        }
+        assert level
+    }
+    for word in ["条件", "結果", "規則", "未決", "漏れ", "矛盾", "仮説", "―"] {
+        assert shows(layout, word)
+    }
+}
+
+test "a decision table marks the undecided rule in blue and reads every rule" {
+    let layout = DecisionTable.layout(fx_table()?, FigureWidth.new(760)?)?
+    let source = drawn_svg(layout)?
+    assert source.contains("class=\"mt-blue-fill\"")
+    assert source.contains("class=\"mt-open-edge\"")
+    assert source.contains("aria-label=\"規則3（未決）\"")
+    assert source.contains("規則3: 予約が入っているが「はい」、延長した回数が「0回」、の場合、延長は「未決」（未決）。")
+    assert !source.contains("class=\"mt-focus\"")
+}
+
+test "a decision table refuses short rules, excess rules and unknown focus" {
+    let width = FigureWidth.new(760)?
+    let short = fx_table()?
+    short.rules[0] = fx_rule("r1", "はい", "できる")?
+    assert (try DecisionTable.layout(short, width)).is_err()
+    let empty = fx_table()?
+    empty.rules = []
+    assert (try DecisionTable.layout(empty, width)).is_err()
+    let many = fx_table()?
+    for i in 0..MAX_RULES {
+        many.rules.push(fx_rule("x$i", "はい/0回", "できる")?)
+    }
+    assert (try DecisionTable.layout(many, width)).is_err()
+    let lost = fx_table()?
+    lost.focus = [ColumnId.new("nowhere")?]
+    assert (try DecisionTable.layout(lost, width)).is_err()
+}
+
+priv fn symbol_centre(frame: Frame) -> i64 { frame.right().value - 25 }
+
+test "robustness symbols stand in four columns by kind" {
+    let layout = RobustnessDiagram.layout(fx_robustness_full()?, FigureWidth.new(1080)?)?
+    let screen = symbol_centre(box_of(layout, .Symbol, "screen"))
+    let judge = symbol_centre(box_of(layout, .Symbol, "judge"))
+    let loan = symbol_centre(box_of(layout, .Symbol, "loan"))
+    assert box_of(layout, .Symbol, "member").right().value < screen
+    assert screen < judge
+    assert judge < loan
+    assert symbol_centre(box_of(layout, .Symbol, "desk")) == screen
+    assert symbol_centre(box_of(layout, .Symbol, "auth")) == judge
+    assert symbol_centre(box_of(layout, .Symbol, "card")) == loan
+    for heading in ["アクター", "バウンダリ", "コントロール", "エンティティ", "延長回数", "会員番号"] {
+        assert shows(layout, heading)
+    }
+}
+
+test "only the connections robustness analysis allows are left unmarked" {
+    let kinds: [RobustnessKind; 4] = [.Actor, .Boundary, .Control, .Entity]
+    let allowed: u64 = 0
+    for a in kinds {
+        for b in kinds {
+            assert RobustnessKind.may_connect(a, b) == RobustnessKind.may_connect(b, a)
+            if RobustnessKind.may_connect(a, b) { allowed += 1 }
+        }
+    }
+    assert allowed == 7
+    let clean = drawn_svg(RobustnessDiagram.layout(fx_robustness()?, FigureWidth.new(760)?)?)?
+    assert !clean.contains("class=\"mt-warn-edge")
+    assert !clean.contains("接続の規則に反する")
+    assert clean.contains("class=\"mt-symbol-focus\"")
+    assert clean.contains("mt-fx-label mt-fx-accent")
+    let broken = drawn_svg(RobustnessDiagram.layout(fx_robustness_full()?, FigureWidth.new(760)?)?)?
+    assert broken.contains("class=\"mt-warn-edge\"")
+    assert broken.contains("つながり: 延長画面 と 貸出（接続の規則に反する）")
+    assert broken.contains("class=\"mt-symbol mt-dash\"")
+}
+
+test "the order within a column removes avoidable crossings" {
+    let columns: Vec<u64> = [1, 1, 2, 2]
+    let pairs: Vec<(u64, u64)> = [(0, 3), (1, 2)]
+    let place = untangled(columns, pairs)
+    assert crossings(columns, pairs, place) == 0
+}
+
+priv fn shuffled(seed: u64, elements: u64, links: u64) -> RobustnessDiagram fails { DiagramError } {
+    let out = RobustnessDiagram { elements: [], associations: [], focus: [] }
+    let kinds: [RobustnessKind; 4] = [.Actor, .Boundary, .Control, .Entity]
+    let state = (seed * 2654435761 + 12345) % 2147483648
+    for i in 0..elements {
+        state = (state * 1103515245 + 12345) % 2147483648
+        let text = if state % 3 == 0 { "延長できるかどうかを確かめて結果を記録する" } else { "貸出" }
+        out.elements.push(fx_element("n$i", kinds[(state / 65536) % 4], text)?)
+    }
+    for i in 0..links {
+        state = (state * 1103515245 + 12345) % 2147483648
+        let from = (state / 65536) % elements
+        state = (state * 1103515245 + 12345) % 2147483648
+        let to = (state / 65536) % (elements - 1)
+        if to >= from { to += 1 }
+        out.associations.push(Association { id: EdgeId.new("e$i")?, from: fx_id("n$from")?, to: fx_id("n$to")?, basis: .Grounded })
+    }
+    out
+}
+
+test "shuffled robustness diagrams keep lines off names and symbols" {
+    for seed in 0..12u64 {
+        for width in widths()? {
+            assert figure_clean(RobustnessDiagram.layout(shuffled(seed, 14, 20)?, width)?)
+        }
+    }
+}
+
+test "shuffled blueprint arrows stay off the cards" {
+    for seed in 0..12u64 {
+        let input = fx_blueprint_full()?
+        input.arrows = []
+        let count = input.cards.len()
+        let state = (seed * 2654435761 + 12345) % 2147483648
+        for i in 0..14u64 {
+            state = (state * 1103515245 + 12345) % 2147483648
+            let from = (state / 65536) % count
+            state = (state * 1103515245 + 12345) % 2147483648
+            let to = (state / 65536) % (count - 1)
+            if to >= from { to += 1 }
+            input.arrows.push(BlueprintArrow { id: EdgeId.new("a$i")?, from: input.cards[from].id.clone(), to: input.cards[to].id.clone() })
+        }
+        for width in widths()? {
+            assert figure_clean(ServiceBlueprint.layout(input, width)?)
+        }
+    }
+}
+
+test "clashing voices face each other" {
+    let layout = VoiceConflict.layout(fx_voices()?, FigureWidth.new(760)?)?
+    let a = box_of(layout, .Bubble, "borrower")
+    let b = box_of(layout, .Bubble, "waiter")
+    assert a.y == b.y
+    assert a.height == b.height
+    assert a.right() < b.x
+    let mark = box_of(layout, .Mark, "c1")
+    assert a.right() < mark.x && mark.right() < b.x
+    assert shows(layout, "対立")
+    let source = drawn_svg(layout)?
+    assert source.contains("aria-label=\"対立: 借りている会員 と 予約して待っている会員\"")
+    assert source.contains("借りている会員の要望: もうちょっと読みたい")
+}
+
+test "six voices number their clashes and every pair of clashes is kept" {
+    let width = FigureWidth.new(760)?
+    let layout = VoiceConflict.layout(fx_voices_full()?, width)?
+    assert boxes_of(layout, .Bubble).len() == 6
+    assert shows(layout, "窓口の職員 と 電話しか使わない会員: 電話の受付")
+    let source = drawn_svg(layout)?
+    assert source.contains("class=\"mt-bubble-focus\"")
+    assert source.contains("class=\"mt-bubble mt-dash\"")
+
+    let crowded = fx_voices_full()?
+    crowded.clashes = []
+    let ids: [str; 6] = ["borrower", "waiter", "desk", "phone", "chief", "dev"]
+    let next: u64 = 0
+    for i in 0..6 {
+        for j in i + 1..6 {
+            crowded.clashes.push(fx_clash("k$next", ids[i], ids[j], "")?)
+            next += 1
+        }
+    }
+    let dense = VoiceConflict.layout(crowded, width)?
+    assert dense.strokes.len() == MAX_CLASHES
+    for text in dense.texts {
+        assert dense.canvas.encloses(text.frame)
+    }
+}
+
+test "voices refuse bad counts and clashes" {
+    let width = FigureWidth.new(760)?
+    let lone = fx_voices()?
+    lone.voices = [fx_voice("borrower", "会員", "読みたい")?]
+    lone.clashes = []
+    assert (try VoiceConflict.layout(lone, width)).is_err()
+    let many = fx_voices_full()?
+    many.voices.push(fx_voice("extra", "会員", "読みたい")?)
+    assert (try VoiceConflict.layout(many, width)).is_err()
+    let own = fx_voices()?
+    own.clashes = [fx_clash("c1", "borrower", "borrower", "")?]
+    assert (try VoiceConflict.layout(own, width)).is_err()
+    let lost = fx_voices()?
+    lost.clashes = [fx_clash("c1", "borrower", "ghost", "")?]
+    assert (try VoiceConflict.layout(lost, width)).is_err()
+}
+
+test "figure widths outside the range are refused" {
+    assert (try FigureWidth.new(MIN_FIGURE_WIDTH - 1)).is_err()
+    assert (try FigureWidth.new(MAX_FIGURE_WIDTH + 1)).is_err()
+    assert (try FigureWidth.new(MIN_FIGURE_WIDTH)).is_ok()
+    for layout in every_figure(FigureWidth.new(MIN_FIGURE_WIDTH)?)? {
+        assert figure_clean(layout)
+    }
+}
+
+priv fn long_label(head: str) -> Label fails { DiagramError } {
+    let out: str = head.clone()
+    for _ in 0..8u64 {
+        out.push("予約が入っている本は延長できません。")
+    }
+    label(out)?
+}
+
+test "long japanese wraps without truncation in every figure" {
+    let journey = fx_journey()?
+    journey.stages[0].actions[0].text = long_label("行動")?
+    journey.stages[1].thoughts[0].text = long_label("声")?
+    journey.stages[2].pains[0].text = long_label("困")?
+    journey.stages[3].label = long_label("段階")?
+    let blueprint = fx_blueprint()?
+    blueprint.cards[0].text = long_label("物")?
+    let table = fx_table()?
+    table.conditions[0].label = long_label("条件の名前")?
+    table.rules[0].conditions[0] = long_label("値")?
+    let robustness = fx_robustness()?
+    robustness.elements[2].label = long_label("判定")?
+    let voices = fx_voices()?
+    voices.voices[0].quote = long_label("声")?
+    for width in widths()? {
+        let all: Vec<FigureLayout> = [
+            JourneyMap.layout(journey, width)?,
+            ServiceBlueprint.layout(blueprint, width)?,
+            DecisionTable.layout(table, width)?,
+            RobustnessDiagram.layout(robustness, width)?,
+            VoiceConflict.layout(voices, width)?,
+        ]
+        for layout in all {
+            assert figure_clean(layout)
+            for text in layout.texts {
+                for line in text.lines {
+                    assert !line.ends_with("…")
+                    for mark in ["、", "。", "」", "っ", "ょ"] {
+                        assert !line.starts_with(mark)
+                    }
+                }
+            }
+        }
+    }
+}
+
+test "lines break between phrases and leave no single character behind" {
+    let lines = folded("レシートで期限を確かめる", .Body, 100)
+    assert lines[0] == "レシートで"
+    assert lines[1] == "期限を確かめる"
+    let chip = folded("取り置きメール", .Body, 90)
+    assert chip.len() == 2
+    assert measure(chip[1]) >= 2000
+    assert std.text.join(chip, "") == "取り置きメール"
+    let kind = folded("視聴覚資料", .Body, 56)
+    assert measure(kind[kind.len() - 1]) >= 2000
+}
+
+test "hostile text is escaped in every figure" {
+    let hostile = "<script>alert(\"x\")</script>"
+    let journey = fx_journey()?
+    journey.persona.name = label(hostile)?
+    journey.stages[0].actions[0] = fx_say("\"><script>", hostile)?
+    let voices = fx_voices()?
+    voices.voices[0].quote = label(hostile)?
+    let width = FigureWidth.new(760)?
+    for layout in [JourneyMap.layout(journey, width)?, VoiceConflict.layout(voices, width)?] {
+        assert !drawn_svg(layout)?.contains("<script")
+    }
+    assert drawn_svg(JourneyMap.layout(journey, width)?)?.contains("data-id=\"&quot;&gt;&lt;script&gt;\"")
+}

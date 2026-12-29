@@ -1,0 +1,360 @@
+namespace maat.diagram
+
+pub const MIN_VOICES: u64 = 2
+pub const MAX_VOICES: u64 = 6
+pub const MAX_CLASHES: u64 = 15
+
+const BUBBLE_GAP: i64 = 20
+const PERSON_ROOM: i64 = 84
+const CHANNEL: i64 = 104
+const TAIL: i64 = 12
+
+pub struct Voice {
+    pub id: NodeId
+    pub stance: Label
+    pub quote: Label
+    pub source: Option<Label>
+    pub basis: Basis
+}
+
+pub struct Clash {
+    pub id: EdgeId
+    pub first: NodeId
+    pub second: NodeId
+    pub about: Option<Label>
+}
+
+pub struct VoiceConflict {
+    pub voices: Vec<Voice>
+    pub clashes: Vec<Clash>
+    pub focus: Vec<NodeId>
+}
+
+priv struct Chairs {
+    side: Vec<u64>
+    row: Vec<u64>
+    rows: u64
+}
+
+priv fn check_voices(conflict: VoiceConflict) -> Set<str> fails { DiagramError } {
+    check_range(conflict.voices.len(), .Voice, MIN_VOICES, MAX_VOICES)?
+    check_count(conflict.clashes.len(), .Clash, MAX_CLASHES)?
+    let seen: Set<str> = Set.new()
+    for voice in conflict.voices {
+        claim(mut seen, voice.id)?
+    }
+    let clashes: Set<str> = Set.new()
+    for clash in conflict.clashes {
+        if !clashes.insert(clash.id.value.clone()) { fail .DuplicateEdge { id: clash.id.clone() } }
+        if !seen.contains(clash.first.value) { fail .UnknownEnd { edge: clash.id.clone(), node: clash.first.clone() } }
+        if !seen.contains(clash.second.value) { fail .UnknownEnd { edge: clash.id.clone(), node: clash.second.clone() } }
+        if clash.first == clash.second { fail .SelfLink { edge: clash.id.clone() } }
+    }
+    focus_set(conflict.focus, seen)?
+}
+
+priv fn first_free(taken: Vec<bool>, side: u64) -> u64 {
+    let row: u64 = 0
+    while row * 2 + side < taken.len() && taken[row * 2 + side] {
+        row += 1
+    }
+    row
+}
+
+priv fn seat(mut seats: Chairs, mut taken: Vec<bool>, voice: u64, side: u64, row: u64) {
+    taken[row * 2 + side] = true
+    seats.side[voice] = side
+    seats.row[voice] = row
+    seats.rows = std.num.max(seats.rows, row + 1)
+}
+
+priv fn seated(count: u64, pairs: Vec<(u64, u64)>) -> Chairs {
+    let seats = Chairs { side: Vec.filled(count, 2), row: Vec.filled(count, 0), rows: 0 }
+    let taken: Vec<bool> = Vec.filled(count * 2, false)
+    for pair in pairs {
+        let a = pair.0
+        let b = pair.1
+        let a_seated = seats.side[a] < 2
+        let b_seated = seats.side[b] < 2
+        if a_seated && b_seated { continue }
+        if !a_seated && !b_seated {
+            let row = seats.rows
+            seat(mut seats, mut taken, a, 0, row)
+            seat(mut seats, mut taken, b, 1, row)
+            continue
+        }
+        let held = if a_seated { a } else { b }
+        let other = if a_seated { b } else { a }
+        let side = 1 - seats.side[held]
+        let row = seats.row[held]
+        if row * 2 + side < taken.len() && taken[row * 2 + side] { row = first_free(taken, side) }
+        seat(mut seats, mut taken, other, side, row)
+    }
+    for voice in 0..count {
+        if seats.side[voice] < 2 { continue }
+        let left = first_free(taken, 0)
+        let right = first_free(taken, 1)
+        let side: u64 = if left <= right { 0 } else { 1 }
+        seat(mut seats, mut taken, voice, side, if side == 0 { left } else { right })
+    }
+    seats
+}
+
+priv fn put_bubble(mut sheet: Sheet, class: str, frame: Frame, side: u64) {
+    let x = frame.x.value
+    let y = frame.y.value
+    let w = frame.width.value
+    let h = frame.height.value
+    let right_tail: str = if side == 1 { "V${y + 20}l$TAIL 8l-$TAIL 8" } else { "" }
+    let left_tail: str = if side == 0 { "V${y + 36}l-$TAIL -8l$TAIL -8" } else { "" }
+    put_path(
+        mut sheet,
+        class,
+        "M${x + 14} ${y}H${x + w - 14}q14 0 14 14${right_tail}V${y + h - 14}q0 14-14 14H${x + 14}q-14 0-14-14${left_tail}V${y + 14}q0-14 14-14z",
+    )
+}
+
+priv fn put_bolt(mut sheet: Sheet, x: i64, y: i64) {
+    put_circle(mut sheet, "mt-clash-disc", x, y, 15)
+    put_path(mut sheet, "mt-warn-sign", "M${x + 2} ${y - 11}l-9 13h6l-2 9l10-13h-6z")
+}
+
+priv fn put_number(mut sheet: Sheet, key: str, number: u64, x: i64, y: i64) {
+    let holder = put_box(mut sheet, key, .Badge, frame_of(x - 12, y - 12, 24, 24))
+    put_circle(mut sheet, "mt-clash-disc", x, y, 12)
+    let _ = put_text(mut sheet, key, .Strong, " mt-fx-warn", ["$number"], x, y - 10, true, .Some(holder))
+}
+
+priv fn clash_route(a: Frame, b: Frame, side_a: u64, side_b: u64) -> Vec<Point> {
+    let ay = a.y.value + 28
+    let by = b.y.value + 28
+    if side_a != side_b { return [point_of(a.right().value, ay), point_of(b.x.value, by)] }
+    let left = side_a == 0
+    let edge = if left { a.right().value } else { a.x.value }
+    let lane = if left { edge + 16 } else { edge - 16 }
+    [point_of(edge, ay + 6), point_of(lane, ay + 6), point_of(lane, by - 6), point_of(edge, by - 6)]
+}
+
+priv fn segment_hits(a: Point, b: Point, frame: Frame) -> bool {
+    let inner = inset(frame, 1)
+    let left = std.num.min(a.x.value, b.x.value)
+    let right = std.num.max(a.x.value, b.x.value)
+    let top = std.num.min(a.y.value, b.y.value)
+    let bottom = std.num.max(a.y.value, b.y.value)
+    if right <= inner.x.value || left >= inner.right().value || bottom <= inner.y.value || top >= inner.bottom().value { return false }
+    let above = false
+    let below = false
+    let corners: [(i64, i64); 4] = [
+        (inner.x.value, inner.y.value),
+        (inner.right().value, inner.y.value),
+        (inner.x.value, inner.bottom().value),
+        (inner.right().value, inner.bottom().value),
+    ]
+    for i in 0..4 {
+        let side = (b.x.value - a.x.value) * (corners[i].1 - a.y.value) - (b.y.value - a.y.value) * (corners[i].0 - a.x.value)
+        if side > 0 { above = true }
+        if side < 0 { below = true }
+    }
+    above && below
+}
+
+priv fn mark_place(routes: Vec<Vec<Point>>, own: u64, marks: Vec<Point>) -> Point {
+    let from = routes[own][routes[own].len() / 2 - 1]
+    let to = routes[own][routes[own].len() / 2]
+    let at = point_of((from.x.value + to.x.value) / 2, (from.y.value + to.y.value) / 2)
+    for alone in [true, false] {
+        for step in 0..15i64 {
+            let share = if step % 2 == 0 { 50 + step * 3 } else { 50 - (step + 1) * 3 }
+            let x = from.x.value + (to.x.value - from.x.value) * share / 100
+            let y = from.y.value + (to.y.value - from.y.value) * share / 100
+            let clear = true
+            for mark in marks {
+                if dist(mark.x.value, x) < 28 && dist(mark.y.value, y) < 28 { clear = false }
+            }
+            for other in 0..routes.len() {
+                if !alone || other == own { continue }
+                for k in 1..routes[other].len() {
+                    if segment_hits(routes[other][k - 1], routes[other][k], frame_of(x - 13, y - 13, 26, 26)) { clear = false }
+                }
+            }
+            if clear { return point_of(x, y) }
+        }
+    }
+    at
+}
+
+priv fn speak_voices(conflict: VoiceConflict, focus: Set<str>) -> str {
+    let out: str = "ステークホルダーの要望。要望は${conflict.voices.len()}件。"
+    let names: Map<str, str> = Map.new()
+    for voice in conflict.voices {
+        out.push("${one_line(voice.stance)}: 「${one_line(voice.quote)}」")
+        if voice.source is .Some(source) { out.push("（根拠: ${one_line(source)}）") }
+        if voice.basis == .Guess { out.push("（仮説）") }
+        if focus.contains(voice.id.value) { out.push("（注目）") }
+        out.push("。")
+        names.insert(voice.id.value.clone(), one_line(voice.stance))
+    }
+    for clash in conflict.clashes {
+        let a = names.lookup(clash.first.value) ?? ""
+        let b = names.lookup(clash.second.value) ?? ""
+        out.push("$a と $b の要望は対立する")
+        if clash.about is .Some(about) { out.push("（${one_line(about)}）") }
+        out.push("。")
+    }
+    out
+}
+
+pub fn VoiceConflict.layout(conflict: VoiceConflict, width: FigureWidth) -> FigureLayout fails { DiagramError } {
+    let focus = check_voices(conflict)?
+    let total = std.num.max(room_of(width), 2 * (PERSON_ROOM + 188) + CHANNEL)
+    let bubble = std.num.min(440, (total - CHANNEL - 2 * PERSON_ROOM) / 2)
+    total = std.num.max(room_of(width), 2 * (PERSON_ROOM + bubble) + CHANNEL)
+    let origin = (total - 2 * (PERSON_ROOM + bubble) - CHANNEL) / 2
+    let middle = origin + PERSON_ROOM + bubble + CHANNEL / 2
+
+    let found: Map<str, u64> = Map.new()
+    for i in 0..conflict.voices.len() {
+        found.insert(conflict.voices[i].id.value.clone(), i)
+    }
+    let pairs: Vec<(u64, u64)> = []
+    for clash in conflict.clashes {
+        pairs.push((found.lookup(clash.first.value) ?? 0, found.lookup(clash.second.value) ?? 0))
+    }
+    let seats = seated(conflict.voices.len(), pairs)
+
+    let quotes: Vec<Vec<str>> = []
+    let sources: Vec<Vec<str>> = []
+    let stances: Vec<Vec<str>> = []
+    let heights: Vec<i64> = Vec.filled(seats.rows, 0)
+    let wanted: Vec<i64> = []
+    for i in 0..conflict.voices.len() {
+        let voice = conflict.voices[i]
+        let room = bubble - 36
+        let quote = folded("「${one_line(voice.quote)}」", .Quote, room)
+        let source: Vec<str> = []
+        if voice.source is .Some(text) { source = folded("根拠: ${one_line(text)}", .Small, room) }
+        let stance = folded(voice.stance.value, .Label, PERSON_ROOM - 8)
+        let height = 28 + lines_height(quote, .Quote)
+        if !source.is_empty() { height += 4 + lines_height(source, .Small) }
+        if voice.basis == .Guess { height += GUESS_HEIGHT + 6 }
+        height = std.num.max(64, round4(height))
+        wanted.push(height)
+        let row = seats.row[i]
+        heights[row] = std.num.max(heights[row], std.num.max(height, 46 + lines_height(stance, .Label)))
+        quotes.push(move quote)
+        sources.push(move source)
+        stances.push(move stance)
+    }
+
+    let tops: Vec<i64> = []
+    let y = CAPTION_ROOM
+    for height in heights {
+        tops.push(y)
+        y += height + BUBBLE_GAP
+    }
+    let bottom = y - BUBBLE_GAP
+
+    let sheet = sheet_new()
+    put_caption(mut sheet, "ステークホルダーの要望")
+    let frames: Vec<Frame> = []
+    for i in 0..conflict.voices.len() {
+        let voice = conflict.voices[i]
+        let side = seats.side[i]
+        let row = seats.row[i]
+        let x = if side == 0 { origin + PERSON_ROOM } else { middle + CHANNEL / 2 }
+        let frame = frame_of(x, tops[row], bubble, heights[row])
+        frames.push(frame)
+        let key: str = voice.id.value.clone()
+        let chosen = focus.contains(key)
+        let guess = voice.basis == .Guess
+        let name = "${one_line(voice.stance)}の要望: ${one_line(voice.quote)}"
+        if guess { name.push("（仮説）") }
+        if chosen { name.push("（注目）") }
+        put_open(mut sheet, key, "mt-voice", name)
+        let holder = put_box(mut sheet, key, .Bubble, frame)
+        let class: str = if chosen { "mt-bubble-focus" } else { "mt-bubble" }
+        if guess { class.push(" mt-dash") }
+        put_bubble(mut sheet, class, frame, side)
+        let top = frame.y.value + (frame.height.value - wanted[i]) / 2 + 14
+        top += put_text(mut sheet, key, .Quote, "", quotes[i], x + 18, top, false, .Some(holder))
+        if !sources[i].is_empty() {
+            top += put_text(mut sheet, key, .Small, "", sources[i], x + 18, top + 4, false, .Some(holder)) + 4
+        }
+        if guess { put_guess(mut sheet, key, x + 18, top + 6) }
+        let px = if side == 0 { origin + PERSON_ROOM / 2 - 8 } else { total - origin - PERSON_ROOM / 2 + 8 }
+        put_circle(mut sheet, "mt-head", px, frame.y.value + 22, 20)
+        put_person(mut sheet, px, frame.y.value + 22)
+        let _ = put_text(mut sheet, key, .Label, "", stances[i], px, frame.y.value + 46, true, .None)
+        put_close(mut sheet)
+    }
+
+    // Words about a clash sit under its mark only when no other line can run through them.
+    let level = true
+    for pair in pairs {
+        if seats.row[pair.0] != seats.row[pair.1] || seats.side[pair.0] == seats.side[pair.1] { level = false }
+    }
+    let routes: Vec<Vec<Point>> = []
+    for pair in pairs {
+        let first = if seats.side[pair.0] <= seats.side[pair.1] { pair.0 } else { pair.1 }
+        let second = if first == pair.0 { pair.1 } else { pair.0 }
+        routes.push(clash_route(frames[first], frames[second], seats.side[first], seats.side[second]))
+    }
+    for c in 0..conflict.clashes.len() {
+        let d: str = "M${routes[c][0].x.value} ${routes[c][0].y.value}"
+        for k in 1..routes[c].len() {
+            d.push("L${routes[c][k].x.value} ${routes[c][k].y.value}")
+        }
+        put_path(mut sheet, "mt-clash mt-dash", d)
+        sheet.strokes.push(FigureStroke { key: conflict.clashes[c].id.value.clone(), points: routes[c].clone() })
+    }
+    // Every line is drawn before any mark, so no line can strike through a mark.
+    let marks: Vec<Point> = []
+    let listed: Vec<u64> = []
+    for c in 0..conflict.clashes.len() {
+        let clash = conflict.clashes[c]
+        let a = pairs[c].0
+        let b = pairs[c].1
+        let at = mark_place(routes, c, marks)
+        marks.push(at)
+        let about: str = ""
+        if clash.about is .Some(text) { about = one_line(text) }
+        let name: str = "対立: ${one_line(conflict.voices[a].stance)} と ${one_line(conflict.voices[b].stance)}"
+        if !about.is_empty() { name.push("（$about）") }
+        put_open(mut sheet, clash.id.value, "mt-clash-item", name)
+        let _ = put_box(mut sheet, clash.id.value, .Mark, frame_of(at.x.value - 15, at.y.value - 15, 30, 30))
+        // Numbers tie a mark to its line of words when they cannot sit together.
+        if level {
+            put_bolt(mut sheet, at.x.value, at.y.value)
+            let words: str = if about.is_empty() { "対立" } else { about.clone() }
+            let lines = folded(words, .Label, CHANNEL - 12)
+            let _ = put_text(mut sheet, clash.id.value, .Label, " mt-fx-warn", lines, at.x.value, at.y.value + 19, true, .None)
+        } else {
+            put_number(mut sheet, clash.id.value, c + 1, at.x.value, at.y.value)
+            listed.push(c)
+        }
+        put_close(mut sheet)
+    }
+
+    let height = bottom
+    if level {
+        for part in sheet.texts {
+            height = std.num.max(height, part.frame.bottom().value)
+        }
+    }
+    for c in listed {
+        let clash = conflict.clashes[c]
+        let about: str = ""
+        if clash.about is .Some(text) { about = one_line(text) }
+        let line: str = "${one_line(conflict.voices[pairs[c].0].stance)} と ${one_line(conflict.voices[pairs[c].1].stance)}"
+        if !about.is_empty() { line.push(": $about") }
+        height += 12
+        put_number(mut sheet, clash.id.value, c + 1, 13, height + 8)
+        height += put_text(mut sheet, clash.id.value, .Small, "", folded(line, .Small, total - 48), 34, height, false, .None) + 2
+    }
+    sheet.spoken = speak_voices(conflict, focus)
+    sheet_finish(move sheet, total, height)
+}
+
+pub fn VoiceConflict.render(conflict: VoiceConflict, width: FigureWidth, options: RenderOptions) -> Svg fails { DiagramError } {
+    VoiceConflict.layout(conflict, width)?.to_svg(options)
+}

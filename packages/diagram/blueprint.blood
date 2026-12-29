@@ -1,0 +1,486 @@
+namespace maat.diagram
+
+pub const MAX_CARDS: u64 = 80
+pub const MAX_ARROWS: u64 = 80
+pub const MAX_CARD_MARKS: u64 = 2
+
+const BLUEPRINT_STUB: i64 = 124
+const BLUEPRINT_COLUMN: i64 = 148
+const CARD_INSET: i64 = 12
+const CARD_GAP: i64 = 10
+// Lines leave a card's side below the middle and arrive above it, so the two never share a point.
+const SIDE_STEP: i64 = 7
+
+@derive(Copy, std.Eq, std.Show)
+pub enum BlueprintLayer {
+    Evidence
+    Customer
+    Frontstage
+    Backstage
+    Support
+}
+
+@derive(Copy, std.Eq, std.Show)
+pub enum CardMark {
+    FailurePoint
+    Wait
+}
+
+pub struct BlueprintStage {
+    pub id: NodeId
+    pub label: Label
+}
+
+pub struct BlueprintCard {
+    pub id: NodeId
+    pub stage: NodeId
+    pub layer: BlueprintLayer
+    pub text: Label
+    pub duration: Option<Label>
+    pub marks: Vec<CardMark>
+    pub basis: Basis
+}
+
+pub struct BlueprintArrow {
+    pub id: EdgeId
+    pub from: NodeId
+    pub to: NodeId
+}
+
+pub struct ServiceBlueprint {
+    pub timeframe: Timeframe
+    pub customer: Label
+    pub stages: Vec<BlueprintStage>
+    pub cards: Vec<BlueprintCard>
+    pub arrows: Vec<BlueprintArrow>
+    pub focus: Vec<NodeId>
+}
+
+priv fn layer_index(layer: BlueprintLayer) -> u64 {
+    match layer {
+        .Evidence => 0,
+        .Customer => 1,
+        .Frontstage => 2,
+        .Backstage => 3,
+        .Support => 4,
+    }
+}
+
+priv fn layer_word(layer: BlueprintLayer) -> view str {
+    match layer {
+        .Evidence => "物的エビデンス",
+        .Customer => "顧客の行動",
+        .Frontstage => "フロントステージ",
+        .Backstage => "バックステージ",
+        .Support => "サポートプロセス",
+    }
+}
+
+priv fn card_mark_word(mark: CardMark) -> view str {
+    match mark {
+        .FailurePoint => "失敗ポイント",
+        .Wait => "待ち時間",
+    }
+}
+
+priv struct Dealt {
+    column: u64
+    layer: u64
+    rank: u64
+    lines: Vec<str>
+    timing: Vec<str>
+    height: i64
+}
+
+priv fn check_blueprint(blueprint: ServiceBlueprint) -> Set<str> fails { DiagramError } {
+    check_range(blueprint.stages.len(), .Stage, MIN_STAGES, MAX_STAGES)?
+    check_count(blueprint.cards.len(), .Card, MAX_CARDS)?
+    check_count(blueprint.arrows.len(), .Arrow, MAX_ARROWS)?
+    let seen: Set<str> = Set.new()
+    let stages: Set<str> = Set.new()
+    for stage in blueprint.stages {
+        claim(mut seen, stage.id)?
+        let _ = stages.insert(stage.id.value.clone())
+    }
+    let cards: Set<str> = Set.new()
+    for card in blueprint.cards {
+        claim(mut seen, card.id)?
+        check_count(card.marks.len(), .Card, MAX_CARD_MARKS)?
+        if !stages.contains(card.stage.value) { fail .UnknownStage { card: card.id.clone(), stage: card.stage.clone() } }
+        let _ = cards.insert(card.id.value.clone())
+    }
+    let arrows: Set<str> = Set.new()
+    for arrow in blueprint.arrows {
+        if !arrows.insert(arrow.id.value.clone()) { fail .DuplicateEdge { id: arrow.id.clone() } }
+        if !cards.contains(arrow.from.value) { fail .UnknownEnd { edge: arrow.id.clone(), node: arrow.from.clone() } }
+        if !cards.contains(arrow.to.value) { fail .UnknownEnd { edge: arrow.id.clone(), node: arrow.to.clone() } }
+        if arrow.from == arrow.to { fail .SelfLink { edge: arrow.id.clone() } }
+    }
+    focus_set(blueprint.focus, seen)?
+}
+
+priv fn put_hourglass(mut sheet: Sheet, x: i64, y: i64) {
+    put_circle(mut sheet, "mt-clash-disc", x, y, 9)
+    put_path(mut sheet, "mt-clash", "M${x - 3} ${y - 4}h6l-6 8h6l-6-8")
+}
+
+priv fn put_failure(mut sheet: Sheet, x: i64, y: i64) {
+    put_circle(mut sheet, "mt-warn-sign", x, y, 9)
+    put_path(mut sheet, "mt-warn-bang", "M$x ${y - 5}v6M$x ${y + 4}v1")
+}
+
+priv fn put_card_face(mut sheet: Sheet, layer: BlueprintLayer, class: str, frame: Frame) {
+    let x = frame.x.value
+    let y = frame.y.value
+    let w = frame.width.value
+    let h = frame.height.value
+    if layer == .Evidence {
+        put_path(mut sheet, class, "M$x ${y}h${w - 14}l14 14v${h - 14}h${0 - w}z")
+        put_path(mut sheet, "mt-ink", "M${x + w - 14} ${y}v14h14")
+        return
+    }
+    put_rect(mut sheet, class, frame, if layer == .Customer { 14 } else { 4 })
+    if layer == .Support { put_path(mut sheet, "mt-ink", "M${x + 6} ${y}v${h}M${x + w - 6} ${y}v$h") }
+}
+
+priv fn card_name(card: BlueprintCard, layer: str, stage: str, chosen: bool) -> str {
+    let out: str = "${layer}（段階「$stage」）: ${one_line(card.text)}"
+    if card.duration is .Some(time) { out.push("、所要時間 ${one_line(time)}") }
+    for mark in card.marks {
+        out.push("、${card_mark_word(mark)}")
+    }
+    if card.basis == .Guess { out.push("（仮説）") }
+    if chosen { out.push("（注目）") }
+    out
+}
+
+priv fn put_card(mut sheet: Sheet, card: BlueprintCard, plan: Dealt, frame: Frame, chosen: bool) {
+    let key: str = card.id.value.clone()
+    let holder = put_box(mut sheet, key, .Card, frame)
+    let base: str = if chosen { "mt-focus-pane" } else { "mt-pane" }
+    if card.basis == .Guess { base.push(" mt-dash") }
+    put_card_face(mut sheet, card.layer, base, frame)
+    let x = frame.x.value
+    let w = frame.width.value
+    let y = frame.y.value + 6
+    y += put_text(mut sheet, key, .Body, "", plan.lines, x + w / 2, y, true, .Some(holder))
+    if !plan.timing.is_empty() {
+        y += put_text(mut sheet, key, .Small, "", plan.timing, x + w / 2, y + 2, true, .Some(holder)) + 2
+    }
+    if card.basis == .Guess { put_guess(mut sheet, key, x + (w - GUESS_WIDTH) / 2, y + 2) }
+    // Marks sit on the top edge, clear of the words.
+    let at = x + w - 8
+    for mark in card.marks {
+        if mark == .FailurePoint { put_failure(mut sheet, at, frame.y.value) } else { put_hourglass(mut sheet, at, frame.y.value) }
+        let _ = put_box(mut sheet, key, .Mark, frame_of(at - 9, frame.y.value - 9, 18, 18))
+        at -= 21
+    }
+}
+
+priv fn arrow_head(mut sheet: Sheet, points: Vec<Point>) {
+    let tip = points[points.len() - 1]
+    let before = points[points.len() - 2]
+    let x = tip.x.value
+    let y = tip.y.value
+    let bx = toward(x, before.x.value, 7)
+    let by = toward(y, before.y.value, 7)
+    let spread_x: i64 = if y == before.y.value { 0 } else { 4 }
+    let spread_y: i64 = if y == before.y.value { 4 } else { 0 }
+    put_path(mut sheet, "mt-flow-tip", "M$x ${y}L${bx + spread_x} ${by + spread_y}L${bx - spread_x} ${by - spread_y}Z")
+}
+
+priv fn put_route(mut sheet: Sheet, key: str, name: str, points: Vec<Point>) {
+    put_open(mut sheet, key, "mt-arrow", name)
+    let d: str = "M${points[0].x.value} ${points[0].y.value}"
+    for i in 1..points.len() {
+        d.push("L${points[i].x.value} ${points[i].y.value}")
+    }
+    put_path(mut sheet, "mt-flow", d)
+    arrow_head(mut sheet, points)
+    put_close(mut sheet)
+    sheet.strokes.push(FigureStroke { key: key.clone(), points: points.clone() })
+}
+
+// Arrows run only through the gutters between columns and the channels between layers, which hold no cards.
+priv fn lane_offset(lane: u64) -> i64 {
+    let offsets: [i64; 5] = [0, -6, 6, -3, 3]
+    offsets[lane % 5]
+}
+
+priv fn route_between(
+    a: Frame,
+    b: Frame,
+    from: Dealt,
+    to: Dealt,
+    between: bool,
+    column: i64,
+    channels: Vec<i64>,
+    shift: i64,
+) -> Vec<Point> {
+    let ax = a.x.value + a.width.value / 2
+    let ay = a.y.value + a.height.value / 2
+    let by = b.y.value + b.height.value / 2
+    if from.column == to.column {
+        if !between {
+            let down = ay < by
+            let start = if down { a.bottom().value } else { a.y.value }
+            let end = if down { b.y.value } else { b.bottom().value }
+            return [point_of(ax + shift, start), point_of(ax + shift, end)]
+        }
+        let gutter = BLUEPRINT_STUB + (from.column.to_i64() + 1) * column + shift
+        let out_y = ay + SIDE_STEP
+        let in_y = by - SIDE_STEP
+        return [point_of(a.right().value, out_y), point_of(gutter, out_y), point_of(gutter, in_y), point_of(b.right().value, in_y)]
+    }
+    let forward = to.column > from.column
+    let start = if forward { a.right().value } else { a.x.value }
+    let end = if forward { b.x.value } else { b.right().value }
+    let apart = if forward { to.column - from.column } else { from.column - to.column }
+    let near = BLUEPRINT_STUB + (from.column.to_i64() + if forward { 1 } else { 0 }) * column + shift
+    if apart == 1 {
+        if ay == by { return [point_of(start, ay), point_of(end, by)] }
+        return [point_of(start, ay + SIDE_STEP), point_of(near, ay + SIDE_STEP), point_of(near, by - SIDE_STEP), point_of(end, by - SIDE_STEP)]
+    }
+    let far = BLUEPRINT_STUB + (to.column.to_i64() + if forward { 0 } else { 1 }) * column - shift
+    let channel = if from.layer > to.layer { channels[to.layer + 1] } else { channels[to.layer] } + shift
+    [
+        point_of(start, ay + SIDE_STEP),
+        point_of(near, ay + SIDE_STEP),
+        point_of(near, channel),
+        point_of(far, channel),
+        point_of(far, by - SIDE_STEP),
+        point_of(end, by - SIDE_STEP),
+    ]
+}
+
+priv fn speak_blueprint(blueprint: ServiceBlueprint, focus: Set<str>) -> str {
+    let customer = one_line(blueprint.customer)
+    let out: str = "サービスブループリント（${timeframe_word(blueprint.timeframe)}）。段階は${blueprint.stages.len()}つ。"
+    out.push("顧客は${customer}。上から、物的エビデンス、顧客の行動、インタラクションライン、フロントステージ、可視境界線、バックステージ、内部インタラクションライン、サポートプロセス。")
+    let names: Map<str, str> = Map.new()
+    for i in 0..blueprint.stages.len() {
+        let stage = one_line(blueprint.stages[i].label)
+        out.push("段階${i + 1}「$stage」")
+        if focus.contains(blueprint.stages[i].id.value) { out.push("（注目）") }
+        out.push("。")
+        for n in 0..5 {
+            for card in blueprint.cards {
+                if card.stage != blueprint.stages[i].id || layer_index(card.layer) != n { continue }
+                let layer = layer_word(card.layer)
+                out.push("$layer: ${one_line(card.text)}")
+                if card.duration is .Some(time) { out.push("、所要時間 ${one_line(time)}") }
+                for mark in card.marks {
+                    out.push("、${card_mark_word(mark)}")
+                }
+                if card.basis == .Guess { out.push("（仮説）") }
+                if focus.contains(card.id.value) { out.push("（注目）") }
+                out.push("。")
+                names.insert(card.id.value.clone(), one_line(card.text))
+            }
+        }
+    }
+    if !blueprint.arrows.is_empty() { out.push("つながり: ") }
+    for i in 0..blueprint.arrows.len() {
+        if i > 0 { out.push("、") }
+        let from = names.lookup(blueprint.arrows[i].from.value) ?? ""
+        let to = names.lookup(blueprint.arrows[i].to.value) ?? ""
+        out.push("$from から $to")
+    }
+    if !blueprint.arrows.is_empty() { out.push("。") }
+    out
+}
+
+priv fn put_legend(mut sheet: Sheet, blueprint: ServiceBlueprint, y: i64) -> i64 {
+    let failures = false
+    let waits = false
+    let guesses = false
+    for card in blueprint.cards {
+        if card.marks.contains(.FailurePoint) { failures = true }
+        if card.marks.contains(.Wait) { waits = true }
+        if card.basis == .Guess { guesses = true }
+    }
+    if !failures && !waits && !guesses { return y }
+    let x: i64 = 0
+    let top = y + 6
+    if failures {
+        put_failure(mut sheet, x + 9, top + 9)
+        let _ = put_text(mut sheet, "", .Small, "", ["失敗ポイント"], x + 24, top, false, .None)
+        x += 24 + text_width("失敗ポイント", 12) + 24
+    }
+    if waits {
+        put_hourglass(mut sheet, x + 9, top + 9)
+        let _ = put_text(mut sheet, "", .Small, "", ["待ち時間"], x + 24, top, false, .None)
+        x += 24 + text_width("待ち時間", 12) + 24
+    }
+    if guesses {
+        put_guess(mut sheet, "", x, top)
+        let _ = put_text(mut sheet, "", .Small, "", ["未検証の内容（破線）"], x + GUESS_WIDTH + 6, top, false, .None)
+    }
+    top + 18
+}
+
+pub fn ServiceBlueprint.layout(blueprint: ServiceBlueprint, width: FigureWidth) -> FigureLayout fails { DiagramError } {
+    let focus = check_blueprint(blueprint)?
+    let count = blueprint.stages.len().to_i64()
+    let column = std.num.max(BLUEPRINT_COLUMN, (room_of(width) - BLUEPRINT_STUB) / count)
+    let total = std.num.max(room_of(width), BLUEPRINT_STUB + count * column)
+    column = (total - BLUEPRINT_STUB) / count
+    let right = BLUEPRINT_STUB + count * column
+    let card_width = column - 2 * CARD_INSET
+
+    let order: Map<str, u64> = Map.new()
+    for i in 0..blueprint.stages.len() {
+        order.insert(blueprint.stages[i].id.value.clone(), i)
+    }
+    let plans: Vec<Dealt> = []
+    let filled: Vec<u64> = Vec.filled(blueprint.stages.len() * 5, 0)
+    let ranks: Vec<Vec<i64>> = [[], [], [], [], []]
+    for card in blueprint.cards {
+        let at = order.lookup(card.stage.value) ?? 0
+        let layer = layer_index(card.layer)
+        let room = card_width - 20
+        let lines = folded(card.text.value, .Body, room)
+        let timing: Vec<str> = []
+        if card.duration is .Some(time) { timing = folded("所要時間 ${one_line(time)}", .Small, room) }
+        let height = 12 + lines_height(lines, .Body)
+        if !timing.is_empty() { height += 2 + lines_height(timing, .Small) }
+        if card.basis == .Guess { height += GUESS_HEIGHT + 2 }
+        height = round4(height)
+        let cell = at * 5 + layer
+        let rank = filled[cell]
+        filled[cell] = rank + 1
+        if ranks[layer].len() <= rank { ranks[layer].push(height) }
+        ranks[layer][rank] = std.num.max(ranks[layer][rank], height)
+        plans.push(Dealt { column: at, layer, rank, lines, timing, height })
+    }
+
+    let sheet = sheet_new()
+    put_caption(mut sheet, "サービスブループリント（${timeframe_word(blueprint.timeframe)}）")
+    let head_height: i64 = 28
+    let heads: Vec<Vec<str>> = []
+    for i in 0..blueprint.stages.len() {
+        let lines = folded(blueprint.stages[i].label.value, .Head, card_width - 24)
+        head_height = std.num.max(head_height, lines_height(lines, .Head) + 10)
+        heads.push(move lines)
+    }
+
+    let layers: [BlueprintLayer; 5] = [.Evidence, .Customer, .Frontstage, .Backstage, .Support]
+    let tops: Vec<i64> = [0, 0, 0, 0, 0]
+    let sizes: Vec<i64> = [0, 0, 0, 0, 0]
+    let channels: Vec<i64> = [0, 0, 0, 0, 0]
+    let lines_at: Vec<i64> = [0, 0, 0, 0, 0]
+    let y = CAPTION_ROOM + head_height
+    let first = true
+    for n in 0..5 {
+        let tallest: i64 = 0
+        for k in 0..ranks[n].len() {
+            tallest += ranks[n][k] + if k > 0 { CARD_GAP } else { 0 }
+        }
+        // Only the physical evidence is optional; the other layers place the three lines.
+        if n == 0 && tallest == 0 { continue }
+        let above: i64 = if first { 10 } else if n == 1 { 20 } else { 28 }
+        lines_at[n] = y + 18
+        channels[n] = if first { y + 5 } else if n == 1 { y + 10 } else { y + 23 }
+        y += above
+        tops[n] = y
+        sizes[n] = std.num.max(36, tallest)
+        y += sizes[n]
+        first = false
+    }
+    let bottom = y + 6
+
+    for i in 0..blueprint.stages.len() {
+        let stage = blueprint.stages[i]
+        let chosen = focus.contains(stage.id.value)
+        let x = BLUEPRINT_STUB + i.to_i64() * column
+        let _ = put_box(mut sheet, stage.id.value, .Column, frame_of(x, CAPTION_ROOM, column, bottom - CAPTION_ROOM))
+        if chosen { put_rect(mut sheet, "mt-focus", frame_of(x + 2, CAPTION_ROOM, column - 4, bottom - CAPTION_ROOM), 8) }
+        put_open(mut sheet, stage.id.value, "mt-stage", "段階${i + 1}: ${one_line(stage.label)}")
+        let frame = frame_of(x + 4, CAPTION_ROOM, column - 8, head_height - 4)
+        let holder = put_box(mut sheet, stage.id.value, .Card, frame)
+        put_rect(mut sheet, "mt-head", frame, 4)
+        let tall = lines_height(heads[i], .Head)
+        let _ = put_text(mut sheet, stage.id.value, .Head, "", heads[i], x + column / 2, CAPTION_ROOM + (head_height - 4 - tall) / 2, true, .Some(holder))
+        put_close(mut sheet)
+    }
+
+    for n in 0..5 {
+        if sizes[n] == 0 { continue }
+        let layer = layers[n]
+        let word = layer_word(layer)
+        let lines = folded(word, .Label, BLUEPRINT_STUB - 24)
+        let tall = std.num.max(sizes[n], lines_height(lines, .Label) + 8)
+        let frame = frame_of(0, tops[n], BLUEPRINT_STUB - 6, tall)
+        let holder = put_box(mut sheet, word, .Row, frame_of(0, tops[n], right, sizes[n]))
+        put_rect(mut sheet, "mt-band", frame, 4)
+        let _ = put_text(mut sheet, "", .Label, "", lines, 8, tops[n] + (tall - lines_height(lines, .Label)) / 2, false, .Some(holder))
+        if n >= 2 {
+            let at = lines_at[n]
+            let name = if n == 2 { "インタラクションライン" } else if n == 3 { "可視境界線" } else { "内部インタラクションライン" }
+            let class = if n == 3 { "mt-divide-dash" } else { "mt-divide-solid" }
+            put_path(mut sheet, class, "M0 ${at}H$right")
+            sheet.strokes.push(FigureStroke { key: name.clone(), points: [point_of(0, at), point_of(right, at)] })
+            let _ = put_text(mut sheet, "", .Small, "", [name.clone()], 0, at - 18, false, .None)
+        }
+    }
+
+    let frames: Vec<Frame> = []
+    for i in 0..blueprint.cards.len() {
+        let card = blueprint.cards[i]
+        let layer = plans[i].layer
+        let x = BLUEPRINT_STUB + plans[i].column.to_i64() * column + CARD_INSET
+        let above: i64 = 0
+        for k in 0..plans[i].rank {
+            above += ranks[layer][k] + CARD_GAP
+        }
+        let frame = frame_of(x, tops[layer] + above, card_width, ranks[layer][plans[i].rank])
+        frames.push(frame)
+        let stage = one_line(blueprint.stages[plans[i].column].label)
+        let chosen = focus.contains(card.id.value)
+        put_open(mut sheet, card.id.value, "mt-card-item", card_name(card, layer_word(card.layer), stage, chosen))
+        put_card(mut sheet, card, plans[i], frame, chosen)
+        put_close(mut sheet)
+    }
+
+    let found: Map<str, u64> = Map.new()
+    for i in 0..blueprint.cards.len() {
+        found.insert(blueprint.cards[i].id.value.clone(), i)
+    }
+    let ends: Vec<(u64, u64)> = []
+    for arrow in blueprint.arrows {
+        ends.push((found.lookup(arrow.from.value) ?? 0, found.lookup(arrow.to.value) ?? 0))
+    }
+    let lanes: u64 = 0
+    for i in 0..blueprint.arrows.len() {
+        let a = ends[i].0
+        let b = ends[i].1
+        let shift: i64 = 0
+        for k in 0..ends.len() {
+            if ends[k].0 == b && ends[k].1 == a { shift = if a < b { -6 } else { 6 } }
+        }
+        let between = false
+        if plans[a].column == plans[b].column {
+            let low = std.num.min(frames[a].y.value, frames[b].y.value)
+            let high = std.num.max(frames[a].y.value, frames[b].y.value)
+            for k in 0..plans.len() {
+                if plans[k].column == plans[a].column && frames[k].y.value > low && frames[k].y.value < high { between = true }
+            }
+        }
+        let straight = plans[a].column == plans[b].column && !between
+        if !straight {
+            shift = lane_offset(lanes)
+            lanes += 1
+        }
+        let points = route_between(frames[a], frames[b], plans[a], plans[b], between, column, channels, shift)
+        let name = "つながり: ${one_line(blueprint.cards[a].text)} から ${one_line(blueprint.cards[b].text)}"
+        put_route(mut sheet, blueprint.arrows[i].id.value, name, points)
+    }
+
+    let height = put_legend(mut sheet, blueprint, bottom)
+    sheet.spoken = speak_blueprint(blueprint, focus)
+    sheet_finish(move sheet, total, height)
+}
+
+pub fn ServiceBlueprint.render(blueprint: ServiceBlueprint, width: FigureWidth, options: RenderOptions) -> Svg fails { DiagramError } {
+    ServiceBlueprint.layout(blueprint, width)?.to_svg(options)
+}

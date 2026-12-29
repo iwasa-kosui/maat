@@ -15,6 +15,12 @@ priv fn sample(tag: OperationTag) -> str {
     let epic = r#""epic":{"id":"extension","name":"延長","aim":"狙い","theme":"self-service","based_on":["scope"],"milestone":"spring","touches":["loan"]}"#
     let milestone = r#""milestone":{"id":"spring","name":"春の公開","due":"2027-03-31"}"#
     let task = r#""task":{"id":"api","name":"処理の追加","description":null,"epic":"extension","based_on":null,"milestone":null,"assignee":"開発担当","start":"2027-01-12","due":"2027-02-05","after":["limit"],"touches":["loan"]}"#
+    let parked = r#""parked":{"id":"count","content":"延長回数の持ち方","phase":"design","utterance":"カラムを足すだけでは"}"#
+    let journey = r#""journey":{"id":"visit","title":"延長","focus":["extend"],"elements":[],"requirements":[],"tense":"as-is","persona":{"name":"会員","situation":"平日は来られない"},"stages":[{"id":"extend","name":"延長する","actions":["来館する"],"touchpoints":["窓口"],"thoughts":["遠い"],"feeling":-2,"pains":["往復する"],"opportunities":["家から申し込む"],"source":"窓口の声"}]}"#
+    let blueprint = r#""blueprint":{"id":"flow","title":"流れ","focus":[],"elements":[],"requirements":[],"tense":"to-be","stages":[{"id":"apply","name":"申し込む"}],"items":[{"id":"call","name":"電話を受ける","stage":"apply","layer":"frontstage","duration":"5分","failure_prone":true,"wait":false,"next":[]}]}"#
+    let table = r#""table":{"id":"rule","title":"条件","focus":[],"elements":[],"requirements":[],"condition_element":null,"result":"延長","conditions":[{"id":"held","name":"予約","values":["はい","いいえ"]}],"rules":[{"id":"free","when":[{"condition":"held","value":"いいえ"}],"then":"できる"}]}"#
+    let robustness = r#""robustness":{"id":"parts","title":"受け持ち","focus":[],"elements":[],"requirements":[],"usecases":[],"nodes":[{"id":"member","kind":"actor","name":"会員"},{"id":"screen","kind":"boundary","name":"延長画面"}],"links":[{"first":"member","second":"screen"}]}"#
+    let voices = r#""voices":{"id":"sides","title":"対立","focus":[],"elements":[],"requirements":[],"voices":[{"id":"borrower","party":"借りている会員","words":"もう少し読みたい"},{"id":"waiter","party":"待つ会員","words":"早く回してほしい"}],"clashes":[{"first":"borrower","second":"waiter"}]}"#
     let body: str = match tag {
         .AddElement => element,
         .ReplaceElement => whole_element,
@@ -56,6 +62,23 @@ priv fn sample(tag: OperationTag) -> str {
         .ReplaceTask => task.clone(),
         .RemoveTask => r#""id":"api""#,
         .TransitionTask => r#""id":"api","to":{"status":"done","done_on":"2027-01-08"}"#,
+        .SetPhase => r#""question_id":"scope","phase":"design""#,
+        .AddParked => parked,
+        .TakeParked => r#""id":"count","question_id":null"#,
+        .DropParked => r#""id":"count","reason":"不要になった""#,
+        .AddJourney => journey.clone(),
+        .ReplaceJourney => journey.clone(),
+        .AddBlueprint => blueprint.clone(),
+        .ReplaceBlueprint => blueprint.clone(),
+        .AddDecisionTable => table.clone(),
+        .ReplaceDecisionTable => table.clone(),
+        .AddRobustness => robustness.clone(),
+        .ReplaceRobustness => robustness.clone(),
+        .AddVoices => voices.clone(),
+        .ReplaceVoices => voices.clone(),
+        .RemoveFigure => r#""id":"visit""#,
+        .DraftDecision => r#""question_id":"scope","option_id":"reject","reason":"待つ人を優先する","accepted":null,"said":"待ってる人を優先したい""#,
+        .ClearDraft => r#""question_id":"scope""#,
     }
     "{\"op\":\"${tag_name(tag)}\",$body}"
 }
@@ -63,7 +86,7 @@ priv fn sample(tag: OperationTag) -> str {
 test "every operation is offered in the schema and decoded back to the same operation" {
     let schema = tools_json(maat.app.ToolKind.all())
     let _ = std.json.format_pretty(schema)?
-    assert tags().len() == 40
+    assert tags().len() == 57
     for tag in tags() {
         let arguments = "{\"reason\":\"整理\",\"operations\":[${sample(tag)}]}"
         for member in members(tag) { assert sample(tag).contains("\"${member.name}\":") }
@@ -218,4 +241,64 @@ test "read_model takes a kind and a position" {
     assert tools.contains("\"offset\":{\"type\":\"integer\"")
     assert request_of("read_model", "{\"kind\":\"inconsistency\",\"offset\":3}") != .Read
     assert request_of("read_model", "{\"kind\":\"unknown\"}") is .Unreadable { .. }
+}
+
+test "a question is converted with its choices, figure and reason" {
+    let arguments = r#"{"phase":"definition","question":"認めますか","reply":"待つ人を先にするのですね。","question_id":"scope","move_reason":"要求が決まりました。","choices":[{"label":"認める","note":"1週間","option_id":"once","reason":"理由","accepted":"代償"},{"label":"認めない"}],"figure_id":"rule","focus":["open"]}"#
+    let .Ask { prompt, .. } = request_of("ask", arguments) else { assert false; return }
+    assert prompt.phase() == .Definition
+    assert prompt.choices().len() == 2
+    assert prompt.figure().is_some()
+    assert prompt.reason().is_some()
+    let viewed = r#"{"phase":"design","question":"どれですか","reply":"範囲を絞るのですね。","view":{"view":"system-context"}}"#
+    assert request_of("ask", viewed) is .Ask { .. }
+    let .Ask { reply, .. } = request_of("ask", arguments) else { assert false; return }
+    assert reply.words().as_str() == "待つ人を先にするのですね。"
+    let cases: Vec<(str, str)> = [
+        (r#"{"phase":"design","question":"どれですか"}"#, "reply に"),
+        (r#"{"phase":"design","question":"どれですか","reply":" "}"#, "reply に"),
+        (r#"{"phase":"design","question":"どれですか","reply":"どれですか。"}"#, "繰り返さないで"),
+        (r#"{"phase":"design","question":"どれですか","reply":"一つ。二つ。三つ。"}"#, "2文まで"),
+        (r#"{"phase":"later","question":"q","reply":"r"}"#, "phase"),
+        (r#"{"phase":"design","question":"一つ。二つ","reply":"r"}"#, "1文"),
+        (r#"{"phase":"design","question":"q","reply":"r","view":{"view":"system-context"},"figure_id":"a"}"#, "同時に指定できません"),
+        (r#"{"phase":"design","question":"q","reply":"r","focus":["a"]}"#, "focus"),
+        (r#"{"phase":"design","question":"q","reply":"r","choices":[{"label":"a","option_id":"a"}]}"#, "question_id"),
+    ]
+    for case in cases {
+        let decoded = request_of("ask", case.0)
+        let .Unreadable { kind, detail } = decoded else { assert false; return }
+        assert kind == .Ask
+        assert detail.contains(case.1)
+    }
+}
+
+test "a draft keeps the cost apart from an unheard one, and no operation decides" {
+    let arguments = r#"{"reason":"r","operations":[{"op":"draft_decision","question_id":"scope","option_id":"once","reason":"理由","accepted":"延長は1回まで","said":"1回くらいは延ばしたい"}]}"#
+    let .Propose { operations, .. } = request_of("propose_changes", arguments) else { assert false; return }
+    let .DraftDecision { proposal, .. } = operations[0] else { assert false; return }
+    assert proposal.cost() is .Stated(_)
+    let unheard = arguments.replace("\"延長は1回まで\"", "null")
+    let .Propose { operations, .. } = request_of("propose_changes", unheard) else { assert false; return }
+    let .DraftDecision { proposal, .. } = operations[0] else { assert false; return }
+    assert proposal.cost() == .Unheard
+    let silent = r#"{"reason":"r","operations":[{"op":"draft_decision","question_id":"scope","option_id":"once","reason":"理由"}]}"#
+    let .Unreadable { detail, .. } = request_of("propose_changes", silent) else { assert false; return }
+    assert detail.contains("said")
+    let schema = tools_json(maat.app.ToolKind.all())
+    assert schema.contains("\"enum\":[\"clear_draft\"]")
+    assert !schema.contains("confirm_draft") && !schema.contains("decide")
+}
+
+test "a confirmation of drafts is converted and takes nothing but the headline" {
+    let arguments = r#"{"phase":"definition","question":"ここまでの案を確認してください","reply":"要件がそろったのですね。","review":{"question_ids":["scope"],"next_phase":"design"}}"#
+    let .Ask { prompt, .. } = request_of("ask", arguments) else { assert false; return }
+    let .Some(review) = prompt.review() else { assert false; return }
+    assert review.next == .Design && review.drafts == [maat.core.QuestionId.parse("scope")?]
+    for extra in [r#""choices":[{"label":"a"}]"#, r#""move_reason":"理由です。""#, r#""question_id":"scope""#, r#""figure_id":"rule""#] {
+        let mixed = arguments.replace("\"phase\":", "$extra,\"phase\":")
+        assert request_of("ask", mixed) is .Unreadable { .. }
+    }
+    let empty = arguments.replace("[\"scope\"]", "[]")
+    assert request_of("ask", empty) is .Unreadable { .. }
 }

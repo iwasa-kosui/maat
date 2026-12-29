@@ -1,0 +1,425 @@
+namespace maat.diagram
+
+pub const MIN_STAGES: u64 = 2
+pub const MAX_STAGES: u64 = 8
+pub const MAX_STATEMENTS: u64 = 6
+
+const JOURNEY_STUB: i64 = 108
+const JOURNEY_COLUMN: i64 = 124
+const CELL_INSET: i64 = 10
+const CELL_PAD: i64 = 4
+const MOOD_HEIGHT: i64 = 88
+const MOOD_STEP: i64 = 17
+
+pub struct Persona {
+    pub name: Label
+    pub situation: Label
+}
+
+pub struct Statement {
+    pub id: NodeId
+    pub text: Label
+    pub basis: Basis
+}
+
+@derive(Copy, std.Eq, std.Show)
+pub enum Mood {
+    VeryLow
+    Low
+    Neutral
+    High
+    VeryHigh
+}
+
+pub struct JourneyStage {
+    pub id: NodeId
+    pub label: Label
+    pub actions: Vec<Statement>
+    pub touchpoints: Vec<Statement>
+    pub thoughts: Vec<Statement>
+    pub mood: Option<Mood>
+    pub pains: Vec<Statement>
+    pub opportunities: Vec<Statement>
+    pub evidence: Vec<Statement>
+}
+
+pub struct JourneyMap {
+    pub persona: Persona
+    pub timeframe: Timeframe
+    pub stages: Vec<JourneyStage>
+    pub focus: Vec<NodeId>
+}
+
+@derive(Copy, std.Eq)
+priv enum JourneyRow {
+    Actions
+    Touchpoints
+    Thoughts
+    Feeling
+    Pains
+    Opportunities
+    Evidence
+}
+
+priv fn row_word(row: JourneyRow) -> view str {
+    match row {
+        .Actions => "行動",
+        .Touchpoints => "タッチポイント",
+        .Thoughts => "思考",
+        .Feeling => "感情",
+        .Pains => "課題",
+        .Opportunities => "改善機会",
+        .Evidence => "根拠",
+    }
+}
+
+priv fn statements_of(stage: JourneyStage, row: JourneyRow) -> Vec<Statement> {
+    match row {
+        .Actions => stage.actions.clone(),
+        .Touchpoints => stage.touchpoints.clone(),
+        .Thoughts => stage.thoughts.clone(),
+        .Feeling => [],
+        .Pains => stage.pains.clone(),
+        .Opportunities => stage.opportunities.clone(),
+        .Evidence => stage.evidence.clone(),
+    }
+}
+
+priv fn level_of(mood: Mood) -> i64 {
+    match mood {
+        .VeryLow => -2,
+        .Low => -1,
+        .Neutral => 0,
+        .High => 1,
+        .VeryHigh => 2,
+    }
+}
+
+priv fn mood_word(mood: Mood) -> view str {
+    match mood {
+        .VeryLow => "非常に不満（-2）",
+        .Low => "不満（-1）",
+        .Neutral => "普通（0）",
+        .High => "満足（+1）",
+        .VeryHigh => "非常に満足（+2）",
+    }
+}
+
+priv fn check_journey(journey: JourneyMap) -> Set<str> fails { DiagramError } {
+    check_range(journey.stages.len(), .Stage, MIN_STAGES, MAX_STAGES)?
+    let seen: Set<str> = Set.new()
+    for stage in journey.stages {
+        claim(mut seen, stage.id)?
+        let rows: [JourneyRow; 6] = [.Actions, .Touchpoints, .Thoughts, .Pains, .Opportunities, .Evidence]
+        for row in rows {
+            let items = statements_of(stage, row)
+            check_count(items.len(), .Statement, MAX_STATEMENTS)?
+            for item in items {
+                claim(mut seen, item.id)?
+            }
+        }
+    }
+    focus_set(journey.focus, seen)?
+}
+
+priv fn put_face(mut sheet: Sheet, x: i64, y: i64, r: i64, mood: Mood, class: str) {
+    put_circle(mut sheet, class, x, y, r)
+    let eye = r / 3
+    put_circle(mut sheet, "mt-eye", x - eye, y - r / 4, 1)
+    put_circle(mut sheet, "mt-eye", x + eye, y - r / 4, 1)
+    let half = r / 2
+    let low = y + r / 3
+    let bend = level_of(mood) * r / 3
+    let mouth = low - bend / 2
+    put_path(mut sheet, "mt-mouth", "M${x - half} ${mouth}Q$x ${mouth + bend} ${x + half} $mouth")
+}
+
+priv fn put_bulb(mut sheet: Sheet, x: i64, y: i64) {
+    put_circle(mut sheet, "mt-bulb", x, y - 2, 5)
+    put_path(mut sheet, "mt-bulb", "M${x - 2} ${y + 6}h4")
+}
+
+priv fn put_speech(mut sheet: Sheet, class: str, frame: Frame) {
+    let x = frame.x.value
+    let y = frame.y.value
+    let w = frame.width.value
+    let h = frame.height.value
+    put_path(mut sheet, class, "M${x + 8} ${y}h6l4-6l5 6h${w - 31}q8 0 8 8v${h - 16}q0 8-8 8h${16 - w}q-8 0-8-8v${16 - h}q0-8 8-8z")
+}
+
+priv fn put_cell(mut sheet: Sheet, stage_name: str, row: JourneyRow, items: Vec<Statement>, x: i64, y: i64, width: i64) -> i64 {
+    let top = y
+    let inner = width - 2 * CELL_INSET
+    let left = x + CELL_INSET
+    let across = left
+    let low = y
+    for i in 0..items.len() {
+        let item = items[i]
+        let key: str = item.id.value.clone()
+        let text = one_line(item.text)
+        let guess = item.basis == .Guess
+        let told = if guess { "（仮説）" } else { "" }
+        put_open(mut sheet, key, "mt-item", "段階「$stage_name」の${row_word(row)}: $text$told")
+        if row == .Touchpoints {
+            let lines = folded(item.text.value, .Body, inner - 12)
+            let pill = widest(lines, 13) + 12
+            let wide = if guess { std.num.max(pill, GUESS_WIDTH) } else { pill }
+            let tall = lines_height(lines, .Body) + 6
+            if across > left && across + wide > left + inner {
+                across = left
+                top = low + 4
+            }
+            let frame = frame_of(across, top, pill, tall)
+            let holder = put_box(mut sheet, key, .Cell, frame)
+            put_rect(mut sheet, if guess { "mt-guess" } else { "mt-pane" }, frame, std.num.min(tall / 2, 12))
+            let _ = put_text(mut sheet, key, .Body, "", lines, across + 6, top + 3, false, .Some(holder))
+            low = std.num.max(low, top + tall)
+            if guess {
+                put_guess(mut sheet, key, across, top + tall + 3)
+                low = std.num.max(low, top + tall + 3 + GUESS_HEIGHT)
+            }
+            across += wide + 4
+        } else if row == .Thoughts {
+            let lines = folded(item.text.value, .Body, inner - 16)
+            let tall = lines_height(lines, .Body) + 12
+            if guess { tall += GUESS_HEIGHT + 2 }
+            top += 6
+            let frame = frame_of(left, top, inner, tall)
+            let holder = put_box(mut sheet, key, .Cell, frame)
+            put_speech(mut sheet, if guess { "mt-guess" } else { "mt-pane" }, frame)
+            let used = put_text(mut sheet, key, .Body, "", lines, left + 8, top + 6, false, .Some(holder))
+            if guess { put_guess(mut sheet, key, left + 8, top + 6 + used) }
+            top += tall + 6
+        } else {
+            let marked = row == .Pains || row == .Opportunities
+            let indent: i64 = if marked { 18 } else { 0 }
+            let face: Face = if row == .Pains { .Strong } else if row == .Evidence { .Small } else { .Body }
+            let tone = if row == .Pains { " mt-fx-warn" } else { "" }
+            let lines = if text.is_empty() { [] } else { folded(item.text.value, face, inner - indent) }
+            if row == .Pains { put_warning_sign(mut sheet, left + 6, top + 9) }
+            if row == .Opportunities { put_bulb(mut sheet, left + 6, top + 9) }
+            top += put_text(mut sheet, key, face, tone, lines, left + indent, top, false, .None)
+            if guess {
+                if !lines.is_empty() { top += 3 }
+                put_guess(mut sheet, key, left + indent, top)
+                top += GUESS_HEIGHT
+            }
+            top += 6
+        }
+        put_close(mut sheet)
+    }
+    if row == .Touchpoints { return low - y }
+    std.num.max(0, top - y - 6)
+}
+
+priv fn put_persona(mut sheet: Sheet, persona: Persona, timeframe: Timeframe, width: i64, y: i64) -> i64 {
+    put_circle(mut sheet, "mt-head", 15, y + 15, 15)
+    put_person(mut sheet, 15, y + 15)
+    let word: str = if timeframe == .AsIs { "現状（As-Is）" } else { "あるべき姿（To-Be）" }
+    let badge = text_width(word, 12) + 24
+    let room = width - 40 - badge - 16
+    let frame = frame_of(width - badge, y + 3, badge, 24)
+    let holder = put_box(mut sheet, "", .Badge, frame)
+    put_rect(mut sheet, "mt-head", frame, 12)
+    let _ = put_text(mut sheet, "", .Label, "", [word.clone()], width - badge / 2, y + 6, true, .Some(holder))
+    let name = folded(persona.name.value, .Lead, room)
+    let named = widest(name, 16)
+    let beside = room - named - 16
+    // 名前の右に状況が1行で収まる場合だけ、同じ行に置いて図の高さを抑える
+    if name.len() == 1 && beside >= room / 3 {
+        let situation = folded(persona.situation.value, .Small, beside)
+        if situation.len() == 1 {
+            let _ = put_text(mut sheet, "", .Lead, "", name, 40, y + 4, false, .None)
+            let _ = put_text(mut sheet, "", .Small, "", situation, 40 + named + 16, y + 7, false, .None)
+            return y + 30
+        }
+    }
+    let top = y + 1
+    top += put_text(mut sheet, "", .Lead, "", name, 40, top, false, .None)
+    top += put_text(mut sheet, "", .Small, "", folded(persona.situation.value, .Small, room), 40, top + 1, false, .None)
+    std.num.max(y + 30, top + 2)
+}
+
+priv fn put_chevron(mut sheet: Sheet, class: str, frame: Frame, first: bool) {
+    let x = frame.x.value
+    let y = frame.y.value
+    let right = frame.right().value - 2
+    let h = frame.height.value
+    let notch = if first { "L$x ${y + h}" } else { "H${x}l9 ${0 - h / 2}" }
+    put_path(mut sheet, class, "M$x ${y}H${right - 9}l9 ${h / 2}l-9 ${h - h / 2}${notch}z")
+}
+
+priv fn mood_y(top: i64, mood: Mood) -> i64 { top + MOOD_HEIGHT / 2 - level_of(mood) * MOOD_STEP }
+
+priv fn put_feelings(mut sheet: Sheet, journey: JourneyMap, focus: Set<str>, column: i64, top: i64) {
+    let right = JOURNEY_STUB + journey.stages.len().to_i64() * column
+    let guides: [Mood; 5] = [.VeryHigh, .High, .Neutral, .Low, .VeryLow]
+    for mood in guides {
+        let level = mood_y(top, mood)
+        put_path(mut sheet, if mood == .Neutral { "mt-zero" } else { "mt-level" }, "M$JOURNEY_STUB ${level}H$right")
+    }
+    let _ = put_text(mut sheet, "", .Label, "", ["感情"], 8, top + 10, false, .None)
+    let ticks: [(Mood, str); 3] = [(.VeryHigh, "満足 +2"), (.Neutral, "0"), (.VeryLow, "不満 -2")]
+    for i in 0..3 {
+        let mood = ticks[i].0
+        let word = ticks[i].1
+        let level = mood_y(top, mood)
+        let _ = put_text(mut sheet, "", .Small, "", [word.clone()], JOURNEY_STUB - 8 - text_width(word, 12), level - 8, false, .None)
+    }
+    let points: Vec<Point> = []
+    for i in 0..journey.stages.len() {
+        if journey.stages[i].mood is .Some(mood) {
+            points.push(point_of(JOURNEY_STUB + i.to_i64() * column + column / 2, mood_y(top, mood)))
+        }
+    }
+    if points.len() > 1 {
+        let d: str = "M${points[0].x.value} ${points[0].y.value}"
+        for i in 1..points.len() {
+            d.push("L${points[i].x.value} ${points[i].y.value}")
+        }
+        put_path(mut sheet, "mt-curve", d)
+    }
+    for i in 0..journey.stages.len() {
+        let stage = journey.stages[i]
+        let .Some(mood) = stage.mood else { continue }
+        let x = JOURNEY_STUB + i.to_i64() * column + column / 2
+        let y = mood_y(top, mood)
+        let chosen = focus.contains(stage.id.value)
+        put_open(mut sheet, stage.id.value, "mt-mood", "段階「${one_line(stage.label)}」の感情: ${mood_word(mood)}")
+        let _ = put_box(mut sheet, stage.id.value, .Mark, frame_of(x - 11, y - 11, 22, 22))
+        put_face(mut sheet, x, y, if chosen { 11 } else { 9 }, mood, if chosen { "mt-face-focus" } else { "mt-face" })
+        put_close(mut sheet)
+    }
+}
+
+priv fn speak_journey(journey: JourneyMap, focus: Set<str>) -> str {
+    let out: str = "カスタマージャーニーマップ（${timeframe_word(journey.timeframe)}）。ペルソナ: ${one_line(journey.persona.name)}、${one_line(journey.persona.situation)}。"
+    out.push("段階は${journey.stages.len()}つ。")
+    for i in 0..journey.stages.len() {
+        let stage = journey.stages[i]
+        let mark = if focus.contains(stage.id.value) { "（注目）" } else { "" }
+        out.push("段階${i + 1}「${one_line(stage.label)}」$mark。")
+        let rows: [JourneyRow; 7] = [.Actions, .Touchpoints, .Thoughts, .Feeling, .Pains, .Opportunities, .Evidence]
+        for row in rows {
+            if row == .Feeling {
+                if stage.mood is .Some(mood) { out.push("感情: ${mood_word(mood)}。") }
+                continue
+            }
+            let items = statements_of(stage, row)
+            if items.is_empty() { continue }
+            out.push("${row_word(row)}: ")
+            for k in 0..items.len() {
+                if k > 0 { out.push("、") }
+                out.push(one_line(items[k].text))
+                if items[k].basis == .Guess { out.push("（仮説）") }
+                if focus.contains(items[k].id.value) { out.push("（注目）") }
+            }
+            out.push("。")
+        }
+    }
+    out
+}
+
+pub fn JourneyMap.layout(journey: JourneyMap, width: FigureWidth) -> FigureLayout fails { DiagramError } {
+    let focus = check_journey(journey)?
+    let count = journey.stages.len().to_i64()
+    let column = std.num.max(JOURNEY_COLUMN, (room_of(width) - JOURNEY_STUB) / count)
+    let total = std.num.max(room_of(width), JOURNEY_STUB + count * column)
+    column = (total - JOURNEY_STUB) / count
+    let right = JOURNEY_STUB + count * column
+
+    let head: Vec<Vec<str>> = []
+    let head_height: i64 = 32
+    for stage in journey.stages {
+        let lines = folded(stage.label.value, .Head, column - 32)
+        head_height = std.num.max(head_height, lines_height(lines, .Head) + 14)
+        head.push(move lines)
+    }
+
+    let shown: Vec<JourneyRow> = []
+    let heights: Vec<i64> = []
+    let rows: [JourneyRow; 7] = [.Actions, .Touchpoints, .Thoughts, .Feeling, .Pains, .Opportunities, .Evidence]
+    for row in rows {
+        if row == .Feeling {
+            for stage in journey.stages {
+                if stage.mood.is_some() {
+                    shown.push(row)
+                    heights.push(MOOD_HEIGHT)
+                    break
+                }
+            }
+            continue
+        }
+        let tallest: i64 = 0
+        for stage in journey.stages {
+            let probe = sheet_new()
+            let items = statements_of(stage, row)
+            tallest = std.num.max(tallest, put_cell(mut probe, "", row, items, 0, 0, column))
+        }
+        if tallest > 0 {
+            shown.push(row)
+            heights.push(round4(tallest + 2 * CELL_PAD))
+        }
+    }
+
+    let sheet = sheet_new()
+    put_caption(mut sheet, "カスタマージャーニーマップ")
+    let top = put_persona(mut sheet, journey.persona, journey.timeframe, total, CAPTION_ROOM) + 6
+    let bottom = top + head_height
+    for height in heights {
+        bottom += height
+    }
+
+    // Focus bands lie under the grid, so the lines stay visible through them.
+    for i in 0..journey.stages.len() {
+        let stage = journey.stages[i]
+        let chosen = focus.contains(stage.id.value)
+        let x = JOURNEY_STUB + i.to_i64() * column
+        let _ = put_box(mut sheet, stage.id.value, .Column, frame_of(x, top, column, bottom - top))
+        if chosen { put_rect(mut sheet, "mt-focus", frame_of(x, top + head_height, column, bottom - top - head_height), 0) }
+    }
+    put_rect(mut sheet, "mt-band", frame_of(0, top + head_height, JOURNEY_STUB, bottom - top - head_height), 0)
+    for i in 0..=journey.stages.len() {
+        let x = JOURNEY_STUB + i.to_i64() * column
+        put_path(mut sheet, "mt-level", "M$x ${top + head_height}V$bottom")
+    }
+
+    for i in 0..journey.stages.len() {
+        let stage = journey.stages[i]
+        let chosen = focus.contains(stage.id.value)
+        let x = JOURNEY_STUB + i.to_i64() * column
+        let frame = frame_of(x, top, column, head_height - 6)
+        put_open(mut sheet, stage.id.value, "mt-stage", "段階${i + 1}: ${one_line(stage.label)}")
+        let holder = put_box(mut sheet, stage.id.value, .Card, frame)
+        put_chevron(mut sheet, if chosen { "mt-focus-pane" } else { "mt-chevron" }, frame, i == 0)
+        let tall = lines_height(head[i], .Head)
+        let _ = put_text(mut sheet, stage.id.value, .Head, "", head[i], x + column / 2, top + (head_height - 6 - tall) / 2, true, .Some(holder))
+        put_close(mut sheet)
+    }
+
+    let y = top + head_height
+    for r in 0..shown.len() {
+        let row = shown[r]
+        let _ = put_box(mut sheet, row_word(row), .Row, frame_of(0, y, right, heights[r]))
+        put_path(mut sheet, "mt-hair", "M0 ${y}H$right")
+        if row == .Feeling {
+            put_feelings(mut sheet, journey, focus, column, y)
+        } else {
+            let _ = put_text(mut sheet, "", .Label, "", folded(row_word(row), .Label, JOURNEY_STUB - 16), 8, y + CELL_PAD + 1, false, .None)
+            for i in 0..journey.stages.len() {
+                let stage = journey.stages[i]
+                let x = JOURNEY_STUB + i.to_i64() * column
+                let items = statements_of(stage, row)
+                let _ = put_cell(mut sheet, one_line(stage.label), row, items, x, y + CELL_PAD, column)
+            }
+        }
+        y += heights[r]
+    }
+    put_path(mut sheet, "mt-hair", "M0 ${y}H$right")
+    sheet.spoken = speak_journey(journey, focus)
+    sheet_finish(move sheet, total, bottom)
+}
+
+pub fn JourneyMap.render(journey: JourneyMap, width: FigureWidth, options: RenderOptions) -> Svg fails { DiagramError } {
+    JourneyMap.layout(journey, width)?.to_svg(options)
+}

@@ -2,8 +2,18 @@
 
 maat は、サービス提供の意思決定支援システムです。
 利用者は、エージェントとの対話で要求・選択肢・根拠・決定を整理します。
-maat は、モデルから決定の木・比較表・影響範囲を図で示します。
+エージェントは一度に1つの工程だけを扱い、1つの論点と図1枚を示します。
+エージェントは現在の工程と違う話を保留事項、その工程で取り上げます。
+maat は、利用者が求めたときに決定の木・比較表・影響範囲を図で示します。
 利用者は画面で案を決定し、maat は前提や影響先が変わった決定の見直しを促します。
+
+## 画面
+
+画面は現在の工程と1つの論点と図1枚を示します。利用者は選択肢のボタンを押すか、入力欄に回答を入力します。
+画面の上部の工程の一覧は、工程ごとの決定と決定案と保留中の話を開きます。
+エージェントが現在の工程で扱わない話を保留すると、画面は入力欄の上に「保留中」を示します。
+エージェントは、利用者の発言で方針が決まった論点を「決定案」として控えます。利用者は控えた決定案をまとめて確認し、必要に応じて修正して確定します。エージェントは決定を確定できません。
+利用者は右上の「メニュー」から各一覧を開きます。一覧は論点の一覧・ロードマップ・タスク・モデルの図・不整合・変更履歴・チャット履歴です。
 
 maat の名前は、エジプト神話で心臓を羽根と天秤にかける女神マアトに由来します。
 
@@ -13,7 +23,7 @@ maat の名前は、エジプト神話で心臓を羽根と天秤にかける女
 - 利用者がエージェントと対話する場合は、同じマシンに次のどちらかを用意します。
   - ログイン済みの [Claude Code](https://code.claude.com/)
   - 起動した [LiteLLM](https://github.com/BerriAI/litellm)
-- 対話の相手がなくても、利用者は図の閲覧と決定の操作を実行できます。
+- 接続先のAIがなくても、利用者は図の閲覧と決定の操作を実行できます。
 
 ## ビルドと起動
 
@@ -33,14 +43,14 @@ maat は http://127.0.0.1:4700 で待ち受けます。
 
 ## 環境変数
 
-- `MAAT_AGENT`: 対話の相手です。値は `claude` か `litellm` です。
+- `MAAT_AGENT`: 接続先のAIです。値は `claude` か `litellm` です。
 - `MAAT_CLAUDE_MODEL`: maat が Claude Code に指定するモデル名です。指定は任意です。
 - `MAAT_CLAUDE_API_KEY`: 値が `pass` の場合にだけ、maat は API キーと接続先の環境変数をまとめて `claude` に渡します。
 - `MAAT_LITELLM_MODEL`: maat が LiteLLM との対話に使うモデル名です。
 - `MAAT_LITELLM_URL`: LiteLLM の URL です。既定値は `http://127.0.0.1:4000` です。maat は `https://` を受け付けません。
 - `MAAT_LITELLM_API_KEY`: maat が LiteLLM に送る API キーです。指定は任意です。
 
-`MAAT_AGENT` の指定がない場合、maat は次の順で対話の相手を選びます。
+`MAAT_AGENT` の指定がない場合、maat は次の順で接続先のAIを選びます。
 
 1. `MAAT_LITELLM_MODEL` の指定があれば LiteLLM
 2. `PATH` に `claude` があれば Claude Code
@@ -56,12 +66,12 @@ maat は、次の場合に対話を無効にします。
 
 maat は、起動時に指定されたディレクトリへ次のファイルを保存します。
 
-- `decisions.maat` と `rdra.maat` と `plan.maat`: モデルと計画の正本です。利用者はこの3つを git に含めます。
+- `decisions.maat` と `rdra.maat` と `plan.maat` と `figures.maat`: モデルと計画と図の内容の正本です。利用者はこの4つを git に含めます。maat は、図がない間は `figures.maat` を作りません。
 - `history.jsonl`: 変更履歴の正本です。
-- `conversation.jsonl` と `turns.jsonl`: 対話の記録です。
+- `conversation.jsonl` と `turns.jsonl`: チャット履歴です。
 - `applied` と `.maat.lock`: maat が手元の状態の管理に使います。
 
-変更履歴と対話の記録は、公開前の計画を含みます。
+変更履歴とチャット履歴は、公開前の計画を含みます。
 利用者は、次の行をモデルのディレクトリの `.gitignore` に追加します。
 
 ```
@@ -77,5 +87,6 @@ applied
 
 - [docs/design.md](docs/design.md): 設計の判断
 - [docs/claude.md](docs/claude.md): Claude Code との接続
+- [docs/glossary.md](docs/glossary.md): 画面の用語と DSL のキーワードの対応
 - [docs/dsl.md](docs/dsl.md): モデルを書く DSL
 - [docs/content-mapper.md](docs/content-mapper.md): TypeScript から `.maat` を参照する手順

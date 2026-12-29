@@ -42,6 +42,15 @@ pub enum Operation {
     ReplaceTask(maat.plan.TaskContent),
     RemoveTask(maat.plan.TaskId),
     TransitionTask { task: maat.plan.TaskId, to: maat.plan.Progress },
+    SetPhase { question: maat.core.QuestionId, phase: Option<maat.core.Phase> },
+    AddParked(maat.core.ParkedTopic),
+    TakeParked { parked: maat.core.ParkedId, question: Option<maat.core.QuestionId> },
+    DropParked { parked: maat.core.ParkedId, reason: maat.core.Prose },
+    AddFigure(maat.figure.Figure),
+    ReplaceFigure(maat.figure.Figure),
+    RemoveFigure(maat.figure.FigureId),
+    DraftDecision { question: maat.core.QuestionId, proposal: maat.core.Proposal },
+    ClearDraft(maat.core.QuestionId),
 }
 
 @derive(std.Eq, std.Show)
@@ -49,6 +58,7 @@ pub enum OperationFault {
     Decisions(maat.core.Violation),
     Elements(maat.rdra.Violation),
     Plan(maat.plan.PlanViolation),
+    Figures(maat.figure.FigureViolation),
 }
 
 priv fn perform(move workspace: Workspace, operation: Operation) -> Workspace fails { OperationFault } {
@@ -56,6 +66,17 @@ priv fn perform(move workspace: Workspace, operation: Operation) -> Workspace fa
     if operation is .RemoveRequirement(id) {
         workspace.plan.require_unused_requirement(id) catch {
             violation => fail OperationFault.Plan(violation.clone()),
+        }
+    }
+    // 中心のモデルは図にも依存しないので、図が使う要求と根拠の削除はここで拒否する
+    if operation is .RemoveRequirement(id) {
+        workspace.figures.require_unused_requirement(id) catch {
+            violation => fail OperationFault.Figures(violation.clone()),
+        }
+    }
+    if operation is .RemoveEvidence { evidence, .. } {
+        workspace.figures.require_unused_evidence(evidence) catch {
+            violation => fail OperationFault.Figures(violation.clone()),
         }
     }
     let decisions = perform_decisions(workspace.decisions.clone(), operation) catch {
@@ -70,7 +91,31 @@ priv fn perform(move workspace: Workspace, operation: Operation) -> Workspace fa
     plan.require_known(decisions) catch {
         violation => fail OperationFault.Plan(violation.clone()),
     }
-    Workspace { decisions, elements, plan }
+    let figures = perform_figures(workspace.figures.clone(), operation) catch {
+        violation => fail OperationFault.Figures(violation.clone()),
+    }
+    figures.require_known(decisions) catch {
+        violation => fail OperationFault.Figures(violation.clone()),
+    }
+    Workspace { decisions, elements, plan, figures }
+}
+
+priv fn perform_figures(move figures: maat.figure.Figures, operation: Operation) -> maat.figure.Figures fails { maat.figure.FigureViolation } {
+    match operation {
+        // 重複や種類の違いを、件数の範囲より先に伝える
+        .AddFigure(figure) => {
+            let added = figures.add(figure.clone())?
+            figure.require_drawable()?
+            added
+        },
+        .ReplaceFigure(figure) => {
+            let replaced = figures.replace(figure.clone())?
+            figure.require_drawable()?
+            replaced
+        },
+        .RemoveFigure(id) => figures.remove(id)?,
+        _ => figures,
+    }
 }
 
 priv fn perform_elements(move model: maat.rdra.Model, operation: Operation) -> maat.rdra.Model fails { maat.rdra.Violation } {
@@ -147,5 +192,14 @@ priv fn perform_decisions(move model: maat.core.DecisionModel, operation: Operat
         .ReplaceTask(_) => model,
         .RemoveTask(_) => model,
         .TransitionTask { .. } => model,
+        .SetPhase { question, phase } => model.set_phase(question, phase)?,
+        .AddParked(topic) => model.park(topic.clone())?,
+        .TakeParked { parked, question } => model.take_up(parked, question.clone())?,
+        .DropParked { parked, reason } => model.discard_parked(parked, reason.clone())?,
+        .AddFigure(_) => model,
+        .ReplaceFigure(_) => model,
+        .RemoveFigure(_) => model,
+        .DraftDecision { question, proposal } => model.draft(question, proposal.clone())?,
+        .ClearDraft(question) => model.clear_draft(question)?,
     }
 }

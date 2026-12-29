@@ -1,0 +1,102 @@
+namespace maat.app.spec
+
+priv fn question(
+    phase: maat.core.Phase,
+    text: str,
+    move reason: Option<maat.core.Prose>,
+) -> maat.workspace.Prompt fails { maat.core.BlankText, maat.workspace.PromptViolation } {
+    let choices: Vec<maat.workspace.Choice> = [maat.workspace.Choice { label: label("認める")? }]
+    maat.workspace.Prompt.new(phase, prose(text)?, move choices, .None, .None, move reason)?
+}
+
+priv const UNDERSTOOD: str = "延長の扱いを先に決めたいのですね。"
+
+priv fn request_for(prompt: maat.workspace.Prompt) -> maat.app.ToolRequest fails { maat.core.BlankText, maat.workspace.PromptViolation } {
+    let reply = maat.workspace.Reply.new(prose(UNDERSTOOD)?, prompt.question().to_owned())?
+    .Ask { prompt: prompt.clone(), reply }
+}
+
+priv fn asking(prompt: maat.workspace.Prompt) -> maat.app.AgentEvent fails { maat.core.BlankText, maat.workspace.PromptViolation } {
+    called("ask", request_for(prompt)?)
+}
+
+priv fn still_open() -> Option<maat.workspace.Asked> needs { maat.app.ConversationStore, maat.app.TurnStore, maat.app.HistoryStore } fails {
+    maat.app.AppError,
+    maat.app.StoreError,
+} {
+    maat.app.open_asked(maat.app.TurnStore.turns()?, maat.app.conversation()?, maat.app.HistoryStore.trail()?)
+}
+
+test "a question ends the turn after the changes of the same answer, and only one is shown" {
+    provide { Probe.Memory, maat.app.AgentDesk.Live, Stage.Memory } {
+        let first = question(.Analysis, "認めますか", .None)?
+        let second = question(.Analysis, "続けますか", .None)?
+        Stage.script([[asking(first)?, asking(second)?, proposing(setup()?), .Finished], answering("呼ばれません。")])
+        let turn = maat.app.converse(prose("延長の扱いを決めたい")?)?
+        assert Stage.requests().len() == 1
+        assert turn.applied() == [at_version(1)]
+        let .Some(asked) = turn.asked() else { assert false; return }
+        assert asked.prompt == first
+        assert asked.version == at_version(1)
+        assert Stage.published().contains(.Asked(asked.clone()))
+        assert replied()? == UNDERSTOOD
+        assert still_open()? == .Some(asked)
+    }
+}
+
+test "a question is held back when a change of the same answer is rejected" {
+    provide { Probe.Memory, maat.app.AgentDesk.Live, Stage.Memory } {
+        let prompt = question(.Analysis, "認めますか", .None)?
+        Stage.script([[proposing(twice()?), asking(prompt)?, .Finished], answering("直せませんでした。")])
+        let turn = maat.app.converse(prose("整理して")?)?
+        assert turn.asked().is_none()
+        assert Stage.requests()[1].rounds[0].exchanges[1].result.contains("論点を示していません")
+    }
+}
+
+test "the next utterance or decision makes a question old, and the agent reads what it asked" {
+    provide { Probe.Memory, maat.app.AgentDesk.Live, Stage.Memory } {
+        let prompt = question(.Analysis, "認めますか", .None)?
+        let moved = question(.Design, "どこに持たせますか", .None)?
+        let explained = question(.Design, "どこに持たせますか", .Some(prose("要件が決まったので設計に進みます。")?))?
+        Stage.script([
+            [proposing(setup()?), asking(prompt)?, .Finished],
+            [asking(moved)?, .Finished],
+            [asking(explained)?, .Finished],
+        ])
+        let _ = maat.app.converse(prose("整理して")?)?
+        let _ = maat.app.hear(prose("少し待って")?)?
+        assert still_open()?.is_none()
+        let turn = maat.app.converse(prose("認める")?)?
+        let requests = Stage.requests()
+        assert requests[1].history[1].text().as_str().contains("認めますか")
+        assert requests[1].history[1].text().as_str().contains("要求分析")
+        assert requests[2].rounds[0].exchanges[0].result.contains("move_reason")
+        let .Some(asked) = turn.asked() else { assert false; return }
+        assert asked.prompt == explained
+        assert still_open()? == .Some(asked)
+        let _ = maat.app.decide(at_version(1), question_id()?, resolution()?)?
+        assert still_open()?.is_none()
+        assert maat.app.latest_asked(maat.app.TurnStore.turns()?).is_some()
+    }
+}
+
+test "a hosted question closes the tools, and a session only shows it" {
+    provide { Probe.Memory, maat.app.AgentDesk.Live, Stage.Memory, maat.app.HostedTurns.Live } {
+        let prompt = question(.Analysis, "認めますか", .None)?
+        let token = maat.app.TurnToken.from_str("t")
+        maat.app.HostedTurns.open(token, prose("整理して")?)
+        let invocation = maat.app.ToolInvocation { request: request_for(prompt)?, version: .None }
+        let .Some(shown) = maat.app.HostedTurns.call(token, invocation) else { assert false; return }
+        assert !shown.failed
+        let after = maat.app.ToolInvocation { request: .Read, version: .None }
+        let .Some(refused) = maat.app.HostedTurns.call(token, after) else { assert false; return }
+        assert refused.failed
+        let again = maat.app.ToolInvocation { request: request_for(prompt)?, version: .None }
+        let outside = maat.app.session_call(again)
+        assert !outside.failed
+        assert outside.text.contains("このセッションには届きません")
+        assert Stage.published().contains(.Restated(UNDERSTOOD))
+        assert maat.app.conversation()?.is_empty()
+    }
+}

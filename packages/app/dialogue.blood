@@ -5,6 +5,7 @@ priv const BUSY_LIMIT: u64 = 20
 priv struct Answer {
     seen: maat.history.Sequence
     text: str
+    trailing: str
     calls: Vec<ToolCall>
     failure: Option<str>
 }
@@ -18,6 +19,18 @@ pub fn hear(
         error => fail AppError.Store(error.clone()),
     }
     say(.Person, utterance)?
+}
+
+/// 別のセッションが画面に示した論点を、利用者の回答の前の発言として残す。回答を受けるエージェントに論点を伝える
+pub fn record_question(
+    words: maat.core.Prose,
+    asked: maat.workspace.Asked,
+) needs { ConversationStore, TurnStore, Identifiers, Timekeeper } fails { AppError } {
+    let message = say(.Agent, words)?
+    let record = TurnRecord.new(message.id().to_owned(), message.id().to_owned(), [], [], .None).with_asked(.Some(asked.clone()))
+    TurnStore.keep(record) catch {
+        error => fail AppError.Store(error.clone()),
+    }
 }
 
 pub fn converse(
@@ -37,8 +50,9 @@ pub fn respond(
     fails { AppError }
 {
     let utterance = prompt.text().to_owned()
-    let history = conversation()?
-    let turn = begun()
+    let turns = kept_turns()?
+    let history = recounted(conversation()?, turns)
+    let turn = standing_at(begun(), standing_phase(turns))
     while !turn.closed {
         turn = advance(move turn, history, utterance)
     }
@@ -63,6 +77,7 @@ priv fn concluded(
         .Err(cause) => return unsaved(turn, move failure, cause),
     }
     let record = TurnRecord.new(prompt.id().to_owned(), reply.id().to_owned(), turn.applied.clone(), turn.views.clone(), failure.clone())
+        .with_asked(turn.asked.clone())
     let kept = try TurnStore.keep(record)
     match move kept {
         .Ok(_) => .Saved(record),
@@ -71,7 +86,7 @@ priv fn concluded(
 }
 
 priv fn unsaved(turn: Turn, move failure: Option<maat.core.Prose>, cause: StoreError) -> TurnResult {
-    .Unsaved { applied: turn.applied.clone(), views: turn.views.clone(), failure, cause: cause.clone() }
+    .Unsaved { applied: turn.applied.clone(), views: turn.views.clone(), failure, asked: turn.asked.clone(), cause: cause.clone() }
 }
 
 priv fn advance(
@@ -96,13 +111,48 @@ priv fn advance(
         .Err(_) => return halted(move next),
     }
     let exchanges: Vec<ToolExchange> = []
+    let question: Option<ToolCall> = .None
+    let declined = next.declined
     for call in answer.calls {
         if next.closed { break }
+        // 同じ応答の変更をすべて適用してから論点を示す
+        if attempts_ask(call.request) {
+            if question.is_none() {
+                question = .Some(call.clone())
+            } else {
+                let refusal = "論点は1回の応答で1つだけ示せます。この論点は示していません。"
+                exchanges.push(ToolExchange { call: call.clone(), result: refusal })
+            }
+            continue
+        }
         let (after, result) = handle(move next, call.request, utterance)
         next = after
         exchanges.push(ToolExchange { call: call.clone(), result })
     }
-    exchanging(move next, ToolRound { text: answer.text.clone(), exchanges })
+    if question is .Some(call) && !next.closed {
+        if next.declined != declined {
+            exchanges.push(ToolExchange { call: call.clone(), result: UNREPAIRED.clone() })
+        } else {
+            let (after, result) = handle(move next, call.request, utterance)
+            next = after
+            exchanges.push(ToolExchange { call: call.clone(), result })
+        }
+    }
+    let written = answer.text.clone()
+    written.push(answer.trailing)
+    // ask を受け付けなければ、ask の後に書いた文章も残す
+    if next.asked.is_none() && !answer.trailing.is_empty() {
+        let before = next.text.len()
+        next = said(move next, answer.trailing)
+        publish_since(next, before)
+    }
+    exchanging(move next, ToolRound { text: written, exchanges })
+}
+
+priv fn attempts_ask(request: ToolRequest) -> bool {
+    if request is .Ask { .. } { return true }
+    if request is .Unreadable { kind, .. } { return kind == .Ask }
+    false
 }
 
 priv fn ask(history: Vec<Message>, turn: Turn) -> Answer needs { Agent, AgentDesk, ReplyFeed, Backoff, Timekeeper } fails { AppError } {
@@ -118,6 +168,8 @@ priv fn ask(history: Vec<Message>, turn: Turn) -> Answer needs { Agent, AgentDes
         tools: ToolKind.all(),
     }
     let text = ""
+    let trailing = ""
+    let asked_in_stream = false
     let calls: Vec<ToolCall> = []
     let ended = false
     let failure: Option<str> = .None
@@ -125,19 +177,24 @@ priv fn ask(history: Vec<Message>, turn: Turn) -> Answer needs { Agent, AgentDes
     Agent.respond(request, { event =>
         match event {
             .Text(fragment) => {
-                if !fragment.is_empty() {
+                if asked_in_stream {
+                    trailing.push(fragment)
+                } else if !fragment.is_empty() {
                     if follows && text.is_empty() { ReplyFeed.publish(.Text("\n\n")) }
                     ReplyFeed.publish(.Text(fragment.clone()))
                     text.push(fragment)
                 }
             },
-            .Call(call) => calls.push(call.clone()),
+            .Call(call) => {
+                if attempts_ask(call.request) { asked_in_stream = true }
+                calls.push(call.clone())
+            },
             .Finished => ended = true,
             .Failed(cause) => failure = .Some(failure_text(cause)),
         }
     })
     if !ended && failure.is_none() { failure = .Some(failure_text(.Unterminated)) }
-    Answer { seen: snapshot.version(), text, calls, failure }
+    Answer { seen: snapshot.version(), text, trailing, calls, failure }
 }
 
 priv fn broken(move turn: Turn, reason: str) -> Turn needs { ReplyFeed } {
@@ -182,6 +239,7 @@ priv fn handle(
     match request {
         .Propose { reason, operations } => propose(move turn, reason, operations, utterance),
         .Show(view) => show(move turn, view),
+        .Ask { prompt, reply } => put_question(move turn, prompt, reply),
         .Read => {
             let found = try read_model()
             match move found {
@@ -275,6 +333,32 @@ priv fn show(move turn: Turn, view: maat.workspace.ViewRequest) -> (Turn, str) n
     }
 }
 
+priv fn put_question(move turn: Turn, question: maat.workspace.Prompt, reply: maat.workspace.Reply) -> (Turn, str) needs { AgentDesk, ReplyFeed, Backoff } {
+    let found = try patient_look()
+    let snapshot = match move found {
+        .Ok(snapshot) => snapshot,
+        .Err(error) => return (broken(move turn, error_text(error)), ""),
+    }
+    let checked = try question.check(snapshot.workspace(), turn.standing)
+    match checked {
+        .Ok(_) => {
+            let asked = maat.workspace.Asked { prompt: question.clone(), version: snapshot.version() }
+            let next = asking(move turn, asked, reply)
+            // 受信中に表示した ask の外の文章を、reply に置き換える
+            ReplyFeed.publish(.Restated(next.text.clone()))
+            ReplyFeed.publish(.Asked(asked.clone()))
+            (next, "論点を示しました。ツールの呼び出しも文章の追加もせずに、応答を終えてください。")
+        },
+        .Err(violation) => (turn, "論点を示せません。理由: ${prompt_violation_text(violation)}"),
+    }
+}
+
+priv fn kept_turns() -> Vec<TurnRecord> needs { TurnStore } fails { AppError } {
+    TurnStore.turns() catch {
+        error => fail AppError.Store(error.clone()),
+    }
+}
+
 priv fn patient_look() -> Snapshot needs { AgentDesk, Backoff } fails { AppError } {
     loop (waited: u64 = 0) {
         let found = try AgentDesk.look()
@@ -326,9 +410,11 @@ priv fn sources_of(snapshot: Snapshot) -> maat.history.Sources {
     let decisions = maat.dsl.Document.new(snapshot.workspace().decisions().to_owned(), [])
     let elements = maat.dsl.Document.new(snapshot.workspace().elements().to_owned(), [])
     let plan = maat.dsl.Document.new(snapshot.workspace().plan().to_owned(), [])
+    let figures = maat.dsl.Document.new(snapshot.workspace().figures().to_owned(), [])
     maat.history.Sources.new(
         maat.dsl.printer.render(decisions),
         maat.dsl.printer.render_rdra(elements),
         maat.dsl.printer.render_plan(plan),
+        maat.dsl.printer.render_figures(figures),
     )
 }

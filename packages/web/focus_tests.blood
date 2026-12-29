@@ -1,0 +1,301 @@
+namespace maat.web
+
+priv const FOCUS_CORE: str = """
+requirement extend-online "会員は、来館せずに貸出を延長したい" {
+  from member
+}
+
+question extension-scope "予約が入っている本の延長を認めるか" {
+  requirement extend-online
+  phase definition
+  option reject "認めない"
+  option allow-once "1回だけ認める"
+  assumption few-reserved "予約が入る本は少ない" unverified
+}
+
+question notice "到着をメールで知らせるか" {
+  requirement extend-online
+  option mail "知らせる"
+}
+
+parked count "延長回数の持ち方" {
+  phase design
+}
+
+parked remind "督促の文面" {
+  phase definition
+}
+"""
+
+priv fn focused() -> maat.workspace.Workspace fails { maat.workspace.SourceFault } {
+    let sources = maat.history.Sources.new(
+        maat.dsl.lexer.Source.from_str(FOCUS_CORE),
+        maat.dsl.lexer.Source.from_str(LIBRARY_RDRA),
+        maat.dsl.lexer.Source.from_str(""),
+        maat.dsl.lexer.Source.from_str(""),
+    )
+    let manuscript = maat.workspace.Manuscript.read(sources)?
+    manuscript.workspace().to_owned()
+}
+
+priv fn words(raw: str) -> maat.core.Prose fails { maat.core.BlankText } { maat.core.Prose.parse(raw)? }
+
+priv fn offered(raw: str, option: str) -> maat.workspace.Choice fails { maat.core.BlankText, maat.core.InvalidId } {
+    maat.workspace.Choice {
+        label: maat.core.DisplayName.parse(raw)?,
+        draft: .Some(maat.workspace.DecisionDraft { option: maat.core.OptionId.parse(option)?, reason: .Some(words("理由の案")?) }),
+    }
+}
+
+priv fn put_prompt() -> maat.workspace.Prompt
+    fails { maat.core.BlankText, maat.core.InvalidId, maat.workspace.PromptViolation }
+{
+    maat.workspace.Prompt.new(
+        .Definition,
+        words("予約があっても延長を認めますか")?,
+        [offered("1回だけ認める", "allow-once")?, offered("別の案", "nothing")?],
+        .Some(.View { request: .DecisionTree(maat.core.QuestionId.parse("extension-scope")?), focus: [] }),
+        .Some(maat.core.QuestionId.parse("extension-scope")?),
+        .Some(words("要求が決まったので、要件定義に進みます。")?),
+    )?
+}
+
+priv fn spoken(id: str, at: u64, speaker: maat.app.Speaker, text: str) -> maat.app.Message fails { maat.core.BlankText } {
+    maat.app.Message.new(maat.app.MessageId.from_str(id), maat.core.Timestamp.from_millis(at), speaker, words(text)?)
+}
+
+priv fn asking_turn(prompt: maat.workspace.Prompt) -> maat.app.TurnRecord {
+    maat.app.TurnRecord.new(maat.app.MessageId.from_str("p1"), maat.app.MessageId.from_str("r1"), [], [], .None)
+        .with_asked(.Some(maat.workspace.Asked { prompt: prompt.clone(), version: maat.history.Sequence.from_u64(1) }))
+}
+
+test "the open question comes back with the choices the domain still accepts" {
+    let workspace = focused()?
+    let trail = maat.history.Trail.of([])?
+    let messages: Vec<maat.app.Message> = [spoken("p1", 1, .Person, "延長を見直したい")?, spoken("r1", 2, .Agent, "確認します。")?]
+    let found = wire_focus(workspace, trail, messages, [asking_turn(put_prompt()?)], false)
+    let .Some(asked) = found.asked else { assert false; return }
+    assert asked.open
+    assert asked.key == "r1"
+    assert asked.phase == "definition"
+    assert found.phase == "definition"
+    assert asked.reason == "要求が決まったので、要件定義に進みます。"
+    assert asked.topic == "extension-scope"
+    assert asked.choices.len() == 2
+    let .Some(draft) = asked.choices[0].draft else { assert false; return }
+    assert draft.option == "allow-once"
+    assert draft.reason == "理由の案"
+    assert asked.choices[1].draft.is_none()
+    assert asked.doubts.len() == 1
+    assert asked.figure == ""
+    assert found.resume.is_none()
+}
+
+test "an answered question is no longer open and another pending question is offered" {
+    let workspace = focused()?
+    let trail = maat.history.Trail.of([])?
+    let messages: Vec<maat.app.Message> = [
+        spoken("p1", 1, .Person, "延長を見直したい")?,
+        spoken("r1", 2, .Agent, "確認します。")?,
+        spoken("p2", 3, .Person, "認めます")?,
+    ]
+    let waiting = wire_focus(workspace, trail, messages, [asking_turn(put_prompt()?)], true)
+    let .Some(previous) = waiting.asked else { assert false; return }
+    assert !previous.open
+    assert waiting.resume.is_none()
+    let settled = wire_focus(workspace, trail, messages, [asking_turn(put_prompt()?)], false)
+    let .Some(resume) = settled.resume else { assert false; return }
+    assert resume.id == "extension-scope"
+
+    let empty = wire_focus(workspace, trail, [], [], false)
+    assert empty.asked.is_none()
+    assert empty.phase == ""
+    assert empty.resume.is_some()
+}
+
+test "each phase lists what was decided there and what is held for it" {
+    let workspace = focused()?
+    let resolution = maat.core.Resolution.new(maat.core.OptionId.parse("allow-once")?, words("手間を減らす")?, words("待ち時間が延びる")?)
+    let question = maat.core.QuestionId.parse("extension-scope")?
+    let (decided, _record) = workspace.decide(question, move resolution, maat.core.Timestamp.from_millis(1))?
+    let trail = maat.history.Trail.of([])?
+    let messages: Vec<maat.app.Message> = [spoken("p1", 1, .Person, "延長を見直したい")?, spoken("r1", 2, .Agent, "確認します。")?]
+    let found = wire_focus(decided, trail, messages, [asking_turn(put_prompt()?)], false)
+    assert found.phases.len() == 7
+    assert found.phases[2].code == "definition"
+    assert found.phases[2].label == "要件定義"
+    assert found.phases[2].settled.len() == 1
+    assert found.phases[2].settled[0].label == "1回だけ認める"
+    assert found.phases[2].held == ["督促の文面"]
+    assert found.phases[3].held == ["延長回数の持ち方"]
+    assert found.phases[0].settled.is_empty()
+    assert found.held.len() == 2
+    assert !found.held[0].now
+    assert found.held[1].now
+    let .Some(asked) = found.asked else { assert false; return }
+    assert asked.choices[0].draft.is_none()
+}
+
+priv const DRAFTED: str = "\ndecision extension-scope drafted {\n  adopt allow-once\n  reason \"案の理由\"\n  accept \"案の代償\"\n  said \"1回は延ばしたい\"\n}\n\ndecision notice drafted {\n  adopt mail\n  reason \"早く届く\"\n  said \"メールがいい\"\n}\n"
+
+priv fn drafted() -> maat.workspace.Workspace fails { maat.workspace.SourceFault } {
+    let sources = maat.history.Sources.new(
+        maat.dsl.lexer.Source.from_str("$FOCUS_CORE$DRAFTED"),
+        maat.dsl.lexer.Source.from_str(LIBRARY_RDRA),
+        maat.dsl.lexer.Source.from_str(""),
+        maat.dsl.lexer.Source.from_str(""),
+    )
+    let manuscript = maat.workspace.Manuscript.read(sources)?
+    manuscript.workspace().to_owned()
+}
+
+test "drafts are listed apart from decisions and fill the confirmation card" {
+    let trail = maat.history.Trail.of([])?
+    let messages: Vec<maat.app.Message> = [spoken("p1", 1, .Person, "延長を見直したい")?, spoken("r1", 2, .Agent, "確認します。")?]
+    let found = wire_focus(drafted()?, trail, messages, [asking_turn(put_prompt()?)], false)
+    assert found.drafts.len() == 2
+    assert found.drafts[0].title == "予約が入っている本の延長を認めるか"
+    assert found.drafts[0].label == "1回だけ認める"
+    assert found.drafts[0].accepted == "案の代償"
+    assert found.drafts[0].said == "1回は延ばしたい"
+    assert found.drafts[0].change == ""
+    assert found.drafts[0].previous == ""
+    assert found.drafts[1].accepted == ""
+    assert found.phases[2].settled.len() == 1
+    assert found.phases[2].settled[0].status == "drafted"
+    let .Some(asked) = found.asked else { assert false; return }
+    let .Some(card) = asked.choices[0].draft else { assert false; return }
+    assert card.reason == "案の理由"
+    assert card.accepted == "案の代償"
+}
+
+test "a confirmation prompt reaches the screen with its drafts and the next phase" {
+    let prompt = maat.workspace.Prompt.confirmation(
+        .Definition,
+        words("ここまでの決定の案を確認してください。")?,
+        [maat.core.QuestionId.parse("extension-scope")?],
+        .Design,
+    )?
+    let shaped = shaped_asked(prompt, "r1", true)
+    let .Some(review) = shaped.review else { assert false; return }
+    assert review.drafts == ["extension-scope"]
+    assert review.next == "設計"
+    assert shaped.choices.is_empty()
+}
+
+test "a figure attached to a question becomes a figure query with its focus" {
+    let attached: maat.workspace.Attachment = .Figure {
+        figure: maat.figure.FigureId.parse("trip")?,
+        focus: [maat.figure.FigureItemId.parse("extend")?],
+    }
+    let (query, highlight) = attachment_query(.Some(attached))
+    assert query == "view=figure&id=trip&focus=extend"
+    assert highlight.is_empty()
+    let asked = figure_query("view=figure&id=trip&focus=extend&width=1070")?
+    assert asked.id.as_str() == "trip"
+    assert asked.focus.len() == 1
+    assert asked.width == 1070
+    for broken in ["view=figure", "view=figure&id=Bad Id", "view=figure&id=trip&x=1", "view=figure&id=trip&width=x"] {
+        assert (try figure_query(broken)).is_err()
+    }
+}
+
+priv const FIGURE_SOURCE: str = "figures\nvoices clash \"延長の対立\" {\n  voice borrower \"借りている会員\" \"読みたい\"\n  voice waiter \"待つ会員\" \"早く\"\n  clash borrower waiter\n}\n"
+
+priv fn focus_client(port: u16, handle: http.ServerHandle) needs { std.sys.Net, std.sys.Clock } {
+    try {
+        let fresh = get(port, "/api/workspace")?
+        assert fresh.body.contains("\"focus\":{\"phase\":\"\"")
+        assert fresh.body.contains("\"resume\":{\"id\":\"extension-scope\"")
+        assert fresh.body.contains("\"figures\":[{\"id\":\"clash\",\"title\":\"延長の対立\",\"kind\":\"ステークホルダーの要望\"}]")
+
+        let figure = get(port, "/api/view?view=figure&id=clash&focus=waiter&width=732")?
+        assert figure.status == 200
+        assert figure.body.contains("\"kind\":\"drawing\"")
+        assert figure.body.contains("ステークホルダーの要望")
+        let missing = get(port, "/api/view?view=figure&id=nothing")?
+        assert missing.status == 200
+        assert missing.body.contains("\"kind\":\"empty\"")
+        assert get(port, "/api/view?view=figure&id=Bad")?.status == 400
+
+        let events = std.sys.Net.connect(std.sys.SocketAddr.localhost(port), .None)?
+        defer std.sys.Net.close_quiet(move events)
+        std.sys.Net.send(events, std.bytes.of_str("GET /api/events HTTP/1.1\r\nHost: 127.0.0.1:$port\r\n\r\n"))?
+        let got = std.bytes.Bytes.new()
+        assert read_until(events, mut got, "\r\n\r\n")
+
+        let asked = ask(port, "question")?
+        assert read_until(events, mut got, "event: done")
+        let stream = std.bytes.to_str(got.view_of()) ?? ""
+        assert stream.contains("event: asked\ndata: {\"key\":\"\",\"open\":false,\"phase\":\"analysis\",\"question\":\"どちらを優先しますか\"")
+        assert asked.contains("\"open\":true,\"phase\":\"analysis\",\"question\":\"どちらを優先しますか\"")
+        assert asked.contains("\"figure\":\"view=figure&id=clash\"")
+        assert asked.contains("\"asked\":\"どちらを優先しますか\"")
+        assert asked.contains("\"resume\":null")
+
+        let cross = post_as(port, "/api/messages", "127.0.0.1:$port", "http://evil.example", "application/json", "{\"text\":\"a\"}")?
+        assert cross.status == 403
+    } catch {
+        std.sys.IoError { .. } => assert false,
+    }
+    handle.shutdown()
+}
+
+test "the server keeps the open question across requests and draws its figure" {
+    provide { std.sys.Host, std.tasks.PoolTasks } {
+        let temp = std.r#test.TempDir.with_prefix("maat-web-focus")?
+        let root = temp.path()
+        defer std.r#test.TempDir.close_quiet(move temp)
+        seed(root, FOCUS_CORE, LIBRARY_RDRA)?
+        std.sys.write_text("$root/figures.maat", FIGURE_SOURCE)?
+        let program = "$root/claude"
+        install_fake(program)?
+        provide { maat.storage.Directory(root) } {
+            provide { maat.storage.SystemTime, maat.storage.RandomIds, maat.storage.TurnLog(root), maat.storage.ShortPause } {
+                check_data()?
+                let signals = std.sys.Signals.open([.Usr1])?
+                defer signals.close() ?? ()
+                provide {
+                    maat.litellm.LiteLlm(offline_agent()?),
+                    maat.app.AgentDesk.Live,
+                    LiveChatDesk,
+                    HubFeed,
+                    http.SseHub.Memory(hub_config()),
+                    http.Ticker.None,
+                    http.WorkerLane.None,
+                    http.PipeLane.None
+                } {
+                    let (server, handle) = bind(0)?
+                    defer handle.release()
+                    let port = handle.port()
+                    let claude = fake_settings(program, port, maat.claude.Limits {})
+                    provide {
+                        maat.claude.Companion(.ClaudeCode { model: .None, via: .None, ignored: [] }, .Some(claude)),
+                        maat.app.HostedTurns.Live,
+                        MaatExchange(site_of(true))
+                    } {
+                        scope {
+                            let client = fork { focus_client(port, handle) }
+                            try { run_server(move server, signals)? } catch { ServeFailure { .. } => assert false }
+                            client.join_ok()
+                        }
+                    }
+                }
+            }
+        }
+    }
+}
+
+test "a confirmation whose drafts are gone is not left open" {
+    let prompt = maat.workspace.Prompt.confirmation(
+        .Definition,
+        words("ここまでの決定の案を確認してください。")?,
+        [maat.core.QuestionId.parse("extension-scope")?],
+        .Design,
+    )?
+    let messages: Vec<maat.app.Message> = [spoken("p1", 1, .Person, "確認したい")?, spoken("r1", 2, .Agent, "確認します。")?]
+    let found = wire_focus(focused()?, maat.history.Trail.of([])?, messages, [asking_turn(prompt)], false)
+    let .Some(asked) = found.asked else { assert false; return }
+    assert !asked.open
+    assert found.resume.is_some()
+}

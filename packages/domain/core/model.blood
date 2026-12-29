@@ -14,9 +14,10 @@ pub fn Entry.decision(entry: Entry) -> view Decision { entry.decision }
 pub struct DecisionModel {
     priv requirements: Vec<Requirement>
     priv entries: Vec<Entry>
+    priv parked: Vec<Parked>
 }
 
-pub fn DecisionModel.empty() -> DecisionModel { DecisionModel { requirements: [], entries: [] } }
+pub fn DecisionModel.empty() -> DecisionModel { DecisionModel { requirements: [], entries: [], parked: [] } }
 
 pub fn DecisionModel.requirements(model: DecisionModel) -> view Vec<Requirement> { model.requirements }
 
@@ -87,6 +88,73 @@ pub fn DecisionModel.restore(move model: DecisionModel, question: QuestionId, mo
     next
 }
 
+pub fn DecisionModel.drafts(model: DecisionModel) -> Vec<Drafted> {
+    let found: Vec<Drafted> = []
+    for entry in model.entries {
+        if entry.decision is .Drafted(state) { found.push(state.clone()) }
+    }
+    found
+}
+
+/// 対話を再開するときに、続きから扱う論点。要見直しの論点を検討中の論点より先にする
+pub fn DecisionModel.resumable(model: DecisionModel) -> Option<QuestionId> {
+    for wanted in [DecisionStatus.NeedsReview, .Considering] {
+        for entry in model.entries {
+            if Decision.status(entry.decision) == wanted { return .Some(entry.question.id.clone()) }
+        }
+    }
+    .None
+}
+
+pub fn DecisionModel.draft(
+    move model: DecisionModel,
+    question: QuestionId,
+    move proposal: Proposal,
+) -> DecisionModel fails { Violation } {
+    let index = position(model, question)?
+    let asked = model.entries[index].question.clone()
+    let drafted = match model.entries[index].decision {
+        .Considering(state) => Considering.draft(state.clone(), asked, proposal.clone())?,
+        .Drafted(state) => Drafted.redraft(state.clone(), asked, proposal.clone())?,
+        .NeedsReview(state) => NeedsReview.draft(state.clone(), asked, proposal.clone())?,
+        .Decided(_) => fail refused(model.entries[index]),
+        .Withdrawn(_) => fail refused(model.entries[index]),
+    }
+    let next = move model
+    next.entries[index].decision = .Drafted(drafted)
+    next
+}
+
+pub fn DecisionModel.clear_draft(move model: DecisionModel, question: QuestionId) -> DecisionModel fails { Violation } {
+    let index = position(model, question)?
+    let .Drafted(state) = model.entries[index].decision else { fail refused(model.entries[index]) }
+    let cleared = Drafted.clear(state.clone())
+    let next = move model
+    next.entries[index].decision = returned(move cleared)
+    next
+}
+
+/// 人が案を1件だけ破棄する。戻り先は clear_draft と同じ
+pub fn DecisionModel.discard_draft(
+    move model: DecisionModel,
+    question: QuestionId,
+    at: Timestamp,
+) -> (DecisionModel, HistoryRecord) fails { Violation } {
+    let index = position(model, question)?
+    let .Drafted(state) = model.entries[index].decision else { fail refused(model.entries[index]) }
+    let (cleared, record) = Drafted.discard(state.clone(), at)
+    let next = move model
+    next.entries[index].decision = returned(move cleared)
+    (next, record)
+}
+
+priv fn returned(move cleared: Cleared) -> Decision {
+    match cleared {
+        .Considering(state) => .Considering(state.clone()),
+        .NeedsReview(state) => .NeedsReview(state.clone()),
+    }
+}
+
 pub fn DecisionModel.decide(
     move model: DecisionModel,
     question: QuestionId,
@@ -94,8 +162,14 @@ pub fn DecisionModel.decide(
     at: Timestamp,
 ) -> (DecisionModel, HistoryRecord) fails { Violation } {
     let index = position(model, question)?
-    let .Considering(state) = model.entries[index].decision else { fail refused(model.entries[index]) }
-    let (decided, record) = Considering.decide(state.clone(), model.entries[index].question, resolution, at)?
+    let asked = model.entries[index].question.clone()
+    let (decided, record) = match model.entries[index].decision {
+        .Considering(state) => Considering.decide(state.clone(), asked, resolution.clone(), at)?,
+        .Drafted(state) => Drafted.decide(state.clone(), asked, resolution.clone(), at)?,
+        .Decided(_) => fail refused(model.entries[index]),
+        .NeedsReview(_) => fail refused(model.entries[index]),
+        .Withdrawn(_) => fail refused(model.entries[index]),
+    }
     let next = move model
     next.entries[index].decision = .Decided(decided)
     (next, record)
@@ -108,8 +182,13 @@ pub fn DecisionModel.withdraw(
     at: Timestamp,
 ) -> (DecisionModel, HistoryRecord) fails { Violation } {
     let index = position(model, question)?
-    let .Considering(state) = model.entries[index].decision else { fail refused(model.entries[index]) }
-    let (withdrawn, record) = Considering.withdraw(state.clone(), reason, at)
+    let (withdrawn, record) = match model.entries[index].decision {
+        .Considering(state) => Considering.withdraw(state.clone(), reason.clone(), at),
+        .Drafted(state) => Drafted.withdraw(state.clone(), reason.clone(), at),
+        .Decided(_) => fail refused(model.entries[index]),
+        .NeedsReview(_) => fail refused(model.entries[index]),
+        .Withdrawn(_) => fail refused(model.entries[index]),
+    }
     let next = move model
     next.entries[index].decision = .Withdrawn(withdrawn)
     (next, record)
@@ -174,16 +253,30 @@ pub fn DecisionModel.review_changes(
     let records: Vec<HistoryRecord> = []
     let next = move after
     for old in before.entries {
-        let .Decided(decided) = old.decision else { continue }
         let .Some(index) = (try position(next, old.question.id)).ok() else { continue }
-        let .Decided(state) = next.entries[index].decision else { continue }
         let asked = old.question
         let current = next.entries[index].question
-        let found = first_cause(before, next, asked, current, decided.resolution, state.resolution, elements)
-        let .Some(cause) = move found else { continue }
-        let (stale, record) = Decided.invalidate(state.clone(), decided.resolution.clone(), cause.clone(), at)
-        next.entries[index].decision = .NeedsReview(stale)
-        records.push(record)
+        match old.decision {
+            .Decided(decided) => {
+                let .Decided(state) = next.entries[index].decision else { continue }
+                let found = first_cause(before, next, asked, current, decided.resolution.adopted, state.resolution.adopted, elements)
+                let .Some(cause) = move found else { continue }
+                let (stale, record) = Decided.invalidate(state.clone(), decided.resolution.clone(), cause.clone(), at)
+                next.entries[index].decision = .NeedsReview(stale)
+                records.push(record)
+            },
+            .Drafted(drafted) => {
+                let .Drafted(state) = next.entries[index].decision else { continue }
+                // 差し替えた案は、差し替えた時点の内容を前提条件にしている
+                if state.proposal != drafted.proposal { continue }
+                let found = first_cause(before, next, asked, current, drafted.proposal.adopted, state.proposal.adopted, elements)
+                let .Some(cause) = move found else { continue }
+                next.entries[index].decision = .Drafted(Drafted.disturb(state.clone(), cause.clone()))
+            },
+            .Considering(_) => {},
+            .NeedsReview(_) => {},
+            .Withdrawn(_) => {},
+        }
     }
     (next, records)
 }
@@ -193,23 +286,23 @@ priv fn first_cause(
     after: DecisionModel,
     asked: Question,
     current: Question,
-    resolution: Resolution,
-    revised: Resolution,
+    adopted: OptionId,
+    revised: OptionId,
     elements: Vec<ElementChange>,
 ) -> Option<Change> {
     if current.requirement != asked.requirement { return .Some(.Removed(.Requirement(asked.requirement.clone()))) }
     if requirement_change(before, after, asked.requirement) is .Some(change) { return .Some(change.clone()) }
     if current.title != asked.title { return .Some(.Changed(.Question(asked.id.clone()))) }
-    let switched = revised.adopted != resolution.adopted
+    let switched = revised != adopted
     let referenced = if switched { current.alternatives.clone() } else { asked.alternatives.clone() }
     for alternative in referenced {
-        if alternative.id != revised.adopted { continue }
+        if alternative.id != revised { continue }
         for element in alternative.affects {
             if element_change(elements, element) is .Some(change) { return .Some(change.clone()) }
         }
     }
     for alternative in asked.alternatives {
-        if switched || alternative.id != resolution.adopted { continue }
+        if switched || alternative.id != adopted { continue }
         if alternative_change(current, alternative) is .Some(change) { return .Some(change.clone()) }
     }
     for assumption in asked.assumptions {

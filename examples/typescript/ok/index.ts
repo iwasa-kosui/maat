@@ -18,3 +18,14 @@ export const milestone: (typeof epics)["online-extension"]["milestone"] = "sprin
 export const theme: (typeof epics)["online-extension"]["theme"] = "self-service" satisfies keyof typeof themes;
 export const after: (typeof tasks)["extend-api"]["after"] = ["define-limit"] as const satisfies readonly TaskId[];
 export const state: (typeof tasks)["extend-api"]["status"] = "in-progress" satisfies TaskStatus;
+
+import type { parked, ParkedId, Phase, questions as focused } from "../model/focus.maat";
+import type { figures, FigureId } from "../model/figures.maat";
+
+export const phase: (typeof focused)["count-owner"]["phase"] = "design" satisfies Phase;
+export const held: (typeof parked)["extension-count"]["status"] = "taken";
+export const topic: (typeof parked)["extension-count"]["question"] = "count-owner";
+export const later: ParkedId = "extension-count";
+export const figure: FigureId = "extension-voices";
+export const voice: (typeof figures)["extension-voices"]["items"]["waiter"]["id"] = "waiter";
+export const attended: (typeof figures)["extension-voices"]["focus"] = ["waiter"];

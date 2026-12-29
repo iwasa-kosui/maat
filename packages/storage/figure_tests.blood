@@ -1,0 +1,117 @@
+namespace maat.storage.spec
+
+priv fn item(raw: str) -> maat.figure.FigureItemId fails { maat.figure.InvalidFigureId } { maat.figure.FigureItemId.parse(raw)? }
+
+priv fn sides(words: str) -> maat.figure.Figure fails {
+    maat.figure.InvalidFigureId,
+    maat.core.BlankText,
+    maat.figure.FigureViolation,
+} {
+    let voice = maat.figure.Voice { id: item("borrower")?, party: label("借りている会員")?, words: prose(words)? }
+    let other = maat.figure.Voice { id: item("waiter")?, party: label("待つ会員")?, words: prose("早く回して")? }
+    let content: maat.figure.Content = .Voices(maat.figure.Voices { voices: [voice, other] })
+    maat.figure.Figure.new(maat.figure.FigureId.parse("sides")?, label("対立")?, [], [], [], content)?
+}
+
+priv fn draw(root: str) needs { std.sys.Fs, std.sys.Clock } fails {
+    maat.app.AppError,
+    maat.app.StoreError,
+    maat.figure.InvalidFigureId,
+    maat.figure.FigureViolation,
+    maat.core.BlankText,
+    maat.workspace.ChangeSetRefusal,
+} {
+    provide { maat.storage.Directory(root), maat.storage.SystemTime } {
+        let _ = maat.app.apply_change_set(at_version(2), change([.AddFigure(sides("読みたい")?)])?)?
+    }
+}
+
+test "figures are kept in their own file and restored" {
+    provide { std.sys.Host } {
+        let dir = std.r#test.TempDir.with_prefix("maat-storage")?
+        defer dir.close()?
+        let root = dir.path()
+        seed(root)?
+        assert !std.sys.Fs.exists("$root/figures.maat")?
+        draw(root)?
+        assert text_of("$root/figures.maat")?.contains("voices sides")
+        let snapshot = reopen(root)?
+        assert snapshot.version() == at_version(3)
+        assert snapshot.workspace().figures().figures().len() == 1
+        let records = history(root)?.records().to_owned()
+        assert records[2].after().figures().as_str() == text_of("$root/figures.maat")?
+        assert records[2].transitions().is_empty()
+    }
+}
+
+test "a directory and a history written before figures open with no figures" {
+    provide { std.sys.Host } {
+        let dir = std.r#test.TempDir.with_prefix("maat-storage")?
+        defer dir.close()?
+        let root = dir.path()
+        let rdra: str = "method rdra\n\nactor member \"会員\"\n"
+        put("$root/rdra.maat", rdra)?
+        put("$root/history.jsonl", "${two_file_line("", rdra)}\n")?
+        put("$root/applied", "1\n")?
+        let snapshot = reopen(root)?
+        assert snapshot.version() == at_version(1)
+        assert snapshot.workspace().figures() == maat.figure.Figures.empty()
+        assert !std.sys.Fs.exists("$root/figures.maat")?
+    }
+}
+
+test "a stop before the figures are replaced is completed on the next start" {
+    provide { std.sys.Host } {
+        let dir = std.r#test.TempDir.with_prefix("maat-storage")?
+        defer dir.close()?
+        let root = dir.path()
+        seed(root)?
+        provide { FailRename("figures.maat") } {
+            provide { maat.storage.Directory(root), maat.storage.SystemTime } {
+                let outcome = try maat.app.apply_change_set(at_version(2), change([.AddFigure(sides("読みたい")?)])?)
+                let .Some(error) = outcome.err() else { assert false; return }
+                let .CommittedButNotWritten { .. } = error else { assert false; return }
+            }
+        }
+        assert !std.sys.Fs.exists("$root/figures.maat")?
+        assert reopen(root)?.version() == at_version(3)
+        assert text_of("$root/figures.maat")? == history(root)?.records()[2].after().figures().as_str()
+    }
+}
+
+test "a manual edit of the figures is appended without a review, and a lost file keeps the directory closed" {
+    provide { std.sys.Host } {
+        let dir = std.r#test.TempDir.with_prefix("maat-storage")?
+        defer dir.close()?
+        let root = dir.path()
+        seed(root)?
+        draw(root)?
+        let path = "$root/figures.maat"
+        let edited: str = "# 手元のメモ\n${text_of(path)?.replace("読みたい", "もう少し読みたい")}"
+        put(path, edited)?
+        let snapshot = reopen(root)?
+        assert snapshot.version() == at_version(4)
+        assert snapshot.transitions().is_empty()
+        assert text_of(path)? == edited
+        assert history(root)?.records()[3].action() == .ManualEdit
+        std.sys.Fs.remove(path)?
+        let .MissingSource { file, .. } = open_error(root)? else { assert false; return }
+        assert file == .Figures
+    }
+}
+
+test "a change of figures is undone" {
+    provide { std.sys.Host } {
+        let dir = std.r#test.TempDir.with_prefix("maat-storage")?
+        defer dir.close()?
+        let root = dir.path()
+        seed(root)?
+        draw(root)?
+        provide { maat.storage.Directory(root), maat.storage.SystemTime } {
+            let snapshot = maat.app.undo(at_version(3), at_version(3))?
+            assert snapshot.workspace().figures() == maat.figure.Figures.empty()
+        }
+        assert text_of("$root/figures.maat")? == ""
+        assert reopen(root)?.version() == at_version(4)
+    }
+}

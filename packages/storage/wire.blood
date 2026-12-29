@@ -10,6 +10,14 @@ priv struct WireResolution {
 }
 
 @derive(std.Json)
+priv struct WireDraft {
+    adopted: str
+    reason: str
+    accepted: Option<str>
+    said: str
+}
+
+@derive(std.Json)
 priv struct WireTransition {
     at: u64
     question: str
@@ -18,6 +26,7 @@ priv struct WireTransition {
     previous: Vec<WireResolution>
     resolution: Option<WireResolution>
     withdrawal: Option<str>
+    draft: Option<WireDraft>
 }
 
 @derive(std.Json)
@@ -35,7 +44,7 @@ priv struct WireTaskTransition {
     to: WireProgress
 }
 
-// 計画の項目は、計画を持たない以前の記録を読めるように省略を許す
+// 計画と図の項目は、それらを持たない以前の記録を読めるように省略を許す
 @derive(std.Json)
 priv struct WireRecord {
     format: u64
@@ -53,6 +62,8 @@ priv struct WireRecord {
     before_plan: Option<u64>
     plan: Option<str>
     task_transitions: Option<Vec<WireTaskTransition>>
+    before_figures: Option<u64>
+    figures: Option<str>
 }
 
 @derive(std.Json)
@@ -95,7 +106,9 @@ priv fn encode_record(record: maat.history.Record) -> str {
         if transition.previous() is .Some(resolution) { previous.push(wire_resolution(resolution)) }
         let resolved: Option<WireResolution> = .None
         let withdrawal: Option<str> = .None
+        let draft: Option<WireDraft> = .None
         match transition.outcome() {
+            .Drafted(proposal) => draft = .Some(wire_draft(proposal)),
             .Resolved(resolution) => resolved = .Some(wire_resolution(resolution)),
             .Withdrawn(why) => withdrawal = .Some(why.as_str().to_owned()),
             .Considering => {},
@@ -109,6 +122,7 @@ priv fn encode_record(record: maat.history.Record) -> str {
             previous,
             resolution: resolved,
             withdrawal,
+            draft,
         })
     }
     let task_transitions: Vec<WireTaskTransition> = [
@@ -136,6 +150,8 @@ priv fn encode_record(record: maat.history.Record) -> str {
         before_plan: .Some(record.before().plan().to_u64()),
         plan: .Some(record.after().plan().as_str().to_owned()),
         task_transitions: .Some(task_transitions),
+        before_figures: .Some(record.before().figures().to_u64()),
+        figures: .Some(record.after().figures().as_str().to_owned()),
     })
 }
 
@@ -190,6 +206,26 @@ priv fn wire_resolution(resolution: maat.core.Resolution) -> WireResolution {
     }
 }
 
+priv fn wire_draft(proposal: maat.core.Proposal) -> WireDraft {
+    let accepted: Option<str> = .None
+    if proposal.cost() is .Stated(cost) { accepted = .Some(cost.as_str().to_owned()) }
+    WireDraft {
+        adopted: proposal.adopted().as_str().to_owned(),
+        reason: proposal.reason().as_str().to_owned(),
+        accepted,
+        said: proposal.utterance().as_str().to_owned(),
+    }
+}
+
+priv fn decode_draft(wire: WireDraft) -> maat.core.Proposal fails { Unreadable } {
+    let adopted = maat.core.OptionId.parse(wire.adopted) catch {
+        _invalid => fail Unreadable {},
+    }
+    let cost: maat.core.Cost = .Unheard
+    if wire.accepted is .Some(text) { cost = .Stated(prose(text)?) }
+    maat.core.Proposal.new(move adopted, prose(wire.reason)?, move cost, prose(wire.said)?)
+}
+
 priv fn decode_record(line: str) -> maat.history.Record fails { Unreadable } {
     let wire: WireRecord = std.json.decode<WireRecord>(line) catch {
         _bad => fail Unreadable {},
@@ -221,6 +257,9 @@ priv fn decode_record(line: str) -> maat.history.Record fails { Unreadable } {
     let before_plan = if wire.before_plan is .Some(value) { maat.history.Digest.from_u64(value) } else { empty }
     let plan = ""
     if wire.plan is .Some(text) { plan.push(text) }
+    let before_figures = if wire.before_figures is .Some(value) { maat.history.Digest.from_u64(value) } else { empty }
+    let figures = ""
+    if wire.figures is .Some(text) { figures.push(text) }
     maat.history.Record.restore(
         maat.history.Sequence.from_u64(wire.sequence),
         maat.core.Timestamp.from_millis(wire.at),
@@ -229,11 +268,13 @@ priv fn decode_record(line: str) -> maat.history.Record fails { Unreadable } {
             maat.history.Digest.from_u64(wire.before_decisions),
             maat.history.Digest.from_u64(wire.before_rdra),
             before_plan,
+            before_figures,
         ),
         maat.history.Sources.new(
             maat.dsl.lexer.Source.from_str(wire.decisions),
             maat.dsl.lexer.Source.from_str(wire.rdra),
             maat.dsl.lexer.Source.from_str(plan),
+            maat.dsl.lexer.Source.from_str(figures),
         ),
         move transitions,
         move task_transitions,
@@ -269,6 +310,9 @@ priv fn decode_resolution(wire: WireResolution) -> maat.core.Resolution fails { 
 priv fn decode_outcome(to: maat.core.DecisionStatus, wire: WireTransition) -> maat.core.Outcome fails { Unreadable } {
     match to {
         .Considering => .Considering,
+        .Drafted => {
+            if wire.draft is .Some(draft) { .Drafted(decode_draft(draft)?) } else { .Unrecorded }
+        },
         .Decided | .NeedsReview => {
             if wire.resolution is .Some(resolution) { .Resolved(decode_resolution(resolution)?) } else { .Unrecorded }
         },
@@ -320,6 +364,7 @@ priv fn prose(text: str) -> maat.core.Prose fails { Unreadable } {
 priv fn status_word(status: maat.core.DecisionStatus) -> str {
     let word = match status {
         .Considering => "considering",
+        .Drafted => "drafted",
         .Decided => "decided",
         .NeedsReview => "needs-review",
         .Withdrawn => "withdrawn",
@@ -330,6 +375,8 @@ priv fn status_word(status: maat.core.DecisionStatus) -> str {
 priv fn status_of(word: str) -> maat.core.DecisionStatus fails { Unreadable } {
     if word == "considering" {
         .Considering
+    } else if word == "drafted" {
+        .Drafted
     } else if word == "decided" {
         .Decided
     } else if word == "needs-review" {

@@ -1,0 +1,318 @@
+namespace maat.app.spec
+
+priv fn second_id() -> maat.core.QuestionId fails { maat.core.InvalidId } { maat.core.QuestionId.parse("second")? }
+
+priv fn draft_operation(question: maat.core.QuestionId, move cost: maat.core.Cost) -> maat.workspace.Operation fails {
+    maat.core.InvalidId,
+    maat.core.BlankText,
+} {
+    let proposal = maat.core.Proposal.new(option_id()?, prose("待つ人を優先する")?, move cost, prose("待ってる人を優先したい")?)
+    .DraftDecision { question: question.clone(), proposal }
+}
+
+priv fn drafting() -> maat.workspace.ChangeSet fails {
+    maat.core.InvalidId,
+    maat.core.BlankText,
+    maat.core.Violation,
+    maat.workspace.ChangeSetRefusal,
+} {
+    let option = maat.core.Alternative.new(option_id()?, label("認めない")?, [], [])?
+    let question = maat.core.Question.new(second_id()?, label("上限を何冊にするか")?, requirement_id()?, [], [option], [], [])?
+    change([
+        .AddQuestion(question),
+        draft_operation(question_id()?, .Stated(prose("延長できない")?))?,
+        draft_operation(second_id()?, .Unheard)?,
+    ])?
+}
+
+priv fn accepting(question: maat.core.QuestionId, accepted: str) -> maat.core.Confirmation fails { maat.core.BlankText } {
+    maat.core.Confirmation { question: question.clone(), accepted: .Some(prose(accepted)?) }
+}
+
+test "drafts made by the agent are confirmed by a person as one operation" {
+    provide { Probe.Memory } {
+        let _ = maat.app.apply_change_set(at_version(0), setup()?)?
+        let drafted = maat.app.apply_change_set(at_version(1), drafting()?)?
+        assert drafted.workspace().decisions().drafts().len() == 2
+        assert drafted.transitions().len() == 2
+        assert Probe.records()[1].transitions() == drafted.transitions()
+
+        let partial: Vec<maat.core.Confirmation> = [
+            maat.core.Confirmation { question: question_id()? },
+            maat.core.Confirmation { question: second_id()? },
+        ]
+        let failure = refusal(try maat.app.confirm_drafts(at_version(2), partial))?
+        assert failure == .Unconfirmed(.Failed([maat.core.ConfirmFailure { question: second_id()?, fault: .CostMissing }]))
+        assert Probe.records().len() == 2
+        assert status(maat.app.open()?)? == .Drafted
+
+        let complete: Vec<maat.core.Confirmation> = [
+            maat.core.Confirmation { question: question_id()? },
+            accepting(second_id()?, "多読の会員は予約の仕方を変える")?,
+        ]
+        let stale = refusal(try maat.app.confirm_drafts(at_version(1), complete))?
+        assert stale == .Conflict { expected: at_version(1), actual: at_version(2) }
+        let confirmed = maat.app.confirm_drafts(at_version(2), complete)?
+        assert confirmed.version() == at_version(3)
+        assert status(confirmed)? == .Decided
+        assert confirmed.workspace().decisions().drafts().is_empty()
+        assert Probe.records().len() == 3
+        assert Probe.records()[2].action() == .HumanDecision
+        assert Probe.records()[2].transitions().len() == 2
+    }
+}
+
+priv fn shown(published: Vec<maat.app.Progress>) -> str {
+    let out = ""
+    for progress in published {
+        match progress {
+            .Text(fragment) => out.push(fragment),
+            .Restated(text) => out = text.clone(),
+            .Applied(_) | .Shown(_) | .Asked(_) => {},
+        }
+    }
+    out
+}
+
+priv fn accepted_prompt() -> maat.workspace.Prompt fails { maat.core.BlankText, maat.workspace.PromptViolation } {
+    question(.Analysis, "認めますか", .None)?
+}
+
+priv fn refused_prompt() -> maat.app.AgentEvent { called("ask", .Unreadable { kind: .Ask, detail: "壊れた引数" }) }
+
+test "an accepted question replaces the words around it with the reply" {
+    provide { Probe.Memory, maat.app.AgentDesk.Live, Stage.Memory } {
+        Stage.script([[.Text("前の文章。"), asking(accepted_prompt()?)?, .Text("後の文章。"), .Finished]])
+        let _ = maat.app.converse(prose("待つ人を優先したい")?)?
+        assert replied()? == UNDERSTOOD
+        assert shown(Stage.published()) == UNDERSTOOD
+        assert !streamed(Stage.published()).contains("後の文章")
+    }
+}
+
+test "a question without words around it shows the reply" {
+    provide { Probe.Memory, maat.app.AgentDesk.Live, Stage.Memory } {
+        Stage.script([[asking(accepted_prompt()?)?, .Finished]])
+        let _ = maat.app.converse(prose("待つ人を優先したい")?)?
+        assert replied()? == UNDERSTOOD
+        assert shown(Stage.published()) == UNDERSTOOD
+    }
+}
+
+test "words written after a refused question are kept when no other question follows" {
+    provide { Probe.Memory, maat.app.AgentDesk.Live, Stage.Memory } {
+        Stage.script([[.Text("前。"), refused_prompt(), .Text("後。"), .Finished], answering("終わり。")])
+        let _ = maat.app.converse(prose("整理して")?)?
+        assert replied()? == "前。\n\n後。\n\n終わり。"
+        assert shown(Stage.published()) == replied()?
+    }
+}
+
+test "a question asked again after a refusal shows only the reply" {
+    provide { Probe.Memory, maat.app.AgentDesk.Live, Stage.Memory } {
+        Stage.script([
+            [.Text("待つ人を優先しますね。"), refused_prompt(), .Finished],
+            [.Text("待つ人を優先する方針ですね。"), asking(accepted_prompt()?)?, .Finished],
+        ])
+        let turn = maat.app.converse(prose("待つ人を優先したい")?)?
+        assert turn.asked().is_some()
+        assert replied()? == UNDERSTOOD
+        assert shown(Stage.published()) == UNDERSTOOD
+    }
+}
+
+priv fn valid_ask() -> maat.app.ToolInvocation {
+    let request: maat.app.ToolRequest = try {
+        request_for(accepted_prompt()?)?
+    } catch {
+        maat.core.BlankText { .. } => .Unoffered,
+        maat.workspace.PromptViolation.NotOneSentence(_) => .Unoffered,
+        violation => .Unreadable { kind: .Ask, detail: maat.app.prompt_violation_text(violation) },
+    }
+    maat.app.ToolInvocation { request, version: .None }
+}
+
+priv layer Retrying: maat.app.HostedAgent needs { maat.app.HostedTurns } {
+    fn partner() -> maat.app.Partner { .Disabled }
+    fn respond(request: maat.app.HostedRequest, emit: maat.app.HostedEvent -> (), cancelled: () -> bool) {
+        emit(.Text("前の文章。"))
+        let broken = maat.app.ToolInvocation { request: .Unreadable { kind: .Ask, detail: "壊れた引数" }, version: .None }
+        let _ = maat.app.HostedTurns.call(request.token, broken)
+        emit(.Text("\n\n言い直した文章。"))
+        let _ = maat.app.HostedTurns.call(request.token, valid_ask())
+        emit(.Text("\n\n後の文章。"))
+        emit(.Finished)
+    }
+}
+
+test "the hosted agent replaces the words around a question with the reply" {
+    provide { Probe.Memory, maat.app.AgentDesk.Live, Stage.Memory, maat.app.HostedTurns.Live, Retrying } {
+        let turn = maat.app.converse_hosted(prose("待つ人を優先したい")?)?
+        assert turn.asked().is_some()
+        assert replied()? == UNDERSTOOD
+        assert shown(Stage.published()) == UNDERSTOOD
+        assert !streamed(Stage.published()).contains("後の文章")
+    }
+}
+
+priv layer Unanswered: maat.app.HostedAgent needs { maat.app.HostedTurns } {
+    fn partner() -> maat.app.Partner { .Disabled }
+    fn respond(request: maat.app.HostedRequest, emit: maat.app.HostedEvent -> (), cancelled: () -> bool) {
+        emit(.Text("前の文章。"))
+        let broken = maat.app.ToolInvocation { request: .Unreadable { kind: .Ask, detail: "壊れた引数" }, version: .None }
+        let _ = maat.app.HostedTurns.call(request.token, broken)
+        emit(.Text("\n\n後の文章。"))
+        emit(.Finished)
+    }
+}
+
+test "the hosted agent keeps all words when no question is accepted" {
+    provide { Probe.Memory, maat.app.AgentDesk.Live, Stage.Memory, maat.app.HostedTurns.Live, Unanswered } {
+        let _ = maat.app.converse_hosted(prose("整理して")?)?
+        assert replied()? == "前の文章。\n\n後の文章。"
+        assert shown(Stage.published()) == replied()?
+    }
+}
+
+test "a confirmation of drafts is asked, saved and recounted to the agent" {
+    provide { Probe.Memory, maat.app.AgentDesk.Live, Stage.Memory } {
+        let _ = maat.app.apply_change_set(at_version(0), setup()?)?
+        let confirming = maat.workspace.Prompt.confirmation(.Analysis, prose("ここまでの案を確認してください")?, [question_id()?], .Design)?
+        Stage.script([
+            [proposing(change([draft_operation(question_id()?, .Unheard)?])?), asking(confirming)?, .Finished],
+            answering("はい。"),
+        ])
+        let turn = maat.app.converse(prose("待つ人を優先したい")?)?
+        let .Some(asked) = turn.asked() else { assert false; return }
+        assert asked.prompt == confirming
+        assert replied()? == UNDERSTOOD
+        assert still_open()? == .Some(asked)
+        let _ = maat.app.converse(prose("あとで")?)?
+        let told = Stage.requests()[1].history[1].text().as_str().to_owned()
+        assert told.contains("決定案の確認") && told.contains("次の工程は設計")
+    }
+}
+
+priv fn reviewed_draft() -> maat.app.Snapshot needs { maat.app.ModelStore, maat.app.HistoryStore, maat.app.Timekeeper } fails {
+    maat.app.AppError,
+    maat.core.InvalidId,
+    maat.core.BlankText,
+    maat.core.Violation,
+    maat.workspace.ChangeSetRefusal,
+    NotFound,
+} {
+    let _ = maat.app.apply_change_set(at_version(0), setup()?)?
+    let _ = maat.app.decide(at_version(1), question_id()?, resolution()?)?
+    let stale = maat.app.apply_change_set(at_version(2), rename("利用者")?)?
+    assert status(stale)? == .NeedsReview
+    maat.app.apply_change_set(at_version(3), change([draft_operation(question_id()?, .Unheard)?])?)?
+}
+
+test "the agent cannot reopen a decision under review by drafting and clearing" {
+    provide { Probe.Memory } {
+        assert status(reviewed_draft()?)? == .Drafted
+        let cleared = maat.app.apply_change_set(at_version(4), change([.ClearDraft(question_id()?)])?)?
+        assert status(cleared)? == .NeedsReview
+        let record = cleared.transitions()[0].clone()
+        assert record.from() == .Drafted && record.to() == .NeedsReview
+        assert status(maat.app.reopen(at_version(5), question_id()?)?)? == .Considering
+    }
+}
+
+test "a person discards one draft, which returns to where it came from" {
+    provide { Probe.Memory } {
+        let _ = reviewed_draft()?
+        let discarded = maat.app.discard_draft(at_version(4), question_id()?)?
+        assert status(discarded)? == .NeedsReview
+        assert Probe.records()[4].action() == .HumanDecision
+        assert Probe.records()[4].transitions()[0].to() == .NeedsReview
+        let again = refusal(try maat.app.discard_draft(at_version(5), question_id()?))?
+        assert again == .Refused(.Refused { question: question_id()?, from: .NeedsReview })
+    }
+    provide { Probe.Memory } {
+        let _ = maat.app.apply_change_set(at_version(0), setup()?)?
+        let _ = maat.app.apply_change_set(at_version(1), drafting()?)?
+        let discarded = maat.app.discard_draft(at_version(2), second_id()?)?
+        assert status(discarded)? == .Drafted
+        assert discarded.workspace().decisions().drafts().len() == 1
+        assert discarded.workspace().decisions().decision(second_id()?) is .Some(.Considering(_))
+    }
+}
+
+test "drafts left out of a confirmation stay drafts" {
+    provide { Probe.Memory } {
+        let _ = maat.app.apply_change_set(at_version(0), setup()?)?
+        let _ = maat.app.apply_change_set(at_version(1), drafting()?)?
+        let confirmed = maat.app.confirm_drafts(at_version(2), [maat.core.Confirmation { question: question_id()? }])?
+        assert status(confirmed)? == .Decided
+        let left = confirmed.workspace().decisions().drafts()
+        assert left.len() == 1 && left[0].question() == second_id()?
+    }
+}
+
+priv fn proposed(operations: Vec<maat.workspace.Operation>, version: u64) -> maat.app.ToolInvocation fails { maat.core.BlankText } {
+    maat.app.ToolInvocation {
+        request: .Propose { reason: prose("整理する")?, operations: operations.clone() },
+        version: .Some(at_version(version)),
+    }
+}
+
+test "the hosted agent cannot ask while a refused change is not repaired" {
+    provide { Probe.Memory, maat.app.AgentDesk.Live, Stage.Memory, maat.app.HostedTurns.Live } {
+        let _ = maat.app.apply_change_set(at_version(0), setup()?)?
+        let token = maat.app.TurnToken.from_str("t")
+        maat.app.HostedTurns.open(token, prose("整理して")?)
+        let broken = proposed([.RemoveElement(maat.core.ElementRef.parse("nobody")?)], 1)?
+        let .Some(refused) = maat.app.HostedTurns.call(token, broken) else { assert false; return }
+        assert refused.failed
+        let .Some(held) = maat.app.HostedTurns.call(token, valid_ask()) else { assert false; return }
+        assert held.failed
+        assert held.text == "変更を適用できなかったため、論点を示していません。変更を直してから ask を呼び直してください。"
+        assert !maat.app.HostedTurns.answered()
+
+        let .Some(applied) = maat.app.HostedTurns.call(token, proposed([.ReplaceElement(actor("利用者")?)], 1)?) else { assert false; return }
+        assert !applied.failed
+        let .Some(shown_question) = maat.app.HostedTurns.call(token, valid_ask()) else { assert false; return }
+        assert !shown_question.failed
+        assert maat.app.HostedTurns.answered()
+    }
+}
+
+priv fn wide_table() -> maat.workspace.Operation fails {
+    maat.core.BlankText,
+    maat.figure.FigureViolation,
+    maat.figure.InvalidFigureId,
+} {
+    let conditions: Vec<maat.figure.TableCondition> = []
+    for i in 0..9u64 {
+        conditions.push(maat.figure.TableCondition {
+            id: maat.figure.FigureItemId.parse("condition-$i")?,
+            name: label("条件$i")?,
+            values: [label("はい")?, label("いいえ")?],
+        })
+    }
+    let figure = maat.figure.Figure.new(
+        maat.figure.FigureId.parse("wide")?,
+        label("延長の条件")?,
+        [],
+        [],
+        [],
+        .Table(maat.figure.DecisionTable { conditions }),
+    )?
+    .AddFigure(figure)
+}
+
+test "a table with many gaps leaves the attention readable" {
+    provide { Probe.Memory, maat.app.AgentDesk.Live, Stage.Memory } {
+        let _ = maat.app.apply_change_set(at_version(0), setup()?)?
+        let _ = maat.app.decide(at_version(1), question_id()?, resolution()?)?
+        let outcome = maat.app.session_call(proposed([wide_table()?], 2)?)
+        assert !outcome.failed
+        assert outcome.text.contains("論点 scope は決定済みですが")
+        assert outcome.text.split("に当てはまる規則がありません").len() == 4
+        assert outcome.text.contains("表 wide には、他に 509 件の漏れがあります")
+        let read = maat.app.session_call(maat.app.ToolInvocation { request: .Read, version: .None })
+        assert read.text.split("に当てはまる規則がありません").len() == 4
+        assert read.text.split("## 注意が必要なタスクと決定")[0].split("## 図の内容の検査").len() == 1
+    }
+}

@@ -1,0 +1,212 @@
+namespace maat.figure
+
+// 条件の全ての組み合わせを列挙して検査するので、上限を置く
+priv const COMBINATION_LIMIT: u64 = 512
+
+@derive(std.Eq, std.Show)
+pub struct Figure {
+    priv id: FigureId
+    priv title: maat.core.DisplayName
+    priv focus: Vec<FigureItemId>
+    priv elements: Vec<maat.core.ElementRef>
+    priv requirements: Vec<maat.core.RequirementId>
+    priv content: Content
+}
+
+pub fn Figure.new(
+    move id: FigureId,
+    move title: maat.core.DisplayName,
+    move focus: Vec<FigureItemId>,
+    move elements: Vec<maat.core.ElementRef>,
+    move requirements: Vec<maat.core.RequirementId>,
+    move content: Content,
+) -> Figure fails { FigureViolation } {
+    let figure = Figure { id, title, focus, elements, requirements, content }
+    require_valid(figure)?
+    figure
+}
+
+pub fn Figure.id(figure: Figure) -> view FigureId { figure.id }
+
+pub fn Figure.title(figure: Figure) -> view maat.core.DisplayName { figure.title }
+
+pub fn Figure.focus(figure: Figure) -> view Vec<FigureItemId> { figure.focus }
+
+pub fn Figure.elements(figure: Figure) -> view Vec<maat.core.ElementRef> { figure.elements }
+
+pub fn Figure.requirements(figure: Figure) -> view Vec<maat.core.RequirementId> { figure.requirements }
+
+pub fn Figure.content(figure: Figure) -> view Content { figure.content }
+
+pub fn Figure.item_ids(figure: Figure) -> Vec<FigureItemId> { item_ids_of(figure.content) }
+
+pub fn Figure.element_refs(figure: Figure) -> Vec<maat.core.ElementRef> {
+    let refs = figure.elements.clone()
+    let added: Vec<maat.core.ElementRef> = []
+    match figure.content {
+        .Table(table) => {
+            if table.element is .Some(element) { added.push(element.clone()) }
+        },
+        .Robustness(robustness) => {
+            for element in robustness.usecases { added.push(element.clone()) }
+            for node in robustness.nodes {
+                if node.information is .Some(element) { added.push(element.clone()) }
+            }
+        },
+        .Journey(_) | .Blueprint(_) | .Voices(_) => {},
+    }
+    for element in added {
+        if !refs.contains(element) { refs.push(element.clone()) }
+    }
+    refs
+}
+
+pub fn Figure.evidence_refs(figure: Figure) -> Vec<maat.core.EvidenceId> {
+    let refs: Vec<maat.core.EvidenceId> = []
+    for grounding in groundings_of(figure.content) {
+        if grounding is .Evidence(id) && !refs.contains(id) { refs.push(id.clone()) }
+    }
+    refs
+}
+
+priv fn groundings_of(content: Content) -> Vec<Grounding> {
+    match content {
+        .Journey(journey) => [s.grounding.clone() for s in journey.stages],
+        .Blueprint(blueprint) => [i.grounding.clone() for i in blueprint.items],
+        .Table(table) => [r.grounding.clone() for r in table.rules],
+        .Robustness(robustness) => [n.grounding.clone() for n in robustness.nodes],
+        .Voices(voices) => [v.grounding.clone() for v in voices.voices],
+    }
+}
+
+priv fn item_ids_of(content: Content) -> Vec<FigureItemId> {
+    match content {
+        .Journey(journey) => [s.id.clone() for s in journey.stages],
+        .Blueprint(blueprint) => {
+            let ids = [s.id.clone() for s in blueprint.stages]
+            for item in blueprint.items { ids.push(item.id.clone()) }
+            ids
+        },
+        .Table(table) => {
+            let ids = [c.id.clone() for c in table.conditions]
+            for rule in table.rules { ids.push(rule.id.clone()) }
+            ids
+        },
+        .Robustness(robustness) => [n.id.clone() for n in robustness.nodes],
+        .Voices(voices) => [v.id.clone() for v in voices.voices],
+    }
+}
+
+priv fn require_valid(figure: Figure) fails { FigureViolation } {
+    let owner = figure.id.clone()
+    let ids = item_ids_of(figure.content)
+    require_distinct_items(owner, ids)?
+    require_distinct_items(owner, figure.focus)?
+    for item in figure.focus { require_item(owner, ids, item)? }
+    let seen_elements: Vec<maat.core.ElementRef> = []
+    for element in figure.elements {
+        if seen_elements.contains(element) { fail .Duplicate(.Element { figure: owner.clone(), element: element.clone() }) }
+        seen_elements.push(element.clone())
+    }
+    let seen_requirements: Vec<maat.core.RequirementId> = []
+    for requirement in figure.requirements {
+        if seen_requirements.contains(requirement) { fail .Duplicate(.Requirement(requirement.clone())) }
+        seen_requirements.push(requirement.clone())
+    }
+    match figure.content {
+        .Journey(_) => {},
+        .Blueprint(blueprint) => require_blueprint(owner, blueprint)?,
+        .Table(table) => require_table(owner, table)?,
+        .Robustness(robustness) => require_robustness(owner, robustness)?,
+        .Voices(voices) => require_voices(owner, voices)?,
+    }
+}
+
+priv fn require_distinct_items(figure: FigureId, ids: Vec<FigureItemId>) fails { FigureViolation } {
+    let seen: Vec<FigureItemId> = []
+    for id in ids {
+        if seen.contains(id) { fail .Duplicate(.Item { figure: figure.clone(), item: id.clone() }) }
+        seen.push(id.clone())
+    }
+}
+
+priv fn require_item(figure: FigureId, ids: Vec<FigureItemId>, item: FigureItemId) fails { FigureViolation } {
+    if !ids.contains(item) { fail .Unknown(.Item { figure: figure.clone(), item: item.clone() }) }
+}
+
+priv fn require_blueprint(figure: FigureId, blueprint: Blueprint) fails { FigureViolation } {
+    let stages = [s.id.clone() for s in blueprint.stages]
+    let items = [i.id.clone() for i in blueprint.items]
+    for item in blueprint.items {
+        require_item(figure, stages, item.stage)?
+        require_distinct_items(figure, item.next)?
+        for next in item.next {
+            if next == item.id { fail .SelfLink { figure: figure.clone(), item: item.id.clone() } }
+            require_item(figure, items, next)?
+        }
+    }
+}
+
+priv fn require_table(figure: FigureId, table: DecisionTable) fails { FigureViolation } {
+    let combinations: u64 = 1
+    for condition in table.conditions {
+        if condition.values.is_empty() { fail .NoValues { figure: figure.clone(), item: condition.id.clone() } }
+        let seen: Vec<maat.core.DisplayName> = []
+        for value in condition.values {
+            if seen.contains(value) {
+                fail .Duplicate(.Value { figure: figure.clone(), item: condition.id.clone(), value: value.clone() })
+            }
+            seen.push(value.clone())
+        }
+        combinations *= condition.values.len()
+        if combinations > COMBINATION_LIMIT { fail .TooManyCombinations(figure.clone()) }
+    }
+    let conditions = [c.id.clone() for c in table.conditions]
+    for rule in table.rules {
+        require_distinct_items(figure, [c.condition.clone() for c in rule.cells])?
+        for cell in rule.cells {
+            require_item(figure, conditions, cell.condition)?
+            if !table.conditions.any({ c => c.id == cell.condition && c.values.contains(cell.value) }) {
+                fail .Unknown(.Value { figure: figure.clone(), item: cell.condition.clone(), value: cell.value.clone() })
+            }
+        }
+    }
+}
+
+priv fn require_robustness(figure: FigureId, robustness: Robustness) fails { FigureViolation } {
+    for node in robustness.nodes {
+        if node.kind != .Entity && (!node.attributes.is_empty() || node.information.is_some()) {
+            fail .NotEntity { figure: figure.clone(), item: node.id.clone() }
+        }
+    }
+    let ids = [n.id.clone() for n in robustness.nodes]
+    let seen: Vec<RobustnessLink> = []
+    for link in robustness.links {
+        require_item(figure, ids, link.first)?
+        require_item(figure, ids, link.second)?
+        if link.first == link.second { fail .SelfLink { figure: figure.clone(), item: link.first.clone() } }
+        if seen.any({ s => joins(s, link.first, link.second) }) {
+            fail .Duplicate(.Item { figure: figure.clone(), item: link.second.clone() })
+        }
+        seen.push(link.clone())
+    }
+}
+
+priv fn joins(link: RobustnessLink, first: FigureItemId, second: FigureItemId) -> bool {
+    (link.first == first && link.second == second) || (link.first == second && link.second == first)
+}
+
+priv fn require_voices(figure: FigureId, voices: Voices) fails { FigureViolation } {
+    let ids = [v.id.clone() for v in voices.voices]
+    let seen: Vec<Clash> = []
+    for clash in voices.clashes {
+        require_item(figure, ids, clash.first)?
+        require_item(figure, ids, clash.second)?
+        if clash.first == clash.second { fail .SelfLink { figure: figure.clone(), item: clash.first.clone() } }
+        let repeated = seen.any({ s =>
+            (s.first == clash.first && s.second == clash.second) || (s.first == clash.second && s.second == clash.first)
+        })
+        if repeated { fail .Duplicate(.Item { figure: figure.clone(), item: clash.second.clone() }) }
+        seen.push(clash.clone())
+    }
+}

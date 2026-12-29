@@ -13,7 +13,14 @@ priv struct ChatStatus {
     unrecorded: Vec<u64>
 }
 
+// 別のセッションが画面に示した論点は、利用者が答えるまでチャット履歴に残さない
+priv struct PosedQuestion {
+    words: str
+    asked: Option<maat.workspace.Asked>
+}
+
 priv struct ChatState {
+    posed: PosedQuestion
     pending: Option<maat.app.Message>
     closed: bool
     status: ChatStatus
@@ -26,7 +33,11 @@ priv shareable service ChatDesk {
     fn take() -> Option<maat.app.Message>;
     fn closed() -> bool;
     fn close();
+    fn worded(words: str);
+    fn posed(asked: maat.workspace.Asked);
+    fn take_posed() -> Option<(maat.core.Prose, maat.workspace.Asked)>;
     fn append(fragment: str) -> WireFragment;
+    fn restate(text: str) -> WireFragment;
     fn applied(version: u64);
     fn settle(failure: str);
     fn status() -> ChatStatus;
@@ -34,6 +45,7 @@ priv shareable service ChatDesk {
 
 priv layer LiveChatDesk: ChatDesk {
     let state: std.sync.Shared<std.sync.Mutex<ChatState>> = std.sync.Shared.new_mutex<ChatState>(ChatState {
+        posed: PosedQuestion { words: "", asked: .None },
         pending: .None,
         closed: false,
         status: ChatStatus { busy: false, draft: "", failure: "", reply: 0, fragments: 0, unrecorded: [] },
@@ -57,8 +69,20 @@ priv layer LiveChatDesk: ChatDesk {
     fn close() {
         std.sync.Shared.with_mutex(state, { mut s => s.closed = true })
     }
+    fn worded(words: str) {
+        std.sync.Shared.with_mutex(state, { mut s => s.posed.words = words.clone() })
+    }
+    fn posed(asked: maat.workspace.Asked) {
+        std.sync.Shared.with_mutex(state, { mut s => s.posed.asked = .Some(asked.clone()) })
+    }
+    fn take_posed() -> Option<(maat.core.Prose, maat.workspace.Asked)> {
+        std.sync.Shared.with_mutex(state, { mut s => taken_question(mut s) })
+    }
     fn append(fragment: str) -> WireFragment {
         std.sync.Shared.with_mutex(state, { mut s => extend(mut s, fragment) })
+    }
+    fn restate(text: str) -> WireFragment {
+        std.sync.Shared.with_mutex(state, { mut s => replaced(mut s, text) })
     }
     fn applied(version: u64) {
         std.sync.Shared.with_mutex(state, { mut s => s.status.unrecorded.push(version) })
@@ -90,6 +114,20 @@ priv fn extend(mut state: ChatState, fragment: str) -> WireFragment {
     WireFragment { fragment: fragment.clone(), reply: state.status.reply, seq: state.status.fragments }
 }
 
+priv fn taken_question(mut state: ChatState) -> Option<(maat.core.Prose, maat.workspace.Asked)> {
+    let taken = std.mem.take(mut state.posed.asked)
+    let .Some(asked) = move taken else { return .None }
+    let parsed = try maat.core.Prose.parse(state.posed.words)
+    let .Some(words) = (move parsed).ok() else { return .None }
+    .Some((words, asked.clone()))
+}
+
+priv fn replaced(mut state: ChatState, text: str) -> WireFragment {
+    state.status.draft = text.clone()
+    state.status.fragments += 1
+    WireFragment { fragment: text.clone(), reply: state.status.reply, seq: state.status.fragments }
+}
+
 priv fn conclude(mut state: ChatState, failure: str) {
     state.status = ChatStatus { busy: false, draft: "", failure: failure.clone(), reply: state.status.reply, fragments: 0, unrecorded: [] }
 }
@@ -117,6 +155,8 @@ priv layer HubFeed: maat.app.ReplyFeed needs { ChatDesk, http.SseHub } {
                 announce("applied", std.json.encode(WireVersion { version: version.to_u64() }))
             },
             .Shown(request) => announce("shown", std.json.encode(WireLink { title: "", query: view_query(request) })),
+            .Asked(asked) => announce("asked", std.json.encode(shaped_asked(asked.prompt, "", false))),
+            .Restated(text) => announce("restated", std.json.encode(ChatDesk.restate(text))),
         }
     }
 }
@@ -140,9 +180,9 @@ priv fn result_message(result: maat.app.TurnResult) -> str {
         .Saved(_) => "",
         .Unsaved { applied, failure, cause, .. } => {
             let lead = if applied.is_empty() {
-                "対話の記録を保存できませんでした"
+                "チャット履歴を保存できませんでした"
             } else {
-                "モデルの変更は適用済みですが、対話の記録を保存できませんでした"
+                "モデルの変更は適用済みですが、チャット履歴を保存できませんでした"
             }
             let out = "$lead。${store_message(cause)}"
             if failure is .Some(reason) { out.push("。応答も完了していません。理由: ${reason.as_str()}") }
@@ -153,7 +193,7 @@ priv fn result_message(result: maat.app.TurnResult) -> str {
 
 priv fn unsaved_message(status: ChatStatus, cause: str) -> str {
     if status.unrecorded.is_empty() { return cause.clone() }
-    "モデルの変更は適用済みですが、対話の記録を保存できませんでした。$cause"
+    "モデルの変更は適用済みですが、チャット履歴を保存できませんでした。$cause"
 }
 
 // 応答は別のタスクで待つ。HTTP のスレッドで待つと、閲覧と人の操作が止まる

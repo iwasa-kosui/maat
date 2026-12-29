@@ -1,0 +1,232 @@
+namespace maat.dsl.assembler
+
+@derive(std.Eq, std.Show)
+pub struct FigureRejection {
+    pub span: maat.dsl.lexer.Span
+    pub violation: maat.figure.FigureViolation
+}
+
+pub fn assemble_figures(
+    tree: maat.figure.dsl.Tree,
+) -> maat.dsl.Document<maat.figure.Figures, maat.figure.dsl.Anchor> fails { FigureRejection } {
+    let figures = maat.figure.Figures.empty()
+    for block in tree.figures {
+        let figure = figure_of(block)?
+        figures = maat.figure.Figures.add(move figures, move figure) catch {
+            violation => fail FigureRejection { span: block.head.id.span, violation: violation.clone() },
+        }
+    }
+    maat.dsl.Document.new(move figures, tree.notes.clone())
+}
+
+pub fn require_known_figures(
+    tree: maat.figure.dsl.Tree,
+    figures: maat.figure.Figures,
+    decisions: maat.core.DecisionModel,
+) fails { FigureRejection } {
+    figures.require_known(decisions) catch {
+        violation => fail FigureRejection { span: known_span(tree, violation), violation: violation.clone() },
+    }
+}
+
+// assemble_figures は最初の違反で止まるので、重複の全件はここで集める
+pub fn figure_repeats(tree: maat.figure.dsl.Tree) -> Vec<maat.dsl.lexer.Span> {
+    let found: Vec<maat.dsl.lexer.Span> = []
+    let figures: Vec<maat.figure.FigureId> = []
+    for block in tree.figures {
+        note(mut figures, block.head.id.value, block.head.id.span, mut found)
+        repeated_names(block.head.focus, mut found)
+        repeated_names(block.head.elements, mut found)
+        repeated_names(block.head.requirements, mut found)
+        repeated_names(maat.figure.dsl.declared_items(block), mut found)
+        if block.body is .Blueprint(body) {
+            for item in body.items { repeated_names(item.next, mut found) }
+        }
+        if block.body is .Table(body) {
+            for rule in body.rules { repeated_names([c.condition.clone() for c in rule.cells], mut found) }
+        }
+    }
+    found
+}
+
+priv fn figure_of(block: maat.figure.dsl.FigureBlock) -> maat.figure.Figure fails { FigureRejection } {
+    maat.figure.Figure.new(
+        block.head.id.value.clone(),
+        block.head.title.value.clone(),
+        [f.value.clone() for f in block.head.focus],
+        [e.value.clone() for e in block.head.elements],
+        [r.value.clone() for r in block.head.requirements],
+        content_of_figure(block.body),
+    ) catch {
+        violation => fail FigureRejection { span: violation_span(block, violation), violation: violation.clone() },
+    }
+}
+
+priv fn grounding_of(line: maat.figure.dsl.GroundingLine) -> maat.figure.Grounding {
+    match line {
+        .Evidence(name) => .Evidence(name.value.clone()),
+        .Source(text) => .Source(text.value.clone()),
+        .Guess => .Guess,
+    }
+}
+
+priv fn proses(lines: Vec<maat.dsl.tree.Literal<maat.core.Prose>>) -> Vec<maat.core.Prose> { [l.value.clone() for l in lines] }
+
+priv fn content_of_figure(body: maat.figure.dsl.Body) -> maat.figure.Content {
+    match body {
+        .Journey(written) => .Journey(maat.figure.Journey {
+            tense: written.tense,
+            persona: maat.figure.Persona { name: written.persona.name.value.clone(), situation: written.persona.situation.value.clone() },
+            stages: [
+                maat.figure.JourneyStage {
+                    id: s.id.value.clone(),
+                    name: s.name.value.clone(),
+                    actions: proses(s.actions),
+                    touchpoints: proses(s.touchpoints),
+                    thoughts: proses(s.thoughts),
+                    feeling: s.feeling,
+                    pains: proses(s.pains),
+                    opportunities: proses(s.opportunities),
+                    grounding: grounding_of(s.grounding),
+                }
+                for s in written.stages
+            ],
+        }),
+        .Blueprint(written) => .Blueprint(maat.figure.Blueprint {
+            tense: written.tense,
+            stages: [maat.figure.BlueprintStage { id: s.id.value.clone(), name: s.name.value.clone() } for s in written.stages],
+            items: [blueprint_item_of(i) for i in written.items],
+        }),
+        .Table(written) => .Table(table_of(written)),
+        .Robustness(written) => .Robustness(maat.figure.Robustness {
+            usecases: [u.value.clone() for u in written.usecases],
+            nodes: [node_of(n) for n in written.nodes],
+            links: [maat.figure.RobustnessLink { first: l.first.value.clone(), second: l.second.value.clone() } for l in written.links],
+        }),
+        .Voices(written) => .Voices(maat.figure.Voices {
+            voices: [
+                maat.figure.Voice {
+                    id: v.id.value.clone(),
+                    party: v.party.value.clone(),
+                    words: v.words.value.clone(),
+                    grounding: grounding_of(v.grounding),
+                }
+                for v in written.voices
+            ],
+            clashes: [maat.figure.Clash { first: c.first.value.clone(), second: c.second.value.clone() } for c in written.clashes],
+        }),
+    }
+}
+
+priv fn blueprint_item_of(written: maat.figure.dsl.ItemBlock) -> maat.figure.BlueprintItem {
+    let duration: Option<maat.core.Prose> = .None
+    if written.duration is .Some(text) { duration = .Some(text.value.clone()) }
+    maat.figure.BlueprintItem {
+        id: written.id.value.clone(),
+        name: written.name.value.clone(),
+        stage: written.stage.value.clone(),
+        layer: written.layer,
+        duration,
+        marks: written.marks.clone(),
+        next: [n.value.clone() for n in written.next],
+        grounding: grounding_of(written.grounding),
+    }
+}
+
+priv fn table_of(written: maat.figure.dsl.TableBody) -> maat.figure.DecisionTable {
+    let element: Option<maat.core.ElementRef> = .None
+    if written.element is .Some(name) { element = .Some(name.value.clone()) }
+    let result: Option<maat.core.DisplayName> = .None
+    if written.result is .Some(text) { result = .Some(text.value.clone()) }
+    maat.figure.DecisionTable {
+        element,
+        result,
+        conditions: [
+            maat.figure.TableCondition { id: c.id.value.clone(), name: c.name.value.clone(), values: [v.value.clone() for v in c.values] }
+            for c in written.conditions
+        ],
+        rules: [
+            maat.figure.TableRule {
+                id: r.id.value.clone(),
+                cells: [maat.figure.Cell { condition: c.condition.value.clone(), value: c.value.value.clone() } for c in r.cells],
+                verdict: r.verdict.clone(),
+                grounding: grounding_of(r.grounding),
+            }
+            for r in written.rules
+        ],
+    }
+}
+
+priv fn node_of(written: maat.figure.dsl.NodeBlock) -> maat.figure.RobustnessNode {
+    let information: Option<maat.core.ElementRef> = .None
+    if written.information is .Some(name) { information = .Some(name.value.clone()) }
+    maat.figure.RobustnessNode {
+        id: written.id.value.clone(),
+        kind: written.kind,
+        name: written.name.value.clone(),
+        attributes: [a.value.clone() for a in written.attributes],
+        information,
+        grounding: grounding_of(written.grounding),
+    }
+}
+
+// 重複は2回目の位置を示し、定義のない項目は最初の参照を示す
+priv fn violation_span(block: maat.figure.dsl.FigureBlock, violation: maat.figure.FigureViolation) -> maat.dsl.lexer.Span {
+    let declared = maat.figure.dsl.declared_items(block)
+    match violation {
+        .Duplicate(.Item { item, .. }) => {
+            let at: Vec<maat.dsl.lexer.Span> = [n.span for n in declared if n.value == item]
+            if at.len() > 1 { return at[1] }
+            let used: Vec<maat.dsl.lexer.Span> = [n.span for n in maat.figure.dsl.referred_items(block) if n.value == item]
+            if used.len() > 1 { return used[1] }
+        },
+        .Unknown(.Item { item, .. }) => {
+            for name in maat.figure.dsl.referred_items(block) {
+                if name.value == item { return name.span }
+            }
+        },
+        .Unknown(.Value { value, .. }) => {
+            if block.body is .Table(body) {
+                for rule in body.rules {
+                    for cell in rule.cells {
+                        if cell.value.value == value { return cell.value.outer }
+                    }
+                }
+            }
+        },
+        .Duplicate(.Value { item, .. }) | .NoValues { item, .. } | .NotEntity { item, .. } | .SelfLink { item, .. } => {
+            for name in declared {
+                if name.value == item { return name.span }
+            }
+        },
+        .Duplicate(.Element { element, .. }) => {
+            let at: Vec<maat.dsl.lexer.Span> = [n.span for n in block.head.elements if n.value == element]
+            if at.len() > 1 { return at[1] }
+        },
+        .Duplicate(.Requirement(id)) => {
+            let at: Vec<maat.dsl.lexer.Span> = [n.span for n in block.head.requirements if n.value == id]
+            if at.len() > 1 { return at[1] }
+        },
+        _ => {},
+    }
+    block.head.id.span
+}
+
+priv fn known_span(tree: maat.figure.dsl.Tree, violation: maat.figure.FigureViolation) -> maat.dsl.lexer.Span {
+    for block in tree.figures {
+        match violation {
+            .Unknown(.Requirement(id)) => {
+                for name in block.head.requirements {
+                    if name.value == id { return name.span }
+                }
+            },
+            .Unknown(.Evidence(id)) => {
+                for name in maat.figure.dsl.referred_evidence(block) {
+                    if name.value == id { return name.span }
+                }
+            },
+            _ => {},
+        }
+    }
+    origin()
+}

@@ -1,0 +1,286 @@
+namespace maat.workspace
+
+priv const CHOICE_LIMIT: u64 = 4
+priv const QUESTION_LIMIT: u64 = 80
+priv const REASON_LIMIT: u64 = 100
+priv const LABEL_LIMIT: u64 = 30
+priv const NOTE_LIMIT: u64 = 60
+priv const REPLY_LIMIT: u64 = 160
+priv const REPLY_SENTENCES: u64 = 2
+
+/// 論点に添える図。focus は注目させる箇所で、空の場合は図の側の指定を使う
+@derive(std.Eq, std.Show)
+pub enum Attachment {
+    View { request: ViewRequest, focus: Vec<maat.core.ElementRef> },
+    Figure { figure: maat.figure.FigureId, focus: Vec<maat.figure.FigureItemId> },
+}
+
+@derive(std.Eq, std.Show)
+pub struct DecisionDraft {
+    pub option: maat.core.OptionId
+    pub reason: Option<maat.core.Prose> = .None
+    pub accepted: Option<maat.core.Prose> = .None
+}
+
+@derive(std.Eq, std.Show)
+pub struct Choice {
+    pub label: maat.core.DisplayName
+    pub note: Option<maat.core.Prose> = .None
+    pub draft: Option<DecisionDraft> = .None
+}
+
+/// 論点の代わりに示す、決定案の確認。drafts は確認する案の論点、next は確認の後に進む工程
+@derive(std.Eq, std.Show)
+pub struct Review {
+    pub drafts: Vec<maat.core.QuestionId>
+    pub next: maat.core.Phase
+}
+
+@derive(Copy, std.Eq, std.Show)
+pub enum PromptPart {
+    Question,
+    Reason,
+    Label,
+    Note,
+    Reply,
+}
+
+@derive(std.Eq, std.Show)
+pub enum PromptViolation {
+    NotOneSentence(PromptPart),
+    TooLong(PromptPart),
+    TooManyChoices,
+    RepeatedChoice(maat.core.DisplayName),
+    RepeatedOption(maat.core.OptionId),
+    DraftWithoutTopic,
+    UnknownTopic(maat.core.QuestionId),
+    UnknownOption(maat.core.OptionId),
+    TopicNotConsidering(maat.core.QuestionId),
+    MissingMoveReason { from: maat.core.Phase, to: maat.core.Phase },
+    View(ViewRefusal),
+    UnknownElement(maat.core.ElementRef),
+    UnknownFigure(maat.figure.FigureId),
+    UnknownItem(maat.figure.FigureItemId),
+    EmptyReview,
+    RepeatedDraft(maat.core.QuestionId),
+    NotDrafted(maat.core.QuestionId),
+    TooManySentences,
+    RepeatsQuestion,
+}
+
+/// 論点と一緒に示す、利用者の答えをどう理解したかを伝える文章
+@derive(std.Eq, std.Show)
+pub struct Reply { priv words: maat.core.Prose }
+
+pub fn Reply.new(move words: maat.core.Prose, question: maat.core.Prose) -> Reply fails { PromptViolation } {
+    require_line(words.as_str(), .Reply, REPLY_LIMIT)?
+    if sentence_count(words.as_str()) > REPLY_SENTENCES { fail .TooManySentences }
+    if words.as_str().contains(unpunctuated(question.as_str())) { fail .RepeatsQuestion }
+    Reply { words }
+}
+
+pub fn Reply.words(reply: Reply) -> view maat.core.Prose { reply.words }
+
+@derive(std.Eq, std.Show)
+pub struct Prompt {
+    priv phase: maat.core.Phase
+    priv question: maat.core.Prose
+    priv choices: Vec<Choice>
+    priv figure: Option<Attachment>
+    priv topic: Option<maat.core.QuestionId>
+    priv reason: Option<maat.core.Prose>
+    priv review: Option<Review>
+}
+
+/// 確認する論点のうち、決定案が残っているもの
+pub fn Review.pending(review: Review, workspace: Workspace) -> Vec<maat.core.QuestionId> {
+    let found: Vec<maat.core.QuestionId> = []
+    for question in review.drafts {
+        if workspace.decisions.decision(question) is .Some(decision) && decision.status() == .Drafted {
+            found.push(question.clone())
+        }
+    }
+    found
+}
+
+pub fn Prompt.confirmation(
+    phase: maat.core.Phase,
+    move headline: maat.core.Prose,
+    move drafts: Vec<maat.core.QuestionId>,
+    next: maat.core.Phase,
+) -> Prompt fails { PromptViolation } {
+    require_sentence(headline.as_str(), .Question, QUESTION_LIMIT)?
+    if drafts.is_empty() { fail .EmptyReview }
+    let seen: Vec<maat.core.QuestionId> = []
+    for draft in drafts {
+        if seen.contains(draft) { fail .RepeatedDraft(draft.clone()) }
+        seen.push(draft.clone())
+    }
+    Prompt {
+        phase,
+        question: headline,
+        choices: [],
+        figure: .None,
+        topic: .None,
+        reason: .None,
+        review: .Some(Review { drafts, next }),
+    }
+}
+
+pub fn Prompt.new(
+    phase: maat.core.Phase,
+    move question: maat.core.Prose,
+    move choices: Vec<Choice>,
+    move figure: Option<Attachment>,
+    move topic: Option<maat.core.QuestionId>,
+    move reason: Option<maat.core.Prose>,
+) -> Prompt fails { PromptViolation } {
+    require_sentence(question.as_str(), .Question, QUESTION_LIMIT)?
+    if reason is .Some(text) { require_sentence(text.as_str(), .Reason, REASON_LIMIT)? }
+    if choices.len() > CHOICE_LIMIT { fail .TooManyChoices }
+    let labels: Vec<maat.core.DisplayName> = []
+    let options: Vec<maat.core.OptionId> = []
+    for choice in choices {
+        require_line(choice.label.as_str(), .Label, LABEL_LIMIT)?
+        if choice.note is .Some(note) { require_line(note.as_str(), .Note, NOTE_LIMIT)? }
+        if labels.contains(choice.label) { fail .RepeatedChoice(choice.label.clone()) }
+        labels.push(choice.label.clone())
+        if choice.draft is .Some(draft) {
+            if topic.is_none() { fail .DraftWithoutTopic }
+            if options.contains(draft.option) { fail .RepeatedOption(draft.option.clone()) }
+            options.push(draft.option.clone())
+        }
+    }
+    Prompt { phase, question, choices, figure, topic, reason, review: .None }
+}
+
+pub fn Prompt.phase(prompt: Prompt) -> maat.core.Phase { prompt.phase }
+
+pub fn Prompt.question(prompt: Prompt) -> view maat.core.Prose { prompt.question }
+
+pub fn Prompt.choices(prompt: Prompt) -> view Vec<Choice> { prompt.choices }
+
+pub fn Prompt.figure(prompt: Prompt) -> view Option<Attachment> { prompt.figure }
+
+pub fn Prompt.topic(prompt: Prompt) -> view Option<maat.core.QuestionId> { prompt.topic }
+
+pub fn Prompt.reason(prompt: Prompt) -> view Option<maat.core.Prose> { prompt.reason }
+
+pub fn Prompt.review(prompt: Prompt) -> view Option<Review> { prompt.review }
+
+// 参照先は後の変更で消えることがあるので、復元では検査せず、示す時に検査する
+pub fn Prompt.check(prompt: Prompt, workspace: Workspace, standing: Option<maat.core.Phase>) fails { PromptViolation } {
+    // 確認は見出し以外の文章を持たないので、工程を移る理由を求めない
+    if prompt.review is .Some(review) {
+        require_drafts(workspace, review)?
+        return
+    }
+    if standing is .Some(from) && from != prompt.phase && prompt.reason.is_none() {
+        fail .MissingMoveReason { from, to: prompt.phase }
+    }
+    if prompt.topic is .Some(topic) { require_topic(prompt, workspace, topic)? }
+    let .Some(attached) = prompt.figure else { return }
+    match attached {
+        .View { request, focus } => {
+            request.check(workspace) catch {
+                refusal => fail PromptViolation.View(refusal.clone()),
+            }
+            for element in focus {
+                if workspace.elements.resolve(element) is .None { fail PromptViolation.UnknownElement(element.clone()) }
+            }
+        },
+        .Figure { figure, focus } => {
+            let .Some(found) = workspace.figures.figure(figure) else { fail PromptViolation.UnknownFigure(figure.clone()) }
+            let items = found.item_ids()
+            for item in focus {
+                if !items.contains(item) { fail PromptViolation.UnknownItem(item.clone()) }
+            }
+        },
+    }
+}
+
+priv fn require_topic(prompt: Prompt, workspace: Workspace, topic: maat.core.QuestionId) fails { PromptViolation } {
+    let offered: Vec<maat.core.OptionId> = []
+    let found = false
+    for entry in workspace.decisions.entries() {
+        if entry.question().id() != topic { continue }
+        found = true
+        for alternative in entry.question().alternatives() { offered.push(alternative.id().to_owned()) }
+    }
+    if !found { fail .UnknownTopic(topic.clone()) }
+    for choice in prompt.choices {
+        let .Some(draft) = choice.draft else { continue }
+        if !offered.contains(draft.option) { fail .UnknownOption(draft.option.clone()) }
+        if workspace.decisions.decision(topic) is .Some(decision) && !decidable(decision.status()) {
+            fail .TopicNotConsidering(topic.clone())
+        }
+    }
+}
+
+priv fn decidable(status: maat.core.DecisionStatus) -> bool { status == .Considering || status == .Drafted }
+
+priv fn require_drafts(workspace: Workspace, review: Review) fails { PromptViolation } {
+    for question in review.drafts {
+        let .Some(decision) = workspace.decisions.decision(question) else { fail .UnknownTopic(question.clone()) }
+        if decision.status() != .Drafted { fail .NotDrafted(question.clone()) }
+    }
+}
+
+priv fn require_line(text: str, part: PromptPart, limit: u64) fails { PromptViolation } {
+    let length: u64 = 0
+    for c in text.chars() {
+        if c == '\n' || c == '\r' { fail .NotOneSentence(part) }
+        length += 1
+    }
+    if length > limit { fail .TooLong(part) }
+}
+
+priv fn require_sentence(text: str, part: PromptPart, limit: u64) fails { PromptViolation } {
+    require_line(text, part, limit)?
+    let ended = false
+    for c in text.trim().chars() {
+        if ended { fail .NotOneSentence(part) }
+        ended = terminates(c)
+    }
+}
+
+priv fn terminates(c: u32) -> bool { c == '。' || c == '？' || c == '！' || c == '?' || c == '!' }
+
+// かぎ括弧の中は引用なので、文の区切りに数えない
+priv fn sentence_count(text: str) -> u64 {
+    let count: u64 = 0
+    let quoted: u64 = 0
+    let open = false
+    for c in text.trim().chars() {
+        if c == '「' || c == '『' { quoted += 1 }
+        if (c == '」' || c == '』') && quoted > 0 { quoted -= 1 }
+        if quoted == 0 && terminates(c) {
+            open = false
+        } else if !open {
+            count += 1
+            open = true
+        }
+    }
+    count
+}
+
+priv fn unpunctuated(text: str) -> str {
+    let out = ""
+    let pending = ""
+    for c in text.trim().chars() {
+        if terminates(c) {
+            std.text.push_scalar(mut pending, c)
+            continue
+        }
+        out.push(pending)
+        pending = ""
+        std.text.push_scalar(mut out, c)
+    }
+    out
+}
+
+@derive(std.Eq, std.Show)
+pub struct Asked {
+    pub prompt: Prompt
+    pub version: maat.history.Sequence
+}

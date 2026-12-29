@@ -56,13 +56,13 @@ export const implemented = "extend-online" satisfies RequirementId;
 export const status: (typeof decisions)["extension-scope"]["status"] = "decided";
 ```
 
-中心の DSL のファイルは、次の名前を公開します。
+論点と決定の DSL のファイルは、次の名前を公開します。
 
-- `requirements`、`questions`、`decisions`
-- `RequirementId`、`QuestionId`、`DecisionId`
-- `CriterionId`、`OptionId`、`AssumptionId`、`EvidenceId`
+- `requirements`・`questions`・`decisions`
+- `RequirementId`・`QuestionId`・`DecisionId`
+- `CriterionId`・`OptionId`・`AssumptionId`・`EvidenceId`
 
-選択肢の型は、評価がある基準の識別子を `assessed` に持ちます。content mapper は、識別子を問いの基準の順に並べます。content mapper は、評価の文章を公開しません。
+選択肢の型は、評価がある基準の識別子を `assessed` に持ちます。content mapper は、識別子を論点の基準の順に並べます。content mapper は、評価の文章を公開しません。
 
 ```ts
 import type { questions } from "./library.maat";
@@ -74,8 +74,8 @@ RDRA の DSL のファイルは、要素の種類ごとの一覧を公開しま�
 
 計画の DSL のファイルは、次の名前を公開します。
 
-- `themes`、`epics`、`milestones`、`tasks`
-- `ThemeId`、`EpicId`、`MilestoneId`、`TaskId`
+- `themes`・`epics`・`milestones`・`tasks`
+- `ThemeId`・`EpicId`・`MilestoneId`・`TaskId`
 - `TaskStatus`
 
 `TaskStatus` は、`"not-started"` `"in-progress"` `"done"` `"cancelled"` のいずれかです。各タスクの `status` は、そのタスクの状態のリテラル型です。
@@ -86,20 +86,43 @@ import type { tasks, TaskStatus } from "./plan.maat";
 export const state: (typeof tasks)["extend-api"]["status"] = "in-progress" satisfies TaskStatus;
 ```
 
+論点と決定の DSL のファイルは、工程と保留事項も公開します。
+
+- `Phase`: 工程の語の型
+- `parked` と `ParkedId`: 保留事項の一覧と識別子の型
+
+工程を書いた論点は、`phase` を持ちます。保留事項は `phase` と `status` を持ちます。`status` は `"held"` `"taken"` `"dropped"` のいずれかです。
+
+図の内容の DSL のファイルは、次の名前を公開します。
+
+- `figures`: 図の一覧
+- `FigureId` と `FigureItemId`: 図と項目の識別子の型
+
+図は `kind` `items` `focus` `pairs` `elements` `requirements` を持ちます。`items` の各項目は、参照する項目を `refs` に持ちます。`elements` と `requirements` は別のファイルを指すので、文字列になります。content mapper は題名と名称を JSDoc に出力し、その他の本文を公開しません。
+
+```ts
+import type { figures } from "./figures.maat";
+
+export const voice: (typeof figures)["extension-voices"]["items"]["waiter"]["id"] = "waiter";
+```
+
+`decisions` の各項目の `status` は、`"drafted"` `"decided"` `"needs-review"` `"withdrawn"` のいずれかです。決定案は、`adopted` を持ちます。案が参照する内容が変わった場合は、`cause` も持ちます。「要見直し」の決定から作った案は、以前の採用案と見直しの理由を `needsReview` に持ちます。論点の選択肢にない案の採用案は、型エラーになります。
+
 ## `.maat` の中の検査
 
 content mapper は、次の3つを `.maat` の型エラーにします。
 
-- content mapper は、`assess` の基準の識別子を、同じ問いの基準への参照として出力します。問いにない基準は、型エラーになります。エディターは、この参照を定義ジャンプ、参照の検索、改名の対象にします。
-- content mapper は、DSL が拒否する重複を、2つ目の記述の位置の型エラー TS2344 にします。対象は、識別子、決定、参照、関連、属性、値、操作、評価の重複です。content mapper は、重複した2つ目の定義を、公開する一覧に含めません。
-- content mapper は、計画の DSL の `theme`、`epic`、`milestone`、`after` を、同じファイルの定義への参照として出力します。定義がない識別子は、型エラーになります。エディターは、この参照も定義ジャンプ、参照の検索、改名の対象にします。
+- content mapper は `assess` の基準の識別子を同じ論点の評価基準への参照として出力します。論点にない基準は、型エラーになります。エディターはこの参照を定義ジャンプ・参照の検索・改名の対象にします。
+- content mapper は DSL が拒否する重複を2つ目の記述の位置の型エラー TS2344 にします。対象は識別子・決定・参照・関連・属性・値・操作・評価の重複です。content mapper は重複した2つ目の定義を公開する一覧に含めません。
+- content mapper は、次の参照を同じファイルの定義への参照として出力します。対象は保留事項の `taken` の論点と図の中の項目です。定義がない識別子は、型エラーになります。
+- content mapper は計画の DSL の `theme`・`epic`・`milestone`・`after` を同じファイルの定義への参照として出力します。定義がない識別子は、型エラーになります。エディターはこの参照も定義ジャンプ・参照の検索・改名の対象にします。
 
-## 見直しが必要な決定
+## 要見直しな決定
 
 maat は、`cause changed` の対象や以前の採用案を削除したファイルも読み込めます。そのため、content mapper はこれらの削除を型エラーにしません。
 
-- `cause changed` の対象は、要求、問い、前提、根拠、選択肢です。同じファイルに定義がある対象は、定義への参照になります。content mapper は、選択肢を決定の問いの中で探します。エディターは、この参照を定義ジャンプ、参照の検索、改名の対象にします。定義がない対象は、文字列になります。
-- `needs-review` の決定の採用案は、問いの選択肢にない場合、文字列になります。`decided` の決定では、問いの選択肢にない採用案は型エラーになります。
+- `cause changed` の対象は要求・論点・前提条件・根拠・選択肢です。同じファイルに定義がある対象は、定義への参照になります。content mapper は、選択肢を決定の論点の中で探します。エディターはこの参照を定義ジャンプ・参照の検索・改名の対象にします。定義がない対象は、文字列になります。
+- `needs-review` の決定の採用案が論点の選択肢にない場合、採用案は文字列になります。`decided` の決定では、論点の選択肢にない採用案は型エラーになります。
 
 ## VS Code での設定
 
@@ -114,14 +137,14 @@ maat は、`cause changed` の対象や以前の採用案を削除したファ�
 
 - content mapper は、実行時に読める値を出力しません
 - エディターは、`.maat` の中のキーワードを補完しません
-- content mapper は、中心の DSL から手法のファイルの要素への参照を検査しません。改名もこの参照に反映されません
-- content mapper は、計画の DSL から別のファイルの問い、要求、要素への参照を検査しません。改名もこの参照に反映されません
-- content mapper は、先行関係の循環、開始日と期限の前後、エピックとタスクの問いの重複を検出しません
+- content mapper は、論点と決定の DSL から手法のファイルの要素への参照を検査しません。改名もこの参照に反映されません
+- content mapper は計画の DSL から別のファイルの論点・要求・要素への参照を検査しません。改名もこの参照に反映されません
+- content mapper は先行関係の循環・開始日と期限の前後・エピックとタスクの論点の重複を検出しません
 - content mapper は、RDRA の DSL の定義のない参照をエラーにしません
 - content mapper は、種類の合わない要素への参照のような DSL の意味の誤りを検出しません。重複だけは型エラーになります
 - content mapper は、`cause removed` の対象と `cause changed element` の対象を検査しません。改名もこの対象に反映されません
-- content mapper は、TypeScript が `@` をタグと解釈しないように、表示名や説明の `@` の前に `\` を足します。閉じたコードスパンの中の `@` には足しません。hover を Markdown として表示しないエディターは、この `\` を表示します
-- `decisions` は、`decision` ブロックがある問いだけを持ちます
-- 問いの改名は、TypeScript のコードの `decisions["..."]` に反映されません
-- 言語サーバーは、型の中の添字だけで識別子を参照するファイルを、参照の検索と改名の対象にしないことがあります。content mapper を使わない TypeScript でも同じ動作になります
-- 構文エラーがある間、`tsc` は構文エラーだけを出力し、型検査の結果を出力しません
+- content mapper は TypeScript が `@` をタグと解釈しないように、表示名や説明の `@` の前に `\` を追加します。閉じたコードスパンの中の `@` には追加しません。hover を Markdown として表示しないエディターは、この `\` を表示します
+- `decisions` は、`decision` ブロックがある論点だけを持ちます
+- 論点の改名は、TypeScript のコードの `decisions["..."]` に反映されません
+- 言語サーバーは型の中の添字だけで識別子を参照するファイルを、参照の検索と改名の対象にしないことがあります。content mapper を使わない TypeScript でも同じ動作になります
+- 構文エラーがある間の `tsc` は構文エラーだけを出力し、型検査の結果を出力しません

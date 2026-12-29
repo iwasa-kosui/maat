@@ -8,6 +8,7 @@ pub fn central(tree: maat.dsl.tree.Tree, source: str) -> Virtual {
     questions(mut out, tree.questions)
     unions(mut out, tree.questions.len())
     decisions(mut out, tree)
+    parked(mut out, tree)
     out.finish(source)
     out
 }
@@ -122,7 +123,7 @@ priv fn referred(mut out: Virtual, table: str, id: str, span: maat.dsl.lexer.Spa
     }
 }
 
-// maat は保存時に評価を基準の順へ並べ替えるので、書いた順で出すと同じモデルの型が変わる
+// maat は保存時に評価を評価基準の順へ並べ替えるので、書いた順で出すと同じモデルの型が変わる
 priv fn in_criteria_order(
     out: Virtual,
     criteria: Vec<maat.dsl.tree.CriterionLine>,
@@ -164,6 +165,9 @@ priv fn questions(mut out: Virtual, blocks: Vec<maat.dsl.tree.QuestionBlock>) {
             out.line("    readonly options: typeof q${index}options;")
             out.line("    readonly assumptions: typeof q${index}assumptions;")
             out.line("    readonly evidence: typeof q${index}evidence;")
+            if blocks[index].phase is .Some(phase) {
+                out.line("    readonly phase: \"${maat.dsl.parser.phase_word(phase.value).as_str()}\";")
+            }
             out.line("  };")
             if shadowed { out.line("};") }
         }
@@ -188,7 +192,7 @@ priv fn decisions(mut out: Virtual, tree: maat.dsl.tree.Tree) {
             let id = block.question.value.as_str()
             out.doc("  ", decision_doc(block.body))
             out.write("  readonly ")
-            // 問いの改名は question の参照が受け持つ。この見出しも改名の対象にすると問いの定義が直らない
+            // 論点の改名は question の参照が受け持つ。この見出しも改名の対象にすると論点の定義が直らない
             out.key(id, block.question.span, FEATURES_WITHOUT_RENAME)
             out.line(": {")
             out.line("    readonly kind: \"decision\";")
@@ -197,21 +201,23 @@ priv fn decisions(mut out: Virtual, tree: maat.dsl.tree.Tree) {
             referred(mut out, "questions", id, block.question.span, asked.is_some())
             out.line(";")
             match block.body {
+                .Drafted { lines, cause, review } => {
+                    out.line("    readonly status: \"drafted\";")
+                    adopted(mut out, asked, lines.adopt.value.as_str(), lines.adopt.span)
+                    if cause is .Some(line) { review_cause(mut out, tree, asked, line) }
+                    if review is .Some(found) {
+                        out.line("    readonly needsReview: {")
+                        review_lines(mut out, tree, asked, found.previous, found.cause)
+                        out.line("    };")
+                    }
+                },
                 .Decided(lines) => {
                     out.line("    readonly status: \"decided\";")
                     adopted(mut out, asked, lines.adopt.value.as_str(), lines.adopt.span)
                 },
                 .NeedsReview { previous, cause } => {
                     out.line("    readonly status: \"needs-review\";")
-                    let id = previous.adopt.value.as_str()
-                    // 見直し中の決定は、採用案を選択肢から削除しても maat が読み込める
-                    let offered: Option<u64> = if asked is .Some(index) && offers(tree.questions[index], previous.adopt.value) {
-                        .Some(index)
-                    } else {
-                        .None
-                    }
-                    adopted(mut out, offered, id, previous.adopt.span)
-                    review_cause(mut out, tree, asked, cause)
+                    review_lines(mut out, tree, asked, previous, cause)
                 },
                 .Withdrawn(_) => out.line("    readonly status: \"withdrawn\";"),
             }
@@ -225,6 +231,7 @@ priv fn decisions(mut out: Virtual, tree: maat.dsl.tree.Tree) {
 
 priv fn decision_doc(body: maat.dsl.tree.DecisionBody) -> Vec<str> {
     match body {
+        .Drafted { lines, .. } => [lines.reason.value.as_str().to_owned()],
         .Decided(lines) => [lines.reason.value.as_str().to_owned()],
         .NeedsReview { previous, .. } => [previous.reason.value.as_str().to_owned()],
         .Withdrawn(reason) => [reason.value.as_str().to_owned()],
@@ -242,7 +249,7 @@ priv fn offers(block: maat.dsl.tree.QuestionBlock, option: maat.core.OptionId) -
     block.alternatives.any({ o => o.id.value == option })
 }
 
-// 問いが未定義なら question の参照が型エラーになるので、採用案は検査しない
+// 論点が未定義なら question の参照が型エラーになるので、採用案は検査しない
 priv fn adopted(mut out: Virtual, options: Option<u64>, id: str, span: maat.dsl.lexer.Span) {
     out.write("    readonly adopted: ")
     if options is .Some(index) {
@@ -251,6 +258,23 @@ priv fn adopted(mut out: Virtual, options: Option<u64>, id: str, span: maat.dsl.
         out.name(id, span, FEATURES_WITHOUT_RENAME)
     }
     out.line(";")
+}
+
+priv fn review_lines(
+    mut out: Virtual,
+    tree: maat.dsl.tree.Tree,
+    asked: Option<u64>,
+    previous: maat.dsl.tree.ResolutionLines,
+    cause: maat.dsl.tree.CauseLine,
+) {
+    // 要見直しの決定は、採用案を選択肢から削除しても maat が読み込める
+    let offered: Option<u64> = if asked is .Some(index) && offers(tree.questions[index], previous.adopt.value) {
+        .Some(index)
+    } else {
+        .None
+    }
+    adopted(mut out, offered, previous.adopt.value.as_str(), previous.adopt.span)
+    review_cause(mut out, tree, asked, cause)
 }
 
 priv fn review_cause(
@@ -290,7 +314,7 @@ priv fn cause_table(tree: maat.dsl.tree.Tree, asked: Option<u64>, change: maat.c
         .Question(wanted) => {
             if question_index(tree.questions, wanted).is_some() { return .Some("questions") }
         },
-        // 選択肢の識別子は問いの中で一意なので、決定の問いの選択肢を引く
+        // 選択肢の識別子は論点の中で一意なので、決定の論点の選択肢を引く
         .Alternative(wanted) => {
             if asked is .Some(index) && offers(tree.questions[index], wanted) { return .Some("q${index}options") }
         },
@@ -307,4 +331,34 @@ priv fn cause_table(tree: maat.dsl.tree.Tree, asked: Option<u64>, change: maat.c
         .Element(_) => {},
     }
     .None
+}
+
+priv fn parked(mut out: Virtual, tree: maat.dsl.tree.Tree) {
+    let words = [maat.dsl.parser.phase_word(p).as_str().to_owned() for p in maat.core.Phase.all()]
+    out.write("export type Phase = never")
+    for word in words { out.write(" | \"$word\"") }
+    out.line(";")
+    out.line("export declare const parked: {")
+    for shadowed in [false, true] {
+        for block in tree.parked {
+            let .Some(table) = out.slot("parked", block.id.span, shadowed) else { continue }
+            member(mut out, table, "parked", block.id.value.as_str().to_owned(), block.id.span, block.content.value.as_str())
+            out.line("    readonly phase: \"${maat.dsl.parser.phase_word(block.phase.value).as_str()}\";")
+            match block.state {
+                .Held => out.line("    readonly status: \"held\";"),
+                .Taken(asked) => {
+                    out.line("    readonly status: \"taken\";")
+                    if asked is .Some(name) {
+                        let known = question_index(tree.questions, name.value).is_some()
+                        local(mut out, "question", "questions", name.value.as_str(), name.span, known)
+                    }
+                },
+                .Dropped(_) => out.line("    readonly status: \"dropped\";"),
+            }
+            out.line("  };")
+            if shadowed { out.line("};") }
+        }
+        if !shadowed { out.line("};") }
+    }
+    out.line("export type ParkedId = keyof typeof parked;")
 }

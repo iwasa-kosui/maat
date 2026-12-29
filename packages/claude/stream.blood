@@ -20,29 +20,29 @@ pub fn StreamState.finished(state: StreamState) -> bool { state.finished }
 
 pub struct Advance {
     pub state: StreamState
-    pub fragments: Vec<str>
+    pub events: Vec<maat.app.HostedEvent>
 }
 
 pub fn StreamState.read(move state: StreamState, line: str) -> Advance {
-    let fragments: Vec<str> = []
+    let events: Vec<maat.app.HostedEvent> = []
     let parsed = try std.json.Doc.parse(line)
-    let .Some(doc) = (move parsed).ok() else { return Advance { state, fragments } }
+    let .Some(doc) = (move parsed).ok() else { return Advance { state, events } }
     let root = doc.root()
     let kind = text_of(root, "type")
     let next = move state
     if kind == "system" && text_of(root, "subtype") == "init" {
         next = initialized(move next, root)
     } else if kind == "stream_event" {
-        if !nested(root) && root.get("event") is .Some(event) { next = streamed(move next, event, mut fragments) }
+        if !nested(root) && root.get("event") is .Some(event) { next = streamed(move next, event, mut events) }
     } else if kind == "assistant" {
-        if !nested(root) { next = answered(move next, root, mut fragments) }
+        if !nested(root) { next = answered(move next, root, mut events) }
     } else if kind == "rate_limit_event" {
         // この通知の後も別の枠で応答が続くことがあるので、失敗かどうかは最後の結果で判断する
         if root.get("rate_limit_info") is .Some(info) && text_of(info, "status") == "rejected" { next.limited = true }
     } else if kind == "result" {
         next = resulted(move next, root)
     }
-    Advance { state: next, fragments }
+    Advance { state: next, events }
 }
 
 pub fn StreamState.conclusion(state: StreamState, exit: str, diagnostics: str) -> Option<maat.app.HostedFailure> {
@@ -98,17 +98,17 @@ priv fn initialized(move state: StreamState, root: std.json.DocNode) -> StreamSt
     state
 }
 
-priv fn spoken(move state: StreamState, text: str, mut fragments: Vec<str>) -> StreamState {
+priv fn spoken(move state: StreamState, text: str, mut events: Vec<maat.app.HostedEvent>) -> StreamState {
     if text.is_empty() { return state }
     let next = move state
-    if next.spoken && next.separate { fragments.push("\n\n") }
-    fragments.push(text.clone())
+    if next.spoken && next.separate { events.push(.Text("\n\n")) }
+    events.push(.Text(text.clone()))
     next.spoken = true
     next.separate = false
     next
 }
 
-priv fn streamed(move state: StreamState, event: std.json.DocNode, mut fragments: Vec<str>) -> StreamState {
+priv fn streamed(move state: StreamState, event: std.json.DocNode, mut events: Vec<maat.app.HostedEvent>) -> StreamState {
     let kind = text_of(event, "type")
     let next = move state
     if kind == "message_start" {
@@ -120,23 +120,21 @@ priv fn streamed(move state: StreamState, event: std.json.DocNode, mut fragments
     let .Some(delta) = event.get("delta") else { return next }
     if text_of(delta, "type") != "text_delta" { return next }
     next.streamed = true
-    spoken(move next, text_of(delta, "text"), mut fragments)
+    spoken(move next, text_of(delta, "text"), mut events)
 }
 
-priv fn answered(move state: StreamState, root: std.json.DocNode, mut fragments: Vec<str>) -> StreamState {
+priv fn answered(move state: StreamState, root: std.json.DocNode, mut events: Vec<maat.app.HostedEvent>) -> StreamState {
     let error = text_of(root, "error")
     if !error.is_empty() { return failed(move state, assistant_failure(error)) }
     let next = move state
-    if next.streamed {
-        next.streamed = false
-        return next
-    }
+    let repeated = next.streamed
+    next.streamed = false
     let .Some(message) = root.get("message") else { return next }
     let .Some(content) = message.get("content") else { return next }
-    next.separate = true
+    if !repeated { next.separate = true }
     for index in 0..content.len() {
         let .Some(block) = content.at(index) else { continue }
-        if text_of(block, "type") == "text" { next = spoken(move next, text_of(block, "text"), mut fragments) }
+        if !repeated && text_of(block, "type") == "text" { next = spoken(move next, text_of(block, "text"), mut events) }
     }
     next
 }
