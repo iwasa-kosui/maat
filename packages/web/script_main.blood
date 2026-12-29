@@ -1,0 +1,248 @@
+namespace maat.web
+
+priv const MAIN_JS: str = r##"import { getState, getView, post } from "./api.js";
+import { icon } from "./dom.js";
+import { renderNav } from "./nav.js";
+import { fit, highlight, renderHead, renderReview, renderStage } from "./center.js";
+import { renderCard, renderLog } from "./chat.js";
+
+const $ = (id) => document.getElementById(id);
+let state = null;
+let content = { kind: "loading" };
+let loads = 0;
+let views = 0;
+let poll = 0;
+
+const ui = {
+  questionId: "",
+  view: { kind: "question", tab: "tree" },
+  pick: null,
+  reason: "",
+  accepted: "",
+  withdrawing: false,
+  withdrawReason: "",
+  openGroups: new Set(),
+  draft: "",
+  sending: false,
+  working: false,
+  halted: false,
+  navOpen: false,
+};
+
+function resetForm() {
+  ui.pick = null;
+  ui.reason = "";
+  ui.accepted = "";
+  ui.withdrawing = false;
+  ui.withdrawReason = "";
+}
+
+// 再起動が必要な状態では、案内を消さずに操作を止める
+function fail(error) {
+  if (ui.halted) return;
+  if (error?.code === "restart") ui.halted = ui.working = true;
+  const alert = $("alert");
+  alert.textContent = error ? error.message : "";
+  alert.hidden = !error;
+}
+
+function paint() {
+  if (!state) return;
+  renderNav($("nav"), state, ui, actions);
+  renderHead($("title"), $("tabs"), state, ui, actions);
+  renderReview($("review"), state, ui, actions);
+  renderStage($("stage"), content, state, actions);
+  highlight($("stage"), ui.pick);
+  renderCard($("card"), state, ui, actions);
+  renderLog($("log"), state, ui, actions);
+  paintComposer();
+}
+
+function paintComposer() {
+  const configured = state.agent.configured;
+  const busy = state.agent.busy || ui.sending;
+  $("message").disabled = !configured || ui.halted;
+  $("message").placeholder = state.questions.length ? "質問や条件を入力" : "決定したいことを入力";
+  $("send").disabled = !configured || busy || ui.halted;
+  $("hint").hidden = configured;
+  $("hint").textContent = state.agent.hint;
+}
+
+function currentQuery() {
+  if (ui.view.kind === "custom") return ui.view.query;
+  const question = state.question;
+  if (!question) return null;
+  const tab = ui.view.tab;
+  if (tab === "impact") {
+    if (!question.origins.length) return null;
+    return "view=impact&limit=3" + question.origins.map((id) => "&origin=" + id).join("");
+  }
+  const kind = { tree: "decision-tree", compare: "option-comparison", history: "decision-history" }[tab];
+  return `view=${kind}&id=${question.id}`;
+}
+
+async function loadView() {
+  const ticket = ++views;
+  const query = currentQuery();
+  let next;
+  if (!query) {
+    next = state.question ? { kind: "empty", message: "影響を受ける要素が選択肢に登録されていません。" } : { kind: "start" };
+  } else {
+    try {
+      next = await getView(query);
+      if (ui.view.kind === "custom" && ui.view.query === query) ui.view.title = next.title;
+    } catch (error) {
+      next = { kind: "empty", message: error.message };
+    }
+  }
+  if (ticket !== views) return;
+  content = next;
+  paint();
+}
+
+async function load() {
+  const ticket = ++loads;
+  let next;
+  try {
+    next = await getState(ui.questionId);
+  } catch (error) {
+    fail(error);
+    return;
+  }
+  if (ticket !== loads) return;
+  const previous = state?.question?.id;
+  state = next;
+  ui.draft = state.agent.draft;
+  if (!state.agent.busy) ui.sending = false;
+  if (state.question?.id !== previous) {
+    resetForm();
+    ui.questionId = state.question?.id || "";
+    if (ui.view.kind === "question") ui.view.tab = state.question?.status === "needs-review" ? "history" : "tree";
+  } else if (state.question?.status !== "considering") {
+    resetForm();
+  }
+  if (state.agent.failure) fail(new Error(state.agent.failure));
+  // 完了の通知は未送信の上限を超えると失われるため、応答中は定期的にも取得する
+  clearTimeout(poll);
+  if (state.agent.busy) poll = setTimeout(load, 5000);
+  paint();
+  await loadView();
+}
+
+function show(view) {
+  ui.view = view;
+  ui.navOpen = false;
+  content = { kind: "loading" };
+  paint();
+  loadView();
+}
+
+async function operate(path, body) {
+  if (ui.working) return;
+  ui.working = true;
+  fail(null);
+  paint();
+  try {
+    await post(path, { version: state.version, ...body });
+    resetForm();
+  } catch (error) {
+    fail(error);
+  }
+  ui.working = ui.halted;
+  await load();
+}
+
+const actions = {
+  async selectQuestion(id) {
+    fail(null);
+    ui.navOpen = false;
+    ui.questionId = id;
+    ui.view = { kind: "question", tab: ui.view.tab };
+    const chosen = state.questions.find((question) => question.id === id);
+    ui.view.tab = chosen?.status === "needs-review" ? "history" : "tree";
+    resetForm();
+    content = { kind: "loading" };
+    await load();
+    $("content").scrollIntoView({ block: "nearest" });
+  },
+  toggleNav() {
+    ui.navOpen = !ui.navOpen;
+    paint();
+  },
+  showTab: (tab) => show({ kind: "question", tab }),
+  backToQuestion: () => show({ kind: "question", tab: "tree" }),
+  showFigure: (query) => show({ kind: "custom", query, title: "" }),
+  showView: (query) => show({ kind: "custom", query, title: "" }),
+  showImpact: (id) => show({ kind: "custom", query: "view=impact&limit=3&origin=" + id, title: "" }),
+  pick(id) {
+    ui.pick = ui.pick === id ? null : id;
+    if (ui.pick && ui.view.tab !== "tree") {
+      show({ kind: "question", tab: "tree" });
+      return;
+    }
+    paint();
+  },
+  openWithdraw(open) {
+    ui.withdrawing = open;
+    paint();
+  },
+  decide() {
+    operate("/api/decide", { question: state.question.id, option: ui.pick, reason: ui.reason, accepted: ui.accepted });
+  },
+  withdraw: () => operate("/api/withdraw", { question: state.question.id, reason: ui.withdrawReason }),
+  reaffirm: () => operate("/api/reaffirm", { question: state.question.id }),
+  reopen: () => operate("/api/reopen", { question: state.question.id }),
+  undo: (target) => operate("/api/undo", { target }),
+};
+
+async function send(event) {
+  event.preventDefault();
+  const box = $("message");
+  const text = box.value;
+  if (!text.trim() || ui.sending || state.agent.busy) return;
+  fail(null);
+  ui.sending = true;
+  ui.draft = "";
+  paint();
+  try {
+    await post("/api/messages", { text });
+    box.value = "";
+  } catch (error) {
+    ui.sending = false;
+    fail(error);
+  }
+  await load();
+  $("log").scrollTop = $("log").scrollHeight;
+}
+
+// 切断中の通知は届かないため、接続のたびに保存済みの内容を取得し直す
+function listen() {
+  const source = new EventSource("/api/events");
+  source.addEventListener("open", load);
+  source.addEventListener("text", (event) => {
+    ui.draft += JSON.parse(event.data).fragment;
+    if (state) renderLog($("log"), state, ui, actions);
+  });
+  source.addEventListener("applied", load);
+  source.addEventListener("shown", (event) => show({ kind: "custom", query: JSON.parse(event.data).query, title: "" }));
+  source.addEventListener("done", async () => {
+    ui.sending = false;
+    await load();
+    const last = state?.conversation.at(-1);
+    if (last?.speaker === "agent") $("announce").textContent = last.text;
+  });
+}
+
+$("send").append(icon("up"));
+$("composer").addEventListener("submit", send);
+$("message").addEventListener("keydown", (event) => {
+  if (event.key !== "Enter" || event.shiftKey || event.isComposing) return;
+  event.preventDefault();
+  $("composer").requestSubmit();
+});
+new ResizeObserver(() => fit($("stage"))).observe($("stage"));
+listen();
+load().then(() => {
+  $("log").scrollTop = $("log").scrollHeight;
+});
+"##

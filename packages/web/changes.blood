@@ -1,0 +1,222 @@
+namespace maat.web
+
+// 変更セットの内容は記録に操作の形で残らないので、適用の前後のモデルを並べて比べる
+priv struct Fact {
+    label: str
+    value: str
+    single: bool
+}
+
+priv struct Thing {
+    key: str
+    kind: str
+    name: str
+    facts: Vec<Fact>
+}
+
+@derive(std.Json)
+priv struct WireItem {
+    action: str
+    kind: str
+    name: str
+    detail: str
+}
+
+priv fn fact(label: str, value: str) -> Fact { Fact { label: label.clone(), value: value.clone(), single: false } }
+
+priv fn single(label: str, value: str) -> Fact { Fact { label: label.clone(), value: value.clone(), single: true } }
+
+priv fn element_name(workspace: maat.workspace.Workspace, id: maat.core.ElementRef) -> str {
+    if workspace.elements().resolve(id) is .Some(element) { return element.name().as_str().to_owned() }
+    id.as_str().to_owned()
+}
+
+priv fn things(workspace: maat.workspace.Workspace) -> Vec<Thing> {
+    let found: Vec<Thing> = []
+    for requirement in workspace.decisions().requirements() {
+        let facts: Vec<Fact> = [fact("関係者", element_name(workspace, s)) for s in requirement.sources()]
+        found.push(Thing {
+            key: "r:${requirement.id().as_str()}",
+            kind: "要求",
+            name: requirement.statement().as_str().to_owned(),
+            facts,
+        })
+    }
+    for entry in workspace.decisions().entries() {
+        let question = entry.question()
+        let id = question.id().as_str().to_owned()
+        found.push(Thing {
+            key: "q:$id",
+            kind: "問い",
+            name: question.title().as_str().to_owned(),
+            facts: [single("要求", requirement_text(workspace, question.requirement()))],
+        })
+        for criterion in question.criteria() {
+            found.push(Thing {
+                key: "c:$id:${criterion.id().as_str()}",
+                kind: "基準",
+                name: criterion.label().as_str().to_owned(),
+                facts: [],
+            })
+        }
+        for option in question.alternatives() {
+            let facts: Vec<Fact> = [fact("影響する要素", element_name(workspace, e)) for e in option.affects()]
+            found.push(Thing {
+                key: "o:$id:${option.id().as_str()}",
+                kind: "選択肢",
+                name: option.label().as_str().to_owned(),
+                facts,
+            })
+        }
+        for assumption in question.assumptions() {
+            found.push(Thing {
+                key: "a:${assumption.id().as_str()}",
+                kind: "前提",
+                name: assumption.statement().as_str().to_owned(),
+                facts: [single("状態", assumption_word(assumption.status()))],
+            })
+        }
+        for evidence in question.evidence() {
+            let facts: Vec<Fact> = [fact("裏付ける選択肢", option_label(question, o)) for o in evidence.supports()]
+            found.push(Thing {
+                key: "e:${evidence.id().as_str()}",
+                kind: "根拠",
+                name: evidence.summary().as_str().to_owned(),
+                facts,
+            })
+        }
+    }
+    for node in workspace.elements().nodes() {
+        let element = node.element()
+        let facts: Vec<Fact> = []
+        if element.description() is .Some(text) { facts.push(single("説明", text.as_str().to_owned())) }
+        match element.body() {
+            .Information(attributes) => {
+                for name in attributes.names() { facts.push(fact("属性", name.as_str().to_owned())) }
+            },
+            .Variation(values) => {
+                for value in values.items() { facts.push(fact("値", value.as_str().to_owned())) }
+            },
+            _ => {},
+        }
+        for link in node.links() { push_link_facts(mut facts, workspace, link) }
+        found.push(Thing {
+            key: "m:${element.id().as_str()}",
+            kind: kind_label(element.kind()),
+            name: element.name().as_str().to_owned(),
+            facts,
+        })
+    }
+    found
+}
+
+priv fn push_link_facts(mut facts: Vec<Fact>, workspace: maat.workspace.Workspace, link: maat.rdra.Link) {
+    match link {
+        .Contain { child, .. } => facts.push(fact("含む要素", element_name(workspace, child))),
+        .Use { target, .. } => facts.push(fact("関連", element_name(workspace, target))),
+        .Access { information, operations } => {
+            let words: Vec<str> = []
+            for operation in operations.items() {
+                words.push(match operation {
+                    .Create => "作成",
+                    .Read => "参照",
+                    .Update => "更新",
+                    .Delete => "削除",
+                }.clone())
+            }
+            let name = element_name(workspace, information)
+            facts.push(fact("情報", if words.is_empty() { name.clone() } else { "$name（${std.text.join(words, "・")}）" }))
+        },
+        .Next { activity, .. } => facts.push(fact("次のアクティビティ", element_name(workspace, activity))),
+        .Transit { state, .. } => facts.push(fact("遷移先", element_name(workspace, state))),
+    }
+}
+
+priv fn requirement_text(workspace: maat.workspace.Workspace, id: maat.core.RequirementId) -> str {
+    for requirement in workspace.decisions().requirements() {
+        if requirement.id() == id { return requirement.statement().as_str().to_owned() }
+    }
+    id.as_str().to_owned()
+}
+
+priv fn option_label(question: maat.core.Question, id: maat.core.OptionId) -> str {
+    for option in question.alternatives() {
+        if option.id() == id { return option.label().as_str().to_owned() }
+    }
+    id.as_str().to_owned()
+}
+
+priv fn differences(before: maat.workspace.Workspace, after: maat.workspace.Workspace) -> Vec<WireItem> {
+    let old = things(before)
+    let new = things(after)
+    let old_at: Map<str, u64> = Map.new()
+    for i in 0..old.len() { old_at.insert(old[i].key.clone(), i) }
+    let new_keys: Set<str> = Set.new()
+    let items: Vec<WireItem> = []
+    for thing in new {
+        let _ = new_keys.insert(thing.key.clone())
+        if old_at.lookup(thing.key) is .Some(index) {
+            let detail = changed_detail(old[index], thing)
+            if !detail.is_empty() {
+                items.push(WireItem { action: "changed", kind: thing.kind.clone(), name: thing.name.clone(), detail })
+            }
+        } else {
+            items.push(WireItem { action: "added", kind: thing.kind.clone(), name: thing.name.clone(), detail: added_detail(thing) })
+        }
+    }
+    for thing in old {
+        if !new_keys.contains(thing.key) {
+            items.push(WireItem { action: "removed", kind: thing.kind.clone(), name: thing.name.clone(), detail: "削除" })
+        }
+    }
+    items
+}
+
+priv fn holds(facts: Vec<Fact>, wanted: Fact) -> bool {
+    facts.any({ f => f.label == wanted.label && f.value == wanted.value })
+}
+
+priv fn added_detail(thing: Thing) -> str {
+    let parts: Vec<str> = []
+    for found in thing.facts { parts.push("${found.label}「${found.value}」") }
+    if parts.is_empty() { return "${thing.kind}を追加" }
+    "${thing.kind}を追加。${std.text.join(parts, "、")}"
+}
+
+priv fn changed_detail(old: Thing, new: Thing) -> str {
+    let parts: Vec<str> = []
+    if old.name != new.name { parts.push("名称を「${old.name}」から変更") }
+    for found in new.facts {
+        if holds(old.facts, found) { continue }
+        let replaced = found.single && old.facts.any({ f => f.label == found.label })
+        parts.push(if replaced { "${found.label}を「${found.value}」に変更" } else { "${found.label}「${found.value}」を追加" })
+    }
+    for found in old.facts {
+        if holds(new.facts, found) { continue }
+        if found.single && new.facts.any({ f => f.label == found.label }) { continue }
+        parts.push("${found.label}「${found.value}」を削除")
+    }
+    std.text.join(parts, "、")
+}
+
+priv fn summary_of(items: Vec<WireItem>) -> str {
+    let actions: [(str, str); 3] = [("added", "追加"), ("changed", "変更"), ("removed", "削除")]
+    let clauses: Vec<str> = []
+    for i in 0..3 {
+        let action = actions[i].0
+        let word = actions[i].1
+        let counts: Map<str, u64> = Map.new()
+        for item in items {
+            if item.action != action { continue }
+            let kind = item.kind.clone()
+            let count = counts.lookup(kind) ?? 0
+            counts.insert(kind.clone(), count + 1)
+        }
+        if counts.len() == 0 { continue }
+        let parts: Vec<str> = []
+        counts.for_each({ kind, count => parts.push("${kind}を${count}件") })
+        clauses.push("${std.text.join(parts, "、")}$word")
+    }
+    if clauses.is_empty() { return "内容の変更なし" }
+    std.text.join(clauses, "。")
+}

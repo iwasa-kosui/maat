@@ -1,0 +1,129 @@
+namespace maat.web
+
+priv const BUSY_LIMIT: u64 = 100
+
+priv enum HumanOp {
+    Decide { question: maat.core.QuestionId, resolution: maat.core.Resolution },
+    Withdraw { question: maat.core.QuestionId, reason: maat.core.Prose },
+    Reaffirm(maat.core.QuestionId),
+    Reopen(maat.core.QuestionId),
+    Undo(maat.history.Sequence),
+}
+
+priv struct Command {
+    expected: maat.history.Sequence
+    op: HumanOp
+}
+
+@derive(std.Json)
+priv struct WireDecide {
+    version: u64
+    question: str
+    option: str
+    reason: str
+    accepted: str
+}
+
+@derive(std.Json)
+priv struct WireWithdraw {
+    version: u64
+    question: str
+    reason: str
+}
+
+@derive(std.Json)
+priv struct WireQuestionOp {
+    version: u64
+    question: str
+}
+
+@derive(Copy, std.Json)
+priv struct WireUndo {
+    version: u64
+    target: u64
+}
+
+priv fn current() -> maat.app.Snapshot
+    needs { maat.app.ModelStore, maat.app.HistoryStore, maat.app.Timekeeper, std.sys.Clock }
+    fails { maat.app.AppError }
+{
+    loop (waited: u64 = 0) {
+        let found = try maat.app.open()
+        match move found {
+            .Ok(snapshot) => break snapshot,
+            .Err(error) => {
+                if error != .Store(.Busy) || waited >= BUSY_LIMIT { fail error }
+                std.sys.Clock.sleep(std.time.millis(10))
+                continue(waited + 1)
+            },
+        }
+    }
+}
+
+priv fn attempt(expected: maat.history.Sequence, op: HumanOp) -> maat.app.Snapshot
+    needs { maat.app.ModelStore, maat.app.HistoryStore, maat.app.Timekeeper }
+    fails { maat.app.AppError }
+{
+    match op {
+        .Decide { question, resolution } => maat.app.decide(expected, question, resolution)?,
+        .Withdraw { question, reason } => maat.app.withdraw(expected, question, reason)?,
+        .Reaffirm(question) => maat.app.reaffirm(expected, question)?,
+        .Reopen(question) => maat.app.reopen(expected, question)?,
+        .Undo(target) => maat.app.undo(expected, target)?,
+    }
+}
+
+priv fn execute(command: Command) -> maat.app.Snapshot
+    needs { maat.app.ModelStore, maat.app.HistoryStore, maat.app.Timekeeper, std.sys.Clock }
+    fails { maat.app.AppError }
+{
+    loop (waited: u64 = 0) {
+        let found = try attempt(command.expected, command.op)
+        match move found {
+            .Ok(snapshot) => break snapshot,
+            .Err(error) => {
+                if error != .Store(.Busy) || waited >= BUSY_LIMIT { fail error }
+                std.sys.Clock.sleep(std.time.millis(10))
+                continue(waited + 1)
+            },
+        }
+    }
+}
+
+priv fn decode<T: std.Json>(body: str) -> T fails { Refusal } {
+    std.json.decode<T>(body) catch { _bad => fail refusal(400, "malformed", "要求の形式が正しくありません") }
+}
+
+priv fn question_id(raw: str) -> maat.core.QuestionId fails { Refusal } {
+    maat.core.QuestionId.parse(raw) catch { _invalid => fail bad_input("問いの指定が正しくありません") }
+}
+
+priv fn prose(raw: str, label: str) -> maat.core.Prose fails { Refusal } {
+    maat.core.Prose.parse(raw) catch { _blank => fail bad_input("${label}を入力してください") }
+}
+
+priv fn command_of(route: u32, body: str) -> Command fails { Refusal } {
+    if route == ROUTE_DECIDE {
+        let wire = decode<WireDecide>(body)?
+        let option = maat.core.OptionId.parse(wire.option) catch { _invalid => fail bad_input("選択肢を選択してください") }
+        let resolution = maat.core.Resolution.new(move option, prose(wire.reason, "理由")?, prose(wire.accepted, "受け入れる代償")?)
+        Command {
+            expected: maat.history.Sequence.from_u64(wire.version),
+            op: .Decide { question: question_id(wire.question)?, resolution },
+        }
+    } else if route == ROUTE_WITHDRAW {
+        let wire = decode<WireWithdraw>(body)?
+        Command {
+            expected: maat.history.Sequence.from_u64(wire.version),
+            op: .Withdraw { question: question_id(wire.question)?, reason: prose(wire.reason, "取り下げの理由")? },
+        }
+    } else if route == ROUTE_UNDO {
+        let wire = decode<WireUndo>(body)?
+        Command { expected: maat.history.Sequence.from_u64(wire.version), op: .Undo(maat.history.Sequence.from_u64(wire.target)) }
+    } else {
+        let wire = decode<WireQuestionOp>(body)?
+        let question = question_id(wire.question)?
+        let op: HumanOp = if route == ROUTE_REAFFIRM { .Reaffirm(question) } else { .Reopen(question) }
+        Command { expected: maat.history.Sequence.from_u64(wire.version), op }
+    }
+}

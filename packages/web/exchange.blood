@@ -1,0 +1,191 @@
+namespace maat.web
+
+priv const ROUTE_PAGE: u32 = 1
+priv const ROUTE_ASSET: u32 = 2
+priv const ROUTE_STATE: u32 = 3
+priv const ROUTE_VIEW: u32 = 4
+priv const ROUTE_EVENTS: u32 = 5
+priv const ROUTE_MESSAGE: u32 = 6
+priv const ROUTE_DECIDE: u32 = 7
+priv const ROUTE_WITHDRAW: u32 = 8
+priv const ROUTE_REAFFIRM: u32 = 9
+priv const ROUTE_REOPEN: u32 = 10
+priv const ROUTE_UNDO: u32 = 11
+
+priv const MAX_BODY_BYTES: u64 = 65_536
+
+priv struct Site {
+    project: str
+    configured: bool
+    hint: str
+}
+
+@derive(std.Json)
+priv struct WireSay { text: str }
+
+@derive(std.Json)
+priv struct WireView {
+    title: str
+    kind: str
+    svg: str
+    entries: Vec<WireEntry>
+    message: str
+}
+
+@derive(std.Json)
+priv struct WireEntry {
+    title: str
+    detail: str
+    at: u64
+    tone: str
+}
+
+priv fn add_get(mut b: http.RouterBuilder, path: str, route: u32) fails { http.RouteConflict } {
+    b.add_with_plan(http.Method.Get, path, route, http.BodyPlan.Discard)?
+}
+
+priv fn add_post(mut b: http.RouterBuilder, path: str, route: u32) fails { http.RouteConflict } {
+    b.add_with_plan(http.Method.Post, path, route, http.BodyPlan.Buffer { max_bytes: .Some(MAX_BODY_BYTES) })?
+}
+
+priv layer MaatExchange(site: Site): http.Exchange
+    needs { ChatDesk, http.SseHub, maat.app.ModelStore, maat.app.HistoryStore, maat.app.ConversationStore, maat.app.TurnStore, maat.app.Timekeeper, std.sys.Clock }
+{
+    fn routes(mut b: http.RouterBuilder) fails { http.RouteConflict } {
+        add_get(mut b, "/", ROUTE_PAGE)?
+        add_get(mut b, "/assets/{name}", ROUTE_ASSET)?
+        add_get(mut b, "/api/workspace", ROUTE_STATE)?
+        add_get(mut b, "/api/view", ROUTE_VIEW)?
+        add_get(mut b, "/api/events", ROUTE_EVENTS)?
+        add_post(mut b, "/api/messages", ROUTE_MESSAGE)?
+        add_post(mut b, "/api/decide", ROUTE_DECIDE)?
+        add_post(mut b, "/api/withdraw", ROUTE_WITHDRAW)?
+        add_post(mut b, "/api/reaffirm", ROUTE_REAFFIRM)?
+        add_post(mut b, "/api/reopen", ROUTE_REOPEN)?
+        add_post(mut b, "/api/undo", ROUTE_UNDO)?
+    }
+
+    fn handle(meta: http.RequestMeta, mut req: http.Request, _body: http.CompletedBody) -> http.Outcome {
+        let answered = try route(site, meta, req)
+        match move answered {
+            .Ok(outcome) => outcome,
+            .Err(found) => .Reply(refusal_reply(found)),
+        }
+    }
+
+    fn on_send(meta: http.RequestMeta, mut head: http.ResponseHead) {
+        harden(mut head)
+        if meta.route_id == ROUTE_EVENTS && head.status == 200 {
+            let _ = http.SseHub.subscribe(meta.conn_id, TOPIC)
+        }
+    }
+}
+
+priv fn route(site: Site, meta: http.RequestMeta, req: http.Request) -> http.Outcome
+    needs { ChatDesk, maat.app.ModelStore, maat.app.HistoryStore, maat.app.ConversationStore, maat.app.TurnStore, maat.app.Timekeeper, std.sys.Clock }
+    fails { Refusal }
+{
+    let host = require_local_host(req.header("host"))?
+    if meta.match_status == 404 { fail refusal(404, "not-found", "該当する内容がありません") }
+    if meta.match_status == 405 { fail refusal(405, "method", "この方法では要求できません") }
+    if meta.route_id >= ROUTE_MESSAGE {
+        require_same_origin(host, req.header("origin"))?
+        require_json(req.header("content-type"))?
+    }
+    let id = meta.route_id
+    if id == ROUTE_PAGE {
+        .Reply(asset_reply("text/html; charset=utf-8", PAGE_HTML))
+    } else if id == ROUTE_ASSET {
+        .Reply(asset_of(req.param(0) ?? "")?)
+    } else if id == ROUTE_EVENTS {
+        .Sse { head: http.ResponseHead.sse(), config: http.SseConfig { max_queue_bytes: 1_048_576, heartbeat_ms: 15_000, write_timeout_ms: 0 }, flight: http.FlightId.new() }
+    } else if id == ROUTE_STATE {
+        let query = std.bytes.to_str(req.query()) catch { _malformed => fail bad_view() }
+        let selected = ""
+        for pair in query.split("&") {
+            if pair.starts_with("question=") {
+                let value: view str = pair[9..]
+                selected = value.to_owned()
+            }
+        }
+        let state = try workspace_state(site.project, selected, site.configured, site.hint)
+        match move state {
+            .Ok(found) => .Reply(json_reply(200, std.json.encode(found))),
+            .Err(error) => fail app_refusal(error),
+        }
+    } else if id == ROUTE_VIEW {
+        let query = std.bytes.to_str(req.query()) catch { _malformed => fail bad_view() }
+        let request = view_of_query(query)?
+        .Reply(json_reply(200, std.json.encode(rendered_view(request)?)))
+    } else if id == ROUTE_MESSAGE {
+        submit(site, body_text(req)?)?
+    } else {
+        let command = command_of(id, body_text(req)?)?
+        let done = try execute(command)
+        match move done {
+            .Ok(snapshot) => .Reply(json_reply(200, std.json.encode(WireVersion { version: snapshot.version().to_u64() }))),
+            .Err(error) => fail app_refusal(error),
+        }
+    }
+}
+
+priv fn body_text(req: http.Request) -> str fails { Refusal } {
+    std.bytes.to_str(req.body_bytes()) catch { _malformed => fail refusal(400, "malformed", "要求の形式が正しくありません") }
+}
+
+priv fn submit(site: Site, body: str) -> http.Outcome needs { ChatDesk } fails { Refusal } {
+    let wire = decode<WireSay>(body)?
+    let text = prose(wire.text, "メッセージ")?
+    let length: u64 = 0
+    for _ in text.as_str().chars() { length += 1 }
+    if length > MAX_UTTERANCE_CHARS { fail bad_input("メッセージは ${MAX_UTTERANCE_CHARS} 文字以内で入力してください") }
+    if !site.configured { fail refusal(503, "agent-unavailable", site.hint) }
+    if !ChatDesk.submit(text.as_str().to_owned()) {
+        fail refusal(409, "busy", "応答を生成中です。完了してから送信してください")
+    }
+    .Reply(json_reply(202, "{}"))
+}
+
+priv fn rendered_view(request: maat.workspace.ViewRequest) -> WireView
+    needs { maat.app.ModelStore, maat.app.HistoryStore, maat.app.Timekeeper, std.sys.Clock }
+    fails { Refusal }
+{
+    let loaded = try current()
+    let snapshot = match move loaded {
+        .Ok(found) => found,
+        .Err(error) => fail app_refusal(error),
+    }
+    let trail = try read_trail()
+    let history = match move trail {
+        .Ok(found) => transitions_of(found),
+        .Err(error) => fail app_refusal(error),
+    }
+    let workspace = snapshot.workspace().to_owned()
+    let title = view_title(request, workspace)
+    let prefix = maat.diagram.IdPrefix.new("view") catch { _invalid => fail bad_view() }
+    let drawn = try maat.views.render(workspace, history, request, prefix)
+    match move drawn {
+        .Ok(rendered) => match move rendered {
+            .Drawing(svg) => WireView { title, kind: "drawing", svg: svg.text().to_owned(), entries: [], message: "" },
+            .Listing(entries) => WireView {
+                title,
+                kind: "listing",
+                svg: "",
+                entries: [wire_entry(e) for e in entries],
+                message: "",
+            },
+        },
+        .Err(error) => WireView { title, kind: "empty", svg: "", entries: [], message: error.message() },
+    }
+}
+
+priv fn wire_entry(entry: maat.views.Entry) -> WireEntry {
+    let at: u64 = 0
+    if entry.at is .Some(found) { at = found.to_millis() }
+    let tone = match entry.tone {
+        .Plain => "plain",
+        .Accent => "accent",
+        .Caution => "caution",
+    }
+    WireEntry { title: entry.title.clone(), detail: entry.detail.clone(), at, tone: tone.clone() }
+}

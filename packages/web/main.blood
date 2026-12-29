@@ -1,0 +1,88 @@
+namespace maat.web
+
+pub fn main() -> u8 needs { std.sys.Host } {
+    let parsed = try Options.parse(std.os.args())
+    let options = match move parsed {
+        .Ok(found) => found,
+        .Err(usage) => {
+            std.sys.Stdio.eprintln(usage.message())
+            return 1
+        },
+    }
+    provide { std.tasks.PoolTasks } {
+        try {
+            start(options)?
+            0
+        } catch {
+            StartupFailure { message } => {
+                std.sys.Stdio.eprintln("maat: $message")
+                1
+            },
+        }
+    }
+}
+
+// 設定がない場合も接続先は使わないが、レイヤーは値を要求するので仮の名前で作る
+priv fn configured_agent() -> AgentSetup needs { std.sys.Env, std.sys.Stdio } fails { StartupFailure } {
+    let parsed = try maat.litellm.Settings.from_env()
+    match move parsed {
+        .Ok(settings) => AgentSetup { settings, configured: true, hint: "" },
+        .Err(error) => {
+            let hint = if error == .MissingModel { agent_hint() } else { "LiteLLM の設定に誤りがあります。${error.message()}" }
+            std.sys.Stdio.eprintln("maat: $hint")
+            let settings = maat.litellm.Settings.parse(.None, .Some("unconfigured"), .None) catch {
+                _invalid => fail StartupFailure { message: "LiteLLM の既定の設定を作成できません" },
+            }
+            AgentSetup { settings, configured: false, hint }
+        },
+    }
+}
+
+priv fn agent_hint() -> str {
+    "対話には LiteLLM の設定が必要です。環境変数 MAAT_LITELLM_MODEL を指定してください。必要に応じて MAAT_LITELLM_URL と MAAT_LITELLM_API_KEY も指定して、maat を再起動してください"
+}
+
+priv fn start(options: Options) needs { std.sys.Host, std.tasks.Tasks } fails { StartupFailure } {
+    let agent = configured_agent()?
+    let site = Site { project: project_name(options.root), configured: agent.configured, hint: agent.hint.clone() }
+    try {
+        provide { maat.storage.Directory(options.root.clone()) } {
+            provide { maat.storage.SystemTime, maat.storage.RandomIds, maat.storage.TurnLog(options.root.clone()), maat.storage.ShortPause } {
+                check_data()?
+                let signals = std.sys.Signals.open([.Int, .Term])?
+                defer signals.close() ?? ()
+                provide {
+                    maat.litellm.LiteLlm(agent.settings),
+                    maat.app.AgentDesk.Live,
+                    LiveChatDesk,
+                    HubFeed,
+                    MaatExchange(site),
+                    http.SseHub.Memory(hub_config()),
+                    http.Ticker.None,
+                    http.WorkerLane.None,
+                    http.PipeLane.None
+                } {
+                    let (server, handle) = bind(options.port)?
+                    defer handle.release()
+                    std.sys.Stdio.eprintln("maat: http://127.0.0.1:${handle.port()} で待ち受けています。終了は Ctrl-C です")
+                    run_server(move server, signals)?
+                }
+            }
+        }
+    } catch {
+        StartupFailure { message } => fail StartupFailure { message: message.clone() },
+        std.sys.IoError { kind, path } => fail StartupFailure { message: "起動に失敗しました。$path: ${kind.message()}" },
+        ServeFailure { detail } => fail StartupFailure { message: "サーバーが異常終了しました。$detail" },
+        e => fail StartupFailure { message: store_message(e) },
+    }
+}
+
+priv fn hub_config() -> http.SseHubConfig {
+    http.SseHubConfig { max_pending_per_conn: 1024, max_topics: 4, max_topics_per_conn: 4 }
+}
+
+priv struct AgentSetup {
+    settings: maat.litellm.Settings
+    configured: bool
+    hint: str
+}
