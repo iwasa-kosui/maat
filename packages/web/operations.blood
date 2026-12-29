@@ -5,7 +5,8 @@ priv const BUSY_LIMIT: u64 = 100
 priv enum HumanOp {
     Decide { question: maat.core.QuestionId, resolution: maat.core.Resolution },
     Withdraw { question: maat.core.QuestionId, reason: maat.core.Prose },
-    Reaffirm(maat.core.QuestionId),
+    Reaffirm { question: maat.core.QuestionId, deviations: Vec<maat.core.Deviation> },
+    Constraints(maat.app.ConstraintEdit),
     Reopen(maat.core.QuestionId),
     Confirm(Vec<maat.core.Confirmation>),
     DiscardDraft(maat.core.QuestionId),
@@ -19,12 +20,26 @@ priv struct Command {
 }
 
 @derive(std.Json)
+priv struct WireDeviationInput {
+    constraint: str
+    reason: str
+}
+
+@derive(std.Json)
 priv struct WireDecide {
     version: u64
     question: str
     option: str
     reason: str
     accepted: str
+    deviations: Option<Vec<WireDeviationInput>>
+}
+
+@derive(std.Json)
+priv struct WireReaffirm {
+    version: u64
+    question: str
+    deviations: Option<Vec<WireDeviationInput>>
 }
 
 @derive(std.Json)
@@ -70,7 +85,8 @@ priv fn attempt(expected: maat.history.Sequence, op: HumanOp) -> maat.app.Snapsh
     match op {
         .Decide { question, resolution } => maat.app.decide(expected, question, resolution)?,
         .Withdraw { question, reason } => maat.app.withdraw(expected, question, reason)?,
-        .Reaffirm(question) => maat.app.reaffirm(expected, question)?,
+        .Reaffirm { question, deviations } => maat.app.reaffirm(expected, question, deviations)?,
+        .Constraints(edit) => maat.app.edit_constraints(expected, edit)?,
         .Reopen(question) => maat.app.reopen(expected, question)?,
         .Confirm(confirmations) => maat.app.confirm_drafts(expected, confirmations)?,
         .DiscardDraft(question) => maat.app.discard_draft(expected, question)?,
@@ -108,11 +124,23 @@ priv fn prose(raw: str, label: str) -> maat.core.Prose fails { Refusal } {
     maat.core.Prose.parse(raw) catch { _blank => fail bad_input("${label}を入力してください") }
 }
 
+// 空欄の理由は未入力として扱い、ドメインが必要な理由を示す
+priv fn deviations_of(wire: Option<Vec<WireDeviationInput>>) -> Vec<maat.core.Deviation> fails { Refusal } {
+    let found: Vec<maat.core.Deviation> = []
+    let .Some(items) = wire else { return found }
+    for item in items {
+        if item.reason.trim().is_empty() { continue }
+        found.push(maat.core.Deviation.new(constraint_id(item.constraint)?, prose(item.reason, "逸脱の理由")?))
+    }
+    found
+}
+
 priv fn command_of(route: u32, body: str) -> Command fails { Refusal } {
     if route == ROUTE_DECIDE {
         let wire = decode<WireDecide>(body)?
         let option = maat.core.OptionId.parse(wire.option) catch { _invalid => fail bad_input("選択肢を選択してください") }
         let resolution = maat.core.Resolution.new(move option, prose(wire.reason, "理由")?, prose(wire.accepted, "デメリット")?)
+            .deviating(deviations_of(wire.deviations)?)
         Command {
             expected: maat.history.Sequence.from_u64(wire.version),
             op: .Decide { question: question_id(wire.question)?, resolution },
@@ -125,15 +153,19 @@ priv fn command_of(route: u32, body: str) -> Command fails { Refusal } {
         }
     } else if route == ROUTE_TASK_STATUS || route == ROUTE_TASK_SCHEDULE {
         plan_command(route, body)?
+    } else if route == ROUTE_REAFFIRM {
+        let wire = decode<WireReaffirm>(body)?
+        let op: HumanOp = .Reaffirm { question: question_id(wire.question)?, deviations: deviations_of(wire.deviations)? }
+        Command { expected: maat.history.Sequence.from_u64(wire.version), op }
+    } else if is_constraint_route(route) {
+        constraint_command(route, body)?
     } else if route == ROUTE_UNDO {
         let wire = decode<WireUndo>(body)?
         Command { expected: maat.history.Sequence.from_u64(wire.version), op: .Undo(maat.history.Sequence.from_u64(wire.target)) }
     } else {
         let wire = decode<WireQuestionOp>(body)?
         let question = question_id(wire.question)?
-        let op: HumanOp = if route == ROUTE_REAFFIRM {
-            .Reaffirm(question)
-        } else if route == ROUTE_DISCARD {
+        let op: HumanOp = if route == ROUTE_DISCARD {
             .DiscardDraft(question)
         } else {
             .Reopen(question)

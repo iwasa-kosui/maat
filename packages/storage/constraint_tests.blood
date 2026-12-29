@@ -1,0 +1,51 @@
+namespace maat.storage.spec
+
+priv fn privacy() -> maat.core.ConstraintId fails { maat.core.InvalidId } { maat.core.ConstraintId.parse("keep-no-log")? }
+
+priv fn advice() -> maat.core.ConstraintContent fails { maat.core.InvalidId, maat.core.BlankText, maat.core.Violation } {
+    let citation = maat.core.Citation.new(label("架空の条例")?, label("第1条")?, .None)
+    maat.core.ConstraintContent.new(privacy()?, prose("記録を残す")?, .Law, citation, .Should, [element_id()?], [])?
+}
+
+test "a person's constraint operations are recorded apart from decisions and kept across a restart" {
+    provide { std.sys.Host } {
+        let dir = std.r#test.TempDir.with_prefix("maat-storage")?
+        defer dir.close()?
+        let root = dir.path()
+        seed(root)?
+        provide { maat.storage.Directory(root), maat.storage.SystemTime } {
+            let added = maat.app.edit_constraints(at_version(2), .Add(advice()?))?
+            assert added.version() == at_version(3)
+            assert added.workspace().decisions().constraints()[0].verification() == .Unverified
+            let verified = maat.app.edit_constraints(at_version(3), .Verify(privacy()?))?
+            assert verified.version() == at_version(4)
+        }
+        let snapshot = reopen(root)?
+        assert snapshot.workspace().decisions().constraints()[0].verification() == .Verified
+        let records = history(root)?.records().to_owned()
+        assert records[2].action() == .HumanConstraint
+        assert records[3].action() == .HumanConstraint
+        assert text_of("$root/decisions.maat")?.contains("constraint keep-no-log")
+    }
+}
+
+test "the deviation of a decision survives the history log" {
+    provide { std.sys.Host } {
+        let dir = std.r#test.TempDir.with_prefix("maat-storage")?
+        defer dir.close()?
+        let root = dir.path()
+        let option = maat.core.OptionId.parse("reject")?
+        let deviation = maat.core.Deviation.new(privacy()?, prose("監査の対象外である")?)
+        provide { maat.storage.Directory(root), maat.storage.SystemTime } {
+            let _ = maat.app.apply_change_set(at_version(0), setup()?)?
+            let _ = maat.app.edit_constraints(at_version(1), .Add(advice()?))?
+            let violation = maat.core.Compliance.new(privacy()?, .Violates(prose("記録を残さない")?))
+            let _ = maat.app.apply_change_set(at_version(2), change([.SetCompliance { question: question_id()?, alternative: option.clone(), compliance: violation }])?)?
+            let _ = maat.app.decide(at_version(3), question_id()?, resolution()?.deviating([deviation.clone()]))?
+        }
+        let records = history(root)?.records().to_owned()
+        let .Resolved(found) = records[3].transitions()[0].outcome().to_owned() else { assert false; return }
+        assert found.deviations() == [deviation]
+        assert reopen(root)?.version() == at_version(4)
+    }
+}

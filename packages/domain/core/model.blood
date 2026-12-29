@@ -15,13 +15,25 @@ pub struct DecisionModel {
     priv requirements: Vec<Requirement>
     priv entries: Vec<Entry>
     priv parked: Vec<Parked>
+    priv constraints: Vec<Constraint>
 }
 
-pub fn DecisionModel.empty() -> DecisionModel { DecisionModel { requirements: [], entries: [], parked: [] } }
+pub fn DecisionModel.empty() -> DecisionModel { DecisionModel { requirements: [], entries: [], parked: [], constraints: [] } }
 
 pub fn DecisionModel.requirements(model: DecisionModel) -> view Vec<Requirement> { model.requirements }
 
 pub fn DecisionModel.entries(model: DecisionModel) -> view Vec<Entry> { model.entries }
+
+pub fn DecisionModel.constraints(model: DecisionModel) -> view Vec<Constraint> { model.constraints }
+
+pub fn DecisionModel.constraint(model: DecisionModel, id: ConstraintId) -> Option<Constraint> {
+    for constraint in model.constraints {
+        if constraint.id() == id { return .Some(constraint.clone()) }
+    }
+    .None
+}
+
+pub fn DecisionModel.bearing(model: DecisionModel, question: Question) -> Bearing { bearing_of(model.constraints, question) }
 
 pub fn DecisionModel.decision(model: DecisionModel, question: QuestionId) -> Option<Decision> {
     for entry in model.entries {
@@ -44,7 +56,22 @@ pub fn DecisionModel.element_refs(model: DecisionModel) -> Vec<ElementRef> {
             }
         }
     }
+    for constraint in model.constraints {
+        for element in constraint.content().elements {
+            if !refs.contains(element) { refs.push(element.clone()) }
+        }
+    }
     refs
+}
+
+pub fn DecisionModel.with_constraint(move model: DecisionModel, move constraint: Constraint) -> DecisionModel fails { Violation } {
+    for existing in model.constraints {
+        if existing.id() == constraint.id() { fail .Duplicate(.Constraint(constraint.id().to_owned())) }
+    }
+    require_requirements(model, constraint.content())?
+    let next = move model
+    next.constraints.push(constraint)
+    next
 }
 
 pub fn DecisionModel.with_requirement(move model: DecisionModel, move requirement: Requirement) -> DecisionModel fails { Violation } {
@@ -73,6 +100,7 @@ pub fn DecisionModel.with_question(move model: DecisionModel, move question: Que
             }
         }
     }
+    require_constraints(model, question)?
     let next = move model
     let decision: Decision = .Considering(Considering.of(question))
     next.entries.push(Entry { question, decision })
@@ -113,10 +141,11 @@ pub fn DecisionModel.draft(
 ) -> DecisionModel fails { Violation } {
     let index = position(model, question)?
     let asked = model.entries[index].question.clone()
+    let bearing = model.bearing(asked)
     let drafted = match model.entries[index].decision {
-        .Considering(state) => Considering.draft(state.clone(), asked, proposal.clone())?,
-        .Drafted(state) => Drafted.redraft(state.clone(), asked, proposal.clone())?,
-        .NeedsReview(state) => NeedsReview.draft(state.clone(), asked, proposal.clone())?,
+        .Considering(state) => Considering.draft(state.clone(), asked, bearing, proposal.clone())?,
+        .Drafted(state) => Drafted.redraft(state.clone(), asked, bearing, proposal.clone())?,
+        .NeedsReview(state) => NeedsReview.draft(state.clone(), asked, bearing, proposal.clone())?,
         .Decided(_) => fail refused(model.entries[index]),
         .Withdrawn(_) => fail refused(model.entries[index]),
     }
@@ -164,8 +193,8 @@ pub fn DecisionModel.decide(
     let index = position(model, question)?
     let asked = model.entries[index].question.clone()
     let (decided, record) = match model.entries[index].decision {
-        .Considering(state) => Considering.decide(state.clone(), asked, resolution.clone(), at)?,
-        .Drafted(state) => Drafted.decide(state.clone(), asked, resolution.clone(), at)?,
+        .Considering(state) => Considering.decide(state.clone(), asked, model.bearing(asked), resolution.clone(), at)?,
+        .Drafted(state) => Drafted.decide(state.clone(), asked, model.bearing(asked), resolution.clone(), at)?,
         .Decided(_) => fail refused(model.entries[index]),
         .NeedsReview(_) => fail refused(model.entries[index]),
         .Withdrawn(_) => fail refused(model.entries[index]),
@@ -197,11 +226,13 @@ pub fn DecisionModel.withdraw(
 pub fn DecisionModel.reaffirm(
     move model: DecisionModel,
     question: QuestionId,
+    deviations: Vec<Deviation>,
     at: Timestamp,
 ) -> (DecisionModel, HistoryRecord) fails { Violation } {
     let index = position(model, question)?
     let .NeedsReview(state) = model.entries[index].decision else { fail refused(model.entries[index]) }
-    let (decided, record) = NeedsReview.reaffirm(state.clone(), model.entries[index].question, at)?
+    let asked = model.entries[index].question.clone()
+    let (decided, record) = NeedsReview.reaffirm(state.clone(), asked, model.bearing(asked), deviations, at)?
     let next = move model
     next.entries[index].decision = .Decided(decided)
     (next, record)
@@ -293,6 +324,7 @@ priv fn first_cause(
     if current.requirement != asked.requirement { return .Some(.Removed(.Requirement(asked.requirement.clone()))) }
     if requirement_change(before, after, asked.requirement) is .Some(change) { return .Some(change.clone()) }
     if current.title != asked.title { return .Some(.Changed(.Question(asked.id.clone()))) }
+    if constraint_change(before, after, asked, current, adopted, revised) is .Some(change) { return .Some(change.clone()) }
     let switched = revised != adopted
     let referenced = if switched { current.alternatives.clone() } else { asked.alternatives.clone() }
     for alternative in referenced {
@@ -312,6 +344,56 @@ priv fn first_cause(
         if evidence_change(current, evidence) is .Some(change) { return .Some(change.clone()) }
     }
     .None
+}
+
+// 確認の状態だけの変化は内容を変えないので、契機にしない
+priv fn constraint_change(
+    before: DecisionModel,
+    after: DecisionModel,
+    asked: Question,
+    current: Question,
+    adopted: OptionId,
+    revised: OptionId,
+) -> Option<Change> {
+    let old = before.bearing(asked)
+    let relied = [c.clone() for c in old.constraints]
+    for waived in old.waived { relied.push(waived.constraint.clone()) }
+    for constraint in relied {
+        let .Some(found) = after.constraint(constraint.id()) else {
+            return .Some(.Removed(.Constraint(constraint.id().to_owned())))
+        }
+        if !same_substance(constraint.content(), found.content()) {
+            return .Some(.Changed(.Constraint(constraint.id().to_owned())))
+        }
+    }
+    for constraint in after.bearing(current).constraints {
+        let id = constraint.id().to_owned()
+        if constraint.content().strength.weight() != .Binding || !violated_by(current, revised, id) { continue }
+        let already = old.constraints.any({ c => c.id() == id }) && violated_by(asked, adopted, id)
+        if !already { return .Some(.Changed(.Constraint(id.clone()))) }
+    }
+    .None
+}
+
+priv fn violated_by(question: Question, option: OptionId, constraint: ConstraintId) -> bool {
+    question.alternatives.any({ a => a.id == option && violates(a, constraint) })
+}
+
+priv fn require_requirements(model: DecisionModel, content: ConstraintContent) fails { Violation } {
+    for requirement in content.requirements {
+        if !model.requirements.any({ r => r.id == requirement }) { fail .Unknown(.Requirement(requirement.clone())) }
+    }
+}
+
+priv fn require_constraints(model: DecisionModel, question: Question) fails { Violation } {
+    let referred = [id.clone() for id in question.constraints]
+    for exemption in question.exemptions { referred.push(exemption.constraint.clone()) }
+    for alternative in question.alternatives {
+        for compliance in alternative.compliances { referred.push(compliance.constraint.clone()) }
+    }
+    for id in referred {
+        if model.constraint(id).is_none() { fail .Unknown(.Constraint(id.clone())) }
+    }
 }
 
 priv fn requirement_change(before: DecisionModel, after: DecisionModel, id: RequirementId) -> Option<Change> {
@@ -338,6 +420,7 @@ priv fn alternative_change(current: Question, old: Alternative) -> Option<Change
         if alternative.id != old.id { continue }
         // 評価の追加は根拠の追加と同じ扱いなので、変更前にあった評価だけを比べる
         let kept = old.assessments.all({ a => alternative.assessments.contains(a) })
+            && old.compliances.all({ c => alternative.compliances.contains(c) })
         if alternative.label == old.label && same_members(alternative.affects, old.affects) && kept { return .None }
         return .Some(.Changed(.Alternative(old.id.clone())))
     }

@@ -1,18 +1,21 @@
 namespace maat.views
 
 priv const FIXED_ROWS: u64 = 2
+priv const MAX_CONSTRAINT_ROWS: u64 = 16
 
 priv fn comparison(workspace: maat.workspace.Workspace, id: maat.core.QuestionId, prefix: maat.diagram.IdPrefix) -> Rendered fails { ViewError } {
     let matter = matter_of(workspace, id)?
     let total = matter.question.alternatives().len()
     if total == 0 { fail .Nothing(.Alternatives) }
     let shown = shown_alternatives(matter, maat.diagram.MAX_COLUMNS)
+    let bearing = workspace.decisions().bearing(matter.question)
+    let barred = [bearing.forbidding(a).is_some() for a in shown]
     let columns: Vec<maat.diagram.Column> = []
-    for alternative in shown {
+    for i in 0..shown.len() {
         columns.push(maat.diagram.Column {
-            id: column_id("option:${alternative.id().as_str()}")?,
-            label: label(alternative.label().as_str().to_owned())?,
-            emphasis: if is_adopted(matter, alternative.id()) { .Adopted } else { .Normal },
+            id: column_id("option:${shown[i].id().as_str()}")?,
+            label: label(shown[i].label().as_str().to_owned())?,
+            emphasis: if is_adopted(matter, shown[i].id()) { .Adopted } else if barred[i] { .Warning } else { .Normal },
         })
     }
     if total > shown.len() {
@@ -28,12 +31,12 @@ priv fn comparison(workspace: maat.workspace.Workspace, id: maat.core.QuestionId
         evidence.push(listed([e.summary().as_str().to_owned() for e in supporting(matter, alternative.id())]))
         affects.push(listed([element_title(workspace, e) for e in alternative.affects()]))
     }
-    let rows: Vec<maat.diagram.Row> = [
-        row("row:evidence", "根拠", evidence, columns.len())?,
-        row("row:affects", "影響する要素", affects, columns.len())?,
-    ]
+    let rows = constraint_rows(bearing, shown, barred, columns.len())?
+    let ruled = rows.len()
+    rows.push(row("row:evidence", "根拠", evidence, columns.len())?)
+    rows.push(row("row:affects", "影響する要素", affects, columns.len())?)
     let criteria = matter.question.criteria()
-    let room = maat.diagram.MAX_ROWS - FIXED_ROWS
+    let room = maat.diagram.MAX_ROWS - FIXED_ROWS - ruled
     let kept = if criteria.len() > room { room - 1 } else { criteria.len() }
     for index in 0..kept {
         let cells = [assessment(a, criteria[index]) ?? "未評価" for a in shown]
@@ -54,6 +57,51 @@ priv fn comparison(workspace: maat.workspace.Workspace, id: maat.core.QuestionId
         cause => fail .Unrenderable(cause.clone()),
     }
     .Drawing(svg)
+}
+
+// 制約は案を除外し、評価基準は案を比較するので、制約の行を評価基準と分けて上に置く
+priv fn constraint_rows(
+    bearing: maat.core.Bearing,
+    shown: Vec<maat.core.Alternative>,
+    barred: Vec<bool>,
+    width: u64,
+) -> Vec<maat.diagram.Row> fails { ViewError } {
+    let rows: Vec<maat.diagram.Row> = []
+    if barred.contains(true) {
+        let cells: Vec<str> = []
+        for excluded in barred { cells.push(if excluded { "採用できません" } else { "" }) }
+        rows.push(row("row:availability", "制約による採否", cells, width)?)
+    }
+    let constraints = bearing.constraints()
+    let kept = if constraints.len() > MAX_CONSTRAINT_ROWS { MAX_CONSTRAINT_ROWS } else { constraints.len() }
+    for index in 0..kept {
+        let content = constraints[index].content().to_owned()
+        let cells = [verdict_cell(a, content.id().to_owned()) for a in shown]
+        let checked = if constraints[index].verification() == .Verified { "制約" } else { "未確認の制約" }
+        let title = "$checked：${strength_label(content.strength())}\n${source_label(content.citation().to_owned())}"
+        rows.push(row("constraint:${content.id().as_str()}", title, cells, width)?)
+    }
+    if constraints.len() > kept {
+        rows.push(row("omitted:constraints", "他${constraints.len() - kept}件の制約を省略", [], width)?)
+    }
+    for waived in bearing.waived() {
+        let content = waived.constraint().content().to_owned()
+        if rows.len() > MAX_CONSTRAINT_ROWS { break }
+        let cells = ["適用外：${waived.reason().as_str()}" for _ in shown]
+        rows.push(row("constraint:${content.id().as_str()}", "適用外の制約\n${source_label(content.citation().to_owned())}", cells, width)?)
+    }
+    rows
+}
+
+priv fn verdict_cell(alternative: maat.core.Alternative, constraint: maat.core.ConstraintId) -> str {
+    let .Some(verdict) = alternative.verdict(constraint) else { return "未判定" }
+    match verdict {
+        .Satisfies(reason) => {
+            if reason is .Some(why) { return "適合：${why.as_str()}" }
+            "適合"
+        },
+        .Violates(reason) => "違反：${reason.as_str()}",
+    }
 }
 
 priv fn column_id(value: str) -> maat.diagram.ColumnId fails { ViewError } {

@@ -4,8 +4,9 @@ pub fn central(tree: maat.dsl.tree.Tree, source: str) -> Virtual {
     let out = Virtual.new()
     out.mark_repeats(maat.dsl.assembler.repeats(tree))
     requirements(mut out, tree.requirements)
-    for index in 0..tree.questions.len() { parts(mut out, index, tree.questions[index]) }
-    questions(mut out, tree.questions)
+    if !tree.constraints.is_empty() { constraints(mut out, tree.constraints) }
+    for index in 0..tree.questions.len() { parts(mut out, index, tree.questions[index], tree.constraints) }
+    questions(mut out, tree.questions, tree.constraints)
     unions(mut out, tree.questions.len())
     decisions(mut out, tree)
     parked(mut out, tree)
@@ -47,7 +48,7 @@ priv fn id_of(mut out: Virtual, table: str, id: str, span: maat.dsl.lexer.Span) 
     out.write("[\"id\"]")
 }
 
-priv fn parts(mut out: Virtual, index: u64, block: maat.dsl.tree.QuestionBlock) {
+priv fn parts(mut out: Virtual, index: u64, block: maat.dsl.tree.QuestionBlock, defined: Vec<maat.dsl.tree.ConstraintBlock>) {
     out.line("declare const q${index}criteria: {")
     for shadowed in [false, true] {
         for item in block.criteria {
@@ -78,6 +79,19 @@ priv fn parts(mut out: Virtual, index: u64, block: maat.dsl.tree.QuestionBlock) 
                 referred(mut out, "q${index}criteria", name.value.as_str(), name.span, measured)
             }
             out.line("];")
+            if !defined.is_empty() {
+                let satisfied: Vec<maat.dsl.tree.Name<maat.core.ConstraintId>> = []
+                let violated: Vec<maat.dsl.tree.Name<maat.core.ConstraintId>> = []
+                for line in item.compliances {
+                    if line.verdict is .Violates(_) {
+                        violated.push(line.constraint.clone())
+                    } else {
+                        satisfied.push(line.constraint.clone())
+                    }
+                }
+                constraint_list(mut out, "satisfies", satisfied, defined)
+                constraint_list(mut out, "violates", violated, defined)
+            }
             out.line("  };")
             if shadowed { out.line("};") }
         }
@@ -152,7 +166,59 @@ priv fn assumption_status(status: maat.core.AssumptionStatus) -> str {
     }
 }
 
-priv fn questions(mut out: Virtual, blocks: Vec<maat.dsl.tree.QuestionBlock>) {
+priv fn constraint_list(
+    mut out: Virtual,
+    name: str,
+    referred_to: Vec<maat.dsl.tree.Name<maat.core.ConstraintId>>,
+    defined: Vec<maat.dsl.tree.ConstraintBlock>,
+) {
+    out.write("    readonly $name: readonly [")
+    for i in 0..referred_to.len() {
+        if i > 0 { out.write(", ") }
+        let item = referred_to[i].clone()
+        let known = defined.any({ c => c.id.value == item.value })
+        referred(mut out, "constraints", item.value.as_str(), item.span, known)
+    }
+    out.line("];")
+}
+
+priv fn constraints(mut out: Virtual, blocks: Vec<maat.dsl.tree.ConstraintBlock>) {
+    out.line("export declare const constraints: {")
+    for shadowed in [false, true] {
+        for block in blocks {
+            let .Some(table) = out.slot("constraints", block.id.span, shadowed) else { continue }
+            member(mut out, table, "constraint", block.id.value.as_str().to_owned(), block.id.span, block.statement.value.as_str())
+            out.line("    readonly level: \"${maat.dsl.parser.strength_word(block.level.value).as_str()}\";")
+            let checked = match block.verification.value {
+                .Verified => "verified",
+                .Unverified => "unverified",
+            }
+            out.line("    readonly verification: \"$checked\";")
+            out.write("    readonly source: { readonly document: ${std.json.encode(block.document.value.as_str().to_owned())}")
+            out.write("; readonly section: ${std.json.encode(block.section.value.as_str().to_owned())}")
+            if block.address is .Some(found) { out.write("; readonly url: ${std.json.encode(found.value.as_str().to_owned())}") }
+            out.line(" };")
+            out.write("    readonly applies: readonly [")
+            for i in 0..block.elements.len() {
+                if i > 0 { out.write(", ") }
+                out.name(block.elements[i].value.as_str(), block.elements[i].span, FEATURES_WITHOUT_RENAME)
+            }
+            out.line("];")
+            out.write("    readonly appliesRequirement: readonly [")
+            for i in 0..block.requirements.len() {
+                if i > 0 { out.write(", ") }
+                id_of(mut out, "requirements", block.requirements[i].value.as_str(), block.requirements[i].span)
+            }
+            out.line("];")
+            out.line("  };")
+            if shadowed { out.line("};") }
+        }
+        if !shadowed { out.line("};") }
+    }
+    out.line("export type ConstraintId = keyof typeof constraints;")
+}
+
+priv fn questions(mut out: Virtual, blocks: Vec<maat.dsl.tree.QuestionBlock>, defined: Vec<maat.dsl.tree.ConstraintBlock>) {
     out.line("export declare const questions: {")
     for shadowed in [false, true] {
         for index in 0..blocks.len() {
@@ -165,6 +231,10 @@ priv fn questions(mut out: Virtual, blocks: Vec<maat.dsl.tree.QuestionBlock>) {
             out.line("    readonly options: typeof q${index}options;")
             out.line("    readonly assumptions: typeof q${index}assumptions;")
             out.line("    readonly evidence: typeof q${index}evidence;")
+            if !defined.is_empty() {
+                constraint_list(mut out, "constraints", blocks[index].constraints, defined)
+                constraint_list(mut out, "exempted", [line.constraint.clone() for line in blocks[index].exemptions], defined)
+            }
             if blocks[index].phase is .Some(phase) {
                 out.line("    readonly phase: \"${maat.dsl.parser.phase_word(phase.value).as_str()}\";")
             }
@@ -214,6 +284,7 @@ priv fn decisions(mut out: Virtual, tree: maat.dsl.tree.Tree) {
                 .Decided(lines) => {
                     out.line("    readonly status: \"decided\";")
                     adopted(mut out, asked, lines.adopt.value.as_str(), lines.adopt.span)
+                    deviated(mut out, tree, lines.deviations)
                 },
                 .NeedsReview { previous, cause } => {
                     out.line("    readonly status: \"needs-review\";")
@@ -227,6 +298,22 @@ priv fn decisions(mut out: Virtual, tree: maat.dsl.tree.Tree) {
         if !shadowed { out.line("};") }
     }
     out.line("export type DecisionId = keyof typeof decisions;")
+}
+
+// 制約を削除した後も逸脱の理由は残るので、定義のない制約は参照にしない
+priv fn deviated(mut out: Virtual, tree: maat.dsl.tree.Tree, lines: Vec<maat.dsl.tree.ReasonLine>) {
+    if tree.constraints.is_empty() && lines.is_empty() { return }
+    out.write("    readonly deviates: readonly [")
+    for i in 0..lines.len() {
+        if i > 0 { out.write(", ") }
+        let name = lines[i].constraint.clone()
+        if tree.constraints.any({ c => c.id.value == name.value }) {
+            id_of(mut out, "constraints", name.value.as_str(), name.span)
+        } else {
+            out.name(name.value.as_str(), name.span, FEATURES_WITHOUT_RENAME)
+        }
+    }
+    out.line("];")
 }
 
 priv fn decision_doc(body: maat.dsl.tree.DecisionBody) -> Vec<str> {
@@ -268,6 +355,7 @@ priv fn review_lines(
     cause: maat.dsl.tree.CauseLine,
 ) {
     // 要見直しの決定は、採用案を選択肢から削除しても maat が読み込める
+    deviated(mut out, tree, previous.deviations)
     let offered: Option<u64> = if asked is .Some(index) && offers(tree.questions[index], previous.adopt.value) {
         .Some(index)
     } else {
@@ -294,6 +382,7 @@ priv fn review_cause(
         .Evidence(id) => ("evidence", id.as_str().to_owned()),
         .Question(id) => ("question", id.as_str().to_owned()),
         .Alternative(id) => ("option", id.as_str().to_owned()),
+        .Constraint(id) => ("constraint", id.as_str().to_owned()),
     }
     out.write("    readonly cause: { readonly change: \"$change\"; readonly target: \"$kind\"; readonly id: ")
     if cause_table(tree, asked, cause.change) is .Some(table) {
@@ -329,6 +418,9 @@ priv fn cause_table(tree: maat.dsl.tree.Tree, asked: Option<u64>, change: maat.c
             }
         },
         .Element(_) => {},
+        .Constraint(wanted) => {
+            if tree.constraints.any({ c => c.id.value == wanted }) { return .Some("constraints") }
+        },
     }
     .None
 }

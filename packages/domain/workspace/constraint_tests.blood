@@ -1,0 +1,94 @@
+namespace maat.spec.workspace
+
+priv fn ruled(verification: str) -> str {
+    "requirement r \"要求\" {\n}\n\nconstraint any-port \"任意のポートを許可する\" {\n  kind standard\n  source \"RFC 8252\" section \"7.3\"\n  level must\n  $verification\n}\n\nquestion port \"ポート\" {\n  requirement r\n  constraint any-port\n  option exact \"完全一致\" { violates any-port \"拒否する\" }\n  option any \"任意\" { satisfies any-port }\n  option listed \"一覧\" { satisfies any-port }\n}\n"
+}
+
+priv fn port() -> maat.core.QuestionId fails { maat.core.InvalidId } { maat.core.QuestionId.parse("port")? }
+
+priv fn rule() -> maat.core.ConstraintId fails { maat.core.InvalidId } { maat.core.ConstraintId.parse("any-port")? }
+
+priv fn draft_exact() -> maat.workspace.Operation fails { maat.core.InvalidId, maat.core.BlankText } {
+    .DraftDecision { question: port()?, proposal: maat.core.Proposal.new(option("exact")?, prose("理由")?, .Unheard, prose("発言")?) }
+}
+
+priv fn violation_of(before: maat.workspace.Workspace, operations: Vec<maat.workspace.Operation>) -> maat.core.Violation fails {
+    maat.core.BlankText,
+    maat.workspace.ChangeSetRefusal,
+    NotFound,
+} {
+    let .Some(refusal) = (try before.clone().apply(change(operations)?, at())).err() else { fail NotFound {} }
+    let .Decisions(violation) = refusal.fault else { fail NotFound {} }
+    violation.clone()
+}
+
+test "a change set cannot withdraw a violation of a verified constraint or draft the excluded option" {
+    let before = workspace_of(ruled("verified"))?
+    let satisfied = maat.core.Compliance.new(rule()?, .Satisfies(.None))
+    let locked: maat.core.Violation = .JudgementLocked { question: port()?, option: option("exact")?, constraint: rule()? }
+    assert violation_of(before, [.SetCompliance { question: port()?, alternative: option("exact")?, compliance: satisfied.clone() }])? == locked
+    assert violation_of(before, [.RemoveCompliance { question: port()?, alternative: option("exact")?, constraint: rule()? }])? == locked
+    assert violation_of(before, [draft_exact()?])? is .ConstraintViolated { .. }
+    assert violation_of(before, [.RemoveConstraint(rule()?)])? == .ConstraintLocked(rule()?)
+    assert violation_of(before, [.UnapplyConstraint { question: port()?, constraint: rule()? }])? == .ConstraintLocked(rule()?)
+}
+
+test "a draft cannot be made excluded later in the same change set" {
+    let before = workspace_of(ruled("verified").replace("violates any-port \"拒否する\"", "satisfies any-port"))?
+    let violated = maat.core.Compliance.new(rule()?, .Violates(prose("拒否する")?))
+    let operations: Vec<maat.workspace.Operation> = [draft_exact()?, .SetCompliance { question: port()?, alternative: option("exact")?, compliance: violated }]
+    assert violation_of(before, operations)? is .ConstraintViolated { .. }
+}
+
+test "a constraint added by a change set starts unverified" {
+    let citation = maat.core.Citation.new(label("架空の条例")?, label("第1条")?, .None)
+    let content = maat.core.ConstraintContent.new(maat.core.ConstraintId.parse("keep")?, prose("保存する")?, .Law, citation, .Must, [], [requirement()?])?
+    let next = applied(decided()?, [.AddConstraint(content)])?
+    assert next.decisions().constraints()[0].verification() == .Unverified
+}
+
+priv fn asked(choices: Vec<maat.workspace.Choice>) -> maat.workspace.Prompt fails { maat.core.InvalidId, maat.core.BlankText, maat.workspace.PromptViolation } {
+    maat.workspace.Prompt.new(.Design, prose("ポートをどれにしますか。")?, choices.clone(), .None, .Some(port()?), .None)?
+}
+
+priv fn pick(name: str, id: str) -> maat.workspace.Choice fails { maat.core.InvalidId, maat.core.BlankText } {
+    maat.workspace.Choice { label: label(name)?, draft: .Some(maat.workspace.DecisionDraft { option: option(id)? }) }
+}
+
+test "an excluded option is not offered beside the others and a settled topic is not asked" {
+    let workspace = workspace_of(ruled("verified"))?
+    let offered = asked([pick("完全一致", "exact")?, pick("任意", "any")?])?
+    assert (try offered.check(workspace, .None)).err()
+        == .Some(.ExcludedChoice { option: option("exact")?, constraint: rule()? })
+    let loose = asked([maat.workspace.Choice { label: label("完全一致")? }])?
+    assert (try loose.check(workspace, .None)).err() == .Some(.UncheckedChoice(label("完全一致")?))
+    asked([pick("任意", "any")?, pick("一覧", "listed")?])?.check(workspace, .None)?
+    let single = workspace_of(ruled("verified").replace("\"一覧\" { satisfies any-port }", "\"一覧\" { violates any-port \"x\" }"))?
+    assert (try asked([pick("任意", "any")?])?.check(single, .None)).err()
+        == .Some(.NarrowedByConstraints { question: port()?, narrowing: .Determined(option("any")?) })
+    offered.check(workspace_of(ruled("unverified"))?, .None)?
+}
+
+test "an unverified binding constraint of a draft is listed for attention until a person verifies it" {
+    let open = workspace_of(ruled("unverified"))?
+    let today = maat.plan.Date.parse("2027-01-05")?
+    assert open.plan().attentions(open.decisions(), today).is_empty()
+    let drafted = applied(open, [draft_exact()?])?
+    let expected: maat.plan.Attention = .ConstraintUnconfirmed { constraint: rule()?, questions: [port()?] }
+    assert drafted.plan().attentions(drafted.decisions(), today) == [expected]
+    let (verified, records) = drafted.clone().verify_constraint(rule()?, at())?
+    assert records.is_empty()
+    assert verified.plan().attentions(verified.decisions(), today).is_empty()
+}
+
+test "removing a constraint by a person sends the decision that relied on it to review" {
+    let (decided, _) = workspace_of(ruled("verified"))?.decide(
+        port()?,
+        maat.core.Resolution.new(option("any")?, prose("理由")?, prose("代わり")?),
+        at(),
+    )?
+    let (next, records) = decided.remove_constraint(rule()?, at())?
+    assert records.len() == 1
+    assert next.decisions().decision(port()?) is .Some(.NeedsReview(_))
+    assert next.decisions().constraints().is_empty()
+}

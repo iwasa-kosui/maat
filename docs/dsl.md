@@ -2,7 +2,7 @@
 
 maat のモデルは `.maat` ファイルに書きます。利用者は、次の4つの DSL を別のファイルに書きます。
 
-- `decisions.maat`: 要求と決定と保留事項を書く論点と決定の DSL
+- `decisions.maat`: 要求と制約と決定と保留事項を書く論点と決定の DSL
 - `rdra.maat`: RDRA の要素を書く手法の DSL
 - `plan.maat`: 計画を書く DSL
 - `figures.maat`: 図の内容を書く DSL
@@ -43,12 +43,77 @@ decision extension-scope decided {
 
 `requirement` は要求を定義します。`from` には、要求の出どころである手法の要素を書きます。
 
+### 制約
+
+`constraint` は、利用者が選べない内容を定義します。評価基準は案を比較し、制約は案を除外します。
+
+```
+constraint loopback-any-port "loopback の redirect_uri は、リクエスト時の任意のポートを許可する" {
+  kind standard
+  source "RFC 8252" section "7.3"
+  url "https://www.rfc-editor.org/rfc/rfc8252#section-7.3"
+  level must
+  verified
+  applies redirect-destination
+}
+
+question loopback-port "ポート番号をどう照合するか" {
+  requirement native-sign-in
+  constraint loopback-any-port
+  option exact-port "ポート番号も完全一致を求める" {
+    violates loopback-any-port "登録時と異なるポートを拒否する"
+  }
+  option any-port "ポート番号の違いを認める" {
+    satisfies loopback-any-port
+  }
+}
+```
+
+制約のブロックには次の行を書きます。
+
+- `kind`: 種別。必須です。`standard` `law` `internal-rule` `contract` `technical` のいずれかです
+- `source "文書名" section "節や条"`: 出典。必須です
+- `url`: 出典の URL。任意です。`http://` か `https://` で始めます
+- `level`: 強さ。必須です。`must` `must-not` `should` `should-not` `may` `unspecified` のいずれかです
+- `verified` か `unverified`: 出典の確認の状態。必須です
+- `applies`: 適用対象の要素。任意です
+- `applies-requirement`: 適用対象の要求。任意です
+
+論点のブロックには次の行を書けます。
+
+- `constraint 識別子`: この論点に適用する制約
+- `exempt 識別子 "理由"`: この論点で適用しないと人が判断した制約
+
+選択肢のブロックには次の行を書けます。
+
+- `satisfies 識別子 "理由"`: 制約に適合します。理由は任意です。理由は同じ行に書きます
+- `violates 識別子 "理由"`: 制約に違反します。理由は必須です
+
+決定のブロックには `deviate 識別子 "理由"` を書けます。この行は、推奨か非推奨の制約に反する案を採用した理由です。`needs-review` のブロックにも同じ行を書けます。
+
+利用者が制約を削除すると、システムは適合・違反・指定・適用外の行も削除します。システムは、決定の `deviate` の行を決定の記録として残します。
+
+システムは次の内容を拒否します。
+
+- 重複した制約の識別子
+- 定義のない制約を指す `constraint` `exempt` `satisfies` `violates`
+- 1つの選択肢の中にある、同じ制約の2つ目の判定
+- `applies-requirement` の定義のない要求
+- 制約の適用対象の要求の削除
+
+システムは、手作業の編集で違反する案の決定を書いたファイルも読み込みます。直前の版と比べて違反が新しい場合、システムはその決定を要見直しにします。
+
+### 制約の取り込み
+
+利用者は、画面の制約の一覧に、`constraint` だけを書いた断片を貼り付けて取り込めます。システムは、識別子が同じで内容が異なる制約の変更前と変更後を示し、利用者が置き換えるかを選びます。確認の状態は、断片の記載のとおりになります。
+
 ### 論点
 
 `question` は論点を定義します。ブロックには次の行を書きます。
 
 - `requirement`: 論点が答える要求。必須です
 - `phase`: 論点を扱う工程。任意です
+- `constraint` と `exempt`: 適用する制約と適用外の制約。任意です
 - `criterion`: 評価基準
 - `option`: 選択肢。`affects` には、選択肢が影響する手法の要素を書きます。`assess` には、評価基準ごとの評価を書きます
 - `assumption`: 前提。末尾に `unverified` `verified` `falsified` のいずれかを書きます
@@ -75,7 +140,7 @@ decision extension-scope decided {
 
 - `drafted`: 決定案です。`adopt` `reason` `said` を書きます。`accept` と `cause` と `needs-review` のブロックは任意です
 - `decided`: `adopt` `reason` `accept` を書きます
-- `needs-review`: `decided` の3行と `cause` を書きます。`cause` は `cause changed element loan` の形で変更か削除とその対象を示します。変更は `changed`、削除は `removed` です。対象の種類は `element` `requirement` `question` `assumption` `evidence` `option` です。`question` は、論点の表示名の変更を示します。`option` は採用案の削除か、表示名・`affects`・評価のいずれかの変更を示します。評価の追加は、この変更に含みません
+- `needs-review`: `decided` の3行と `cause` を書きます。`cause` は `cause changed element loan` の形で変更か削除とその対象を示します。変更は `changed`、削除は `removed` です。対象の種類は `element` `requirement` `question` `assumption` `evidence` `option` `constraint` です。`question` は、論点の表示名の変更を示します。`option` は採用案の削除か、表示名・`affects`・評価のいずれかの変更を示します。評価の追加は、この変更に含みません
 - `withdrawn`: `reason` だけを書きます
 
 決定案は、次の形で書きます。
@@ -338,6 +403,8 @@ task notify "会員に案内する"
 - `touches`: 対象の手法の要素
 
 ### 計画の検査
+
+システムは、次の内容を注意の一覧に表示します。出典が未確認の必須か禁止の制約が、決定案か決定事項の論点に関係する場合です。
 
 システムは、次の内容を拒否します。
 

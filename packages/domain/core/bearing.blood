@@ -1,0 +1,191 @@
+namespace maat.core
+
+@derive(std.Eq, std.Show)
+pub struct Waived {
+    priv constraint: Constraint
+    priv reason: Prose
+}
+
+pub fn Waived.constraint(waived: Waived) -> view Constraint { waived.constraint }
+
+pub fn Waived.reason(waived: Waived) -> view Prose { waived.reason }
+
+/// 1つの論点に適用される制約。モデルから導出し、保存しない
+@derive(std.Eq, std.Show)
+pub struct Bearing {
+    priv question: QuestionId
+    priv constraints: Vec<Constraint>
+    priv waived: Vec<Waived>
+}
+
+/// 選択肢を決定にするまでに解消する事項
+@derive(std.Eq, std.Show)
+pub enum Hurdle {
+    Forbidden(ConstraintId),
+    Unconfirmed(ConstraintId),
+    Unjudged { option: OptionId, constraint: ConstraintId },
+    Deviates(ConstraintId),
+}
+
+@derive(std.Eq, std.Show)
+pub enum Narrowing {
+    Open,
+    Determined(OptionId),
+    NoneConforms,
+}
+
+pub fn Bearing.unconstrained(move question: QuestionId) -> Bearing { Bearing { question, constraints: [], waived: [] } }
+
+pub fn Bearing.question(bearing: Bearing) -> view QuestionId { bearing.question }
+
+pub fn Bearing.constraints(bearing: Bearing) -> view Vec<Constraint> { bearing.constraints }
+
+pub fn Bearing.waived(bearing: Bearing) -> view Vec<Waived> { bearing.waived }
+
+pub fn Alternative.verdict(alternative: Alternative, constraint: ConstraintId) -> Option<Verdict> {
+    for compliance in alternative.compliances {
+        if compliance.constraint == constraint { return .Some(compliance.verdict.clone()) }
+    }
+    .None
+}
+
+priv fn violates(alternative: Alternative, constraint: ConstraintId) -> bool {
+    alternative.verdict(constraint) is .Some(.Violates(_))
+}
+
+priv fn alternative_of(question: Question, option: OptionId) -> Alternative fails { Violation } {
+    for alternative in question.alternatives {
+        if alternative.id == option { return alternative.clone() }
+    }
+    fail .Unknown(.Alternative(option.clone()))
+}
+
+priv fn bears_on(constraint: Constraint, question: Question) -> bool {
+    let content = constraint.content().to_owned()
+    if question.constraints.contains(content.id) { return true }
+    if content.requirements.contains(question.requirement) { return true }
+    // 適合か違反を書いた制約を外すと、違反の指定が効かなくなる
+    for alternative in question.alternatives {
+        if alternative.verdict(content.id).is_some() { return true }
+        for element in alternative.affects {
+            if content.elements.contains(element) { return true }
+        }
+    }
+    false
+}
+
+priv fn bearing_of(constraints: Vec<Constraint>, question: Question) -> Bearing {
+    let applied: Vec<Constraint> = []
+    let waived: Vec<Waived> = []
+    for constraint in constraints {
+        if !bears_on(constraint, question) { continue }
+        let exempted: Option<Prose> = .None
+        for exemption in question.exemptions {
+            if exemption.constraint == constraint.id() { exempted = .Some(exemption.reason.clone()) }
+        }
+        if exempted is .Some(reason) {
+            waived.push(Waived { constraint: constraint.clone(), reason: reason.clone() })
+        } else {
+            applied.push(constraint.clone())
+        }
+    }
+    Bearing { question: question.id.clone(), constraints: applied, waived }
+}
+
+/// 確認済みの必須か禁止の制約に違反する場合は、その制約を返す
+pub fn Bearing.forbidding(bearing: Bearing, alternative: Alternative) -> Option<Constraint> {
+    for constraint in bearing.constraints {
+        let content = constraint.content().to_owned()
+        if content.strength.weight() == .Binding && constraint.verification() == .Verified && violates(alternative, content.id) {
+            return .Some(constraint.clone())
+        }
+    }
+    .None
+}
+
+pub fn Bearing.hurdles(bearing: Bearing, question: Question, option: OptionId) -> Vec<Hurdle> {
+    let forbidden: Vec<Hurdle> = []
+    let unconfirmed: Vec<Hurdle> = []
+    let unjudged: Vec<Hurdle> = []
+    let deviating: Vec<Hurdle> = []
+    for constraint in bearing.constraints {
+        let content = constraint.content().to_owned()
+        let id = content.id.clone()
+        let weight = content.strength.weight()
+        if weight == .Informative { continue }
+        for alternative in question.alternatives {
+            if weight == .Binding && alternative.verdict(id).is_none() {
+                unjudged.push(.Unjudged { option: alternative.id.clone(), constraint: id.clone() })
+            }
+            if alternative.id != option || !violates(alternative, id) { continue }
+            if weight == .Advisory {
+                deviating.push(.Deviates(id.clone()))
+            } else if constraint.verification() == .Verified {
+                forbidden.push(.Forbidden(id.clone()))
+            } else {
+                unconfirmed.push(.Unconfirmed(id.clone()))
+            }
+        }
+    }
+    let found = forbidden
+    for group in [unconfirmed, unjudged, deviating] {
+        for hurdle in group { found.push(hurdle.clone()) }
+    }
+    found
+}
+
+pub fn Bearing.admit_draft(bearing: Bearing, question: Question, option: OptionId) fails { Violation } {
+    let alternative = alternative_of(question, option)?
+    if bearing.forbidding(alternative) is .Some(constraint) {
+        fail violated(bearing.question, option, constraint)
+    }
+}
+
+/// 決定にできる内容だけを返す。逸脱の理由は、反する制約の分だけを残す
+pub fn Bearing.admit(bearing: Bearing, question: Question, move resolution: Resolution) -> Resolution fails { Violation } {
+    let option = resolution.adopted.clone()
+    let kept: Vec<Deviation> = []
+    for hurdle in bearing.hurdles(question, option) {
+        match hurdle {
+            .Forbidden(id) => fail violated(bearing.question, option, held_constraint(bearing, id)?),
+            .Unconfirmed(id) => fail .ConstraintUnconfirmed { question: bearing.question.clone(), option: option.clone(), constraint: id.clone() },
+            .Unjudged { option: judged, constraint } =>
+                fail .ComplianceMissing { question: bearing.question.clone(), option: judged.clone(), constraint: constraint.clone() },
+            .Deviates(id) => {
+                let .Some(at) = resolution.deviations.find_index { d => d.constraint == id } else {
+                    fail .DeviationUnexplained { question: bearing.question.clone(), option: option.clone(), constraint: id.clone() }
+                }
+                kept.push(resolution.deviations[at].clone())
+            },
+        }
+    }
+    Resolution { adopted: option, reason: resolution.reason.clone(), accepted: resolution.accepted.clone(), deviations: kept }
+}
+
+pub fn Bearing.narrowing(bearing: Bearing, question: Question) -> Narrowing {
+    let remaining: Vec<OptionId> = []
+    for alternative in question.alternatives {
+        if bearing.forbidding(alternative).is_none() { remaining.push(alternative.id.clone()) }
+    }
+    if remaining.len() == question.alternatives.len() { return .Open }
+    if remaining.is_empty() { return .NoneConforms }
+    if remaining.len() == 1 { return .Determined(remaining[0].clone()) }
+    .Open
+}
+
+priv fn held_constraint(bearing: Bearing, id: ConstraintId) -> Constraint fails { Violation } {
+    for constraint in bearing.constraints {
+        if constraint.id() == id { return constraint.clone() }
+    }
+    fail .Unknown(.Constraint(id.clone()))
+}
+
+priv fn violated(question: QuestionId, option: OptionId, constraint: Constraint) -> Violation {
+    let content = constraint.content().to_owned()
+    .ConstraintViolated {
+        question: question.clone(),
+        option: option.clone(),
+        constraint: content.id.clone(),
+        citation: content.citation.clone(),
+    }
+}

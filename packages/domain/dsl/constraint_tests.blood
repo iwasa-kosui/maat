@@ -1,0 +1,124 @@
+namespace maat.spec.dsl
+
+priv fn constrained() -> str {
+    let text = """
+        requirement sign-in "利用者は、アプリからサインインしたい" {
+        }
+
+        # 規格の定義
+        constraint loopback-any-port "loopback の任意のポートを許可する" {
+          kind standard
+          source "RFC 8252" section "7.3" # 節
+          url "https://www.rfc-editor.org/rfc/rfc8252#section-7.3"
+          level must
+          verified
+          applies redirect-destination
+          applies-requirement sign-in
+        }
+
+        constraint keep-log "サインインの記録を残さない" {
+          kind internal-rule
+          source "架空の社内規程" section "第5条"
+          level should-not
+          unverified
+        }
+
+        question loopback-port "ポート番号をどう照合するか" {
+          requirement sign-in
+          phase design
+          constraint keep-log
+          # 適用外の理由
+          exempt keep-log "対象は社内向けの画面だけである"
+          option exact-port "完全一致を求める" {
+            affects redirect-destination
+            violates loopback-any-port "登録と異なるポートを拒否する"
+          }
+          option any-port "ポートの違いを認める" {
+            satisfies loopback-any-port
+            satisfies keep-log "記録しない"
+          }
+        }
+
+        decision loopback-port decided {
+          adopt any-port
+          reason "規格に従う"
+          accept "照合の実装が増える"
+          deviate keep-log "監査で必要になる" # 理由
+        }
+        """
+    text.push("\n")
+    text
+}
+
+priv fn turned_down(text: str) -> maat.dsl.assembler.Rejection fails { maat.dsl.lexer.SyntaxError, NotFound } {
+    let tree = maat.dsl.parser.parse(maat.dsl.lexer.Source.from_str(text))?
+    let .Some(found) = (try maat.dsl.assembler.assemble(tree)).err() else { fail NotFound {} }
+    found.clone()
+}
+
+test "constraints, compliances, exemptions and deviations are canonical and keep comments" {
+    assert stable(constrained())? == constrained()
+    let model = maat.spec.model(constrained())?
+    assert model.constraints().len() == 2
+    assert model.constraints()[0].verification() == .Verified
+    assert model.constraints()[1].verification() == .Unverified
+    let question = model.entries()[0].question().to_owned()
+    assert question.alternatives()[1].compliances().len() == 2
+    assert question.exemptions().len() == 1
+}
+
+test "a needs-review decision and a draft keep the deviations of the earlier decision" {
+    let decided = "decision loopback-port decided {\n  adopt any-port\n  reason \"規格に従う\"\n  accept \"照合の実装が増える\"\n  deviate keep-log \"監査で必要になる\" # 理由\n}"
+    let drafted = "decision loopback-port drafted {\n  adopt any-port\n  reason \"規格に従う\"\n  said \"任意で\"\n  needs-review {\n    adopt exact-port\n    reason \"理由\"\n    accept \"代わり\"\n    deviate keep-log \"監査で必要になる\"\n    cause changed constraint loopback-any-port\n  }\n}"
+    assert constrained().contains(decided)
+    let text = constrained().replace(decided, drafted)
+    assert stable(text)? == text
+    let review = text.replace(drafted, "decision loopback-port needs-review {\n  adopt any-port\n  reason \"規格に従う\"\n  accept \"代わり\"\n  deviate keep-log \"監査で必要になる\"\n  cause removed constraint gone\n}")
+    assert stable(review)? == review
+}
+
+test "a model written before constraints is unchanged" {
+    assert stable(maat.spec.example())? == maat.spec.example()
+    assert !maat.spec.example().contains("constraint")
+}
+
+test "an undefined constraint is reported where it is referred to" {
+    let text = constrained().replace("satisfies keep-log \"記録しない\"", "satisfies gone")
+    let failure = turned_down(text)?
+    assert failure.violation == .Unknown(.Constraint(maat.core.ConstraintId.parse("gone")?))
+    let at = std.text.find(text, "gone") ?? 0
+    assert failure.span.offset.to_u64() == at
+}
+
+test "a repeated constraint and a repeated compliance are refused" {
+    let twice = constrained().replace("satisfies keep-log \"記録しない\"", "satisfies loopback-any-port")
+    let failure = turned_down(twice)?
+    assert failure.violation
+        == .Duplicate(.Compliance { option: maat.core.OptionId.parse("any-port")?, constraint: maat.core.ConstraintId.parse("loopback-any-port")? })
+    let tree = maat.dsl.parser.parse(maat.dsl.lexer.Source.from_str(twice))?
+    assert maat.dsl.assembler.repeats(tree).len() == 1
+    let again = turned_down(constrained().replace("constraint keep-log \"", "constraint loopback-any-port \""))?
+    assert again.violation == .Duplicate(.Constraint(maat.core.ConstraintId.parse("loopback-any-port")?))
+}
+
+test "a constraint needs its kind, source, level and verification" {
+    let failure = refused("constraint c \"内容\" {\n  kind law\n  level must\n  unverified\n}")?
+    assert failure.expected == one_of(["source"])
+    let level = refused("constraint c \"内容\" { level maybe }")?
+    assert level.found == word("maybe")
+    let address = refused("constraint c \"内容\" { url \"javascript:alert(1)\" }")?
+    assert address.expected == .Address
+    let violation = refused("question q \"t\" {\n  requirement r\n  option a \"x\" { violates c }\n}")?
+    assert violation.expected == .Text
+}
+
+test "a fragment holds only constraints" {
+    let fragment = "constraint a \"一\" {\n  kind law\n  source \"架空の条例\" section \"第1条\"\n  level must\n  verified\n}\n"
+    let found = maat.dsl.assembler.constraint_fragment(maat.dsl.lexer.Source.from_str(fragment))?
+    assert found.len() == 1 && found[0].verification() == .Verified
+    let mixed = "$fragment\nrequirement r \"要求\" {}\n"
+    let failure = (try maat.dsl.assembler.constraint_fragment(maat.dsl.lexer.Source.from_str(mixed))).err()
+    assert failure is .Some(.NotOnlyConstraints(_))
+    let doubled = (try maat.dsl.assembler.constraint_fragment(maat.dsl.lexer.Source.from_str("$fragment$fragment"))).err()
+    assert doubled is .Some(.Refused(_))
+}

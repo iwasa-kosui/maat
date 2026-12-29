@@ -26,6 +26,7 @@ pub fn parse(source: maat.dsl.lexer.Source) -> maat.dsl.tree.Tree fails { maat.d
     let questions: Vec<maat.dsl.tree.QuestionBlock> = []
     let decisions: Vec<maat.dsl.tree.DecisionBlock> = []
     let parked: Vec<maat.dsl.tree.ParkedBlock> = []
+    let constraints: Vec<maat.dsl.tree.ConstraintBlock> = []
     while !at_kind(cursor, .End) {
         if at_word(cursor, "requirement") {
             requirements.push(requirement_block(mut cursor, mut notes)?)
@@ -35,12 +36,14 @@ pub fn parse(source: maat.dsl.lexer.Source) -> maat.dsl.tree.Tree fails { maat.d
             decisions.push(decision_block(mut cursor, mut notes)?)
         } else if at_word(cursor, "parked") {
             parked.push(parked_block(mut cursor, mut notes)?)
+        } else if at_word(cursor, "constraint") {
+            constraints.push(constraint_block(mut cursor, mut notes)?)
         } else {
-            fail unexpected(cursor, one_of(["requirement", "question", "decision", "parked"]))
+            fail unexpected(cursor, one_of(["requirement", "constraint", "question", "decision", "parked"]))
         }
     }
     keep_end(mut notes, cursor, .EndOfFile)
-    maat.dsl.tree.Tree { requirements, questions, decisions, parked, notes }
+    maat.dsl.tree.Tree { requirements, questions, decisions, parked, notes, constraints }
 }
 
 priv fn requirement_block(
@@ -82,9 +85,20 @@ priv fn question_block(
     let assumptions: Vec<maat.dsl.tree.AssumptionLine> = []
     let evidence: Vec<maat.dsl.tree.EvidenceLine> = []
     let phase: Option<maat.dsl.tree.Name<maat.core.Phase>> = .None
+    let constraints: Vec<maat.dsl.tree.Name<maat.core.ConstraintId>> = []
+    let exemptions: Vec<maat.dsl.tree.ReasonLine> = []
     while !at_kind(cursor, .CloseBrace) {
         let line = cursor.at
-        if at_word(cursor, "requirement") && requirement.is_none() {
+        if at_word(cursor, "constraint") {
+            keyword(mut cursor, "constraint")?
+            let name = constraint_id(mut cursor)?
+            keep(mut notes, cursor, .QuestionConstraint(id.value.clone(), name.value.clone()), line)
+            constraints.push(name)
+        } else if at_word(cursor, "exempt") {
+            let item = reason_line(mut cursor, "exempt")?
+            keep(mut notes, cursor, .Exemption(id.value.clone(), item.constraint.value.clone()), line)
+            exemptions.push(item)
+        } else if at_word(cursor, "requirement") && requirement.is_none() {
             keyword(mut cursor, "requirement")?
             requirement = .Some(requirement_id(mut cursor)?)
             keep(mut notes, cursor, .QuestionRequirement(id.value.clone()), line)
@@ -107,9 +121,9 @@ priv fn question_block(
             keep(mut notes, cursor, .Evidence(id.value.clone(), item.id.value.clone()), line)
             evidence.push(item)
         } else if requirement.is_none() {
-            fail unexpected(cursor, one_of(["requirement", "criterion", "option", "assumption", "evidence"]))
+            fail unexpected(cursor, one_of(["requirement", "constraint", "exempt", "criterion", "option", "assumption", "evidence"]))
         } else {
-            fail unexpected(cursor, one_of(["criterion", "option", "assumption", "evidence", "}"]))
+            fail unexpected(cursor, one_of(["constraint", "exempt", "criterion", "option", "assumption", "evidence", "}"]))
         }
     }
     let .Some(found) = requirement.clone() else { fail unexpected(cursor, one_of(["requirement"])) }
@@ -126,6 +140,8 @@ priv fn question_block(
         assumptions,
         evidence,
         phase,
+        constraints,
+        exemptions,
     }
 }
 
@@ -219,6 +235,7 @@ priv fn alternative_line(
     let label = display_name(mut cursor)?
     let affects: Vec<maat.dsl.tree.Name<maat.core.ElementRef>> = []
     let assessments: Vec<maat.dsl.tree.AssessmentLine> = []
+    let compliances: Vec<maat.dsl.tree.ComplianceLine> = []
     let by_line: Vec<maat.dsl.Note<maat.dsl.Anchor>> = []
     if at_kind(cursor, .OpenBrace) {
         open_brace(mut cursor)?
@@ -229,14 +246,18 @@ priv fn alternative_line(
                 keyword(mut cursor, "affects")?
                 affects = elements(mut cursor)?
                 keep(mut by_line, cursor, .AlternativeAffects(question.clone(), id.value.clone()), line)
+            } else if at_word(cursor, "satisfies") || at_word(cursor, "violates") {
+                let item = compliance_line(mut cursor)?
+                keep(mut by_line, cursor, .Compliance(question.clone(), id.value.clone(), item.constraint.value.clone()), line)
+                compliances.push(item)
             } else if at_word(cursor, "assess") {
                 let item = assessment_line(mut cursor)?
                 keep(mut by_line, cursor, .Assessment(question.clone(), id.value.clone(), item.criterion.value.clone()), line)
                 assessments.push(item)
             } else if affects.is_empty() {
-                fail unexpected(cursor, one_of(["affects", "assess", "}"]))
+                fail unexpected(cursor, one_of(["affects", "satisfies", "violates", "assess", "}"]))
             } else {
-                fail unexpected(cursor, one_of(["assess", "}"]))
+                fail unexpected(cursor, one_of(["satisfies", "violates", "assess", "}"]))
             }
         }
         let close = cursor.at
@@ -244,12 +265,12 @@ priv fn alternative_line(
         keep(mut by_line, cursor, .AlternativeClose(question.clone(), id.value.clone()), close)
     }
     // 評価のない選択肢は1行に正規化するので、中のコメントも1行の見出しにまとめる
-    if assessments.is_empty() {
+    if assessments.is_empty() && compliances.is_empty() {
         keep(mut notes, cursor, .Alternative(question.clone(), id.value.clone()), from)
     } else {
         for note in by_line { notes.push(note.clone()) }
     }
-    maat.dsl.tree.AlternativeLine { span: joined(start, cursor.last), id, label, affects, assessments }
+    maat.dsl.tree.AlternativeLine { span: joined(start, cursor.last), id, label, affects, assessments, compliances }
 }
 
 priv fn assessment_line(mut cursor: Cursor) -> maat.dsl.tree.AssessmentLine fails { maat.dsl.lexer.SyntaxError } {
@@ -329,9 +350,14 @@ priv fn decision_block(
     let reason: Option<maat.dsl.tree.Literal<maat.core.Prose>> = .None
     let accept: Option<maat.dsl.tree.Literal<maat.core.Prose>> = .None
     let cause: Option<maat.dsl.tree.CauseLine> = .None
+    let deviations: Vec<maat.dsl.tree.ReasonLine> = []
     while !at_kind(cursor, .CloseBrace) {
         let line = cursor.at
-        if !withdrawn && adopt.is_none() && at_word(cursor, "adopt") {
+        if !withdrawn && at_word(cursor, "deviate") {
+            let item = reason_line(mut cursor, "deviate")?
+            keep(mut notes, cursor, .DecisionDeviation(question.value.clone(), item.constraint.value.clone()), line)
+            deviations.push(item)
+        } else if !withdrawn && adopt.is_none() && at_word(cursor, "adopt") {
             keyword(mut cursor, "adopt")?
             adopt = .Some(option_id(mut cursor)?)
             keep(mut notes, cursor, .DecisionAdopt(question.value.clone()), line)
@@ -358,7 +384,7 @@ priv fn decision_block(
         let .Some(adopted) = adopt.clone() else { fail unexpected(cursor, incomplete) }
         let .Some(why) = reason.clone() else { fail unexpected(cursor, incomplete) }
         let .Some(cost) = accept.clone() else { fail unexpected(cursor, incomplete) }
-        let lines = maat.dsl.tree.ResolutionLines { adopt: adopted.clone(), reason: why.clone(), accept: cost.clone() }
+        let lines = maat.dsl.tree.ResolutionLines { adopt: adopted.clone(), reason: why.clone(), accept: cost.clone(), deviations }
         if needs_review {
             let .Some(trigger) = cause.clone() else { fail unexpected(cursor, incomplete) }
             .NeedsReview { previous: lines, cause: trigger.clone() }
@@ -432,9 +458,14 @@ priv fn suspended_block(
     let reason: Option<maat.dsl.tree.Literal<maat.core.Prose>> = .None
     let accept: Option<maat.dsl.tree.Literal<maat.core.Prose>> = .None
     let cause: Option<maat.dsl.tree.CauseLine> = .None
+    let deviations: Vec<maat.dsl.tree.ReasonLine> = []
     while !at_kind(cursor, .CloseBrace) {
         let line = cursor.at
-        if adopt.is_none() && at_word(cursor, "adopt") {
+        if at_word(cursor, "deviate") {
+            let item = reason_line(mut cursor, "deviate")?
+            keep(mut notes, cursor, .ReviewDeviation(question.clone(), item.constraint.value.clone()), line)
+            deviations.push(item)
+        } else if adopt.is_none() && at_word(cursor, "adopt") {
             keyword(mut cursor, "adopt")?
             adopt = .Some(option_id(mut cursor)?)
             keep(mut notes, cursor, .ReviewAdopt(question.clone()), line)
@@ -461,7 +492,7 @@ priv fn suspended_block(
     let close = cursor.at
     close_brace(mut cursor, ["}"])?
     keep(mut notes, cursor, .ReviewClose(question.clone()), close)
-    let previous = maat.dsl.tree.ResolutionLines { adopt: adopted.clone(), reason: why.clone(), accept: cost.clone() }
+    let previous = maat.dsl.tree.ResolutionLines { adopt: adopted.clone(), reason: why.clone(), accept: cost.clone(), deviations }
     maat.dsl.tree.SuspendedLines { previous, cause: trigger.clone() }
 }
 
@@ -539,9 +570,199 @@ priv fn cause_target(mut cursor: Cursor) -> (maat.core.Target, maat.dsl.lexer.Sp
         advance(mut cursor)
         let name = option_id(mut cursor)?
         (.Alternative(name.value.clone()), name.span)
+    } else if at_word(cursor, "constraint") {
+        advance(mut cursor)
+        let name = constraint_id(mut cursor)?
+        (.Constraint(name.value.clone()), name.span)
     } else {
-        fail unexpected(cursor, one_of(["element", "requirement", "question", "assumption", "evidence", "option"]))
+        fail unexpected(cursor, one_of(["element", "requirement", "question", "assumption", "evidence", "option", "constraint"]))
     }
+}
+
+priv fn constraint_block(
+    mut cursor: Cursor,
+    mut notes: Vec<maat.dsl.Note<maat.dsl.Anchor>>,
+) -> maat.dsl.tree.ConstraintBlock fails { maat.dsl.lexer.SyntaxError } {
+    let from = cursor.at
+    let start = keyword(mut cursor, "constraint")?
+    let id = constraint_id(mut cursor)?
+    let statement = prose(mut cursor)?
+    open_brace(mut cursor)?
+    keep(mut notes, cursor, .ConstraintOpen(id.value.clone()), from)
+    let kind: Option<maat.dsl.tree.Name<maat.core.ConstraintKind>> = .None
+    let document: Option<maat.dsl.tree.Literal<maat.core.DisplayName>> = .None
+    let section: Option<maat.dsl.tree.Literal<maat.core.DisplayName>> = .None
+    let address: Option<maat.dsl.tree.Literal<maat.core.WebAddress>> = .None
+    let level: Option<maat.dsl.tree.Name<maat.core.Strength>> = .None
+    let verification: Option<maat.dsl.tree.Name<maat.core.Verification>> = .None
+    let elements_found: Vec<maat.dsl.tree.Name<maat.core.ElementRef>> = []
+    let requirements: Vec<maat.dsl.tree.Name<maat.core.RequirementId>> = []
+    while !at_kind(cursor, .CloseBrace) {
+        let line = cursor.at
+        if kind.is_none() && at_word(cursor, "kind") {
+            keyword(mut cursor, "kind")?
+            kind = .Some(constraint_kind(mut cursor)?)
+            keep(mut notes, cursor, .ConstraintKindLine(id.value.clone()), line)
+        } else if document.is_none() && at_word(cursor, "source") {
+            keyword(mut cursor, "source")?
+            document = .Some(display_name(mut cursor)?)
+            keyword(mut cursor, "section")?
+            section = .Some(display_name(mut cursor)?)
+            keep(mut notes, cursor, .ConstraintSource(id.value.clone()), line)
+        } else if address.is_none() && at_word(cursor, "url") {
+            keyword(mut cursor, "url")?
+            address = .Some(web_address(mut cursor)?)
+            keep(mut notes, cursor, .ConstraintAddress(id.value.clone()), line)
+        } else if level.is_none() && at_word(cursor, "level") {
+            keyword(mut cursor, "level")?
+            level = .Some(strength(mut cursor)?)
+            keep(mut notes, cursor, .ConstraintLevel(id.value.clone()), line)
+        } else if verification.is_none() && (at_word(cursor, "verified") || at_word(cursor, "unverified")) {
+            let value: maat.core.Verification = if at_word(cursor, "verified") { .Verified } else { .Unverified }
+            let span = current_span(cursor)
+            advance(mut cursor)
+            verification = .Some(maat.dsl.tree.Name { value, span })
+            keep(mut notes, cursor, .ConstraintVerification(id.value.clone()), line)
+        } else if elements_found.is_empty() && at_word(cursor, "applies") {
+            keyword(mut cursor, "applies")?
+            elements_found = elements(mut cursor)?
+            keep(mut notes, cursor, .ConstraintElements(id.value.clone()), line)
+        } else if requirements.is_empty() && at_word(cursor, "applies-requirement") {
+            keyword(mut cursor, "applies-requirement")?
+            requirements.push(requirement_id(mut cursor)?)
+            while at_kind(cursor, .Comma) {
+                advance(mut cursor)
+                requirements.push(requirement_id(mut cursor)?)
+            }
+            keep(mut notes, cursor, .ConstraintRequirements(id.value.clone()), line)
+        } else {
+            fail unexpected(cursor, constraint_missing(kind.is_some(), document.is_some(), level.is_some(), verification.is_some()))
+        }
+    }
+    let incomplete = constraint_missing(kind.is_some(), document.is_some(), level.is_some(), verification.is_some())
+    let .Some(found_kind) = kind.clone() else { fail unexpected(cursor, incomplete) }
+    let .Some(found_document) = document.clone() else { fail unexpected(cursor, incomplete) }
+    let .Some(found_section) = section.clone() else { fail unexpected(cursor, incomplete) }
+    let .Some(found_level) = level.clone() else { fail unexpected(cursor, incomplete) }
+    let .Some(found_verification) = verification.clone() else { fail unexpected(cursor, incomplete) }
+    let close = cursor.at
+    let end = close_brace(mut cursor, ["}"])?
+    keep(mut notes, cursor, .ConstraintClose(id.value.clone()), close)
+    maat.dsl.tree.ConstraintBlock {
+        span: joined(start, end),
+        id,
+        statement,
+        kind: found_kind,
+        document: found_document.clone(),
+        section: found_section.clone(),
+        address: address.clone(),
+        level: found_level,
+        verification: found_verification,
+        elements: elements_found,
+        requirements,
+    }
+}
+
+priv fn constraint_missing(kind: bool, sourced: bool, level: bool, checked: bool) -> maat.dsl.lexer.Expectation {
+    let words: Vec<maat.dsl.lexer.Lexeme> = []
+    if !kind { words.push(maat.dsl.lexer.Lexeme.from_str("kind")) }
+    if !sourced { words.push(maat.dsl.lexer.Lexeme.from_str("source")) }
+    if !level { words.push(maat.dsl.lexer.Lexeme.from_str("level")) }
+    if !checked {
+        words.push(maat.dsl.lexer.Lexeme.from_str("verified"))
+        words.push(maat.dsl.lexer.Lexeme.from_str("unverified"))
+    }
+    if words.is_empty() {
+        for word in ["url", "applies", "applies-requirement", "}"] { words.push(maat.dsl.lexer.Lexeme.from_str(word)) }
+    }
+    .OneOf(words)
+}
+
+priv fn constraint_kind(mut cursor: Cursor) -> maat.dsl.tree.Name<maat.core.ConstraintKind> fails { maat.dsl.lexer.SyntaxError } {
+    for kind in maat.core.ConstraintKind.all() {
+        if !at_word(cursor, constraint_kind_word(kind).as_str()) { continue }
+        let span = current_span(cursor)
+        advance(mut cursor)
+        return maat.dsl.tree.Name { value: kind, span }
+    }
+    let words: Vec<maat.dsl.lexer.Lexeme> = [constraint_kind_word(k) for k in maat.core.ConstraintKind.all()]
+    fail unexpected(cursor, .OneOf(words))
+}
+
+pub fn constraint_kind_word(kind: maat.core.ConstraintKind) -> maat.dsl.lexer.Lexeme {
+    let word = match kind {
+        .Standard => "standard",
+        .Law => "law",
+        .InternalRule => "internal-rule",
+        .Contract => "contract",
+        .Technical => "technical",
+    }
+    maat.dsl.lexer.Lexeme.from_str(word)
+}
+
+priv fn strength(mut cursor: Cursor) -> maat.dsl.tree.Name<maat.core.Strength> fails { maat.dsl.lexer.SyntaxError } {
+    for level in maat.core.Strength.all() {
+        if !at_word(cursor, strength_word(level).as_str()) { continue }
+        let span = current_span(cursor)
+        advance(mut cursor)
+        return maat.dsl.tree.Name { value: level, span }
+    }
+    let words: Vec<maat.dsl.lexer.Lexeme> = [strength_word(s) for s in maat.core.Strength.all()]
+    fail unexpected(cursor, .OneOf(words))
+}
+
+pub fn strength_word(level: maat.core.Strength) -> maat.dsl.lexer.Lexeme {
+    let word = match level {
+        .Must => "must",
+        .MustNot => "must-not",
+        .Should => "should",
+        .ShouldNot => "should-not",
+        .May => "may",
+        .Unspecified => "unspecified",
+    }
+    maat.dsl.lexer.Lexeme.from_str(word)
+}
+
+priv fn web_address(mut cursor: Cursor) -> maat.dsl.tree.Literal<maat.core.WebAddress> fails { maat.dsl.lexer.SyntaxError } {
+    let (text, span) = next_text(mut cursor)?
+    let raw = text.as_str().to_owned()
+    let parsed = (try maat.core.WebAddress.parse(raw)).ok()
+    let .Some(value) = move parsed else {
+        fail maat.dsl.lexer.SyntaxError { span, expected: .Address, found: .Quoted(text.clone()) }
+    }
+    maat.dsl.tree.Literal { value, outer: span, inner: unquoted(span) }
+}
+
+priv fn compliance_line(mut cursor: Cursor) -> maat.dsl.tree.ComplianceLine fails { maat.dsl.lexer.SyntaxError } {
+    let violating = at_word(cursor, "violates")
+    let start = current_span(cursor)
+    advance(mut cursor)
+    let constraint = constraint_id(mut cursor)?
+    // 適合の理由は任意なので、同じ行にある文字列だけを読む
+    let verdict: maat.core.Verdict = if violating {
+        let reason = prose(mut cursor)?
+        .Violates(reason.value.clone())
+    } else if current_kind(cursor) is .Quoted(_) && current_span(cursor).line == start.line {
+        let reason = prose(mut cursor)?
+        .Satisfies(.Some(reason.value.clone()))
+    } else {
+        .Satisfies(.None)
+    }
+    maat.dsl.tree.ComplianceLine { span: joined(start, cursor.last), constraint, verdict }
+}
+
+priv fn reason_line(mut cursor: Cursor, word: str) -> maat.dsl.tree.ReasonLine fails { maat.dsl.lexer.SyntaxError } {
+    let start = keyword(mut cursor, word)?
+    let constraint = constraint_id(mut cursor)?
+    let reason = prose(mut cursor)?
+    maat.dsl.tree.ReasonLine { span: joined(start, cursor.last), constraint, reason }
+}
+
+priv fn constraint_id(mut cursor: Cursor) -> maat.dsl.tree.Name<maat.core.ConstraintId> fails { maat.dsl.lexer.SyntaxError } {
+    let (word, span) = next_word(mut cursor)?
+    let raw = word.as_str().to_owned()
+    let parsed = (try maat.core.ConstraintId.parse(raw)).ok()
+    named(word, span, move parsed)?
 }
 
 priv fn elements(mut cursor: Cursor) -> Vec<maat.dsl.tree.Name<maat.core.ElementRef>> fails { maat.dsl.lexer.SyntaxError } {

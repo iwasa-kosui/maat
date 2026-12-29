@@ -1,0 +1,223 @@
+namespace maat.spec.core
+
+priv fn source(loopback: str, level: str, tail: str) -> str {
+    "requirement sign-in \"サインインしたい\" {\n}\n\nconstraint any-port \"任意のポートを許可する\" {\n  kind standard\n  source \"RFC 8252\" section \"7.3\"\n  level $level\n  $loopback\n  applies redirect\n}\n\nquestion port \"ポートをどう照合するか\" {\n  requirement sign-in\n  option exact \"完全一致\" {\n    affects redirect\n    violates any-port \"拒否する\"\n  }\n  option any \"任意\" {\n    affects redirect\n    satisfies any-port\n  }\n  option listed \"一覧\" { affects redirect }\n}\n$tail"
+}
+
+priv fn judged(loopback: str, level: str) -> maat.core.DecisionModel fails {
+    maat.dsl.lexer.SyntaxError,
+    maat.dsl.assembler.Rejection,
+    maat.core.InvalidId,
+    maat.core.Violation,
+} {
+    maat.spec.model(source(loopback, level, ""))?.judge(
+        port()?,
+        chosen("listed")?,
+        maat.core.Compliance.new(rule()?, .Satisfies(.None)),
+    )?
+}
+
+priv fn port() -> maat.core.QuestionId fails { maat.core.InvalidId } { maat.core.QuestionId.parse("port")? }
+
+priv fn rule() -> maat.core.ConstraintId fails { maat.core.InvalidId } { maat.core.ConstraintId.parse("any-port")? }
+
+priv fn chosen(raw: str) -> maat.core.OptionId fails { maat.core.InvalidId } { maat.core.OptionId.parse(raw)? }
+
+priv fn picked(option: str) -> maat.core.Resolution fails { maat.core.InvalidId, maat.core.BlankText } {
+    maat.core.Resolution.new(chosen(option)?, maat.core.Prose.parse("理由")?, maat.core.Prose.parse("代わり")?)
+}
+
+priv fn explained(option: str) -> maat.core.Resolution fails { maat.core.InvalidId, maat.core.BlankText } {
+    picked(option)?.deviating([maat.core.Deviation.new(rule()?, maat.core.Prose.parse("監査で必要")?)])
+}
+
+priv fn drafted_port(option: str) -> maat.core.Proposal fails { maat.core.InvalidId, maat.core.BlankText } {
+    maat.core.Proposal.new(chosen(option)?, maat.core.Prose.parse("理由")?, .Unheard, maat.core.Prose.parse("発言")?)
+}
+
+priv fn refusal_of(model: maat.core.DecisionModel, move resolution: maat.core.Resolution) -> maat.core.Violation fails {
+    maat.core.InvalidId,
+    NotFound,
+} {
+    let .Some(found) = (try model.clone().decide(port()?, resolution, at(1))).err() else { fail NotFound {} }
+    found.clone()
+}
+
+priv fn question_of(model: maat.core.DecisionModel) -> maat.core.Question { model.entries()[0].question().to_owned() }
+
+test "a verified binding constraint keeps the violating option from a draft and a decision" {
+    for level in ["must", "must-not"] {
+        let model = judged("verified", level)?
+        let expected: maat.core.Violation = .ConstraintViolated {
+            question: port()?,
+            option: chosen("exact")?,
+            constraint: rule()?,
+            citation: model.constraints()[0].content().citation().to_owned(),
+        }
+        assert refusal_of(model, picked("exact")?)? == expected
+        assert (try model.clone().draft(port()?, drafted_port("exact")?)).err() == .Some(expected.clone())
+        let _ = model.clone().decide(port()?, picked("any")?, at(1))?
+    }
+}
+
+test "an unverified binding constraint allows a draft and asks for the source before the decision" {
+    let model = judged("unverified", "must")?
+    let drafted = model.clone().draft(port()?, drafted_port("exact")?)?
+    let expected: maat.core.Violation = .ConstraintUnconfirmed { question: port()?, option: chosen("exact")?, constraint: rule()? }
+    assert refusal_of(drafted, picked("exact")?)? == expected
+    let verified = drafted.verify_constraint(rule()?)?
+    assert refusal_of(verified, picked("exact")?)? is .ConstraintViolated { .. }
+    let twice = (try verified.clone().verify_constraint(rule()?)).err()
+    assert twice == .Some(.ConstraintAlreadyVerified(rule()?))
+}
+
+test "every option is judged against a binding constraint before the decision" {
+    let model = maat.spec.model(source("verified", "must", ""))?
+    let expected: maat.core.Violation = .ComplianceMissing { question: port()?, option: chosen("listed")?, constraint: rule()? }
+    assert refusal_of(model, picked("any")?)? == expected
+    let _ = model.clone().draft(port()?, drafted_port("any")?)?
+}
+
+test "a deviation from a recommendation needs its reason" {
+    for level in ["should", "should-not"] {
+        let model = judged("unverified", level)?
+        let expected: maat.core.Violation = .DeviationUnexplained { question: port()?, option: chosen("exact")?, constraint: rule()? }
+        assert refusal_of(model, picked("exact")?)? == expected
+        let (decided, _) = model.clone().decide(port()?, explained("exact")?, at(1))?
+        assert decided.decision(port()?) is .Some(.Decided(state)) && state.resolution().deviations().len() == 1
+        let (plain, _) = model.clone().decide(port()?, explained("any")?, at(1))?
+        assert plain.decision(port()?) is .Some(.Decided(state)) && state.resolution().deviations().is_empty()
+    }
+}
+
+test "a weak constraint never blocks" {
+    for level in ["may", "unspecified"] {
+        let model = maat.spec.model(source("verified", level, ""))?
+        let _ = model.clone().decide(port()?, picked("exact")?, at(1))?
+    }
+}
+
+test "a person can exempt a constraint for one question with a reason" {
+    let model = judged("verified", "must")?
+    let exemption = maat.core.Exemption.new(rule()?, maat.core.Prose.parse("対象外の端末だけを扱う")?)
+    let exempted = model.clone().exempt(port()?, exemption.clone())?
+    assert exempted.bearing(question_of(exempted)).constraints().is_empty()
+    assert exempted.bearing(question_of(exempted)).waived().len() == 1
+    let _ = exempted.clone().decide(port()?, picked("exact")?, at(1))?
+    let revoked = exempted.revoke_exemption(port()?, rule()?)?
+    assert refusal_of(revoked, picked("exact")?)? is .ConstraintViolated { .. }
+}
+
+test "constraints that leave one option or none are told apart" {
+    let model = judged("verified", "must")?
+    assert model.bearing(question_of(model)).narrowing(question_of(model)) == .Open
+    let two = model.clone().judge(port()?, chosen("listed")?, maat.core.Compliance.new(rule()?, .Violates(maat.core.Prose.parse("理由")?)))?
+    assert two.bearing(question_of(two)).narrowing(question_of(two)) == .Determined(chosen("any")?)
+    let none = two.clone().judge(port()?, chosen("any")?, maat.core.Compliance.new(rule()?, .Violates(maat.core.Prose.parse("理由")?)))?
+    assert none.bearing(question_of(none)).narrowing(question_of(none)) == .NoneConforms
+    let unverified = judged("unverified", "must")?
+    assert unverified.bearing(question_of(unverified)).narrowing(question_of(unverified)) == .Open
+}
+
+priv fn settled() -> maat.core.DecisionModel fails {
+    maat.dsl.lexer.SyntaxError,
+    maat.dsl.assembler.Rejection,
+    maat.core.InvalidId,
+    maat.core.BlankText,
+    maat.core.Violation,
+} {
+    let (decided, _) = judged("verified", "must")?.decide(port()?, picked("any")?, at(1))?
+    decided
+}
+
+priv fn review_of(before: maat.core.DecisionModel, move after: maat.core.DecisionModel) -> Option<maat.core.Change> fails { maat.core.InvalidId } {
+    let (next, _) = maat.core.DecisionModel.review_changes(before, after, [], at(2))
+    if next.decision(port()?) is .Some(.NeedsReview(state)) { return .Some(state.cause().to_owned()) }
+    .None
+}
+
+test "a change of a constraint sends the decision back to review" {
+    let before = settled()?
+    let text = maat.dsl.printer.render(maat.dsl.Document.new(before.clone(), [])).as_str().to_owned()
+    for (old, new) in [("任意のポートを許可する", "ポートを無視する"), ("level must", "level should"), ("section \"7.3\"", "section \"7.4\"")] {
+        let after = maat.spec.model(text.replace(old, new))?
+        assert review_of(before, after)? == .Some(.Changed(.Constraint(rule()?)))
+    }
+    let removed = before.clone().remove_constraint(rule()?)?
+    assert review_of(before, removed)? == .Some(.Removed(.Constraint(rule()?)))
+    let unchecked = maat.spec.model(text.replace("\n  verified\n", "\n  unverified\n"))?
+    assert review_of(before, unchecked)? == .None
+}
+
+test "a new binding constraint that the adopted option violates sends the decision back to review" {
+    let before = settled()?
+    let text = maat.dsl.printer.render(maat.dsl.Document.new(before.clone(), [])).as_str().to_owned()
+    let added = "constraint exact-only \"完全一致を求める\" {\n  kind standard\n  source \"RFC 9700\" section \"2.1\"\n  level must\n  unverified\n}\n"
+    let harmless = maat.spec.model("$text\n$added")?
+    assert review_of(before, harmless)? == .None
+    let judged_text = text.replace("satisfies any-port\n  }", "satisfies any-port\n    violates exact-only \"完全一致でない\"\n  }")
+    let violated = maat.spec.model("$judged_text\n$added")?
+    assert review_of(before, violated)? == .Some(.Changed(.Constraint(maat.core.ConstraintId.parse("exact-only")?)))
+}
+
+test "a draft is marked when the constraint it relies on changes" {
+    let before = judged("unverified", "must")?.draft(port()?, drafted_port("any")?)?
+    let after = before.clone().revise_constraint(revised(before, "別の内容")?)?
+    let (next, records) = maat.core.DecisionModel.review_changes(before, after, [], at(2))
+    assert records.is_empty()
+    assert next.drafts()[0].change().to_owned() == .Some(.Changed(.Constraint(rule()?)))
+}
+
+priv fn revised(model: maat.core.DecisionModel, statement: str) -> maat.core.ConstraintContent fails {
+    maat.core.BlankText,
+    maat.core.Violation,
+} {
+    let content = model.constraints()[0].content().to_owned()
+    maat.core.ConstraintContent.new(
+        content.id().to_owned(),
+        maat.core.Prose.parse(statement)?,
+        content.kind(),
+        content.citation().to_owned(),
+        content.strength(),
+        content.elements().to_owned(),
+        content.requirements().to_owned(),
+    )?
+}
+
+test "a verified constraint cannot be replaced or removed by the change operations" {
+    let model = judged("verified", "must")?
+    assert (try model.clone().revise_constraint(revised(model, "別")?)).err() == .Some(.ConstraintLocked(rule()?))
+    assert (try model.clone().retract_constraint(rule()?)).err() == .Some(.ConstraintLocked(rule()?))
+}
+
+test "changing a constraint drops the exemption judged on the earlier content" {
+    let model = judged("unverified", "must")?
+    let exempted = model.exempt(port()?, maat.core.Exemption.new(rule()?, maat.core.Prose.parse("理由")?))?
+    let after = exempted.clone().revise_constraint(revised(exempted, "別の内容")?)?
+    assert question_of(after).exemptions().is_empty()
+    assert question_of(exempted.clone().revise_constraint(revised(exempted, "任意のポートを許可する")?)?).exemptions().len() == 1
+}
+
+test "a reaffirmation is checked against the constraints" {
+    let (decided, _) = judged("unverified", "should")?.decide(port()?, picked("any")?, at(1))?
+    let relaxed = decided.judge(port()?, chosen("any")?, maat.core.Compliance.new(rule()?, .Violates(maat.core.Prose.parse("理由")?)))?
+    let (stale, _) = maat.core.DecisionModel.review_changes(judged("unverified", "should")?.decide(port()?, picked("any")?, at(1))?.0, relaxed, [], at(2))
+    let refused = (try stale.clone().reaffirm(port()?, [], at(3))).err()
+    assert refused == .Some(.DeviationUnexplained { question: port()?, option: chosen("any")?, constraint: rule()? })
+    let reason = maat.core.Deviation.new(rule()?, maat.core.Prose.parse("理由")?)
+    let (again, _) = stale.reaffirm(port()?, [reason], at(3))?
+    assert again.decision(port()?) is .Some(.Decided(state)) && state.resolution().deviations().len() == 1
+}
+
+test "a comparison of incoming constraints tells added, unchanged and conflicting ones apart" {
+    let model = judged("verified", "must")?
+    let same = model.constraints()[0].clone()
+    let other = maat.core.Constraint.restore(revised(model, "別の内容")?, .Unverified)
+    assert model.compare_constraints([same.clone()]) == [.Unchanged(same.clone())]
+    assert model.compare_constraints([other.clone()]) == [.Conflicting { before: same.clone(), after: other.clone() }]
+    assert (try model.clone().import_constraints([other.clone()], [])).is_err()
+    let kept = model.clone().import_constraints([other.clone()], [.Keep(rule()?)])?
+    assert kept == model
+    let replaced = model.clone().import_constraints([other.clone()], [.Replace(rule()?)])?
+    assert replaced.constraints()[0].clone() == other
+}
