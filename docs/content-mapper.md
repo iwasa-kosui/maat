@@ -64,6 +64,13 @@ export const status: (typeof decisions)["extension-scope"]["status"] = "decided"
 
 RDRA の DSL のファイルは、要素の種類ごとの一覧を公開します。一覧の名前は `actors` や `usecases` です。識別子の型の名前は `ActorId` や `UsecaseId` です。全ての要素の識別子の型は `ElementId` です。
 
+## `.maat` の中の検査
+
+content mapper は、次の2つを `.maat` の型エラーにします。
+
+- content mapper は、`needs-review` の決定の `cause changed` が示す要求、前提、根拠を、同じファイルの定義への参照として出力します。定義がない対象は、型エラーになります。エディターは、この参照を定義ジャンプ、参照の検索、改名の対象にします。
+- content mapper は、DSL が拒否する重複を、2つ目の記述の位置の型エラー TS2344 にします。対象は、識別子、決定、参照、関連、属性、値、操作の重複です。content mapper は、重複した2つ目の定義を、公開する一覧に含めません。
+
 ## VS Code での設定
 
 1. TypeScript 7 の拡張機能 `TypeScriptTeam.native-preview` を有効にします。
@@ -79,7 +86,9 @@ RDRA の DSL のファイルは、要素の種類ごとの一覧を公開しま�
 - エディターは、`.maat` の中のキーワードを補完しません
 - content mapper は、中心の DSL から手法のファイルの要素への参照を検査しません。改名もこの参照に反映されません
 - content mapper は、RDRA の DSL の定義のない参照をエラーにしません
-- content mapper は、種類の合わない要素への参照のような DSL の意味の誤りを検出しません。識別子の重複は型エラーになります
+- content mapper は、種類の合わない要素への参照のような DSL の意味の誤りを検出しません。重複だけは型エラーになります
+- content mapper は、`cause removed` の対象と `cause changed element` の対象を検査しません。改名もこの対象に反映されません
+- content mapper は、TypeScript が `@` をタグと解釈しないように、表示名や説明の `@` の前に `\` を足します。閉じたコードスパンの中の `@` には足しません。hover を Markdown として表示しないエディターは、この `\` を表示します
 - `decisions` は、`decision` ブロックがある問いだけを持ちます
 - 問いの改名は、TypeScript のコードの `decisions["..."]` に反映されません
 - 言語サーバーは、型の中の添字だけで識別子を参照するファイルを、参照の検索と改名の対象にしないことがあります。content mapper を使わない TypeScript でも同じ動作になります
