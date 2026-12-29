@@ -1,0 +1,104 @@
+# TypeScript から `.maat` を参照する
+
+maat の content mapper は、`.maat` ファイルを仮想の TypeScript に変換します。TypeScript のコードは、要求や決定の識別子を型として参照できます。存在しない識別子の参照は、型エラーになります。
+
+## 前提
+
+- TypeScript は 7.1 以降を使います。自動テストは 7.1.2 を使います
+- content mapper は macOS arm64 と Linux x64 に対応します
+- 実行ファイルのビルドには Blood 0.0.26 が必要です
+
+## 設定の手順
+
+1. リポジトリの直下で、実行ファイルをビルドします。
+
+   ```sh
+   node npm/content-mapper/build.js
+   ```
+
+2. 利用するプロジェクトに、`@iwasa-kosui/maat-content-mapper` を依存として追加します。このパッケージは npm に公開していません。`link:` でディレクトリを指定します。
+
+   ```json
+   {
+     "devDependencies": {
+       "@iwasa-kosui/maat-content-mapper": "link:../../npm/content-mapper"
+     }
+   }
+   ```
+
+3. `tsconfig.json` に content mapper を登録します。
+
+   ```json
+   {
+     "include": ["src"],
+     "contentMappers": [{ "package": "@iwasa-kosui/maat-content-mapper", "extensions": [".maat"] }]
+   }
+   ```
+
+4. `--runExternalCode` を付けて型検査を実行します。
+
+   ```sh
+   tsc --noEmit --runExternalCode
+   ```
+
+`tsc` は、content mapper という外部のプログラムを起動します。利用者が `--runExternalCode` を指定しない場合、`tsc` はエラー TS18068 を出力します。
+
+動く例は [examples/typescript](../examples/typescript) にあります。
+
+## 参照の書き方
+
+content mapper は JavaScript を出力しません。TypeScript のコードは、`import type` で `.maat` を読み込みます。
+
+```ts
+import type { decisions, RequirementId } from "./library.maat";
+
+export const implemented = "extend-online" satisfies RequirementId;
+export const status: (typeof decisions)["extension-scope"]["status"] = "decided";
+```
+
+中心の DSL のファイルは、次の名前を公開します。
+
+- `requirements`、`questions`、`decisions`
+- `RequirementId`、`QuestionId`、`DecisionId`
+- `CriterionId`、`OptionId`、`AssumptionId`、`EvidenceId`
+
+選択肢の型は、評価がある基準の識別子を `assessed` に持ちます。content mapper は、評価の文章を公開しません。
+
+```ts
+import type { questions } from "./library.maat";
+
+export const assessed: (typeof questions)["extension-scope"]["options"]["reject"]["assessed"] = ["fairness"];
+```
+
+RDRA の DSL のファイルは、要素の種類ごとの一覧を公開します。一覧の名前は `actors` や `usecases` です。識別子の型の名前は `ActorId` や `UsecaseId` です。全ての要素の識別子の型は `ElementId` です。
+
+## `.maat` の中の検査
+
+content mapper は、次の3つを `.maat` の型エラーにします。
+
+- content mapper は、`needs-review` の決定の `cause changed` が示す要求、問い、前提、根拠、選択肢を、同じファイルの定義への参照として出力します。content mapper は、選択肢を決定の問いの中で探します。定義がない対象は、型エラーになります。エディターは、この参照を定義ジャンプ、参照の検索、改名の対象にします。
+- content mapper は、`assess` の基準の識別子を、同じ問いの基準への参照として出力します。問いにない基準は、型エラーになります。エディターは、この参照も定義ジャンプ、参照の検索、改名の対象にします。
+- content mapper は、DSL が拒否する重複を、2つ目の記述の位置の型エラー TS2344 にします。対象は、識別子、決定、参照、関連、属性、値、操作、評価の重複です。content mapper は、重複した2つ目の定義を、公開する一覧に含めません。
+
+## VS Code での設定
+
+1. TypeScript 7 の拡張機能 `TypeScriptTeam.native-preview` を有効にします。
+2. ワークスペースを信頼します。信頼していないワークスペースでは、TypeScript は content mapper を起動しません。
+3. 設定 `js/ts.contentMappers.enabled` が `true` であることを確認します。既定値は `true` です。
+4. TypeScript のファイルを1つ開きます。maat は、`.maat` を開くだけで拡張機能を起動する仕組みを提供していません。
+
+筆者は、言語サーバー `tsc --lsp --stdio` の応答を自動テストで確認しました。VS Code の画面上の動作は未確認です。
+
+## できないこと
+
+- content mapper は、実行時に読める値を出力しません
+- エディターは、`.maat` の中のキーワードを補完しません
+- content mapper は、中心の DSL から手法のファイルの要素への参照を検査しません。改名もこの参照に反映されません
+- content mapper は、RDRA の DSL の定義のない参照をエラーにしません
+- content mapper は、種類の合わない要素への参照のような DSL の意味の誤りを検出しません。重複だけは型エラーになります
+- content mapper は、`cause removed` の対象と `cause changed element` の対象を検査しません。改名もこの対象に反映されません
+- content mapper は、TypeScript が `@` をタグと解釈しないように、表示名や説明の `@` の前に `\` を足します。閉じたコードスパンの中の `@` には足しません。hover を Markdown として表示しないエディターは、この `\` を表示します
+- `decisions` は、`decision` ブロックがある問いだけを持ちます
+- 問いの改名は、TypeScript のコードの `decisions["..."]` に反映されません
+- 言語サーバーは、型の中の添字だけで識別子を参照するファイルを、参照の検索と改名の対象にしないことがあります。content mapper を使わない TypeScript でも同じ動作になります
+- 構文エラーがある間、`tsc` は構文エラーだけを出力し、型検査の結果を出力しません

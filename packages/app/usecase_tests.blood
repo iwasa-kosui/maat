@@ -11,7 +11,8 @@ test "a change set is recorded with its reason and utterance and written to the 
         assert utterance.as_str() == "延長の扱いを決めたい"
         assert records[0].after() == Probe.files()
         assert Probe.files().decisions().as_str().contains("会員は延長したい")
-        assert maat.app.open()?.workspace() == snapshot.workspace()
+        let reopened = maat.app.open()?
+        assert reopened.workspace() == snapshot.workspace()
     }
 }
 
@@ -233,5 +234,58 @@ test "utterances are stored with an id and a time" {
         assert messages.len() == 2
         assert messages[0] == first
         assert messages[0].id() != messages[1].id()
+    }
+}
+
+priv fn decided_then_edited(from: str, to: str) -> maat.app.Snapshot needs {
+    maat.app.ModelStore,
+    maat.app.HistoryStore,
+    maat.app.Timekeeper,
+    Probe,
+} fails { maat.app.AppError } {
+    let files = Probe.files()
+    let text = files.decisions().as_str().to_owned()
+    let decisions = maat.dsl.lexer.Source.from_str(text.replace(from, to))
+    Probe.edit(maat.history.Sources.new(move decisions, files.rdra().to_owned()))
+    maat.app.open()?
+}
+
+test "a resolution rewritten by hand keeps the previous one in the decision history" {
+    provide { Probe.Memory } {
+        let _ = maat.app.apply_change_set(at_version(0), setup()?)?
+        let _ = maat.app.decide(at_version(1), question_id()?, resolution()?)?
+        for (from, to) in [("待ち時間を優先する", "公平さを優先する"), ("延長できない", "来館が増える")] {
+            let snapshot = decided_then_edited(from, to)?
+            assert status(snapshot)? == .Decided
+            assert snapshot.transitions().len() == 1
+            let record = snapshot.transitions()[0].clone()
+            assert record.from() == .Decided && record.to() == .Decided
+            let .Some(previous) = record.previous() else { assert false; return }
+            assert previous.reason().as_str().contains("優先する")
+        }
+        let _ = maat.app.apply_change_set(at_version(4), rename("利用者")?)?
+        let stale = decided_then_edited("公平さを優先する", "予約者を優先する")?
+        assert status(stale)? == .NeedsReview
+        assert stale.transitions().len() == 1
+        assert stale.transitions()[0].from() == .NeedsReview && stale.transitions()[0].to() == .NeedsReview
+        let .Some(previous) = stale.transitions()[0].previous() else { assert false; return }
+        assert previous.reason().as_str() == "公平さを優先する"
+    }
+}
+
+test "a resolution rewritten together with a referenced element leaves one record" {
+    provide { Probe.Memory } {
+        let _ = maat.app.apply_change_set(at_version(0), setup()?)?
+        let _ = maat.app.decide(at_version(1), question_id()?, resolution()?)?
+        let files = Probe.files()
+        let text = files.decisions().as_str().to_owned()
+        let decisions = maat.dsl.lexer.Source.from_str(text.replace("待ち時間を優先する", "公平さを優先する"))
+        let renamed = with_actor_renamed(files)
+        Probe.edit(maat.history.Sources.new(move decisions, renamed.rdra().to_owned()))
+        let snapshot = maat.app.open()?
+        assert snapshot.transitions().len() == 1
+        assert snapshot.transitions()[0].to() == .NeedsReview
+        let .Some(previous) = snapshot.transitions()[0].previous() else { assert false; return }
+        assert previous.reason().as_str() == "待ち時間を優先する"
     }
 }

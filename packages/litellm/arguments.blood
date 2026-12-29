@@ -36,10 +36,17 @@ priv struct WireCriterion {
 }
 
 @derive(std.Json)
+priv struct WireAssessment {
+    criterion_id: str
+    statement: str
+}
+
+@derive(std.Json)
 priv struct WireOption {
     id: str
     label: str
     affects: Option<Vec<str>>
+    assessments: Option<Vec<WireAssessment>>
 }
 
 @derive(std.Json)
@@ -74,6 +81,8 @@ priv struct WireOperation {
     question_id: Option<str>
     title: Option<str>
     requirement_id: Option<str>
+    option_id: Option<str>
+    criterion_id: Option<str>
     statement: Option<str>
     element: Option<WireElement>
     relation: Option<WireRelation>
@@ -81,6 +90,7 @@ priv struct WireOperation {
     question: Option<WireQuestion>
     criterion: Option<WireCriterion>
     option: Option<WireOption>
+    assessment: Option<WireAssessment>
     assumption: Option<WireAssumption>
     evidence: Option<WireEvidence>
 }
@@ -126,7 +136,7 @@ priv fn proposal_of(arguments: str) -> maat.app.ToolRequest fails { Defect } {
     }
     let operations: Vec<maat.workspace.Operation> = []
     for index in 0..wire.operations.len() {
-        let decoded = try operation_of(wire.operations[index])
+        let decoded = try checked_operation(arguments, index, wire.operations[index])
         match move decoded {
             .Ok(operation) => operations.push(operation),
             .Err(defect) => fail Defect { detail: "operations の ${index + 1} 番目（1始まり）: ${defect.detail}" },
@@ -135,11 +145,33 @@ priv fn proposal_of(arguments: str) -> maat.app.ToolRequest fails { Defect } {
     maat.app.ToolRequest.Propose { reason: prose(wire.reason, "reason")?, operations }
 }
 
-priv fn operation_of(wire: WireOperation) -> maat.workspace.Operation fails { Defect } {
+priv fn checked_operation(arguments: str, index: u64, wire: WireOperation) -> maat.workspace.Operation fails { Defect } {
     for tag in tags() {
-        if tag_name(tag) == wire.op { return tagged_operation(tag, wire)? }
+        if tag_name(tag) != wire.op { continue }
+        let omitted = omitted_fields(arguments, index, members(tag)) catch {
+            bad => fail Defect { detail: "引数の JSON を読み取れません（${bad.format()}）" },
+        }
+        if !omitted.is_empty() {
+            fail Defect { detail: "置換では全ての項目が必要です。不足する項目: ${std.text.join(omitted, ", ")}" }
+        }
+        return tagged_operation(tag, wire)?
     }
     fail Defect { detail: "op ${wire.op} はありません" }
+}
+
+// 型に復号すると省略と null を区別できないので、元の JSON で項目の有無を調べる
+priv fn omitted_fields(arguments: str, index: u64, expected: Vec<Member>) -> Vec<str> fails { std.json.Bad } {
+    let bytes = std.bytes.of_str(arguments)
+    let operation = std.json.Cursor.new(bytes.view_of()).field("operations")?.index(index)?
+    let omitted: Vec<str> = []
+    for member in expected {
+        if member.mandatory.is_empty() { continue }
+        let .Some(content) = operation.opt_field(member.name)? else { continue }
+        for name in member.mandatory {
+            if content.get_field(name)?.is_none() { omitted.push(name.clone()) }
+        }
+    }
+    omitted
 }
 
 priv fn tagged_operation(tag: OperationTag, wire: WireOperation) -> maat.workspace.Operation fails { Defect } {
@@ -169,6 +201,21 @@ priv fn tagged_operation(tag: OperationTag, wire: WireOperation) -> maat.workspa
         .RemoveAlternative => maat.workspace.Operation.RemoveAlternative {
             question: asked(wire)?,
             alternative: option_id(required(wire.id, "id")?)?,
+        },
+        .AddAssessment => maat.workspace.Operation.AddAssessment {
+            question: asked(wire)?,
+            alternative: assessed_option(wire)?,
+            assessment: assessment_in(wire)?,
+        },
+        .ReplaceAssessment => maat.workspace.Operation.ReplaceAssessment {
+            question: asked(wire)?,
+            alternative: assessed_option(wire)?,
+            assessment: assessment_in(wire)?,
+        },
+        .RemoveAssessment => maat.workspace.Operation.RemoveAssessment {
+            question: asked(wire)?,
+            alternative: assessed_option(wire)?,
+            criterion: criterion_id(required(wire.criterion_id, "criterion_id")?)?,
         },
         .AddAssumption => maat.workspace.Operation.AddAssumption { question: asked(wire)?, assumption: assumption_in(wire)? },
         .ReviseAssumption => maat.workspace.Operation.ReviseAssumption {
@@ -340,16 +387,20 @@ priv fn link_of(wire: WireRelation) -> maat.rdra.Link fails { Defect } {
     } else if wire.relation == "access" {
         maat.rdra.Link.Access { information: target, operations: operations_of(wire.operations)? }
     } else if wire.relation == "next" {
-        let branch: Option<maat.rdra.BranchLabel> = .None
-        if wire.branch is .Some(text) {
-            branch = .Some(maat.rdra.BranchLabel.parse(text) catch { _blank => fail invalid("branch") })
-        }
-        maat.rdra.Link.Next { activity: target, branch }
+        maat.rdra.Link.Next { activity: target, branch: branch_of(wire)? }
     } else if wire.relation == "transit" {
         maat.rdra.Link.Transit { state: target, trigger: trigger_of(wire)? }
     } else {
         fail invalid("relation")
     }
+}
+
+priv fn branch_of(wire: WireRelation) -> Option<maat.rdra.BranchLabel> fails { Defect } {
+    let branch: Option<maat.rdra.BranchLabel> = .None
+    if wire.branch is .Some(text) {
+        branch = .Some(maat.rdra.BranchLabel.parse(text) catch { _blank => fail invalid("branch") })
+    }
+    branch
 }
 
 priv fn trigger_of(wire: WireRelation) -> Option<maat.core.ElementRef> fails { Defect } {
@@ -366,7 +417,7 @@ priv fn relation_of(value: Option<WireRelation>) -> maat.rdra.Relation fails { D
 priv fn removal_of(value: Option<WireRelation>) -> maat.workspace.Operation fails { Defect } {
     let .Some(wire) = value else { fail missing("relation") }
     let target = element_id(wire.target)?
-    // 関連のキーは種類と関連先と契機だけで決まるため、ほかの値は仮のものを入れる
+    // 関連のキーは種類と関連先と契機と分岐の条件で決まるので、ほかの値には仮のものを入れる
     let link: maat.rdra.Link = if wire.relation == "contain" {
         .Contain { kind: .Actor, child: target }
     } else if wire.relation == "use" {
@@ -374,7 +425,7 @@ priv fn removal_of(value: Option<WireRelation>) -> maat.workspace.Operation fail
     } else if wire.relation == "access" {
         .Access { information: target, operations: maat.rdra.Operations.empty() }
     } else if wire.relation == "next" {
-        .Next { activity: target, branch: .None }
+        .Next { activity: target, branch: branch_of(wire)? }
     } else if wire.relation == "transit" {
         .Transit { state: target, trigger: trigger_of(wire)? }
     } else {
@@ -395,9 +446,23 @@ priv fn criterion_of(wire: WireCriterion) -> maat.core.Criterion fails { Defect 
 }
 
 priv fn alternative_of(wire: WireOption) -> maat.core.Alternative fails { Defect } {
-    maat.core.Alternative.new(option_id(wire.id)?, label(wire.label, "label")?, element_ids(wire.affects)?) catch {
-        _repeated => fail invalid("affects"),
+    let assessments: Vec<maat.core.Assessment> = []
+    if wire.assessments is .Some(items) {
+        for item in items { assessments.push(assessment_of(item)?) }
     }
+    let id = option_id(wire.id)?
+    let name = label(wire.label, "label")?
+    let affects = element_ids(wire.affects)?
+    maat.core.Alternative.new(move id, move name, move affects, move assessments) catch {
+        violation => {
+            let field = if violation is .Duplicate(.Assessment { .. }) { "assessments" } else { "affects" }
+            fail invalid(field)
+        },
+    }
+}
+
+priv fn assessment_of(wire: WireAssessment) -> maat.core.Assessment fails { Defect } {
+    maat.core.Assessment.new(criterion_id(wire.criterion_id)?, prose(wire.statement, "statement")?)
 }
 
 // 状態の指定がない前提は、確認できていないものとして扱う
@@ -431,6 +496,15 @@ priv fn criterion_in(wire: WireOperation) -> maat.core.Criterion fails { Defect 
 priv fn option_in(wire: WireOperation) -> maat.core.Alternative fails { Defect } {
     let .Some(found) = wire.option else { fail missing("option") }
     alternative_of(found)?
+}
+
+priv fn assessed_option(wire: WireOperation) -> maat.core.OptionId fails { Defect } {
+    option_id(required(wire.option_id, "option_id")?)?
+}
+
+priv fn assessment_in(wire: WireOperation) -> maat.core.Assessment fails { Defect } {
+    let .Some(found) = wire.assessment else { fail missing("assessment") }
+    assessment_of(found)?
 }
 
 priv fn assumption_in(wire: WireOperation) -> maat.core.Assumption fails { Defect } {
@@ -470,7 +544,7 @@ priv fn question_of(value: Option<WireQuestion>) -> maat.core.Question fails { D
         move assumptions,
         move evidence,
     ) catch {
-        _refused => fail Defect { detail: "問いの中の識別子が重複しているか、根拠が存在しない選択肢を支持しています" },
+        _refused => fail Defect { detail: "問いの中の識別子が重複しているか、根拠か評価が存在しない選択肢や基準を指しています" },
     }
 }
 

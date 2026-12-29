@@ -31,7 +31,7 @@ priv fn mark_applied(sequence: maat.history.Sequence) needs { HistoryStore } fai
     }
 }
 
-priv fn load_sources() -> maat.history.Sources needs { ModelStore } fails { AppError } {
+priv fn load_found() -> maat.history.Found needs { ModelStore } fails { AppError } {
     ModelStore.load() catch {
         error => fail AppError.Store(error.clone()),
     }
@@ -52,11 +52,13 @@ priv fn parse_sources(sources: maat.history.Sources) -> maat.workspace.Manuscrip
 priv fn synchronize() -> Session needs { ModelStore, HistoryStore, Timekeeper } fails { AppError } {
     let trail = read_trail()?
     let applied = read_applied()?
-    let actual = load_sources()?
-    let found = trail.reconcile(actual, applied) catch {
+    let loaded = load_found()?
+    let actual = loaded.sources()
+    let settled = trail.reconcile(loaded, applied) catch {
         ahead => fail AppError.AppliedAhead(ahead),
     }
-    match found {
+    match settled {
+        .Missing(file) => fail .MissingSource { file, name: file_name(file) },
         .Consistent => {
             let version = trail.version()
             let session = resume(move trail, move actual)?
@@ -98,8 +100,16 @@ priv fn absorb_edit(
     let next = manuscript.with_workspace(move reviewed)
     let after = if unchanged { edited.clone() } else { with_decisions(edited, next.write()) }
     let record = trail.next_record(at, .ManualEdit, edited, after.clone(), transitions.clone())
-    let grown = persist(move trail, edited, record)?
+    let grown = persist(move trail, edited, record) catch {
+        error => fail edit_failure(error),
+    }
     Session { trail: grown, sources: after, manuscript: next, absorbed: transitions }
+}
+
+// 依頼された変更の記録が確定したと、呼び出し元が取り違えないようにする
+priv fn edit_failure(error: AppError) -> AppError {
+    if error is .CommittedButNotWritten { version, cause } { return .EditNotWritten { version, cause: cause.clone() } }
+    error.clone()
 }
 
 // 見直しの判定が変えるのは決定だけなので、手で編集された手法のファイルは書き直さない
@@ -113,7 +123,10 @@ priv fn persist(
     record: maat.history.Record,
 ) -> maat.history.Trail needs { ModelStore, HistoryStore } fails { AppError } {
     HistoryStore.append(record) catch {
-        error => fail AppError.Store(error.clone()),
+        error => {
+            if error is .Indeterminate { .. } { fail AppError.CommitUnknown { version: record.sequence(), cause: error.clone() } }
+            fail AppError.Store(error.clone())
+        },
     }
     ModelStore.replace(current, record.after()) catch {
         error => fail AppError.CommittedButNotWritten { version: record.sequence(), cause: error.clone() },

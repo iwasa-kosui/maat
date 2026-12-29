@@ -18,7 +18,10 @@ requirement extend-online "会員は、来館せずに貸出を延長したい" 
 question extension-scope "予約が入っている本の延長を認めるか" {
   requirement extend-online
   criterion fairness "予約者の待ち時間"
-  option reject "認めない" { affects can-extend }
+  option reject "認めない" {
+    affects can-extend
+    assess fairness "予約者の待ち時間は延びない"
+  }
   option allow-once "1回だけ認める" { affects can-extend, loan }
   assumption few-reserved "予約が入る本は少ない" unverified
   evidence reservation-count "予約件数の集計" { supports reject }
@@ -41,16 +44,31 @@ decision extension-scope decided {
 
 - `requirement`: 問いが答える要求。必須です
 - `criterion`: 比較の基準
-- `option`: 選択肢。`affects` には、選択肢が影響する手法の要素を書きます
+- `option`: 選択肢。`affects` には、選択肢が影響する手法の要素を書きます。`assess` には、比較の基準ごとの評価を書きます
 - `assumption`: 前提。末尾に `unverified` `verified` `falsified` のいずれかを書きます
 - `evidence`: 根拠。`supports` には、根拠が支持する選択肢を書きます
+
+### 選択肢の評価
+
+利用者は、選択肢のブロックに `assess 基準の識別子 "評価の文章"` の形で評価を書きます。評価は任意です。利用者は、一部の基準だけに評価を書けます。
+
+システムは、次の評価を拒否します。
+
+- 1つの選択肢の中にある、同じ基準の2つ目の評価
+- 選択肢の問いにない基準の評価
+
+システムは、評価がある選択肢を複数行で出力します。システムは、`affects` の行を先に出力し、評価を問いの基準の順に並べます。システムは、評価がない選択肢を1行で出力します。
+
+利用者やエージェントは、評価が残っている基準を削除できません。利用者やエージェントが基準を削除する場合は、先にその基準の評価を削除します。
+
+システムは、採用案の評価が変更または削除されると、決定を「見直しが必要」にします。システムは、評価の追加では決定の状態を変えません。評価の追加は、根拠の追加と同じ扱いです。
 
 ### 決定
 
 `decision` は、同じ識別子の問いに対する決定です。状態は `decided` `needs-review` `withdrawn` のいずれかです。
 
 - `decided`: `adopt` `reason` `accept` を書きます
-- `needs-review`: `decided` の3行と `cause` を書きます。`cause` は `cause changed element loan` の形で、変更か削除と、その対象を示します。変更は `changed`、削除は `removed` です。対象の種類は `element` `requirement` `assumption` `evidence` `option` です。`option` は、採用案の表示名か `affects` の変更と、採用案の削除を示します
+- `needs-review`: `decided` の3行と `cause` を書きます。`cause` は `cause changed element loan` の形で、変更か削除と、その対象を示します。変更は `changed`、削除は `removed` です。対象の種類は `element` `requirement` `question` `assumption` `evidence` `option` です。`question` は、問いの表示名の変更を示します。`option` は、採用案の表示名、`affects`、評価のいずれかの変更と、採用案の削除を示します。評価の追加は、この変更に含みません
 - `withdrawn`: `reason` だけを書きます
 
 ## RDRA の DSL

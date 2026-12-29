@@ -1,0 +1,198 @@
+namespace maat.storage.spec
+
+priv layer FailDirectorySync: std.sys.Fs needs { std.sys.Fs } {
+    fn sync_dir_os(path: std.path.OsPath) fails { std.sys.IoError } { fail std.sys.IoError { kind: .Denied, path: "directory" } }
+    ..
+}
+
+priv layer FailSyncs(times: u64): std.sys.Fs needs { std.sys.Fs } {
+    let seen: std.sync.Shared<std.sync.Mutex<u64>> = std.sync.Shared.new_mutex<u64>(0)
+
+    fn sync(fd: std.os.Fd, mode: std.os.SyncMode) fails { std.sys.IoError } {
+        let count = std.sync.Shared.with_mutex(seen, { mut s => counted(mut s) })
+        if count <= times { fail std.sys.IoError { kind: .Denied, path: "sync" } }
+        std.sys.Fs.sync(fd, mode)?
+    }
+    ..
+}
+
+priv layer FailSyncAndTruncate: std.sys.Fs needs { std.sys.Fs } {
+    let seen: std.sync.Shared<std.sync.Mutex<u64>> = std.sync.Shared.new_mutex<u64>(0)
+
+    fn sync(fd: std.os.Fd, mode: std.os.SyncMode) fails { std.sys.IoError } {
+        let count = std.sync.Shared.with_mutex(seen, { mut s => counted(mut s) })
+        if count == 1 { fail std.sys.IoError { kind: .Denied, path: "sync" } }
+        std.sys.Fs.sync(fd, mode)?
+    }
+    fn truncate(fd: std.os.Fd, len: u64) fails { std.sys.IoError } { fail std.sys.IoError { kind: .Denied, path: "truncate" } }
+    ..
+}
+
+priv layer EditBetweenReplacements(path: str, text: str): std.sys.Fs needs { std.sys.Fs } {
+    fn rename_os(r#from: std.path.OsPath, to: std.path.OsPath) fails { std.sys.IoError } {
+        std.sys.Fs.rename_os(r#from, to)?
+        if to.ends_with_bytes(std.bytes.of_str("decisions.maat")) { std.sys.Fs.write(path, std.bytes.of_str(text))? }
+    }
+    ..
+}
+
+priv fn counted(mut seen: u64) -> u64 {
+    seen += 1
+    seen
+}
+
+priv fn apply_first(root: str) -> Result<maat.app.Snapshot, maat.app.AppError> needs { std.sys.Fs, std.sys.Clock } fails {
+    maat.app.StoreError,
+    maat.core.InvalidId,
+    maat.core.BlankText,
+    maat.core.Violation,
+    maat.workspace.ChangeSetRefusal,
+} {
+    provide { maat.storage.Directory(root), maat.storage.SystemTime } {
+        try maat.app.apply_change_set(at_version(0), setup()?)
+    }
+}
+
+test "a first line whose directory entry is not synced is removed and synced again next time" {
+    provide { std.sys.Host } {
+        let dir = std.r#test.TempDir.with_prefix("maat-storage")?
+        defer dir.close()?
+        let root = dir.path()
+        provide { FailDirectorySync } {
+            for _attempt in 0..2 {
+                assert apply_first(root)?.is_err()
+                assert text_of("$root/history.jsonl")? == ""
+            }
+        }
+        assert reopen(root)?.version() == at_version(0)
+        assert apply_first(root)?.is_ok()
+    }
+}
+
+test "a cancelled append whose truncation is synced is an ordinary failure" {
+    provide { std.sys.Host } {
+        let dir = std.r#test.TempDir.with_prefix("maat-storage")?
+        defer dir.close()?
+        let root = dir.path()
+        provide { FailSyncs(1) } {
+            provide { maat.storage.Directory(root), maat.storage.SystemTime } {
+                let outcome = try maat.app.apply_change_set(at_version(0), setup()?)
+                let .Some(error) = outcome.err() else { assert false; return }
+                let .Store(.Unavailable { .. }) = error else { assert false; return }
+                assert maat.app.apply_change_set(at_version(0), setup()?)?.version() == at_version(1)
+            }
+        }
+    }
+}
+
+test "an append whose cancellation is not synced is unknown until the directory is reopened" {
+    provide { std.sys.Host } {
+        let dir = std.r#test.TempDir.with_prefix("maat-storage")?
+        defer dir.close()?
+        let root = dir.path()
+        provide { FailSyncs(2) } {
+            provide { maat.storage.Directory(root), maat.storage.SystemTime, maat.storage.RandomIds } {
+                let outcome = try maat.app.apply_change_set(at_version(0), setup()?)
+                let .Some(error) = outcome.err() else { assert false; return }
+                let .CommitUnknown { version, .. } = error else { assert false; return }
+                assert version == at_version(1)
+                let next = try maat.app.apply_change_set(at_version(0), setup()?)
+                assert next.err() == .Some(.Store(.ReopenRequired))
+                let said = try maat.app.say(.Person, prose("続けたい")?)
+                assert said.is_err()
+                assert (try maat.app.ModelStore.load()).is_err()
+                assert (try maat.app.HistoryStore.trail()).is_err()
+            }
+        }
+        assert reopen(root)?.version() == at_version(0)
+    }
+}
+
+test "a line that could not be truncated is settled on the next opening" {
+    provide { std.sys.Host } {
+        let dir = std.r#test.TempDir.with_prefix("maat-storage")?
+        defer dir.close()?
+        let root = dir.path()
+        provide { FailSyncAndTruncate } {
+            let outcome = apply_first(root)?
+            let .Some(error) = outcome.err() else { assert false; return }
+            let .CommitUnknown { .. } = error else { assert false; return }
+        }
+        assert reopen(root)?.version() == at_version(1)
+        assert text_of("$root/rdra.maat")? == history(root)?.records()[0].after().rdra().as_str()
+    }
+}
+
+test "a file that disappeared keeps the directory closed and nothing is written" {
+    provide { std.sys.Host } {
+        for name in ["decisions.maat", "rdra.maat"] {
+            let dir = std.r#test.TempDir.with_prefix("maat-storage")?
+            defer dir.close()?
+            let root = dir.path()
+            seed(root)?
+            let journal = text_of("$root/history.jsonl")?
+            let mark = text_of("$root/applied")?
+            std.sys.Fs.remove("$root/$name")?
+            let error = open_error(root)?
+            let .MissingSource { name: missing, .. } = error else { assert false; return }
+            assert missing == name
+            assert !std.sys.Fs.exists("$root/$name")?
+            assert text_of("$root/history.jsonl")? == journal
+            assert text_of("$root/applied")? == mark
+        }
+    }
+}
+
+test "a written file that disappeared before the applied sequence keeps the directory closed" {
+    provide { std.sys.Host } {
+        let dir = std.r#test.TempDir.with_prefix("maat-storage")?
+        defer dir.close()?
+        let root = dir.path()
+        seed(root)?
+        std.sys.Fs.remove("$root/applied")?
+        std.sys.Fs.remove("$root/rdra.maat")?
+        let .MissingSource { .. } = open_error(root)? else { assert false; return }
+        assert !std.sys.Fs.exists("$root/rdra.maat")?
+    }
+}
+
+test "a file that was empty in the last record may be absent, and an emptied file is a manual edit" {
+    provide { std.sys.Host } {
+        let dir = std.r#test.TempDir.with_prefix("maat-storage")?
+        defer dir.close()?
+        let root = dir.path()
+        provide { maat.storage.Directory(root), maat.storage.SystemTime } {
+            let _ = maat.app.apply_change_set(at_version(0), change([.AddElement(actor("会員")?)])?)?
+        }
+        assert !std.sys.Fs.exists("$root/decisions.maat")?
+        assert reopen(root)?.version() == at_version(1)
+        put("$root/rdra.maat", "")?
+        assert reopen(root)?.version() == at_version(2)
+        assert history(root)?.records()[1].action() == .ManualEdit
+    }
+}
+
+test "an edit made between the two replacements is kept as a manual edit" {
+    provide { std.sys.Host } {
+        let dir = std.r#test.TempDir.with_prefix("maat-storage")?
+        defer dir.close()?
+        let root = dir.path()
+        seed(root)?
+        let path = "$root/rdra.maat"
+        let edited: str = "# 利用者のメモ\n${text_of(path)?}"
+        provide { EditBetweenReplacements(path.clone(), edited.clone()) } {
+            provide { maat.storage.Directory(root), maat.storage.SystemTime } {
+                let outcome = try maat.app.apply_change_set(at_version(2), renamed()?)
+                let .Some(error) = outcome.err() else { assert false; return }
+                let .CommittedButNotWritten { cause, .. } = error else { assert false; return }
+                assert cause == .Diverged
+            }
+        }
+        assert text_of(path)? == edited
+        assert reopen(root)?.version() == at_version(4)
+        assert text_of(path)? == edited
+        let last = history(root)?.records()[3].clone()
+        assert last.action() == .ManualEdit
+        assert last.after().rdra().as_str() == edited
+    }
+}

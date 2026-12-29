@@ -46,6 +46,52 @@ pub fn assemble(tree: maat.dsl.tree.Tree) -> maat.dsl.Document<maat.core.Decisio
     maat.dsl.Document.new(move model, tree.notes.clone())
 }
 
+// assemble は最初の違反で止まるので、重複の全件はここで集める
+pub fn repeats(tree: maat.dsl.tree.Tree) -> Vec<maat.dsl.lexer.Span> {
+    let found: Vec<maat.dsl.lexer.Span> = []
+    let requirements: Vec<maat.core.RequirementId> = []
+    for block in tree.requirements {
+        note(mut requirements, block.id.value, block.id.span, mut found)
+        repeated_names(block.sources, mut found)
+    }
+    let questions: Vec<maat.core.QuestionId> = []
+    let assumptions: Vec<maat.core.AssumptionId> = []
+    let evidence: Vec<maat.core.EvidenceId> = []
+    for block in tree.questions {
+        note(mut questions, block.id.value, block.id.span, mut found)
+        let criteria: Vec<maat.core.CriterionId> = []
+        for line in block.criteria { note(mut criteria, line.id.value, line.id.span, mut found) }
+        let options: Vec<maat.core.OptionId> = []
+        for line in block.alternatives {
+            note(mut options, line.id.value, line.id.span, mut found)
+            repeated_names(line.affects, mut found)
+            let measured: Vec<maat.core.CriterionId> = []
+            for item in line.assessments { note(mut measured, item.criterion.value, item.criterion.span, mut found) }
+        }
+        for line in block.assumptions { note(mut assumptions, line.id.value, line.id.span, mut found) }
+        for line in block.evidence {
+            note(mut evidence, line.id.value, line.id.span, mut found)
+            repeated_names(line.supports, mut found)
+        }
+    }
+    let decisions: Vec<maat.core.QuestionId> = []
+    for block in tree.decisions { note(mut decisions, block.question.value, block.question.span, mut found) }
+    found
+}
+
+priv fn repeated_names<T: std.Eq + std.Clone>(written: Vec<maat.dsl.tree.Name<T>>, mut found: Vec<maat.dsl.lexer.Span>) {
+    let seen: Vec<T> = []
+    for name in written { note(mut seen, name.value, name.span, mut found) }
+}
+
+priv fn note<T: std.Eq + std.Clone>(mut seen: Vec<T>, item: T, span: maat.dsl.lexer.Span, mut found: Vec<maat.dsl.lexer.Span>) {
+    if seen.contains(item) {
+        found.push(span)
+    } else {
+        seen.push(item.clone())
+    }
+}
+
 priv fn requirement(block: maat.dsl.tree.RequirementBlock) -> maat.core.Requirement fails { Rejection } {
     let sources: Vec<maat.core.ElementRef> = []
     let marks: Vec<Mark> = []
@@ -60,7 +106,7 @@ priv fn requirement(block: maat.dsl.tree.RequirementBlock) -> maat.core.Requirem
 
 priv fn question(block: maat.dsl.tree.QuestionBlock) -> maat.core.Question fails { Rejection } {
     let definitions: Vec<Mark> = []
-    let supported: Vec<Mark> = []
+    let references: Vec<Mark> = []
     let criteria: Vec<maat.core.Criterion> = []
     for line in block.criteria {
         criteria.push(maat.core.Criterion.new(line.id.value.clone(), line.label.value.clone()))
@@ -70,6 +116,9 @@ priv fn question(block: maat.dsl.tree.QuestionBlock) -> maat.core.Question fails
     for line in block.alternatives {
         alternatives.push(alternative(line)?)
         definitions.push(Mark { subject: .Alternative(line.id.value.clone()), span: line.id.span })
+        for item in line.assessments {
+            references.push(Mark { subject: .Criterion(item.criterion.value.clone()), span: item.criterion.span })
+        }
     }
     let assumptions: Vec<maat.core.Assumption> = []
     for line in block.assumptions {
@@ -80,7 +129,7 @@ priv fn question(block: maat.dsl.tree.QuestionBlock) -> maat.core.Question fails
     for line in block.evidence {
         evidence.push(evidence_of(line)?)
         definitions.push(Mark { subject: .Evidence(line.id.value.clone()), span: line.id.span })
-        for name in line.supports { supported.push(Mark { subject: .Alternative(name.value.clone()), span: name.span }) }
+        for name in line.supports { references.push(Mark { subject: .Alternative(name.value.clone()), span: name.span }) }
     }
     maat.core.Question.new(
         block.id.value.clone(),
@@ -92,7 +141,7 @@ priv fn question(block: maat.dsl.tree.QuestionBlock) -> maat.core.Question fails
         move evidence,
     ) catch {
         violation => {
-            let marks = if violation is .Unknown(_) { supported.clone() } else { definitions.clone() }
+            let marks = if violation is .Unknown(_) { references.clone() } else { definitions.clone() }
             fail rejected(violation, marks, block.id.span)
         },
     }
@@ -105,7 +154,13 @@ priv fn alternative(line: maat.dsl.tree.AlternativeLine) -> maat.core.Alternativ
         affects.push(name.value.clone())
         marks.push(Mark { subject: .Element(name.value.clone()), span: name.span })
     }
-    maat.core.Alternative.new(line.id.value.clone(), line.label.value.clone(), move affects) catch {
+    let assessments: Vec<maat.core.Assessment> = []
+    for item in line.assessments {
+        assessments.push(maat.core.Assessment.new(item.criterion.value.clone(), item.statement.value.clone()))
+        let subject: maat.core.Subject = .Assessment { option: line.id.value.clone(), criterion: item.criterion.value.clone() }
+        marks.push(Mark { subject, span: item.criterion.span })
+    }
+    maat.core.Alternative.new(line.id.value.clone(), line.label.value.clone(), move affects, move assessments) catch {
         violation => fail rejected(violation, marks, line.id.span),
     }
 }
@@ -144,6 +199,7 @@ priv fn rejected(violation: maat.core.Violation, marks: Vec<Mark>, fallback: maa
         .RefusedAssumption { .. } => .None,
         .RequirementInUse { .. } => .None,
         .AdoptedOption { .. } => .None,
+        .CriterionInUse { .. } => .None,
     }
     let span = fallback
     if subject is .Some(wanted) {
