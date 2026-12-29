@@ -1,0 +1,174 @@
+namespace maat.spec.core
+
+priv fn reviewed(
+    before: str,
+    after: str,
+    changes: Vec<maat.core.ElementChange>,
+) -> (maat.core.DecisionModel, Vec<maat.core.HistoryRecord>) fails {
+    maat.dsl.lexer.SyntaxError,
+    maat.dsl.assembler.Rejection,
+} {
+    let old = maat.spec.model(before)?
+    old.review_changes(maat.spec.model(after)?, changes, maat.core.Timestamp.from_millis(7))
+}
+
+priv fn trigger(model: maat.core.DecisionModel) -> maat.core.Change fails { maat.core.InvalidId, NotFound } {
+    let .Some(decision) = model.decision(maat.spec.question_id()?) else { fail NotFound {} }
+    let .NeedsReview(state) = decision else { fail NotFound {} }
+    state.cause().to_owned()
+}
+
+priv fn expect_cause(before: str, after: str, changes: Vec<maat.core.ElementChange>, expected: maat.core.Change) fails {
+    maat.core.InvalidId,
+    maat.dsl.lexer.SyntaxError,
+    maat.dsl.assembler.Rejection,
+    NotFound,
+} {
+    assert before != after || !changes.is_empty()
+    let (next, records) = reviewed(before, after, changes)?
+    assert trigger(next)? == expected
+    assert records.len() == 1
+    assert records[0].from() == .Decided && records[0].to() == .NeedsReview
+    assert records[0].at() == maat.core.Timestamp.from_millis(7)
+    assert records[0].previous().is_some()
+}
+
+priv fn expect_kept(before: str, after: str, changes: Vec<maat.core.ElementChange>) fails {
+    maat.dsl.lexer.SyntaxError,
+    maat.dsl.assembler.Rejection,
+} {
+    let (next, records) = reviewed(before, after, changes)?
+    assert records.is_empty()
+    assert next == maat.spec.model(after)?
+}
+
+priv fn element(raw: str) -> maat.core.ElementRef fails { maat.core.InvalidId } { maat.core.ElementRef.parse(raw)? }
+
+priv fn need() -> maat.core.Target fails { maat.core.InvalidId } {
+    .Requirement(maat.core.RequirementId.parse("extend-online")?)
+}
+
+priv fn assumed() -> maat.core.Target fails { maat.core.InvalidId } {
+    .Assumption(maat.core.AssumptionId.parse("few-reserved")?)
+}
+
+priv fn shown() -> maat.core.Target fails { maat.core.InvalidId } {
+    .Evidence(maat.core.EvidenceId.parse("reservation-count")?)
+}
+
+priv fn assumption_line() -> str { "  assumption few-reserved \"予約が入る本は少ない\" unverified\n" }
+
+priv fn evidence_line() -> str { "  evidence reservation-count \"予約件数の集計\" { supports reject }\n" }
+
+test "a removed assumption marks the decision for review" {
+    let text = maat.spec.example()
+    expect_cause(text, text.replace(assumption_line(), ""), [], .Removed(assumed()?))?
+}
+
+test "removed evidence marks the decision for review" {
+    let text = maat.spec.example()
+    expect_cause(text, text.replace(evidence_line(), ""), [], .Removed(shown()?))?
+}
+
+test "an element dropped from the adopted option marks the decision for review" {
+    let text = maat.spec.example()
+    let edited = text.replace("\"認めない\" { affects can-extend }", "\"認めない\"")
+    expect_cause(text, edited, [.Removed(element("can-extend")?)], .Removed(.Element(element("can-extend")?)))?
+    expect_kept(text, edited, [])?
+}
+
+test "changed statements and summaries mark the decision for review" {
+    let text = maat.spec.example()
+    expect_cause(text, text.replace("貸出を延長したい", "貸出を二週間延長したい"), [], .Changed(need()?))?
+    expect_cause(text, text.replace("from member", "from staff"), [], .Changed(need()?))?
+    expect_cause(text, text.replace("予約が入る本は少ない", "予約はまれ"), [], .Changed(assumed()?))?
+    expect_cause(text, text.replace("unverified", "falsified"), [], .Changed(assumed()?))?
+    expect_cause(text, text.replace("予約件数の集計", "直近の予約件数"), [], .Changed(shown()?))?
+    expect_cause(text, text.replace("supports reject", "supports allow-once"), [], .Changed(shown()?))?
+}
+
+test "a removed requirement marks the decision for review" {
+    let text = maat.spec.example()
+    let edited = text.replace("requirement extend-online \"", "requirement renamed \"").replace("  requirement extend-online\n", "  requirement renamed\n")
+    expect_cause(text, edited, [], .Removed(need()?))?
+}
+
+test "no change, additions and reordering leave the decision decided" {
+    let text = maat.spec.example().replace("from member", "from member, staff").replace("supports reject", "supports reject, allow-once")
+    expect_kept(text, text, [])?
+    expect_kept(text, text.replace("from member, staff", "from staff, member"), [])?
+    expect_kept(text, text.replace("supports reject, allow-once", "supports allow-once, reject"), [])?
+    expect_kept(text, text.replace("  assumption few", "  assumption more \"追加の前提\" unverified\n  assumption few"), [])?
+    expect_kept(text, text.replace("  evidence reservation", "  evidence more \"追加の根拠\"\n  evidence reservation"), [])?
+}
+
+test "a change reached only indirectly leaves the decision decided" {
+    let text = maat.spec.example()
+    for name in ["loan", "member", "loan-kind"] {
+        expect_kept(text, text, [.Changed(element(name)?)])?
+        expect_kept(text, text, [.Removed(element(name)?)])?
+    }
+}
+
+test "the first cause is chosen in a fixed order" {
+    let text = maat.spec.example().replace("\"認めない\" { affects can-extend }", "\"認めない\" { affects can-extend, loan }")
+    let edited = text.replace("予約が入る本は少ない", "予約はまれ").replace("予約件数の集計", "直近の予約件数")
+    let changes: Vec<maat.core.ElementChange> = [.Changed(element("loan")?), .Changed(element("can-extend")?), .Removed(element("can-extend")?)]
+    let reversed: Vec<maat.core.ElementChange> = [.Removed(element("can-extend")?), .Changed(element("can-extend")?), .Changed(element("loan")?)]
+    expect_cause(text, edited.replace("来館せずに", "自宅から"), changes, .Changed(need()?))?
+    expect_cause(text, edited, changes, .Removed(.Element(element("can-extend")?)))?
+    expect_cause(text, edited, reversed, .Removed(.Element(element("can-extend")?)))?
+    expect_cause(text, edited, [], .Changed(assumed()?))?
+}
+
+test "only a decision decided both before and after is marked" {
+    let decided = maat.spec.example()
+    let open = maat.spec.undecided()
+    let changes: Vec<maat.core.ElementChange> = [.Changed(element("can-extend")?)]
+    expect_kept(open, open, changes)?
+    expect_kept(open, decided, changes)?
+    expect_kept(decided, open, changes)?
+    let withdrawn = "${open}decision extension-scope withdrawn {\n  reason \"中止\"\n}\n"
+    expect_kept(withdrawn, withdrawn, changes)?
+    let already = maat.spec.stale(maat.spec.model(decided)?)?
+    let (same, records) = already.review_changes(already.clone(), changes, maat.core.Timestamp.from_millis(9))
+    assert records.is_empty() && same == already
+}
+
+test "an assumption transition counts as a change" {
+    let before = maat.spec.model(maat.spec.example())?
+    let after = before.clone().verify_assumption(maat.core.AssumptionId.parse("few-reserved")?)?
+    let (next, records) = before.review_changes(move after, [], maat.core.Timestamp.from_millis(7))
+    assert records.len() == 1
+    assert trigger(next)? == .Changed(assumed()?)
+}
+
+test "switching the question to another requirement marks the decision for review" {
+    let text = maat.spec.example()
+    let other = "requirement other \"別の要求\" {\n}\n\n$text"
+    let switched = other.replace("  requirement extend-online\n", "  requirement other\n")
+    expect_cause(other, switched, [], .Removed(need()?))?
+}
+
+priv fn resolved(model: maat.core.DecisionModel) -> maat.core.Resolution fails { maat.core.InvalidId, NotFound } {
+    let .Some(decision) = model.decision(maat.spec.question_id()?) else { fail NotFound {} }
+    match decision {
+        .Decided(state) => state.resolution().to_owned(),
+        .NeedsReview(state) => state.previous().to_owned(),
+        _ => fail NotFound {},
+    }
+}
+
+test "the history record keeps the resolution from before the change" {
+    let text = maat.spec.example()
+    let edited = text
+        .replace("adopt reject", "adopt allow-once")
+        .replace("予約者の待ち時間を優先する", "利用者の要望に応える")
+        .replace("延長できない会員が来館する", "予約者の待ち時間が延びる")
+        .replace("予約が入る本は少ない", "予約はまれ")
+    let old = maat.spec.model(text)?
+    let new = maat.spec.model(edited)?
+    let (next, records) = reviewed(text, edited, [])?
+    assert records[0].previous() == .Some(resolved(old)?)
+    assert resolved(next)? == resolved(new)?
+}

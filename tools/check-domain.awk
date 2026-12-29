@@ -243,13 +243,19 @@ function check_type(i,    kind, name, vis, open, close_at, k, nest, angle, field
     return close_at + 1
 }
 
+function starts_item(j) {
+    if (tok[j] ~ /^(pub|priv|linear|@|namespace|test|needs)$/ || (tok[j] in unsupported)) return 1
+    return tok[j] ~ /^(fn|struct|enum|type|const)$/ && tok[j + 1] ~ /^[A-Za-z_]/
+}
+
 function check_alias(i,    name, vis, j) {
     name = tok[i + 1]
     vis = visibility(i)
     if (vis == "bare") report(at[i], name " must be declared pub or priv")
-    for (j = i + 2; j <= count; j++) {
-        if (tok[j] ~ /^(pub|priv|@|namespace|test)$/) break
-        if (vis != "priv" && (tok[j] in primitive)) report(at[j], "public item " name " exposes the primitive type " tok[j])
+    if (vis != "priv") {
+        for (j = i + 2; j <= count && !starts_item(j); j++) {
+            if (tok[j] in primitive) report(at[j], "public item " name " exposes the primitive type " tok[j])
+        }
     }
-    return j
+    return i + 2
 }

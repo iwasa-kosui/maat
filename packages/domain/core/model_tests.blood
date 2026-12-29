@@ -10,72 +10,25 @@ priv fn choice() -> maat.core.Resolution fails { maat.core.InvalidId, maat.core.
     )
 }
 
-priv fn element(raw: str) -> maat.core.Target fails { maat.core.InvalidId } { .Element(maat.core.ElementRef.parse(raw)?) }
-
-priv fn invalidated(change: maat.core.Change) -> maat.core.DecisionStatus fails {
-    maat.core.InvalidId,
-    maat.dsl.lexer.SyntaxError,
-    maat.dsl.assembler.Rejection,
-    NotFound,
-} {
-    let (next, records) = maat.spec.model(maat.spec.example())?.invalidate(change, now())
-    let status = maat.spec.status(next)?
-    let expected: u64 = if status == .NeedsReview { 1 } else { 0 }
-    assert records.len() == expected
-    status
-}
-
-test "a change to anything a decision refers to directly marks it for review" {
-    let targets: Vec<maat.core.Target> = [
-        element("can-extend")?,
-        .Requirement(maat.core.RequirementId.parse("extend-online")?),
-        .Assumption(maat.core.AssumptionId.parse("few-reserved")?),
-        .Evidence(maat.core.EvidenceId.parse("reservation-count")?),
-    ]
-    for target in targets {
-        assert invalidated(.Changed(target.clone()))? == .NeedsReview
-        assert invalidated(.Removed(target.clone()))? == .NeedsReview
-    }
-}
-
-test "a change reached only indirectly leaves the decision decided" {
-    let targets: Vec<maat.core.Target> = [
-        element("loan")?,
-        element("member")?,
-        element("loan-kind")?,
-        .Requirement(maat.core.RequirementId.parse("other")?),
-        .Assumption(maat.core.AssumptionId.parse("other")?),
-        .Evidence(maat.core.EvidenceId.parse("other")?),
-    ]
-    for target in targets {
-        assert invalidated(.Changed(target.clone()))? == .Decided
-        assert invalidated(.Removed(target.clone()))? == .Decided
-    }
-}
-
-test "only decided decisions are marked for review" {
-    let change: maat.core.Change = .Changed(element("can-extend")?)
-    let open = maat.spec.model(maat.spec.undecided())?
-    let (still_open, none) = open.clone().invalidate(change, now())
-    assert maat.spec.status(still_open)? == .Considering && none.is_empty()
-    let (closed, _) = open.clone().withdraw(maat.spec.question_id()?, maat.core.Prose.parse("中止")?, now())?
-    let (still_closed, skipped) = closed.invalidate(change, now())
-    assert maat.spec.status(still_closed)? == .Withdrawn && skipped.is_empty()
-    let (stale, first) = maat.spec.model(maat.spec.example())?.invalidate(change, now())
-    let (same, second) = stale.clone().invalidate(change, now())
-    assert first.len() == 1 && second.is_empty() && same == stale
-}
-
 test "the model walks through every allowed transition" {
     let start = maat.spec.model(maat.spec.undecided())?
     let (decided, _) = start.decide(maat.spec.question_id()?, choice()?, now())?
     assert maat.spec.status(decided)? == .Decided
-    let (stale, _) = decided.invalidate(.Removed(element("can-extend")?), now())
+    let stale = maat.spec.stale(decided)?
     let (again, _) = stale.clone().reaffirm(maat.spec.question_id()?, now())?
     assert maat.spec.status(again)? == .Decided
     let (open, record) = stale.reopen(maat.spec.question_id()?, now())?
     assert maat.spec.status(open)? == .Considering
     assert record.previous().is_some()
+}
+
+test "a loaded needs-review without its adopted option can only be reopened" {
+    let text = "${maat.spec.undecided()}decision extension-scope needs-review {\n  adopt gone\n  reason \"r\"\n  accept \"a\"\n  cause changed element can-extend\n}\n"
+    let loaded = maat.spec.model(text)?
+    let failure = (try loaded.clone().reaffirm(maat.spec.question_id()?, now())).err()
+    assert failure == .Some(.Unknown(.Alternative(maat.core.OptionId.parse("gone")?)))
+    let (open, _) = loaded.reopen(maat.spec.question_id()?, now())?
+    assert maat.spec.status(open)? == .Considering
 }
 
 priv fn refusals(model: maat.core.DecisionModel) -> Vec<bool> fails { maat.core.InvalidId, maat.core.BlankText } {
@@ -95,7 +48,7 @@ priv fn refusals(model: maat.core.DecisionModel) -> Vec<bool> fails { maat.core.
 test "transitions that a status does not allow are refused" {
     let open = maat.spec.model(maat.spec.undecided())?
     let decided = maat.spec.model(maat.spec.example())?
-    let (stale, _) = decided.clone().invalidate(.Changed(element("can-extend")?), now())
+    let stale = maat.spec.stale(decided)?
     let (closed, _) = open.clone().withdraw(maat.spec.question_id()?, maat.core.Prose.parse("中止")?, now())?
     assert refusals(open)? == [false, false, true, true]
     assert refusals(decided)? == [true, true, true, true]
