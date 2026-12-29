@@ -1,0 +1,280 @@
+namespace maat.diagram
+
+const PORT_GAP: i64 = 16
+
+@derive(Copy, std.Eq)
+pub enum Tone {
+    Plain
+    Muted
+    Accent
+}
+
+priv struct Wire {
+    edge: u64
+    from: u64
+    to: u64
+    dashed: bool
+    tone: Tone
+    lu: i64
+    lv: i64
+    route: Route
+}
+
+@derive(Copy)
+priv struct Slot {
+    node: u64
+    side: Side
+    toward: i64
+    offset: i64
+    fixed: bool
+}
+
+priv struct Ports {
+    slots: Vec<Slot>
+    source: Vec<u64>
+    target: Vec<u64>
+    shared_source: Vec<bool>
+    shared_target: Vec<bool>
+}
+
+@derive(Copy)
+priv struct SelfLoop {
+    edge: u64
+    node: u64
+    side: Side
+    half: i64
+    rise: i64
+}
+
+priv fn bundle_key(wire: Wire, node: u64, side: Side, outgoing: bool) -> u64 {
+    let tone: u64 = match wire.tone { .Plain => 0, .Muted => 1, .Accent => 2 }
+    let dashed: u64 = if wire.dashed { 1 } else { 0 }
+    let way: u64 = if outgoing { 1 } else { 0 }
+    (((node * 4 + side_index(side)) * 2 + way) * 2 + dashed) * 3 + tone
+}
+
+priv fn is_straight(grid: Grid, wire: Wire) -> bool {
+    let a = coarse_port(grid.cells[wire.from], wire.route.exit)
+    let b = coarse_port(grid.cells[wire.to], wire.route.entry)
+    straightened(turns(a, b, wire.route.entry, wire.route.via)).len() == 2
+}
+
+priv fn heading(grid: Grid, wire: Wire, outgoing: bool) -> i64 {
+    let a = coarse_port(grid.cells[wire.from], wire.route.exit)
+    let b = coarse_port(grid.cells[wire.to], wire.route.entry)
+    let path = straightened(turns(a, b, wire.route.entry, wire.route.via))
+    if path.len() < 3 { return 0 }
+    let side = if outgoing { wire.route.exit } else { wire.route.entry }
+    let near = if outgoing { path[0] } else { path[path.len() - 1] }
+    let far = if outgoing { path[2] } else { path[path.len() - 3] }
+    if along_u(side) { far.v - near.v } else { far.u - near.u }
+}
+
+// Edges leaving, or entering, the same side share one port and branch from a common trunk.
+priv fn make_ports(grid: Grid, wires: Vec<Wire>) -> Ports {
+    let sizes: Map<u64, u64> = Map.new()
+    for wire in wires {
+        let out = bundle_key(wire, wire.from, wire.route.exit, true)
+        let into = bundle_key(wire, wire.to, wire.route.entry, false)
+        sizes.insert(out, (sizes.lookup(out) ?? 0) + 1)
+        sizes.insert(into, (sizes.lookup(into) ?? 0) + 1)
+    }
+    let ports = Ports { slots: [], source: [], target: [], shared_source: [], shared_target: [] }
+    let bundles: Map<u64, u64> = Map.new()
+    let paired: Set<str> = Set.new()
+    for wire in wires {
+        let out = bundle_key(wire, wire.from, wire.route.exit, true)
+        let into = bundle_key(wire, wire.to, wire.route.entry, false)
+        let leaving = sizes.lookup(out) ?? 0
+        let entering = sizes.lookup(into) ?? 0
+        let at_source = leaving > 1 && leaving >= entering
+        let at_target = !at_source && entering > 1
+        if at_source && !paired.insert("$out:${wire.to}") { at_source = false }
+        if at_target && !paired.insert("$into:${wire.from}") { at_target = false }
+        for end in 0..2 {
+            let outgoing = end == 0
+            let shared = if outgoing { at_source } else { at_target }
+            let key = if outgoing { out } else { into }
+            let slot = ports.slots.len()
+            let joined: Option<u64> = .None
+            if shared { joined = bundles.lookup(key) }
+            if joined is .Some(found) {
+                slot = found
+            } else {
+                if shared { bundles.insert(key, slot) }
+                ports.slots.push(Slot {
+                    node: if outgoing { wire.from } else { wire.to },
+                    side: if outgoing { wire.route.exit } else { wire.route.entry },
+                    toward: heading(grid, wire, outgoing),
+                    offset: 0,
+                    fixed: false,
+                })
+            }
+            if outgoing { ports.source.push(slot) } else { ports.target.push(slot) }
+        }
+        ports.shared_source.push(at_source)
+        ports.shared_target.push(at_target)
+    }
+    ports
+}
+
+priv fn centred_offset(index: u64, count: u64, gap: i64) -> i64 {
+    (2 * index.to_i64() - count.to_i64() + 1) * gap / 2
+}
+
+priv fn pair_key(wire: Wire, count: u64) -> u64 {
+    let low = std.num.min(wire.from, wire.to)
+    let high = std.num.max(wire.from, wire.to)
+    low * count + high
+}
+
+// A straight edge needs the same offset at both ends, so those are fixed first.
+priv fn fix_straight(grid: Grid, wires: Vec<Wire>, least: Spot, mut ports: Ports, mut clear: Vec<i64>) {
+    let count = grid.cells.len()
+    let total: Map<u64, u64> = Map.new()
+    let gaps: Map<u64, i64> = Map.new()
+    let straight: Vec<bool> = []
+    for wire in wires {
+        let flat = is_straight(grid, wire)
+        straight.push(flat)
+        if !flat { continue }
+        let key = pair_key(wire, count)
+        total.insert(key, (total.lookup(key) ?? 0) + 1)
+        let across = if along_u(wire.route.exit) { wire.lv } else { wire.lu }
+        let floor = if along_u(wire.route.exit) { least.v } else { least.u }
+        let gap = std.num.max(floor, if across == 0 { PORT_GAP } else { round4(across + 8) })
+        gaps.insert(key, std.num.max(gaps.lookup(key) ?? PORT_GAP, gap))
+    }
+    let taken: Map<u64, u64> = Map.new()
+    for i in 0..wires.len() {
+        if !straight[i] { continue }
+        let key = pair_key(wires[i], count)
+        let index = taken.lookup(key) ?? 0
+        taken.insert(key, index + 1)
+        let offset = centred_offset(index, total.lookup(key) ?? 1, gaps.lookup(key) ?? PORT_GAP)
+        let across = if along_u(wires[i].route.exit) { wires[i].lv } else { wires[i].lu }
+        for slot in [ports.source[i], ports.target[i]] {
+            ports.slots[slot].offset = offset
+            ports.slots[slot].fixed = true
+            let at = ports.slots[slot].node * 4 + side_index(ports.slots[slot].side)
+            // Another line this close would run under the caption of the straight one.
+            if across > 0 { clear[at] = std.num.max(clear[at], round4(across / 2 + 8)) }
+        }
+    }
+}
+
+@derive(Copy, std.Eq, std.Ord)
+priv struct SlotKey {
+    toward: i64
+    slot: u64
+}
+
+priv fn spread_ports(grid: Grid, wires: Vec<Wire>, loops: Vec<SelfLoop>, least: Spot, mut ports: Ports) {
+    let count = grid.cells.len()
+    let clear: Vec<i64> = []
+    for _ in 0..count * 4 {
+        clear.push(0)
+    }
+    fix_straight(grid, wires, least, mut ports, mut clear)
+    let held: Vec<Vec<u64>> = []
+    let gaps: Vec<i64> = []
+    let labelled: Vec<bool> = []
+    let captioned: Set<u64> = Set.new()
+    let blocked: Vec<i64> = []
+    for _ in 0..count * 4 {
+        held.push([])
+        gaps.push(PORT_GAP)
+        labelled.push(false)
+        blocked.push(0)
+    }
+    for i in 0..ports.slots.len() {
+        held[ports.slots[i].node * 4 + side_index(ports.slots[i].side)].push(i)
+    }
+    for i in 0..wires.len() {
+        for slot in [ports.source[i], ports.target[i]] {
+            let at = ports.slots[slot].node * 4 + side_index(ports.slots[slot].side)
+            if wires[i].lv == 0 || !captioned.insert(slot) { continue }
+            if labelled[at] { gaps[at] = std.num.max(gaps[at], round4(wires[i].lv + 4)) }
+            labelled[at] = true
+        }
+    }
+    for loop_edge in loops {
+        let at = loop_edge.node * 4 + side_index(loop_edge.side)
+        blocked[at] = std.num.max(blocked[at], loop_edge.half)
+    }
+    for at in 0..held.len() {
+        let gap = std.num.max(gaps[at], if at % 4 < 2 { least.v } else { least.u })
+        let below: Vec<SlotKey> = []
+        let above: Vec<SlotKey> = []
+        let low: i64 = 0 - blocked[at]
+        let high = blocked[at]
+        let pinned = blocked[at] > 0
+        for slot in held[at] {
+            let entry = ports.slots[slot]
+            if entry.fixed {
+                pinned = true
+                low = std.num.min(low, entry.offset)
+                high = std.num.max(high, entry.offset)
+            } else if entry.toward < 0 {
+                below.push(SlotKey { toward: entry.toward, slot })
+            } else {
+                above.push(SlotKey { toward: entry.toward, slot })
+            }
+        }
+        if clear[at] > gap {
+            low -= clear[at] - gap
+            high += clear[at] - gap
+        }
+        below.sort_by { a, b => a.cmp(b) }
+        above.sort_by { a, b => a.cmp(b) }
+        if pinned {
+            for i in 0..below.len() {
+                ports.slots[below[i].slot].offset = low - (below.len() - i).to_i64() * gap
+            }
+            for i in 0..above.len() {
+                ports.slots[above[i].slot].offset = high + (i + 1).to_i64() * gap
+            }
+        } else {
+            let total = below.len() + above.len()
+            for i in 0..total {
+                let slot = if i < below.len() { below[i].slot } else { above[i - below.len()].slot }
+                ports.slots[slot].offset = centred_offset(i, total, gap)
+            }
+        }
+    }
+}
+
+@derive(Copy)
+priv struct LoopLabel {
+    edge: u64
+    node: u64
+    lu: i64
+    lv: i64
+}
+
+// Loops nest: each outer one is wide enough to clear the labels of the inner ones.
+priv fn plan_loops(labels: Vec<LoopLabel>, grid: Grid, traffic: Traffic) -> Vec<SelfLoop> {
+    let out: Vec<SelfLoop> = []
+    for node in 0..grid.cells.len() {
+        let top = traffic.sides[node * 4 + side_index(.Top)]
+        let bottom = traffic.sides[node * 4 + side_index(.Bottom)]
+        let side: Side = if top != 0 && bottom == 0 { .Bottom } else { .Top }
+        let half: i64 = 0
+        let widest: i64 = 0
+        let rise: i64 = 0
+        let previous: i64 = 0
+        let any = false
+        for label in labels {
+            if label.node != node { continue }
+            let own = std.num.max(16, round4(label.lu / 2 + 10))
+            half = if any { std.num.max(std.num.max(half + 12, own), round4(widest / 2 + 8)) } else { own }
+            let step = std.num.max(24, round4((previous + label.lv) / 2 + 8))
+            rise = if any { rise + step } else { std.num.max(24, round4(label.lv / 2 + 14)) }
+            out.push(SelfLoop { edge: label.edge, node, side, half, rise })
+            widest = std.num.max(widest, label.lu)
+            previous = label.lv
+            any = true
+        }
+    }
+    out
+}

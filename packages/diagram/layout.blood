@@ -1,0 +1,752 @@
+namespace maat.diagram
+
+const CARD_MIN: i64 = 160
+const CARD_MAX: i64 = 216
+const CARD_CHROME: i64 = 56
+const DOT: i64 = 16
+const LANE_PAD: i64 = 16
+const MARGIN: i64 = 24
+const EDGE_FONT: u64 = 11
+const EDGE_TEXT_WIDTH: u64 = 96
+
+@derive(std.Eq, std.Show)
+pub enum RegionId {
+    Loose
+    Group(GroupId)
+    Lane(LaneId)
+}
+
+pub struct PlacedText {
+    pub frame: Frame
+    priv lines: Vec<str>
+}
+
+pub struct PlacedNode {
+    pub id: NodeId
+    pub frame: Frame
+    pub kind: Kind
+    pub emphasis: Emphasis
+    priv title: Vec<str>
+    priv sub: Vec<str>
+    priv attributes: Vec<str>
+    priv label: str
+    priv note: str
+}
+
+pub struct PlacedEdge {
+    pub id: EdgeId
+    pub from: NodeId
+    pub to: NodeId
+    pub style: LineStyle
+    pub tone: Tone
+    pub points: Vec<Point>
+    pub text: Option<PlacedText>
+    priv label: str
+}
+
+pub struct Region {
+    pub id: RegionId
+    pub frame: Frame
+    pub header: Frame
+    priv lines: Vec<str>
+}
+
+pub struct Layout {
+    pub canvas: Frame
+    pub nodes: Vec<PlacedNode>
+    pub edges: Vec<PlacedEdge>
+    pub regions: Vec<Region>
+}
+
+priv struct NodeSpec {
+    id: NodeId
+    label: str
+    note: str
+    kind: Kind
+    emphasis: Emphasis
+    band: u64
+    attributes: Vec<str>
+}
+
+priv struct EdgeSpec {
+    id: EdgeId
+    from: u64
+    to: u64
+    style: LineStyle
+    label: str
+}
+
+priv struct BandSpec {
+    id: RegionId
+    label: str
+}
+
+priv struct Card {
+    title: Vec<str>
+    sub: Vec<str>
+    attributes: Vec<str>
+    width: i64
+    height: i64
+}
+
+priv fn is_dot(kind: Kind) -> bool { kind is .Start | .End }
+
+priv fn card_width(nodes: Vec<NodeSpec>) -> i64 {
+    let widest = CARD_MIN
+    for node in nodes {
+        if is_dot(node.kind) { continue }
+        for part in node.label.split("\n") {
+            widest = std.num.max(widest, text_width(part, TITLE_FONT) + CARD_CHROME)
+        }
+        widest = std.num.max(widest, text_width(node.note, NOTE_FONT) + CARD_CHROME)
+        for name in node.attributes {
+            widest = std.num.max(widest, text_width(name, NOTE_FONT) + 24)
+        }
+    }
+    std.num.min(round4(widest), CARD_MAX)
+}
+
+priv fn measure_card(node: NodeSpec, width: i64) -> Card {
+    if is_dot(node.kind) { return Card { title: [], sub: [], attributes: [], width: DOT, height: DOT } }
+    let room = (width - CARD_CHROME).to_u64()
+    let title = clamp_lines(node.label, TITLE_FONT, room, 2)
+    let sub = clamp_lines(node.note, NOTE_FONT, room, 1)
+    let content = title.len().to_i64() * line_height(TITLE_FONT)
+    if !sub.is_empty() { content += line_height(NOTE_FONT) + 4 }
+    let height = std.num.max(48, round4(content + 24))
+    let attributes: Vec<str> = []
+    for name in node.attributes {
+        for line in clamp_lines(name, NOTE_FONT, (width - 24).to_u64(), 1) {
+            attributes.push(line.clone())
+        }
+    }
+    if !attributes.is_empty() {
+        height = round4(std.num.max(40, content + 20) + attributes.len().to_i64() * line_height(NOTE_FONT) + 16)
+    }
+    Card { title, sub, attributes, width, height }
+}
+
+priv struct Axis {
+    lo: Vec<i64>
+    hi: Vec<i64>
+    span: Vec<i64>
+    start: Vec<i64>
+    size: Vec<i64>
+    cell: Vec<i64>
+    cell_size: Vec<i64>
+    spacing: i64
+}
+
+priv fn open_axis(cells: u64) -> Axis {
+    let axis = Axis { lo: [], hi: [], span: [], start: [], size: [], cell: [], cell_size: [], spacing: 16 }
+    for _ in 0..=cells {
+        axis.lo.push(0)
+        axis.hi.push(0)
+        axis.span.push(0)
+        axis.start.push(0)
+        axis.size.push(0)
+    }
+    for _ in 0..cells {
+        axis.cell.push(0)
+        axis.cell_size.push(0)
+    }
+    axis
+}
+
+priv fn zone(mut values: Vec<i64>, at: u64, size: i64) {
+    values[at] = std.num.max(values[at], size)
+}
+
+// Gutters between cards share one width; those beside dots or between bands are sized on their own.
+priv fn size_gutters(mut axis: Axis, tracks: Vec<u64>, least: i64, apart: Vec<i64>, extra: Vec<i64>) {
+    let cells = axis.cell.len()
+    let widest = least
+    for g in 0..=cells {
+        let count = tracks[g].to_i64()
+        if count > 0 {
+            zone(mut axis.lo, g, 16)
+            zone(mut axis.hi, g, 16)
+        }
+        let need = axis.lo[g] + axis.hi[g] + std.num.max(count - 1, 0) * axis.spacing
+        axis.size[g] = round4(std.num.max(need, axis.span[g]))
+        if g > 0 && g < cells && apart[g] == 0 { widest = std.num.max(widest, axis.size[g]) }
+    }
+    for g in 0..=cells {
+        if apart[g] > 0 {
+            axis.size[g] = std.num.max(axis.size[g], apart[g])
+        } else if g > 0 && g < cells {
+            axis.size[g] = widest
+        }
+        axis.size[g] += extra[g]
+    }
+}
+
+priv fn place_axis(mut axis: Axis, origin: i64) -> i64 {
+    let cursor = origin
+    for g in 0..=axis.cell.len() {
+        axis.start[g] = cursor
+        cursor += axis.size[g]
+        if g < axis.cell.len() {
+            axis.cell[g] = cursor
+            cursor += axis.cell_size[g]
+        }
+    }
+    cursor
+}
+
+// How much room a label needs beside a card, given where the tracks already are.
+priv fn gutter_demand(tracks: Tracks, axis: Axis, column: bool, gutter: u64, level: i64, low_side: bool, need: i64) -> i64 {
+    let .Some(track) = nearest_track(tracks, column, gutter, level, low_side) else { return 0 }
+    let count = if column { tracks.columns[gutter] } else { tracks.rows[gutter] }
+    let beyond = if low_side { track } else { count - 1 - track }
+    std.num.max(need - beyond.to_i64() * axis.spacing, 0)
+}
+
+priv fn track_at(axis: Axis, gutter: u64, track: u64, count: u64, pad_lo: i64, pad_hi: i64) -> i64 {
+    let free = axis.size[gutter] - axis.lo[gutter] - axis.hi[gutter] - pad_lo - pad_hi
+    let used = (count.to_i64() - 1) * axis.spacing
+    axis.start[gutter] + pad_lo + axis.lo[gutter] + (free - used) / 2 + track.to_i64() * axis.spacing
+}
+
+priv fn screen(across: bool, at: Spot) -> Point {
+    if across { point_of(at.u, at.v) } else { point_of(at.v, at.u) }
+}
+
+priv fn screen_frame(across: bool, u: i64, v: i64, du: i64, dv: i64) -> Frame {
+    if across { frame_of(u, v, du, dv) } else { frame_of(v, u, dv, du) }
+}
+
+@derive(Copy)
+priv struct Box2 {
+    u: i64
+    v: i64
+    du: i64
+    dv: i64
+}
+
+priv fn port_at(box: Box2, side: Side, offset: i64) -> Spot {
+    match side {
+        .Back => Spot { u: box.u, v: box.v + box.dv / 2 + offset },
+        .Front => Spot { u: box.u + box.du, v: box.v + box.dv / 2 + offset },
+        .Top => Spot { u: box.u + box.du / 2 + offset, v: box.v },
+        .Bottom => Spot { u: box.u + box.du / 2 + offset, v: box.v + box.dv },
+    }
+}
+
+@derive(Copy, std.Eq, std.Ord)
+priv struct WireKey {
+    class: u64
+    span: u64
+    edge: u64
+}
+
+priv fn route_all(grid: Grid, edges: Vec<EdgeSpec>, mut traffic: Traffic) -> Vec<Route> {
+    let keys: Vec<WireKey> = []
+    for i in 0..edges.len() {
+        if edges[i].from == edges[i].to { continue }
+        let a = grid.cells[edges[i].from]
+        let b = grid.cells[edges[i].to]
+        let class: u64 = if b.col > a.col { if a.row == b.row { 0 } else { 1 } } else if a.col == b.col { 2 } else { 3 }
+        let span = std.num.max(a.col, b.col) - std.num.min(a.col, b.col)
+        keys.push(WireKey { class, span, edge: i })
+    }
+    keys.sort_by { a, b => a.cmp(b) }
+    let routes: Vec<Route> = []
+    for _ in 0..edges.len() {
+        routes.push(Route { exit: .Front, entry: .Back, via: [] })
+    }
+    for key in keys {
+        let edge = key.edge
+        let route = choose_route(grid, traffic, edges[edge].from, edges[edge].to)
+        record_route(grid, mut traffic, route, edges[edge].from, edges[edge].to)
+        routes[edge] = move route
+    }
+    routes
+}
+
+// `roomy` widens every spacing to the caption size, for graphs too crowded for the compact one.
+priv fn arrange(direction: Direction, nodes: Vec<NodeSpec>, edges: Vec<EdgeSpec>, bands: Vec<BandSpec>, roomy: bool) -> Layout {
+    let across = direction is .LeftToRight
+    let count = nodes.len()
+    let links: Vec<Link> = []
+    let dag: Vec<Link> = []
+    for edge in edges {
+        links.push(Link { from: edge.from, to: edge.to })
+    }
+    let flipped = back_edges(count, links)
+    for i in 0..links.len() {
+        dag.push(if flipped[i] { Link { from: links[i].to, to: links[i].from } } else { links[i] })
+    }
+    let belonging: Vec<u64> = []
+    let dots: Vec<bool> = []
+    for node in nodes {
+        belonging.push(node.band)
+        dots.push(is_dot(node.kind))
+    }
+    let lanes = !bands.is_empty() && bands[0].id is .Lane(_)
+    let loose: u64 = if !bands.is_empty() && bands[0].id is .Loose { 1 } else { 0 }
+    let grid = place_cells(belonging, bands.len(), loose, links, dag, dots, lanes)
+
+    let text: Vec<Vec<str>> = []
+    let wide: Vec<i64> = []
+    let tall: Vec<i64> = []
+    for edge in edges {
+        let lines = clamp_lines(edge.label, EDGE_FONT, EDGE_TEXT_WIDTH, 2)
+        let width: i64 = 0
+        for line in lines {
+            width = std.num.max(width, text_width(line, EDGE_FONT))
+        }
+        wide.push(if lines.is_empty() { 0 } else { round4(width + 16) })
+        tall.push(if lines.is_empty() { 0 } else { round4(lines.len().to_i64() * 14 + 6) })
+        text.push(move lines)
+    }
+
+    let traffic = Traffic { drawn: [], sides: [] }
+    for _ in 0..count * 4 {
+        traffic.sides.push(0)
+    }
+    let routes = route_all(grid, edges, mut traffic)
+
+    let wires: Vec<Wire> = []
+    let labels: Vec<LoopLabel> = []
+    for i in 0..edges.len() {
+        let lu = if across { wide[i] } else { tall[i] }
+        let lv = if across { tall[i] } else { wide[i] }
+        let from = edges[i].from
+        let to = edges[i].to
+        if from == to {
+            labels.push(LoopLabel { edge: i, node: from, lu, lv })
+            continue
+        }
+        let faded = nodes[from].emphasis == .Unaffected || nodes[to].emphasis == .Unaffected
+        wires.push(Wire {
+            edge: i,
+            from,
+            to,
+            dashed: edges[i].style == .Dashed,
+            tone: if faded { .Muted } else { .Plain },
+            lu,
+            lv,
+            route: Route { exit: routes[i].exit, entry: routes[i].entry, via: routes[i].via.clone() },
+        })
+    }
+    let loops = plan_loops(labels, grid, traffic)
+    let ports = make_ports(grid, wires)
+    let least = Spot { u: 0, v: 0 }
+    if roomy {
+        for wire in wires {
+            least = Spot { u: std.num.max(least.u, wire.lu + 8), v: std.num.max(least.v, wire.lv + 8) }
+        }
+    }
+    spread_ports(grid, wires, loops, least, mut ports)
+    let tracks = assign_tracks(grid, wires, mut ports)
+
+    let need_u: Vec<i64> = []
+    let need_v: Vec<i64> = []
+    for _ in 0..count {
+        need_u.push(0)
+        need_v.push(0)
+    }
+    for slot in ports.slots {
+        let need = 2 * dist(slot.offset, 0) + 16
+        if slot.offset == 0 { continue }
+        if along_u(slot.side) {
+            need_v[slot.node] = std.num.max(need_v[slot.node], round4(need))
+        } else {
+            need_u[slot.node] = std.num.max(need_u[slot.node], round4(need))
+        }
+    }
+    for loop_edge in loops {
+        need_u[loop_edge.node] = std.num.max(need_u[loop_edge.node], 2 * loop_edge.half + 24)
+    }
+
+    let width = card_width(nodes)
+    for i in 0..count {
+        if !is_dot(nodes[i].kind) { width = std.num.max(width, if across { need_u[i] } else { need_v[i] }) }
+    }
+    let cards: Vec<Card> = []
+    let common: i64 = 48
+    for i in 0..count {
+        let card = measure_card(nodes[i], width)
+        if !is_dot(nodes[i].kind) && card.attributes.is_empty() { common = std.num.max(common, card.height) }
+        cards.push(move card)
+    }
+    for i in 0..count {
+        if is_dot(nodes[i].kind) {
+            cards[i].width = std.num.max(DOT, if across { need_u[i] } else { need_v[i] })
+            cards[i].height = std.num.max(DOT, if across { need_v[i] } else { need_u[i] })
+            continue
+        }
+        if cards[i].attributes.is_empty() { cards[i].height = common }
+        cards[i].height = std.num.max(cards[i].height, if across { need_v[i] } else { need_u[i] })
+    }
+
+    let columns = open_axis(grid.cols)
+    let rows = open_axis(grid.rows)
+    for i in 0..count {
+        let cell = grid.cells[i]
+        zone(mut columns.cell_size, cell.col, if across { cards[i].width } else { cards[i].height })
+        zone(mut rows.cell_size, cell.row, if across { cards[i].height } else { cards[i].width })
+    }
+    for r in 0..grid.rows {
+        if rows.cell_size[r] == 0 { rows.cell_size[r] = if across { common } else { width } }
+    }
+
+    for i in 0..wires.len() {
+        let wire_lu = wires[i].lu
+        let wire_lv = wires[i].lv
+        if wire_lu == 0 { continue }
+        let a = grid.cells[wires[i].from]
+        let b = grid.cells[wires[i].to]
+        let exit = wires[i].route.exit
+        let entry = wires[i].route.entry
+        let corridor = false
+        for step in wires[i].route.via {
+            if !step.column { corridor = true }
+        }
+        let straight = is_straight(grid, wires[i])
+        if corridor && !along_u(exit) && !along_u(entry) && (ports.shared_source[i] || ports.shared_target[i]) {
+            let at_source = ports.shared_target[i]
+            let side = if at_source { exit } else { entry }
+            let cell = if at_source { a } else { b }
+            let slot = if at_source { ports.source[i] } else { ports.target[i] }
+            let g = if side == .Top { cell.row } else { cell.row + 1 }
+            let level = fine_port(cell, side, ports.slots[slot].offset).u
+            let demand = gutter_demand(tracks, rows, false, g, level, side == .Bottom, wire_lv + 20)
+            if side == .Bottom { zone(mut rows.lo, g, demand) } else { zone(mut rows.hi, g, demand) }
+        } else if corridor && along_u(exit) == along_u(entry) && !(ports.shared_source[i] || ports.shared_target[i]) {
+            rows.spacing = std.num.max(rows.spacing, round4(wire_lv + 6))
+            for step in wires[i].route.via {
+                if step.column { continue }
+                let g = (step.at / 4).to_u64()
+                zone(mut rows.lo, g, round4(wire_lv / 2 + 8))
+                zone(mut rows.hi, g, round4(wire_lv / 2 + 8))
+            }
+        } else if straight && !along_u(exit) {
+            zone(mut rows.span, std.num.min(a.row, b.row) + 1, wire_lv + 36)
+        } else if along_u(exit) && along_u(entry) {
+            let need = wire_lu + 20
+            let from = fine_port(a, exit, ports.slots[ports.source[i]].offset).v
+            let to = fine_port(b, entry, ports.slots[ports.target[i]].offset).v
+            if straight {
+                if dist(a.col.to_i64(), b.col.to_i64()) != 1 { continue }
+                let g = std.num.min(a.col, b.col) + 1
+                zone(mut columns.span, g, wire_lu + 32)
+                let source_low = exit == .Front
+                let near_source = gutter_demand(tracks, columns, true, g, from, source_low, need)
+                let near_target = gutter_demand(tracks, columns, true, g, to, !source_low, need)
+                if ports.shared_target[i] || !ports.shared_source[i] && near_source < near_target {
+                    if source_low { zone(mut columns.lo, g, near_source) } else { zone(mut columns.hi, g, near_source) }
+                } else {
+                    if source_low { zone(mut columns.hi, g, near_target) } else { zone(mut columns.lo, g, near_target) }
+                }
+            } else {
+                let at_source = ports.shared_target[i]
+                let low_side = if at_source { exit == .Front } else { entry == .Front }
+                let col = if at_source { a.col } else { b.col }
+                let g = if low_side { col + 1 } else { col }
+                let demand = gutter_demand(tracks, columns, true, g, if at_source { from } else { to }, low_side, need)
+                if low_side { zone(mut columns.lo, g, demand) } else { zone(mut columns.hi, g, demand) }
+            }
+        }
+    }
+    for loop_edge in loops {
+        let lv = if across { tall[loop_edge.edge] } else { wide[loop_edge.edge] }
+        let room = round4(loop_edge.rise + lv / 2 + 8)
+        let row = grid.cells[loop_edge.node].row
+        if loop_edge.side == .Top { zone(mut rows.hi, row, room) } else { zone(mut rows.lo, row + 1, room) }
+    }
+
+    let pad_lo: Vec<i64> = []
+    let pad_hi: Vec<i64> = []
+    for _ in 0..=grid.rows {
+        pad_lo.push(0)
+        pad_hi.push(0)
+    }
+    let tops: Vec<u64> = []
+    let bottoms: Vec<u64> = []
+    for _ in 0..bands.len() {
+        tops.push(grid.rows)
+        bottoms.push(0)
+    }
+    for i in 0..count {
+        let row = grid.cells[i].row
+        tops[nodes[i].band] = std.num.min(tops[nodes[i].band], row)
+        bottoms[nodes[i].band] = std.num.max(bottoms[nodes[i].band], row + 1)
+    }
+    let grouped = false
+    for b in 0..bands.len() {
+        match bands[b].id {
+            .Loose => {}
+            .Lane(_) => {
+                let first = grid.first[b]
+                if first > 0 { zone(mut pad_lo, first, LANE_PAD) }
+                zone(mut pad_hi, first, LANE_PAD)
+                zone(mut pad_lo, first + grid.count[b], LANE_PAD)
+            }
+            .Group(_) => {
+                if bottoms[b] == 0 { continue }
+                grouped = true
+                zone(mut pad_hi, tops[b], if across { 36 } else { 16 })
+                zone(mut pad_lo, bottoms[b], 16)
+            }
+        }
+    }
+    let dotted: Vec<bool> = []
+    for _ in 0..grid.cols {
+        dotted.push(true)
+    }
+    for i in 0..count {
+        if !dots[i] { dotted[grid.cells[i].col] = false }
+    }
+    if roomy {
+        columns.spacing = std.num.max(columns.spacing, round4(least.u))
+        rows.spacing = std.num.max(rows.spacing, round4(least.v))
+        for g in 0..=grid.cols {
+            zone(mut columns.lo, g, round4(least.u + 24))
+            zone(mut columns.hi, g, round4(least.u + 24))
+        }
+        for g in 0..=grid.rows {
+            zone(mut rows.lo, g, round4(least.v + 24))
+            zone(mut rows.hi, g, round4(least.v + 24))
+        }
+    }
+    let apart_columns: Vec<i64> = []
+    let extra_columns: Vec<i64> = []
+    for g in 0..=grid.cols {
+        let beside = g > 0 && g < grid.cols && (dotted[g - 1] || dotted[g])
+        apart_columns.push(if beside { 40 } else { 0 })
+        extra_columns.push(0)
+    }
+    let apart_rows: Vec<i64> = []
+    let extra_rows: Vec<i64> = []
+    for g in 0..=grid.rows {
+        let between = pad_lo[g] + pad_hi[g] > 0 && g > 0 && g < grid.rows
+        apart_rows.push(if between { 16 } else { 0 })
+        extra_rows.push(pad_lo[g] + pad_hi[g])
+    }
+    let least_column: i64 = if grouped && !across { 56 } else { 48 }
+    size_gutters(mut columns, tracks.columns, least_column, apart_columns, extra_columns)
+    let least_row: i64 = if across { 32 } else { 40 }
+    size_gutters(mut rows, tracks.rows, least_row, apart_rows, extra_rows)
+    if grouped && !across {
+        zone(mut columns.size, 0, 40)
+        zone(mut columns.size, grid.cols, 16)
+    }
+
+    let header: i64 = 0
+    if lanes {
+        for band in bands {
+            let lines = clamp_lines(band.label, NOTE_FONT, 144, 2)
+            let extent: i64 = 0
+            for line in lines {
+                extent = std.num.max(extent, if across { text_width(line, NOTE_FONT) } else { line_height(NOTE_FONT) * lines.len().to_i64() })
+            }
+            header = std.num.max(header, round4(extent + 32))
+        }
+    }
+    let total_u = place_axis(mut columns, header)
+    let total_v = place_axis(mut rows, 0)
+
+    let upright: Vec<bool> = []
+    for _ in 0..count {
+        upright.push(false)
+    }
+    for slot in ports.slots {
+        if !along_u(slot.side) { upright[slot.node] = true }
+    }
+    let boxes: Vec<Box2> = []
+    for i in 0..count {
+        let cell = grid.cells[i]
+        let du = if across { cards[i].width } else { cards[i].height }
+        let dv = if across { cards[i].height } else { cards[i].width }
+        if !dots[i] {
+            du = columns.cell_size[cell.col]
+            dv = rows.cell_size[cell.row]
+        }
+        let slack_u = columns.cell_size[cell.col] - du
+        let u = columns.cell[cell.col] + slack_u / 2
+        if is_dot(nodes[i].kind) && !upright[i] {
+            u = columns.cell[cell.col] + if nodes[i].kind == .Start { slack_u } else { 0 }
+        }
+        let v = rows.cell[cell.row] + (rows.cell_size[cell.row] - dv) / 2
+        boxes.push(Box2 { u, v, du, dv })
+    }
+
+    let paths: Vec<Vec<Point>> = []
+    for _ in 0..edges.len() {
+        paths.push([])
+    }
+    let shared_source: Vec<bool> = []
+    let shared_target: Vec<bool> = []
+    let tones: Vec<Tone> = []
+    for i in 0..edges.len() {
+        shared_source.push(false)
+        shared_target.push(false)
+        let faded = nodes[edges[i].from].emphasis == .Unaffected || nodes[edges[i].to].emphasis == .Unaffected
+        tones.push(if faded { .Muted } else { .Plain })
+    }
+    for i in 0..wires.len() {
+        let edge = wires[i].edge
+        let exit = wires[i].route.exit
+        let entry = wires[i].route.entry
+        let start = port_at(boxes[wires[i].from], exit, ports.slots[ports.source[i]].offset)
+        let end = port_at(boxes[wires[i].to], entry, ports.slots[ports.target[i]].offset)
+        let via: Vec<Via> = []
+        for k in 0..wires[i].route.via.len() {
+            let run = tracks.leg[i][k]
+            let column = tracks.runs[run].column
+            let g = tracks.runs[run].gutter
+            let track = tracks.runs[run].track
+            let at = if column {
+                track_at(columns, g, track, tracks.columns[g], 0, 0)
+            } else {
+                track_at(rows, g, track, tracks.rows[g], pad_lo[g], pad_hi[g])
+            }
+            via.push(Via { column, at })
+        }
+        for spot in straightened(turns(start, end, entry, via)) {
+            paths[edge].push(screen(across, spot))
+        }
+        shared_source[edge] = ports.shared_source[i]
+        shared_target[edge] = ports.shared_target[i]
+    }
+    for loop_edge in loops {
+        let box = boxes[loop_edge.node]
+        let middle = box.u + box.du / 2
+        let edge_v = if loop_edge.side == .Top { box.v } else { box.v + box.dv }
+        let outer = if loop_edge.side == .Top { box.v - loop_edge.rise } else { box.v + box.dv + loop_edge.rise }
+        for spot in [
+            Spot { u: middle - loop_edge.half, v: edge_v },
+            Spot { u: middle - loop_edge.half, v: outer },
+            Spot { u: middle + loop_edge.half, v: outer },
+            Spot { u: middle + loop_edge.half, v: edge_v },
+        ] {
+            paths[loop_edge.edge].push(screen(across, spot))
+        }
+    }
+
+    let frames: Vec<Frame> = []
+    for box in boxes {
+        frames.push(screen_frame(across, box.u, box.v, box.du, box.dv))
+    }
+
+    let regions: Vec<Region> = []
+    for b in 0..bands.len() {
+        match bands[b].id {
+            .Loose => {}
+            .Lane(_) => {
+                let first = grid.first[b]
+                let last = first + grid.count[b]
+                let top = if first == 0 { rows.start[0] } else { rows.start[first] + LANE_PAD }
+                let bottom = if last == grid.rows { total_v } else { rows.start[last] + LANE_PAD }
+                regions.push(Region {
+                    id: bands[b].id.clone(),
+                    frame: screen_frame(across, 0, top, total_u, bottom - top),
+                    header: screen_frame(across, 0, top, header, bottom - top),
+                    lines: clamp_lines(bands[b].label, NOTE_FONT, 144, 2),
+                })
+            }
+            .Group(_) => {
+                if bottoms[b] == 0 { continue }
+                let top_row = tops[b]
+                let bottom_row = bottoms[b] - 1
+                let low = std.i64.MAX
+                let high = std.i64.MIN
+                let above = rows.cell[top_row]
+                for n in 0..count {
+                    if nodes[n].band != b { continue }
+                    low = std.num.min(low, boxes[n].u)
+                    high = std.num.max(high, boxes[n].u + boxes[n].du)
+                }
+                for loop_edge in loops {
+                    if nodes[loop_edge.node].band != b || loop_edge.side != .Top { continue }
+                    let lv = if across { tall[loop_edge.edge] } else { wide[loop_edge.edge] }
+                    above = std.num.min(above, boxes[loop_edge.node].v - loop_edge.rise - lv / 2)
+                }
+                let below = rows.cell[bottom_row] + rows.cell_size[bottom_row] + 16
+                let lines = clamp_lines(bands[b].label, NOTE_FONT, 200, 1)
+                let title: i64 = 0
+                for line in lines {
+                    title = std.num.max(title, round4(text_width(line, NOTE_FONT) + 24))
+                }
+                let top = if across { above - 36 } else { above - 16 }
+                let near = if across { low - 16 } else { low - 36 }
+                let far = high + 16
+                if across { far = std.num.max(far, near + title) }
+                if !across { below = std.num.max(below, top + title) }
+                let frame = screen_frame(across, near, top, far - near, below - top)
+                regions.push(Region {
+                    id: bands[b].id.clone(),
+                    frame,
+                    header: frame_of(frame.x.value, frame.y.value, title, 30),
+                    lines,
+                })
+            }
+        }
+    }
+
+    let solids: Vec<Frame> = []
+    for frame in frames {
+        solids.push(frame)
+    }
+    for zone_part in regions {
+        solids.push(zone_part.header)
+    }
+    let tags: Vec<Tag> = []
+    for i in 0..edges.len() {
+        if text[i].is_empty() { continue }
+        tags.push(Tag { edge: i, width: wide[i], height: tall[i], fans_out: shared_source[i], fans_in: shared_target[i], pinned: edges[i].from == edges[i].to })
+    }
+    let placement = place_tags(across, paths, tags, solids)
+    if placement.crowded && !roomy { return arrange(direction, nodes, edges, bands, true) }
+    let spots = placement.frames.view_of()
+
+    let placed_nodes: Vec<PlacedNode> = []
+    for i in 0..count {
+        placed_nodes.push(PlacedNode {
+            id: nodes[i].id.clone(),
+            frame: frames[i],
+            kind: nodes[i].kind,
+            emphasis: nodes[i].emphasis,
+            title: cards[i].title.clone(),
+            sub: cards[i].sub.clone(),
+            attributes: cards[i].attributes.clone(),
+            label: nodes[i].label.clone(),
+            note: nodes[i].note.clone(),
+        })
+    }
+    let placed_edges: Vec<PlacedEdge> = []
+    for i in 0..edges.len() {
+        let caption: Option<PlacedText> = .None
+        for k in 0..tags.len() {
+            if tags[k].edge == i { caption = .Some(PlacedText { frame: spots[k], lines: text[i].clone() }) }
+        }
+        placed_edges.push(PlacedEdge {
+            id: edges[i].id.clone(),
+            from: nodes[edges[i].from].id.clone(),
+            to: nodes[edges[i].to].id.clone(),
+            style: edges[i].style,
+            tone: tones[i],
+            points: paths[i].clone(),
+            text: move caption,
+            label: edges[i].label.clone(),
+        })
+    }
+    let everything: Vec<Frame> = []
+    for frame in solids {
+        everything.push(frame)
+    }
+    for zone_part in regions {
+        everything.push(zone_part.frame)
+    }
+    for frame in spots {
+        everything.push(frame)
+    }
+    for path in paths {
+        for point in path {
+            everything.push(Frame { x: point.x, y: point.y, width: px(0), height: px(0) })
+        }
+    }
+    Layout { canvas: bounds(everything, MARGIN), nodes: placed_nodes, edges: placed_edges, regions }
+}

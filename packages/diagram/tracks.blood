@@ -1,0 +1,238 @@
+namespace maat.diagram
+
+const FINE: i64 = 1000
+const TRACK_SLACK: i64 = 7
+const RETRIES: u64 = 24
+
+priv struct Run {
+    column: bool
+    gutter: u64
+    bundle: u64
+    low_end: i64
+    high_end: i64
+    low: Vec<i64>
+    high: Vec<i64>
+    ends: Vec<u64>
+    track: u64
+}
+
+priv struct Tracks {
+    runs: Vec<Run>
+    leg: Vec<Vec<u64>>
+    columns: Vec<u64>
+    rows: Vec<u64>
+}
+
+priv fn fine_port(cell: Cell, side: Side, offset: i64) -> Spot {
+    let u = FINE * cell.col.to_i64() + FINE / 2
+    let v = FINE * cell.row.to_i64() + FINE / 2
+    match side {
+        .Back => Spot { u: u - FINE / 4, v: v + offset },
+        .Front => Spot { u: u + FINE / 4, v: v + offset },
+        .Top => Spot { u: u + offset, v: v - FINE / 4 },
+        .Bottom => Spot { u: u + offset, v: v + FINE / 4 },
+    }
+}
+
+priv fn add_stub(mut run: Run, at: Spot, next: Spot) {
+    let here = if run.column { at.u } else { at.v }
+    let there = if run.column { next.u } else { next.v }
+    if here == there { return }
+    let level = if run.column { at.v } else { at.u }
+    if there < here { run.low.push(level) } else { run.high.push(level) }
+}
+
+priv fn collect_runs(grid: Grid, wires: Vec<Wire>, ports: Ports) -> Tracks {
+    let runs: Vec<Run> = []
+    let leg: Vec<Vec<u64>> = []
+    let found: Map<str, u64> = Map.new()
+    for i in 0..wires.len() {
+        let route_exit = wires[i].route.exit
+        let route_entry = wires[i].route.entry
+        let start = fine_port(grid.cells[wires[i].from], route_exit, ports.slots[ports.source[i]].offset)
+        let end = fine_port(grid.cells[wires[i].to], route_entry, ports.slots[ports.target[i]].offset)
+        let via: Vec<Via> = []
+        for step in wires[i].route.via {
+            via.push(Via { column: step.column, at: step.at / 4 * FINE })
+        }
+        let path = turns(start, end, route_entry, via)
+        let own = ports.slots.len() + i
+        if ports.shared_source[i] { own = ports.source[i] }
+        if ports.shared_target[i] { own = ports.target[i] }
+        let legs: Vec<u64> = []
+        for k in 0..via.len() {
+            let column = via[k].column
+            let gutter = (via[k].at / FINE).to_u64()
+            let a = path[k + 1]
+            let b = path[k + 2]
+            let first = if column { a.v } else { a.u }
+            let second = if column { b.v } else { b.u }
+            let key = "$column:$gutter:$own"
+            let at = found.lookup(key) ?? runs.len()
+            if at == runs.len() {
+                found.insert(key.clone(), at)
+                runs.push(Run { column, gutter, bundle: own, low_end: std.num.min(first, second), high_end: std.num.max(first, second), low: [], high: [], ends: [], track: 0 })
+            }
+            runs[at].low_end = std.num.min(runs[at].low_end, std.num.min(first, second))
+            runs[at].high_end = std.num.max(runs[at].high_end, std.num.max(first, second))
+            add_stub(mut runs[at], a, path[k])
+            add_stub(mut runs[at], b, path[k + 3])
+            if k == 0 { runs[at].ends.push(ports.source[i]) }
+            if k + 1 == via.len() { runs[at].ends.push(ports.target[i]) }
+            legs.push(at)
+        }
+        leg.push(move legs)
+    }
+    let columns: Vec<u64> = []
+    let rows: Vec<u64> = []
+    for _ in 0..=grid.cols {
+        columns.push(0)
+    }
+    for _ in 0..=grid.rows {
+        rows.push(0)
+    }
+    Tracks { runs, leg, columns, rows }
+}
+
+// Where two stubs meet at one level, the one from the low side has to turn first or the two would overlap.
+priv fn precedes(a: Run, b: Run) -> bool {
+    for x in a.low {
+        for y in b.high {
+            if dist(x, y) <= TRACK_SLACK { return true }
+        }
+    }
+    false
+}
+
+@derive(Copy, std.Eq, std.Ord)
+priv struct RunKey {
+    order: i64
+    run: u64
+}
+
+priv fn run_order(run: Run) -> i64 {
+    let length = run.high_end - run.low_end
+    if run.low.is_empty() { return 0 - length }
+    if run.high.is_empty() { return length }
+    let low = run.low[0]
+    let high = run.high[0]
+    if high > low { 0 - low } else { low }
+}
+
+priv fn stack_gutter(mut runs: Vec<Run>, members: Vec<u64>) -> u64 {
+    let keys: Vec<RunKey> = []
+    for run in members {
+        keys.push(RunKey { order: run_order(runs[run]), run })
+    }
+    keys.sort_by { a, b => a.cmp(b) }
+    let n = keys.len()
+    let done: Vec<bool> = []
+    let waiting: Vec<u64> = []
+    for _ in 0..n {
+        done.push(false)
+        waiting.push(0)
+    }
+    for i in 0..n {
+        for j in 0..n {
+            if i != j && precedes(runs[keys[i].run], runs[keys[j].run]) { waiting[j] += 1 }
+        }
+    }
+    let ordered: Vec<u64> = []
+    let count: u64 = 0
+    for _ in 0..n {
+        let pick = n
+        for i in 0..n {
+            if !done[i] && waiting[i] == 0 {
+                pick = i
+                break
+            }
+        }
+        if pick == n {
+            for i in 0..n {
+                if !done[i] {
+                    pick = i
+                    break
+                }
+            }
+        }
+        done[pick] = true
+        let run = keys[pick].run
+        for j in 0..n {
+            if !done[j] && waiting[j] > 0 && precedes(runs[run], runs[keys[j].run]) { waiting[j] -= 1 }
+        }
+        let track: u64 = 0
+        for other in ordered {
+            let overlap = runs[other].low_end <= runs[run].high_end + TRACK_SLACK
+                && runs[run].low_end <= runs[other].high_end + TRACK_SLACK
+            if overlap || precedes(runs[other], runs[run]) { track = std.num.max(track, runs[other].track + 1) }
+        }
+        runs[run].track = track
+        ordered.push(run)
+        count = std.num.max(count, track + 1)
+    }
+    count
+}
+
+// The track crossing `level` that lies closest to the card on the given side.
+priv fn nearest_track(tracks: Tracks, column: bool, gutter: u64, level: i64, low_side: bool) -> Option<u64> {
+    let found: Option<u64> = .None
+    for run in tracks.runs {
+        if run.column != column || run.gutter != gutter { continue }
+        if level < run.low_end - TRACK_SLACK || level > run.high_end + TRACK_SLACK { continue }
+        let best = found ?? run.track
+        found = .Some(if low_side { std.num.min(best, run.track) } else { std.num.max(best, run.track) })
+    }
+    found
+}
+
+priv fn stack_runs(grid: Grid, wires: Vec<Wire>, ports: Ports) -> Tracks {
+    let tracks = collect_runs(grid, wires, ports)
+    for pass in 0..2 {
+        let column = pass == 0
+        let size = if column { tracks.columns.len() } else { tracks.rows.len() }
+        let members: Vec<Vec<u64>> = []
+        for _ in 0..size {
+            members.push([])
+        }
+        for i in 0..tracks.runs.len() {
+            if tracks.runs[i].column == column { members[tracks.runs[i].gutter].push(i) }
+        }
+        for g in 0..size {
+            let used = stack_gutter(mut tracks.runs, members[g])
+            if column { tracks.columns[g] = used } else { tracks.rows[g] = used }
+        }
+    }
+    tracks
+}
+
+priv fn nudge(mut ports: Ports, ends: Vec<u64>) -> bool {
+    for slot in ends {
+        if ports.slots[slot].fixed { continue }
+        // Far-out ports move inward, so that the card does not have to grow.
+        let offset = ports.slots[slot].offset
+        let away: i64 = if offset < 0 { 0 - 8 } else { 8 }
+        ports.slots[slot].offset += if dist(offset, 0) >= 16 { 0 - away } else { away }
+        return true
+    }
+    false
+}
+
+priv fn loosen(mut ports: Ports, tracks: Tracks) -> bool {
+    for i in 0..tracks.runs.len() {
+        for j in 0..tracks.runs.len() {
+            if i == j || tracks.runs[i].column != tracks.runs[j].column || tracks.runs[i].gutter != tracks.runs[j].gutter { continue }
+            if tracks.runs[i].track < tracks.runs[j].track || !precedes(tracks.runs[i], tracks.runs[j]) { continue }
+            if nudge(mut ports, tracks.runs[j].ends) || nudge(mut ports, tracks.runs[i].ends) { return true }
+        }
+    }
+    false
+}
+
+// When stubs cannot be ordered, so that two lines would share a stretch, one port moves aside.
+priv fn assign_tracks(grid: Grid, wires: Vec<Wire>, mut ports: Ports) -> Tracks {
+    for _ in 0..RETRIES {
+        let tracks = stack_runs(grid, wires, ports)
+        if !loosen(mut ports, tracks) { return tracks }
+    }
+    stack_runs(grid, wires, ports)
+}

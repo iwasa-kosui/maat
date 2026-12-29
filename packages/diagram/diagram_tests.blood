@@ -1,0 +1,615 @@
+namespace maat.diagram
+
+priv fn label(value: str) -> Label fails { DiagramError } { Label.new(value)? }
+
+priv fn node(id: str, text: str) -> Node fails { DiagramError } {
+    Node { id: NodeId.new(id)?, label: label(text)?, note: .None, kind: .UseCase, emphasis: .Normal, group: .None, attributes: [] }
+}
+
+priv fn link(id: str, from: str, to: str, text: str) -> Edge fails { DiagramError } {
+    let shown: Option<Label> = .None
+    if !text.is_empty() { shown = .Some(label(text)?) }
+    Edge { id: EdgeId.new(id)?, from: NodeId.new(from)?, to: NodeId.new(to)?, label: shown, style: .Solid }
+}
+
+priv fn graph(direction: Direction, move nodes: Vec<Node>, move edges: Vec<Edge>) -> Graph {
+    Graph { direction, nodes, edges, groups: [] }
+}
+
+priv fn options(title: str) -> RenderOptions fails { DiagramError } {
+    RenderOptions { prefix: IdPrefix.new("t1")?, title: label(title)? }
+}
+
+priv fn segment_box(a: Point, b: Point) -> Frame { stroke_box(a, b, 0) }
+
+priv fn runs_along(a: Point, b: Point, c: Point, d: Point) -> bool {
+    let p = segment_box(a, b)
+    let q = segment_box(c, d)
+    if a.y == b.y && c.y == d.y && a.y == c.y { return p.x < q.right() && q.x < p.right() }
+    if a.x == b.x && c.x == d.x && a.x == c.x { return p.y < q.bottom() && q.y < p.bottom() }
+    false
+}
+
+priv fn crosses_inside(a: Point, b: Point, frame: Frame) -> bool {
+    let box = segment_box(a, b)
+    if a.y == b.y { return frame.y < a.y && a.y < frame.bottom() && box.x < frame.right() && frame.x < box.right() }
+    frame.x < a.x && a.x < frame.right() && box.y < frame.bottom() && frame.y < box.bottom()
+}
+
+priv fn touches_side(frame: Frame, point: Point) -> bool {
+    let upright = (point.x == frame.x || point.x == frame.right()) && frame.y <= point.y && point.y <= frame.bottom()
+    let level = (point.y == frame.y || point.y == frame.bottom()) && frame.x <= point.x && point.x <= frame.right()
+    upright || level
+}
+
+priv fn frame_for(layout: Layout, id: NodeId) -> Frame {
+    for placed in layout.nodes {
+        if placed.id == id { return placed.frame }
+    }
+    frame_of(0, 0, 0, 0)
+}
+
+priv fn check_boxes(layout: Layout) -> bool {
+    let solids: Vec<Frame> = []
+    for placed in layout.nodes {
+        solids.push(placed.frame)
+    }
+    for edge in layout.edges {
+        if edge.text is .Some(text) { solids.push(text.frame) }
+    }
+    for i in 0..solids.len() {
+        if !layout.canvas.encloses(solids[i]) { return false }
+        for j in i + 1..solids.len() {
+            if solids[i].overlaps(solids[j]) { return false }
+        }
+    }
+    true
+}
+
+priv fn check_lines(layout: Layout) -> bool {
+    for edge in layout.edges {
+        let count = edge.points.len()
+        if count < 2 { return false }
+        if !touches_side(frame_for(layout, edge.from), edge.points[0]) { return false }
+        if !touches_side(frame_for(layout, edge.to), edge.points[count - 1]) { return false }
+        for i in 1..count {
+            let a = edge.points[i - 1]
+            let b = edge.points[i]
+            if a.x != b.x && a.y != b.y { return false }
+            for placed in layout.nodes {
+                if crosses_inside(a, b, placed.frame) { return false }
+            }
+        }
+    }
+    true
+}
+
+priv fn check_captions(layout: Layout) -> bool {
+    for edge in layout.edges {
+        let .Some(text) = edge.text else { continue }
+        for other in layout.edges {
+            if other.id == edge.id { continue }
+            for i in 1..other.points.len() {
+                if crosses_inside(other.points[i - 1], other.points[i], text.frame) { return false }
+            }
+        }
+    }
+    true
+}
+
+// Lines may only run together as a trunk that starts or ends at one port.
+priv fn check_shared(layout: Layout) -> bool {
+    for i in 0..layout.edges.len() {
+        for j in i + 1..layout.edges.len() {
+            let a = layout.edges[i].points.view_of()
+            let b = layout.edges[j].points.view_of()
+            if a[0] == b[0] || a[a.len() - 1] == b[b.len() - 1] { continue }
+            for k in 1..a.len() {
+                for m in 1..b.len() {
+                    if runs_along(a[k - 1], a[k], b[m - 1], b[m]) { return false }
+                }
+            }
+        }
+    }
+    true
+}
+
+priv fn check_alignment(layout: Layout) -> bool {
+    for a in layout.nodes {
+        for b in layout.nodes {
+            if a.kind is .Start | .End || b.kind is .Start | .End { continue }
+            let p = a.frame
+            let q = b.frame
+            if p.x < q.right() && q.x < p.right() && (p.x != q.x || p.width != q.width) { return false }
+            if p.y < q.bottom() && q.y < p.bottom() && (p.y != q.y || p.height != q.height) { return false }
+        }
+    }
+    true
+}
+
+priv fn check_clean(layout: Layout) -> bool {
+    check_boxes(layout) && check_lines(layout) && check_captions(layout) && check_shared(layout) && check_alignment(layout)
+}
+
+priv fn scrambled(seed: u64, nodes: u64, edges: u64, direction: Direction) -> Graph fails { DiagramError } {
+    let made: Vec<Node> = []
+    let links: Vec<Edge> = []
+    let state = (seed * 2654435761 + 12345) % 2147483648
+    for i in 0..nodes {
+        state = (state * 1103515245 + 12345) % 2147483648
+        let text = if state % 3 == 0 { "影響を受ける長い名前の業務ユースケース" } else { "要素" }
+        let next = node("n$i", text)?
+        if state % 5 == 0 { next.note = .Some(label("補足の説明")?) }
+        if state % 7 == 0 { next.kind = .Actor }
+        made.push(move next)
+    }
+    for i in 0..edges {
+        state = (state * 1103515245 + 12345) % 2147483648
+        let from = (state / 65536) % nodes
+        state = (state * 1103515245 + 12345) % 2147483648
+        let to = (state / 65536) % nodes
+        let text = if state % 4 == 0 { "分岐の条件" } else { "" }
+        links.push(link("e$i", "n$from", "n$to", text)?)
+    }
+    graph(direction, move made, move links)
+}
+
+test "empty inputs still give a document" {
+    let drawn = graph(.LeftToRight, [], []).render(options("空"))?
+    assert drawn.text().starts_with("<svg ")
+    assert drawn.text().ends_with("</svg>")
+    let lanes = Swimlane { direction: .TopToBottom, lanes: [], steps: [], flows: [] }
+    assert lanes.render(options("空"))?.text().ends_with("</svg>")
+    let table = Table { columns: [], rows: [] }
+    assert table.render(options("空"))?.text().ends_with("</svg>")
+}
+
+test "the longest path stays straight and a back edge takes its own corridor" {
+    let drawn = graph(
+        .LeftToRight,
+        [node("a", "検討中")?, node("b", "決定済み")?, node("c", "見直しが必要")?],
+        [link("1", "a", "b", "決定")?, link("2", "b", "c", "根拠の変更")?, link("3", "c", "a", "差し戻し")?],
+    ).layout()?
+    assert check_clean(drawn)
+    assert drawn.edges[0].points.len() == 2
+    assert drawn.edges[1].points.len() == 2
+    assert drawn.edges[2].points.len() == 4
+    assert drawn.edges[2].points[1].y < drawn.nodes[0].frame.y
+}
+
+test "cycles stay clean in both directions" {
+    for direction in [Direction.LeftToRight, Direction.TopToBottom] {
+        let drawn = graph(
+            direction,
+            [node("a", "A")?, node("b", "B")?, node("c", "C")?],
+            [link("1", "a", "b", "決定")?, link("2", "b", "c", "根拠の変更")?, link("3", "c", "a", "差し戻し")?, link("4", "b", "a", "取消")?],
+        ).layout()?
+        assert check_clean(drawn)
+    }
+}
+
+test "several self loops and parallel edges are kept apart" {
+    for direction in [Direction.LeftToRight, Direction.TopToBottom] {
+        let drawn = graph(
+            direction,
+            [node("a", "貸出中")?, node("b", "返却済み")?, node("c", "予約")?],
+            [
+                link("s1", "a", "a", "返却期限を一週間延長する")?,
+                link("s2", "a", "a", "督促する")?,
+                link("s3", "a", "a", "")?,
+                link("s4", "a", "a", "予約が入っていないことを確認して記録する")?,
+                link("s5", "a", "a", "区分を変更")?,
+                link("m1", "a", "b", "返却")?,
+                link("m2", "a", "b", "代理返却")?,
+                link("m3", "a", "b", "")?,
+                link("m4", "a", "b", "")?,
+                link("x", "a", "c", "")?,
+                link("back", "b", "a", "取消")?,
+            ],
+        ).layout()?
+        assert check_clean(drawn)
+        for i in 0..drawn.edges.len() {
+            for j in i + 1..drawn.edges.len() {
+                assert drawn.edges[i].points != drawn.edges[j].points
+            }
+        }
+    }
+}
+
+test "disconnected parts and long skips stay clean" {
+    for direction in [Direction.LeftToRight, Direction.TopToBottom] {
+        let drawn = graph(
+            direction,
+            [node("a", "A")?, node("b", "B")?, node("c", "C")?, node("d", "D")?, node("e", "E")?, node("f", "F")?, node("g", "孤立")?],
+            [
+                link("1", "a", "b", "")?,
+                link("2", "b", "c", "")?,
+                link("3", "c", "d", "")?,
+                link("skip", "a", "d", "飛び越し")?,
+                link("back", "d", "a", "戻る")?,
+                link("other", "e", "f", "")?,
+            ],
+        ).layout()?
+        assert drawn.nodes.len() == 7
+        assert check_clean(drawn)
+    }
+}
+
+test "scrambled graphs stay clean" {
+    for seed in 0..24 {
+        let direction: Direction = if seed % 2 == 0 { .LeftToRight } else { .TopToBottom }
+        let drawn = scrambled(seed, 14, 22, direction)?.layout()?
+        assert check_clean(drawn)
+    }
+}
+
+test "the largest accepted graph stays clean" {
+    let drawn = scrambled(7, MAX_NODES, MAX_EDGES, .LeftToRight)?.layout()?
+    assert drawn.nodes.len() == MAX_NODES
+    assert check_clean(drawn)
+}
+
+test "the same input gives the same output" {
+    let first = scrambled(3, 30, 45, .TopToBottom)?.render(options("決定性"))?
+    let second = scrambled(3, 30, 45, .TopToBottom)?.render(options("決定性"))?
+    assert first.text() == second.text()
+}
+
+test "group members are inside their frame and others are outside" {
+    for direction in [Direction.LeftToRight, Direction.TopToBottom] {
+        for with_inner in [false, true] {
+            let nodes: Vec<Node> = [node("a", "会員")?, node("b", "図書館システム")?, node("c", "総合目録")?, node("d", "予約")?]
+            nodes[1].group = .Some(GroupId.new("g1")?)
+            if with_inner { nodes[3].group = .Some(GroupId.new("g2")?) }
+            let input = Graph {
+                direction,
+                nodes,
+                edges: [link("1", "a", "b", "申し込む")?, link("2", "b", "c", "照会")?, link("3", "a", "d", "")?, link("4", "b", "b", "再試行")?],
+                groups: [
+                    Group { id: GroupId.new("g1")?, label: label("システム境界")? },
+                    Group { id: GroupId.new("g2")?, label: label("予約の境界")? },
+                ],
+            }
+            let drawn = input.layout()?
+            assert check_clean(drawn)
+            assert drawn.regions[0].frame.encloses(drawn.nodes[1].frame)
+            for i in [0u64, 2, 3] {
+                assert !drawn.regions[0].frame.overlaps(drawn.nodes[i].frame)
+            }
+        }
+    }
+}
+
+priv fn step(id: str, text: str, lane: str) -> Step fails { DiagramError } {
+    Step { id: NodeId.new(id)?, label: label(text)?, note: .None, lane: LaneId.new(lane)?, kind: .Activity, emphasis: .Normal }
+}
+
+test "swimlane steps stay inside their lanes" {
+    for direction in [Direction.LeftToRight, Direction.TopToBottom] {
+        let input = Swimlane {
+            direction,
+            lanes: [
+                Lane { id: LaneId.new("member")?, label: label("会員")? },
+                Lane { id: LaneId.new("staff")?, label: label("図書館の受付を担当する職員")? },
+                Lane { id: LaneId.new("idle")?, label: label("担当なし")? },
+                Lane { id: LaneId.new("system")?, label: label("システム")? },
+            ],
+            steps: [
+                step("1", "延長を申し込む", "member")?,
+                step("2", "予約の有無を確認する", "system")?,
+                step("3", "予約者に連絡する", "staff")?,
+                step("4", "返却期限を更新する", "system")?,
+                step("5", "結果を受け取る", "member")?,
+                step("6", "例外を記録する", "system")?,
+            ],
+            flows: [
+                link("a", "1", "2", "")?,
+                link("b", "2", "3", "予約あり")?,
+                link("c", "2", "4", "予約なし")?,
+                link("d", "4", "5", "")?,
+                link("e", "3", "5", "")?,
+                link("f", "2", "6", "照会に失敗")?,
+                link("g", "3", "1", "再申込を依頼する")?,
+                link("h", "1", "1", "入力の内容を確認して修正する")?,
+                link("i", "6", "6", "再試行")?,
+            ],
+        }
+        let drawn = input.layout()?
+        assert check_clean(drawn)
+        assert drawn.regions.len() == 4
+        let lane_of: [u64; 6] = [0, 3, 1, 3, 0, 3]
+        for i in 0..6 {
+            assert drawn.regions[lane_of[i]].frame.encloses(drawn.nodes[i].frame)
+        }
+        for edge in drawn.edges {
+            for point in edge.points {
+                let inside = false
+                for lane in drawn.regions {
+                    let around = inset(lane.frame, -1)
+                    if around.covers(point) { inside = true }
+                }
+                assert inside
+            }
+        }
+        for i in 0..4 {
+            for j in i + 1..4 {
+                assert !drawn.regions[i].frame.overlaps(drawn.regions[j].frame)
+            }
+        }
+    }
+}
+
+test "attributes make a record taller and its row follows" {
+    let record = node("r", "貸出")?
+    record.kind = .Information
+    record.attributes = [label("貸出日")?, label("返却期限")?, label("延長回数")?]
+    let drawn = graph(.LeftToRight, [move record, node("s", "蔵書")?], [link("1", "r", "s", "多対1")?]).layout()?
+    assert check_clean(drawn)
+    assert drawn.nodes[0].frame.height.to_i64() > 80
+    assert drawn.nodes[0].frame.height == drawn.nodes[1].frame.height
+}
+
+test "long japanese titles wrap into two lines and no more" {
+    let text = "会員は、来館せずに貸出を延長したい。ただし、予約が入っている本は「延長できない」ものとする。"
+    let drawn = graph(.LeftToRight, [node("a", text)?], []).layout()?
+    let lines = drawn.nodes[0].title.view_of()
+    assert lines.len() == 2
+    assert lines[1].ends_with("…")
+    for line in lines {
+        assert text_width(line, TITLE_FONT) <= drawn.nodes[0].frame.width.to_i64() - CARD_CHROME
+        for mark in ["、", "。", "」", "っ", "ょ"] {
+            assert !line.starts_with(mark)
+        }
+        assert !line.ends_with("「")
+    }
+}
+
+test "a short last line is balanced away" {
+    let lines = clamp_lines("会員は、来館せずに貸出を延長したい。", 12, 208, 5)
+    assert lines.len() == 2
+    assert measure(lines[1]) > 2000
+}
+
+test "latin words are not split unless wider than a line" {
+    let words = clamp_lines("extend the loan period", 14, 90, 9)
+    assert std.text.join(words, " ") == "extend the loan period"
+    let long = clamp_lines("abcdefghijklmnopqrstuvwxyz0123456789", 14, 90, 9)
+    assert std.text.join(long, "") == "abcdefghijklmnopqrstuvwxyz0123456789"
+}
+
+test "emphasis is marked beyond colour and unaffected edges fade" {
+    let nodes: Vec<Node> = [node("a", "起点")?, node("b", "直接")?, node("c", "間接")?, node("d", "無関係")?]
+    nodes[0].emphasis = .Origin
+    nodes[1].emphasis = .Direct
+    nodes[2].emphasis = .Indirect
+    nodes[3].emphasis = .Unaffected
+    let input = graph(.LeftToRight, move nodes, [link("1", "a", "b", "")?, link("2", "b", "c", "")?, link("3", "c", "d", "")?])
+    let drawn = input.layout()?
+    assert drawn.edges[0].tone == .Plain
+    assert drawn.edges[2].tone == .Muted
+    let text = drawn.to_svg(options("強調")?)
+    assert text.text().contains("class=\"mt-mark\"")
+    assert text.text().contains("class=\"mt-mark-ring\"")
+    assert text.text().contains(".mt-em-indirect .mt-shape{stroke:var(--mt-line);stroke-dasharray")
+    assert text.text().contains("aria-label=\"ユースケース 起点（起点）\"")
+}
+
+test "labels are escaped and control characters removed" {
+    let hostile = "<script>alert(\"x\") & 'y'</script>"
+    let input = graph(.LeftToRight, [node("\"><script>", hostile)?], [link("<e&>", "\"><script>", "\"><script>", hostile)?])
+    let drawn = input.render(options(hostile))?
+    assert !drawn.text().contains("<script")
+    assert drawn.text().contains("&lt;script&gt;")
+    assert drawn.text().contains("data-id=\"&quot;&gt;&lt;script&gt;\"")
+    assert drawn.text().contains("data-id=\"&lt;e&amp;&gt;\"")
+    let dirty = "a\0b\r\tc"
+    assert label(dirty)?.text() == "ab c"
+}
+
+test "nothing loads external resources or runs script" {
+    let drawn = scrambled(1, 10, 12, .LeftToRight)?.render(options("安全"))?
+    for banned in ["<script", "foreignObject", "href", "@import", " onload", " onclick"] {
+        assert !drawn.text().contains(banned)
+    }
+    // The only references are fragments inside the same document.
+    let source = "${drawn.text()}"
+    let references = source.split("url(")
+    assert references.len() > 1
+    for i in 1..references.len() {
+        assert references[i].starts_with("#t1-")
+    }
+}
+
+test "the document names itself and scopes its styles by the prefix" {
+    let drawn = graph(.LeftToRight, [node("a", "起点の要素")?], []).render(options("影響範囲"))?
+    assert drawn.text().contains("role=\"img\"")
+    assert drawn.text().contains("<title id=\"t1-title\">影響範囲</title>")
+    assert drawn.text().contains("aria-labelledby=\"t1-title\"")
+    assert drawn.text().contains("<desc id=\"t1-desc\">要素: 起点の要素。</desc>")
+    assert drawn.text().contains("#t1 .mt-shape")
+    assert drawn.text().contains("var(--maat-bg,#ffffff)")
+    assert drawn.text().contains("prefers-color-scheme:dark")
+}
+
+priv fn refusal(input: Graph) -> str {
+    try { input.layout()? } catch {
+        e => return "$e"
+    }
+    "accepted"
+}
+
+test "broken references and duplicates are refused" {
+    let doubled = graph(.LeftToRight, [node("a", "A")?, node("a", "B")?], [])
+    assert refusal(doubled).contains("DuplicateNode")
+    let dangling = graph(.LeftToRight, [node("a", "A")?], [link("1", "a", "ghost", "")?])
+    assert refusal(dangling).contains("UnknownNode")
+    let twice = graph(.LeftToRight, [node("a", "A")?], [link("1", "a", "a", "")?, link("1", "a", "a", "")?])
+    assert refusal(twice).contains("DuplicateEdge")
+    let stray = graph(.LeftToRight, [node("a", "A")?], [])
+    stray.nodes[0].group = .Some(GroupId.new("nowhere")?)
+    assert refusal(stray).contains("UnknownGroup")
+}
+
+test "limits are reported as typed errors" {
+    let many: Vec<Node> = []
+    for i in 0..=MAX_NODES {
+        many.push(node("n$i", "x")?)
+    }
+    assert refusal(graph(.LeftToRight, move many, [])).contains("TooMany")
+
+    let edges: Vec<Edge> = []
+    for i in 0..=MAX_EDGES {
+        edges.push(link("e$i", "a", "a", "")?)
+    }
+    assert refusal(graph(.LeftToRight, [node("a", "A")?], move edges)).contains("TooMany")
+
+    let long: str = ""
+    for _ in 0..MAX_LABEL_CHARS {
+        long.push("長")
+    }
+    assert (try Label.new(long)).is_ok()
+    long.push("長")
+    assert (try Label.new(long)).is_err()
+    assert (try CellText.new(long)).is_ok()
+    assert (try NodeId.new(long)).is_err()
+    assert (try NodeId.new("")).is_err()
+    assert (try NodeId.new("a\nb")).is_err()
+    assert (try IdPrefix.new("a b")).is_err()
+    assert (try IdPrefix.new("1a")).is_err()
+    assert (try IdPrefix.new("chart-2")).is_ok()
+
+    let record = node("r", "情報")?
+    for _ in 0..=MAX_ATTRIBUTES {
+        record.attributes.push(label("属性")?)
+    }
+    assert refusal(graph(.LeftToRight, [move record], [])).contains("TooMany")
+}
+
+test "swimlane refuses unknown and duplicate lanes" {
+    let lost = Swimlane { direction: .TopToBottom, lanes: [], steps: [step("1", "A", "none")?], flows: [] }
+    assert (try lost.layout()).is_err()
+    let twice = Swimlane {
+        direction: .TopToBottom,
+        lanes: [Lane { id: LaneId.new("a")?, label: label("A")? }, Lane { id: LaneId.new("a")?, label: label("B")? }],
+        steps: [],
+        flows: [],
+    }
+    assert (try twice.layout()).is_err()
+}
+
+priv fn ground(id: str, kind: GroundKind, text: str) -> Ground fails { DiagramError } {
+    Ground { id: NodeId.new(id)?, kind, label: label(text)?, note: .Some(label("補足")?) }
+}
+
+priv fn choice(id: str, count: u64) -> Choice fails { DiagramError } {
+    let grounds: Vec<Ground> = []
+    for i in 0..count {
+        let kind: GroundKind = if i == 0 { .Rationale } else if i == 1 { .Impact(.Screen) } else { .Premise }
+        grounds.push(ground("g$i", kind, "根拠になる長い説明の文章を書いて折り返しを確認する")?)
+    }
+    Choice { id: NodeId.new(id)?, label: label("1回だけ認める")?, note: .None, grounds }
+}
+
+priv fn decision(adopted: str) -> Decision fails { DiagramError } {
+    let picked: Option<NodeId> = .None
+    if !adopted.is_empty() { picked = .Some(NodeId.new(adopted)?) }
+    Decision {
+        id: NodeId.new("q")?,
+        status: label("検討中")?,
+        title: label("予約が入っている本の貸出延長を認めるか")?,
+        requirement: label("会員は、来館せずに貸出を延長したい。")?,
+        note: .None,
+        choices: [choice("a", 2)?, choice("b", 3)?, choice("c", 0)?],
+        adopted: picked,
+    }
+}
+
+test "decision cards line up in columns without overlap" {
+    let drawn = decision("")?.layout()?
+    let frames: Vec<Frame> = [drawn.question]
+    for placed in drawn.choices {
+        assert placed.frame.x == drawn.choices[0].frame.x
+        assert placed.frame.width == drawn.choices[0].frame.width
+        assert placed.frame.height == drawn.choices[0].frame.height
+        frames.push(placed.frame)
+    }
+    for placed in drawn.grounds {
+        assert placed.frame.x == drawn.grounds[0].frame.x
+        assert placed.frame.width == drawn.grounds[0].frame.width
+        frames.push(placed.frame)
+    }
+    for i in 0..frames.len() {
+        assert drawn.canvas.encloses(frames[i])
+        for j in i + 1..frames.len() {
+            assert !frames[i].overlaps(frames[j])
+        }
+    }
+    for connector in drawn.links {
+        for i in 1..connector.points.len() {
+            assert connector.points[i - 1].x == connector.points[i].x || connector.points[i - 1].y == connector.points[i].y
+            for frame in frames {
+                assert !crosses_inside(connector.points[i - 1], connector.points[i], frame)
+            }
+        }
+        assert connector.tone == .Plain
+    }
+}
+
+test "only the adopted branch is accented" {
+    let drawn = decision("b")?.layout()?
+    for connector in drawn.links {
+        let chosen = connector.to.text() == "b" || connector.from.text() == "b"
+        assert connector.tone == if chosen { .Accent } else { .Muted }
+    }
+    let text = drawn.to_svg(options("決定")?)
+    assert text.text().contains("選択肢2 1回だけ認める（採用）")
+    assert text.text().contains("class=\"mt-check\"")
+    assert text.text().contains("data-id=\"q\"")
+}
+
+test "a decision refuses unknown, duplicate and excess entries" {
+    assert (try decision("z")?.layout()).is_err()
+    let twice = decision("")?
+    twice.choices = [choice("a", 1)?, choice("a", 1)?]
+    assert (try twice.layout()).is_err()
+    let crowded = decision("")?
+    crowded.choices = [choice("a", MAX_GROUNDS + 1)?]
+    assert (try crowded.layout()).is_err()
+}
+
+priv fn comparison(cells: u64) -> Table fails { DiagramError } {
+    let texts: Vec<CellText> = []
+    for _ in 0..cells {
+        texts.push(CellText.new("予約者の待ち時間が延びないので、予約者は不利益を受けない。")?)
+    }
+    Table {
+        columns: [
+            Column { id: ColumnId.new("reject")?, label: label("認めない")?, emphasis: .Adopted },
+            Column { id: ColumnId.new("once")?, label: label("1回だけ認める")?, emphasis: .Normal },
+        ],
+        rows: [Row { id: RowId.new("fair")?, label: label("予約者の待ち時間")?, cells: texts }],
+    }
+}
+
+test "table cells share one width and text fits" {
+    let drawn = comparison(2)?.layout()?
+    assert drawn.cells.len() == 2
+    assert drawn.columns[0].frame.width == drawn.columns[1].frame.width
+    assert !drawn.cells[0].content.frame.overlaps(drawn.cells[1].content.frame)
+    for cell in drawn.cells {
+        assert drawn.canvas.encloses(cell.content.frame)
+        assert cell.content.lines.len().to_i64() * CELL_LINE <= cell.content.frame.height.to_i64()
+        for line in cell.content.lines {
+            assert text_width(line, TITLE_FONT) + 2 * CELL_PADDING <= cell.content.frame.width.to_i64()
+        }
+    }
+    let svg = drawn.to_svg(options("比較")?)
+    assert svg.text().contains("data-id=\"reject\"")
+    assert svg.text().contains("認めない（採用）")
+    assert svg.text().contains("class=\"mt-check\"")
+}
+
+test "table refuses a row with a missing cell" {
+    let short = comparison(1)?
+    assert (try short.layout()).is_err()
+}

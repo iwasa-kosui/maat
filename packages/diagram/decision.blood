@@ -1,0 +1,370 @@
+namespace maat.diagram
+
+pub const MAX_CHOICES: u64 = 9
+pub const MAX_GROUNDS: u64 = 12
+
+const QUESTION_WIDTH: i64 = 264
+const CHOICE_WIDTH: i64 = 232
+const GROUND_WIDTH: i64 = 248
+const LINK_GAP: i64 = 56
+const BLOCK_GAP: i64 = 20
+
+@derive(Copy, std.Eq, std.Show)
+pub enum GroundKind {
+    Rationale
+    Premise
+    Impact(Kind)
+}
+
+pub struct Ground {
+    pub id: NodeId
+    pub kind: GroundKind
+    pub label: Label
+    pub note: Option<Label>
+}
+
+pub struct Choice {
+    pub id: NodeId
+    pub label: Label
+    pub note: Option<Label>
+    pub grounds: Vec<Ground>
+}
+
+pub struct Decision {
+    pub id: NodeId
+    pub status: Label
+    pub title: Label
+    pub requirement: Label
+    pub note: Option<Label>
+    pub choices: Vec<Choice>
+    pub adopted: Option<NodeId>
+}
+
+pub struct PlacedChoice {
+    pub id: NodeId
+    pub frame: Frame
+    pub emphasis: Emphasis
+    priv title: Vec<str>
+    priv sub: Vec<str>
+    priv label: str
+}
+
+pub struct PlacedGround {
+    pub id: NodeId
+    pub choice: NodeId
+    pub frame: Frame
+    pub kind: GroundKind
+    priv faded: bool
+    priv title: Vec<str>
+    priv sub: Vec<str>
+    priv label: str
+}
+
+pub struct PlacedLink {
+    pub from: NodeId
+    pub to: NodeId
+    pub tone: Tone
+    pub points: Vec<Point>
+}
+
+pub struct DecisionLayout {
+    pub canvas: Frame
+    pub id: NodeId
+    pub question: Frame
+    priv decided: bool
+    pub choices: Vec<PlacedChoice>
+    pub grounds: Vec<PlacedGround>
+    pub links: Vec<PlacedLink>
+    priv status: str
+    priv title: Vec<str>
+    priv requirement: Vec<str>
+    priv note: Vec<str>
+}
+
+priv fn stacked_height(title: Vec<str>, sub: Vec<str>) -> i64 {
+    let content = title.len().to_i64() * line_height(TITLE_FONT)
+    if !sub.is_empty() { content += sub.len().to_i64() * line_height(NOTE_FONT) + 4 }
+    content
+}
+
+priv fn elbow(from_x: i64, from_y: i64, to_x: i64, to_y: i64) -> Vec<Point> {
+    if from_y == to_y { return [point_of(from_x, from_y), point_of(to_x, to_y)] }
+    let trunk = from_x + LINK_GAP / 2
+    [point_of(from_x, from_y), point_of(trunk, from_y), point_of(trunk, to_y), point_of(to_x, to_y)]
+}
+
+priv fn check_decision(decision: Decision) -> () fails { DiagramError } {
+    check_count(decision.choices.len(), .Choice, MAX_CHOICES)?
+    let ids: Set<str> = Set.new()
+    let _ = ids.insert(decision.id.value.clone())
+    for choice in decision.choices {
+        if !ids.insert(choice.id.value.clone()) { fail .DuplicateNode { id: choice.id.clone() } }
+        check_count(choice.grounds.len(), .Ground, MAX_GROUNDS)?
+        let own: Set<str> = Set.new()
+        for ground in choice.grounds {
+            if !own.insert(ground.id.value.clone()) { fail .DuplicateNode { id: ground.id.clone() } }
+        }
+    }
+    if decision.adopted is .Some(adopted) {
+        let found = false
+        for choice in decision.choices {
+            if choice.id == adopted { found = true }
+        }
+        if !found { fail .UnknownChoice { id: adopted.clone() } }
+    }
+}
+
+pub fn Decision.layout(decision: Decision) -> DecisionLayout fails { DiagramError } {
+    check_decision(decision)?
+    let choice_room = (CHOICE_WIDTH - 72).to_u64()
+    let ground_room = (GROUND_WIDTH - 48).to_u64()
+    let choice_height: i64 = 48
+    for choice in decision.choices {
+        let title = clamp_lines(choice.label.value, TITLE_FONT, choice_room, 2)
+        let sub = clamp_lines(note_text(choice.note), NOTE_FONT, choice_room, 2)
+        choice_height = std.num.max(choice_height, round4(stacked_height(title, sub) + 24))
+    }
+
+    let choice_x = QUESTION_WIDTH + LINK_GAP
+    let ground_x = choice_x + CHOICE_WIDTH + LINK_GAP
+    let choices: Vec<PlacedChoice> = []
+    let grounds: Vec<PlacedGround> = []
+    let links: Vec<PlacedLink> = []
+    let cursor: i64 = 0
+    for choice in decision.choices {
+        let picked = false
+        let passed_over = false
+        if decision.adopted is .Some(adopted) {
+            picked = choice.id == adopted
+            passed_over = !picked
+        }
+        let titles: Vec<Vec<str>> = []
+        let subs: Vec<Vec<str>> = []
+        let heights: Vec<i64> = []
+        let stack: i64 = 0
+        for ground in choice.grounds {
+            let title = clamp_lines(ground.label.value, TITLE_FONT, ground_room, 2)
+            let sub = clamp_lines(note_text(ground.note), NOTE_FONT, ground_room, 2)
+            let height = std.num.max(40, round4(stacked_height(title, sub) + 20))
+            if stack > 0 { stack += 8 }
+            stack += height
+            heights.push(height)
+            titles.push(move title)
+            subs.push(move sub)
+        }
+        let block = std.num.max(choice_height, stack)
+        let top = cursor + (block - choice_height) / 2
+        let middle = top + choice_height / 2
+        let tone: Tone = if picked { .Accent } else if passed_over { .Muted } else { .Plain }
+        let y = cursor + (block - stack) / 2
+        for i in 0..choice.grounds.len() {
+            let ground = choice.grounds[i].id.clone()
+            grounds.push(PlacedGround {
+                id: ground.clone(),
+                choice: choice.id.clone(),
+                frame: frame_of(ground_x, y, GROUND_WIDTH, heights[i]),
+                kind: choice.grounds[i].kind,
+                faded: passed_over,
+                title: titles[i].clone(),
+                sub: subs[i].clone(),
+                label: choice.grounds[i].label.value.clone(),
+            })
+            links.push(PlacedLink {
+                from: choice.id.clone(),
+                to: move ground,
+                tone,
+                points: elbow(choice_x + CHOICE_WIDTH, middle, ground_x, y + heights[i] / 2),
+            })
+            y += heights[i] + 8
+        }
+        choices.push(PlacedChoice {
+            id: choice.id.clone(),
+            frame: frame_of(choice_x, top, CHOICE_WIDTH, choice_height),
+            emphasis: if picked { .Adopted } else if passed_over { .Unaffected } else { .Normal },
+            title: clamp_lines(choice.label.value, TITLE_FONT, choice_room, 2),
+            sub: clamp_lines(note_text(choice.note), NOTE_FONT, choice_room, 2),
+            label: choice.label.value.clone(),
+        })
+        cursor += block + BLOCK_GAP
+    }
+
+    let text_room = (QUESTION_WIDTH - 32).to_u64()
+    let title = clamp_lines(decision.title.value, 15, text_room, 4)
+    let requirement = clamp_lines(decision.requirement.value.replace("\n", ""), 12, (QUESTION_WIDTH - 56).to_u64(), 5)
+    let note = clamp_lines(note_text(decision.note), NOTE_FONT, text_room, 3)
+    let height = 16 + 22 + 12 + title.len().to_i64() * 22 + 16
+    if !requirement.is_empty() { height += 12 + requirement.len().to_i64() * 18 }
+    if !note.is_empty() { height += 8 + note.len().to_i64() * line_height(NOTE_FONT) }
+    height = round4(height)
+
+    let centre = height / 2
+    if !choices.is_empty() {
+        let first = choices[0].frame
+        let last = choices[choices.len() - 1].frame
+        centre = (first.y.value + last.bottom().value) / 2
+        let middle = centre
+        let nearest: i64 = 40
+        for choice in choices {
+            let level = choice.frame.y.value + choice_height / 2
+            if dist(level, middle) <= nearest {
+                nearest = dist(level, middle)
+                centre = level
+            }
+        }
+    }
+    let question = frame_of(0, centre - height / 2, QUESTION_WIDTH, height)
+    for choice in choices {
+        let tone: Tone = match choice.emphasis {
+            .Adopted => .Accent,
+            .Unaffected => .Muted,
+            .Normal | .Origin | .Direct | .Indirect | .Warning => .Plain,
+        }
+        links.push(PlacedLink {
+            from: decision.id.clone(),
+            to: choice.id.clone(),
+            tone,
+            points: elbow(QUESTION_WIDTH, centre, choice_x, choice.frame.y.value + choice_height / 2),
+        })
+    }
+
+    let frames: Vec<Frame> = [question]
+    for choice in choices {
+        frames.push(choice.frame)
+    }
+    for ground in grounds {
+        frames.push(ground.frame)
+    }
+    DecisionLayout {
+        canvas: bounds(frames, MARGIN),
+        id: decision.id.clone(),
+        question,
+        decided: decision.adopted.is_some(),
+        choices,
+        grounds,
+        links,
+        status: decision.status.value.replace("\n", ""),
+        title,
+        requirement,
+        note,
+    }
+}
+
+pub fn Decision.render(decision: Decision, options: RenderOptions) -> Svg fails { DiagramError } {
+    Decision.layout(decision)?.to_svg(options)
+}
+
+priv fn ground_icon(kind: GroundKind) -> Kind {
+    match kind {
+        .Rationale => .Rationale,
+        .Premise => .Premise,
+        .Impact(element) => element,
+    }
+}
+
+priv fn ground_word(kind: GroundKind) -> view str {
+    match kind {
+        .Rationale => "根拠",
+        .Premise => "未確認の前提",
+        .Impact(_) => "影響する要素",
+    }
+}
+
+priv fn describe_decision(layout: DecisionLayout) -> str {
+    let out: str = "決定の木。${layout.status}。問い: ${std.text.join(layout.title, "")}。要求: ${std.text.join(layout.requirement, "")}。"
+    for i in 0..layout.choices.len() {
+        let name = layout.choices[i].label.replace("\n", "")
+        out.push("選択肢${i + 1}: $name${emphasis_word(layout.choices[i].emphasis)}。")
+        for ground in layout.grounds {
+            if ground.choice == layout.choices[i].id {
+                out.push("${ground_word(ground.kind)}: ${ground.label.replace("\n", "")}。")
+            }
+        }
+    }
+    out
+}
+
+priv fn push_question(mut out: str, layout: DecisionLayout) {
+    let frame = layout.question
+    let x = frame.x.value + 16
+    let y = frame.y.value + 16
+    open_node(mut out, layout.id.value, "問い ${std.text.join(layout.title, "")}（${layout.status}）", "mt-em-normal")
+    push_rect(mut out, "mt-shape", frame, 12)
+    let chip = if layout.decided { "mt-chip-done" } else { "mt-chip" }
+    let width = round4(text_width(layout.status, NOTE_FONT) + 20)
+    push_rect(mut out, chip, frame_of(x, y, width, 22), 11)
+    let ink = if layout.decided { "mt-chip-done-text mt-middle" } else { "mt-chip-text mt-middle" }
+    push_line(mut out, ink, layout.status, x + width / 2, y + 15)
+    y += 34
+    push_text(mut out, "mt-question", layout.title, x, y, 22, 15)
+    y += layout.title.len().to_i64() * 22
+    if !layout.requirement.is_empty() {
+        y += 12
+        push_icon(mut out, .Requirement, x, y + 1)
+        push_text(mut out, "mt-body", layout.requirement, x + 24, y, 18, 12)
+        y += layout.requirement.len().to_i64() * 18
+    }
+    push_text(mut out, "mt-note", layout.note, x, y + 8, line_height(NOTE_FONT), NOTE_FONT)
+    out.push("</g>")
+}
+
+priv fn push_choice(mut out: str, choice: PlacedChoice, number: u64) {
+    let frame = choice.frame
+    let x = frame.x.value
+    let name = "選択肢$number ${choice.label.replace("\n", "")}${emphasis_word(choice.emphasis)}"
+    open_node(mut out, choice.id.value, name, emphasis_class(choice.emphasis))
+    push_rect(mut out, "mt-shape", frame, RADIUS)
+    let top = frame.y.value + (frame.height.value - stacked_height(choice.title, choice.sub)) / 2
+    push_rect(mut out, "mt-number", frame_of(x + 12, top - 1, 20, 20), 6)
+    out.push("<text class=\"mt-heading mt-middle\" x=\"${x + 22}\" y=\"${top + 13}\">$number</text>")
+    push_text(mut out, "mt-title", choice.title, x + 44, top, line_height(TITLE_FONT), TITLE_FONT)
+    let below = top + choice.title.len().to_i64() * line_height(TITLE_FONT) + 4
+    push_text(mut out, "mt-note", choice.sub, x + 44, below, line_height(NOTE_FONT), NOTE_FONT)
+    if choice.emphasis == .Adopted { push_check(mut out, frame.right().value - 18, frame.y.value + frame.height.value / 2) }
+    out.push("</g>")
+}
+
+priv fn push_ground(mut out: str, ground: PlacedGround) {
+    let frame = ground.frame
+    let x = frame.x.value
+    let class = if ground.faded {
+        "mt-em-unaffected"
+    } else if ground.kind is .Premise {
+        "mt-em-warning"
+    } else {
+        "mt-em-normal"
+    }
+    let name = "${ground_word(ground.kind)} ${ground.label.replace("\n", "")}"
+    open_node(mut out, ground.id.value, name, class)
+    push_rect(mut out, "mt-shape", frame, RADIUS)
+    let top = frame.y.value + (frame.height.value - stacked_height(ground.title, ground.sub)) / 2
+    push_icon(mut out, ground_icon(ground.kind), x + 12, top + 1)
+    push_text(mut out, "mt-title", ground.title, x + 36, top, line_height(TITLE_FONT), TITLE_FONT)
+    let below = top + ground.title.len().to_i64() * line_height(TITLE_FONT) + 4
+    push_text(mut out, "mt-note", ground.sub, x + 36, below, line_height(NOTE_FONT), NOTE_FONT)
+    out.push("</g>")
+}
+
+pub fn DecisionLayout.to_svg(layout: DecisionLayout, options: RenderOptions) -> Svg {
+    let out: str = ""
+    open_document(mut out, options, describe_decision(layout), layout.canvas)
+    push_question(mut out, layout)
+    for i in 0..layout.choices.len() {
+        push_choice(mut out, layout.choices[i], i + 1)
+    }
+    for ground in layout.grounds {
+        push_ground(mut out, ground)
+    }
+    let tones: [Tone; 3] = [.Muted, .Plain, .Accent]
+    for tone in tones {
+        for link in layout.links {
+            if link.tone != tone { continue }
+            out.push("<g class=\"mt-edge ${tone_class(tone)}\" data-id=\"")
+            out.push(escape(link.to.value))
+            out.push("\">")
+            push_connector(mut out, link.points, true)
+            out.push("</g>")
+        }
+    }
+    out.push("</svg>")
+    Svg { value: out }
+}
