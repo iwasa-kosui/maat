@@ -106,7 +106,7 @@ import type { figures } from "./figures.maat";
 export const voice: (typeof figures)["extension-voices"]["items"]["waiter"]["id"] = "waiter";
 ```
 
-`decisions` の各項目の `status` は、`"drafted"` `"decided"` `"needs-review"` `"withdrawn"` のいずれかです。決定の案は、`adopted` を持ちます。案が参照する内容が変わった場合は、`cause` も持ちます。問いの選択肢にない案の採用案は、型エラーになります。
+`decisions` の各項目の `status` は、`"drafted"` `"decided"` `"needs-review"` `"withdrawn"` のいずれかです。決定の案は、`adopted` を持ちます。案が参照する内容が変わった場合は、`cause` も持ちます。「見直しが必要」の決定から作った案は、以前の採用案と見直しの契機を `needsReview` に持ちます。問いの選択肢にない案の採用案は、型エラーになります。
 
 ## `.maat` の中の検査
 

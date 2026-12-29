@@ -73,7 +73,7 @@ decision extension-scope decided {
 
 `decision` は、同じ識別子の問いに対する決定です。状態は `drafted` `decided` `needs-review` `withdrawn` のいずれかです。
 
-- `drafted`: 決定の案です。`adopt` `reason` `said` を書きます。`accept` と `cause` は任意です
+- `drafted`: 決定の案です。`adopt` `reason` `said` を書きます。`accept` と `cause` と `needs-review` のブロックは任意です
 - `decided`: `adopt` `reason` `accept` を書きます
 - `needs-review`: `decided` の3行と `cause` を書きます。`cause` は `cause changed element loan` の形で、変更か削除と、その対象を示します。変更は `changed`、削除は `removed` です。対象の種類は `element` `requirement` `question` `assumption` `evidence` `option` です。`question` は、問いの表示名の変更を示します。`option` は、採用案の表示名、`affects`、評価のいずれかの変更と、採用案の削除を示します。評価の追加は、この変更に含みません
 - `withdrawn`: `reason` だけを書きます
@@ -89,9 +89,25 @@ decision extension-scope drafted {
 }
 ```
 
-`said` には、案のもとになった利用者の発言を書きます。利用者が受け入れる代償をまだ話していない案は、`accept` の行を持ちません。システムは、`adopt` `reason` `accept` `said` `cause` の順に出力します。
+`said` には、案のもとになった利用者の発言を書きます。利用者が受け入れる代償をまだ話していない案は、`accept` の行を持ちません。システムは、`adopt` `reason` `accept` `said` `cause` `needs-review` の順に出力します。
 
-案を作った後に、案が参照する要素・要求・前提・根拠・選択肢か問いの題名が変わると、システムは `cause` の行を追加します。`cause` の行の形は `needs-review` と同じです。システムは、案の状態を「見直しが必要」にしません。システムは、案が採用する選択肢の削除を拒否します。
+「見直しが必要」の決定から作った案は、`needs-review` のブロックに以前の内容を持ちます。ブロックには `adopt` `reason` `accept` `cause` の4行を全て書きます。ブロックの外の `cause` は案を作った後の変更を示し、ブロックの中の `cause` は見直しの契機を示します。案を取り消すと、システムはブロックの内容で「見直しが必要」の決定に戻します。
+
+```
+decision extension-scope drafted {
+  adopt allow-once
+  reason "1回だけなら待つ人の影響が小さい"
+  said "1回くらいは延ばしたい"
+  needs-review {
+    adopt reject
+    reason "予約者の待ち時間を優先する"
+    accept "延長できない会員が来館する"
+    cause changed assumption few-reserved
+  }
+}
+```
+
+案を作った後に、案が参照する要素・要求・前提・根拠・選択肢か問いの題名が変わると、システムは `cause` の行を追加します。`cause` の行の形は `needs-review` と同じです。システムは、案の状態を「見直しが必要」にしません。システムは、案が採用する選択肢の削除を拒否します。システムは、`needs-review` のブロックの採用案の削除も拒否します。
 
 ### 工程
 

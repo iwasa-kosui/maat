@@ -171,19 +171,35 @@ pub fn Considering.withdraw(move state: Considering, move reason: Prose, at: Tim
 
 pub fn Considering.draft(move state: Considering, question: Question, move proposal: Proposal) -> Drafted fails { Violation } {
     require_offered(state.question, question, proposal.adopted)?
-    Drafted { question: state.question.clone(), proposal, change: .None }
+    Drafted { question: state.question.clone(), proposal, origin: .Open, change: .None }
+}
+
+/// 案を作る前の状態。案を取り消すと、この状態に戻る
+@derive(std.Eq, std.Show)
+pub enum DraftOrigin {
+    Open,
+    UnderReview { previous: Resolution, cause: Change },
+}
+
+@derive(std.Eq, std.Show)
+pub enum Cleared {
+    Considering(Considering),
+    NeedsReview(NeedsReview),
 }
 
 @derive(std.Eq, std.Show)
 pub struct Drafted {
     priv question: QuestionId
     priv proposal: Proposal
+    priv origin: DraftOrigin
     priv change: Option<Change>
 }
 
 pub fn Drafted.question(state: Drafted) -> view QuestionId { state.question }
 
 pub fn Drafted.proposal(state: Drafted) -> view Proposal { state.proposal }
+
+pub fn Drafted.origin(state: Drafted) -> view DraftOrigin { state.origin }
 
 /// 案を作った後に、案が参照する内容が変わった場合の、最初の変更
 pub fn Drafted.change(state: Drafted) -> view Option<Change> { state.change }
@@ -192,15 +208,33 @@ pub fn Drafted.redraft(move state: Drafted, question: Question, move proposal: P
     require_offered(state.question, question, proposal.adopted)?
     // 同じ内容の差し替えで、人が確認する前の印が消えないようにする
     if state.proposal == proposal { return state }
-    Drafted { question: state.question.clone(), proposal, change: .None }
+    Drafted { question: state.question.clone(), proposal, origin: state.origin.clone(), change: .None }
 }
 
 pub fn Drafted.disturb(move state: Drafted, move cause: Change) -> Drafted {
     if state.change.is_some() { return state }
-    Drafted { question: state.question.clone(), proposal: state.proposal.clone(), change: .Some(cause) }
+    Drafted { question: state.question.clone(), proposal: state.proposal.clone(), origin: state.origin.clone(), change: .Some(cause) }
 }
 
-pub fn Drafted.clear(move state: Drafted) -> Considering { Considering { question: state.question.clone() } }
+pub fn Drafted.clear(move state: Drafted) -> Cleared {
+    match state.origin {
+        .Open => .Considering(Considering { question: state.question.clone() }),
+        .UnderReview { previous, cause } =>
+            .NeedsReview(NeedsReview { question: state.question.clone(), previous: previous.clone(), cause: cause.clone() }),
+    }
+}
+
+pub fn Drafted.discard(move state: Drafted, at: Timestamp) -> (Cleared, HistoryRecord) {
+    let previous = reviewed_resolution(state.origin)
+    let to: DecisionStatus = .Considering
+    let outcome: Outcome = .Considering
+    if previous is .Some(resolution) {
+        to = .NeedsReview
+        outcome = .Resolved(resolution.clone())
+    }
+    let record = HistoryRecord { at, question: state.question.clone(), from: .Drafted, to, previous, outcome }
+    (Drafted.clear(move state), record)
+}
 
 pub fn Drafted.decide(
     move state: Drafted,
@@ -214,7 +248,7 @@ pub fn Drafted.decide(
         question: state.question.clone(),
         from: .Drafted,
         to: .Decided,
-        previous: .None,
+        previous: reviewed_resolution(state.origin),
         outcome: .Resolved(resolution.clone()),
     }
     (Decided { question: state.question.clone(), resolution }, record)
@@ -226,7 +260,7 @@ pub fn Drafted.withdraw(move state: Drafted, move reason: Prose, at: Timestamp) 
         question: state.question.clone(),
         from: .Drafted,
         to: .Withdrawn,
-        previous: .None,
+        previous: reviewed_resolution(state.origin),
         outcome: .Withdrawn(reason.clone()),
     }
     (Withdrawn { question: state.question.clone(), reason }, record)
@@ -287,7 +321,8 @@ pub fn NeedsReview.reaffirm(move state: NeedsReview, question: Question, at: Tim
 
 pub fn NeedsReview.draft(move state: NeedsReview, question: Question, move proposal: Proposal) -> Drafted fails { Violation } {
     require_offered(state.question, question, proposal.adopted)?
-    Drafted { question: state.question.clone(), proposal, change: .None }
+    let origin: DraftOrigin = .UnderReview { previous: state.previous.clone(), cause: state.cause.clone() }
+    Drafted { question: state.question.clone(), proposal, origin, change: .None }
 }
 
 pub fn NeedsReview.reopen(move state: NeedsReview, at: Timestamp) -> (Considering, HistoryRecord) {
@@ -343,7 +378,7 @@ pub fn Decision.outcome(decision: Decision) -> Outcome {
 
 @derive(std.Eq, std.Show)
 pub enum Stored {
-    Drafted { proposal: Proposal, change: Option<Change> },
+    Drafted { proposal: Proposal, origin: DraftOrigin, change: Option<Change> },
     Decided(Resolution),
     NeedsReview { previous: Resolution, cause: Change },
     Withdrawn(Prose),
@@ -351,16 +386,27 @@ pub enum Stored {
 
 pub fn Decision.restore(question: Question, move stored: Stored) -> Decision fails { Violation } {
     match stored {
-        .Drafted { proposal, change } => .Drafted(Drafted.restore(question, proposal.clone(), change.clone())?),
+        .Drafted { proposal, origin, change } =>
+            .Drafted(Drafted.restore(question, proposal.clone(), origin.clone(), change.clone())?),
         .Decided(resolution) => .Decided(Decided.restore(question, resolution.clone())?),
         .NeedsReview { previous, cause } => .NeedsReview(NeedsReview.restore(question, previous.clone(), cause.clone())),
         .Withdrawn(reason) => .Withdrawn(Withdrawn.restore(question, reason.clone())),
     }
 }
 
-priv fn Drafted.restore(question: Question, move proposal: Proposal, move change: Option<Change>) -> Drafted fails { Violation } {
+priv fn Drafted.restore(
+    question: Question,
+    move proposal: Proposal,
+    move origin: DraftOrigin,
+    move change: Option<Change>,
+) -> Drafted fails { Violation } {
     require_offered(question.id, question, proposal.adopted)?
-    Drafted { question: question.id.clone(), proposal, change }
+    Drafted { question: question.id.clone(), proposal, origin, change }
+}
+
+priv fn reviewed_resolution(origin: DraftOrigin) -> Option<Resolution> {
+    if origin is .UnderReview { previous, .. } { return .Some(previous.clone()) }
+    .None
 }
 
 priv fn Decided.restore(question: Question, move resolution: Resolution) -> Decided fails { Violation } {

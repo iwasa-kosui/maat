@@ -5,8 +5,11 @@ pub layer LiteLlm(settings: Settings): maat.app.Agent needs { std.sys.Net, std.s
         // http.Tls はスレッド間で共有できないため、呼び出しごとに用意する
         provide { http.TlsNone, http.DnsLookup } {
             let held = ""
-            let outcome = try relay(settings, request, mut held, emit)
-            flush(mut held, emit)
+            let after = ""
+            let outcome = try relay(settings, request, mut held, mut after, emit)
+            // 失敗した応答は呼び出しを渡さないので、残った文章はここで渡す
+            after.push(std.mem.take(mut held))
+            flush(mut after, emit)
             match move outcome {
                 .Ok(_) => emit(.Finished),
                 .Err(broken) => emit(.Failed(broken.failure.clone())),
@@ -24,10 +27,11 @@ priv fn relay(
     settings: Settings,
     request: maat.app.AgentRequest,
     mut held: str,
+    mut after: str,
     emit: maat.app.AgentEvent -> (),
 ) needs { http.Tls, std.sys.Net, std.sys.Poll, std.sys.Clock, http.HostLookup } fails { Broken } {
     try {
-        converse_over_http(settings, request, mut held, emit)?
+        converse_over_http(settings, request, mut held, mut after, emit)?
     } catch {
         http.ClientError.Request { kind, .. } => fail broken(request_failure(kind, settings)),
         http.ClientError.Response { kind, .. } => fail broken(response_failure(kind, settings)),
@@ -57,6 +61,7 @@ priv fn converse_over_http(
     settings: Settings,
     request: maat.app.AgentRequest,
     mut held: str,
+    mut after: str,
     emit: maat.app.AgentEvent -> (),
 ) needs { http.Tls, std.sys.Net, std.sys.Poll, std.sys.Clock, http.HostLookup }
     fails { http.ClientError, Broken }
@@ -95,12 +100,12 @@ priv fn converse_over_http(
             break
         }
         if event.data.is_empty() { continue }
-        draft = take(move draft, event.data, settings, mut held, emit)?
+        draft = take(move draft, event.data, settings, mut held, mut after, emit)?
     }
     if !done { fail broken(.Unterminated) }
     if refused_ending(draft.finish) is .Some(failure) { fail broken(scrubbed_failure(failure, settings)) }
     let received = named_calls(draft)?
-    flush(mut held, emit)
+    if asking_started(draft) { after.push(std.mem.take(mut held)) } else { flush(mut held, emit) }
     let used: Set<str> = Set.new()
     for round in request.rounds {
         for exchange in round.exchanges { let _ = used.insert(exchange.call.id.clone()) }
@@ -110,6 +115,7 @@ priv fn converse_over_http(
         let _ = used.insert(id.clone())
         emit(.Call(call_of(received[index], move id, settings)))
     }
+    flush(mut after, emit)
 }
 
 priv fn asking_started(draft: Draft) -> bool {
@@ -124,6 +130,7 @@ priv fn take(
     data: str,
     settings: Settings,
     mut held: str,
+    mut after: str,
     emit: maat.app.AgentEvent -> (),
 ) -> Draft fails { Broken } {
     let chunk: WireChunk = std.json.decode<WireChunk>(data) catch {
@@ -142,14 +149,20 @@ priv fn take(
     for choice in choices {
         if choice.finish_reason is .Some(reason) { next.finish = reason.clone() }
         let .Some(delta) = choice.delta else { continue }
-        // ask の呼び出しの後に届く文章は、表示も保存もしない
-        if delta.content is .Some(content) && !asking_started(next) {
+        if delta.content is .Some(content) {
             let released = release(held, content, settings)
             held = released.held.clone()
-            if !released.shown.is_empty() { emit(.Text(released.shown.clone())) }
+            // ask の後の文章は呼び出しより後に渡し、捨てるかは ask の受け付けで決める
+            if asking_started(next) {
+                after.push(released.shown)
+            } else if !released.shown.is_empty() {
+                emit(.Text(released.shown.clone()))
+            }
         }
         if delta.tool_calls is .Some(calls) {
+            let asked = asking_started(next)
             for call in calls { next = absorb(move next, call)? }
+            if !asked && asking_started(next) { flush(mut held, emit) }
         }
     }
     next

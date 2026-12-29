@@ -181,3 +181,94 @@ test "a confirmation of drafts is asked, saved and recounted to the agent" {
         assert told.contains("決定の案の確認") && told.contains("次の工程は設計")
     }
 }
+
+test "words after a refused question are what remains when the next question has none" {
+    provide { Probe.Memory, maat.app.AgentDesk.Live, Stage.Memory } {
+        Stage.script([
+            [.Text("一つ目。"), refused_prompt(), .Text("二つ目。"), .Finished],
+            [asking(accepted_prompt()?), .Finished],
+        ])
+        let _ = maat.app.converse(prose("整理して")?)?
+        assert replied()? == "二つ目。"
+        assert shown(Stage.published()) == replied()?
+    }
+}
+
+priv layer Trailing: maat.app.HostedAgent needs { maat.app.HostedTurns } {
+    fn partner() -> maat.app.Partner { .Disabled }
+    fn respond(request: maat.app.HostedRequest, emit: maat.app.HostedEvent -> (), cancelled: () -> bool) {
+        emit(.Text("一つ目。"))
+        emit(.Asking)
+        let broken = maat.app.ToolInvocation { request: .Unreadable { kind: .Ask, detail: "壊れた引数" }, version: .None }
+        let _ = maat.app.HostedTurns.call(request.token, broken)
+        emit(.Text("\n\n二つ目。"))
+        emit(.Asking)
+        let _ = maat.app.HostedTurns.call(request.token, valid_ask())
+        emit(.Finished)
+    }
+}
+
+test "the hosted agent keeps the words after a refused question in the same way" {
+    provide { Probe.Memory, maat.app.AgentDesk.Live, Stage.Memory, maat.app.HostedTurns.Live, Trailing } {
+        let _ = maat.app.converse_hosted(prose("整理して")?)?
+        assert replied()? == "二つ目。"
+        assert shown(Stage.published()) == replied()?
+    }
+}
+
+priv fn reviewed_draft() -> maat.app.Snapshot needs { maat.app.ModelStore, maat.app.HistoryStore, maat.app.Timekeeper } fails {
+    maat.app.AppError,
+    maat.core.InvalidId,
+    maat.core.BlankText,
+    maat.core.Violation,
+    maat.workspace.ChangeSetRefusal,
+    NotFound,
+} {
+    let _ = maat.app.apply_change_set(at_version(0), setup()?)?
+    let _ = maat.app.decide(at_version(1), question_id()?, resolution()?)?
+    let stale = maat.app.apply_change_set(at_version(2), rename("利用者")?)?
+    assert status(stale)? == .NeedsReview
+    maat.app.apply_change_set(at_version(3), change([draft_operation(question_id()?, .Unheard)?])?)?
+}
+
+test "the agent cannot reopen a decision under review by drafting and clearing" {
+    provide { Probe.Memory } {
+        assert status(reviewed_draft()?)? == .Drafted
+        let cleared = maat.app.apply_change_set(at_version(4), change([.ClearDraft(question_id()?)])?)?
+        assert status(cleared)? == .NeedsReview
+        let record = cleared.transitions()[0].clone()
+        assert record.from() == .Drafted && record.to() == .NeedsReview
+        assert status(maat.app.reopen(at_version(5), question_id()?)?)? == .Considering
+    }
+}
+
+test "a person discards one draft, which returns to where it came from" {
+    provide { Probe.Memory } {
+        let _ = reviewed_draft()?
+        let discarded = maat.app.discard_draft(at_version(4), question_id()?)?
+        assert status(discarded)? == .NeedsReview
+        assert Probe.records()[4].action() == .HumanDecision
+        assert Probe.records()[4].transitions()[0].to() == .NeedsReview
+        let again = refusal(try maat.app.discard_draft(at_version(5), question_id()?))?
+        assert again == .Refused(.Refused { question: question_id()?, from: .NeedsReview })
+    }
+    provide { Probe.Memory } {
+        let _ = maat.app.apply_change_set(at_version(0), setup()?)?
+        let _ = maat.app.apply_change_set(at_version(1), drafting()?)?
+        let discarded = maat.app.discard_draft(at_version(2), second_id()?)?
+        assert status(discarded)? == .Drafted
+        assert discarded.workspace().decisions().drafts().len() == 1
+        assert discarded.workspace().decisions().decision(second_id()?) is .Some(.Considering(_))
+    }
+}
+
+test "drafts left out of a confirmation stay drafts" {
+    provide { Probe.Memory } {
+        let _ = maat.app.apply_change_set(at_version(0), setup()?)?
+        let _ = maat.app.apply_change_set(at_version(1), drafting()?)?
+        let confirmed = maat.app.confirm_drafts(at_version(2), [maat.core.Confirmation { question: question_id()? }])?
+        assert status(confirmed)? == .Decided
+        let left = confirmed.workspace().decisions().drafts()
+        assert left.len() == 1 && left[0].question() == second_id()?
+    }
+}
