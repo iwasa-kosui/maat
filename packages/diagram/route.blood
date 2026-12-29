@@ -1,0 +1,271 @@
+namespace maat.diagram
+
+// u runs along the direction of the diagram and v across it.
+@derive(Copy, std.Eq)
+priv enum Side {
+    Back
+    Front
+    Top
+    Bottom
+}
+
+priv fn along_u(side: Side) -> bool { side is .Back | .Front }
+
+priv fn side_index(side: Side) -> u64 {
+    match side {
+        .Back => 0,
+        .Front => 1,
+        .Top => 2,
+        .Bottom => 3,
+    }
+}
+
+@derive(Copy, std.Eq)
+priv struct Spot {
+    u: i64
+    v: i64
+}
+
+@derive(Copy)
+priv struct Via {
+    column: bool
+    at: i64
+}
+
+priv struct Route {
+    exit: Side
+    entry: Side
+    via: Vec<Via>
+}
+
+// Keeps every turn, even a degenerate one, so that leg `k` of `via` is always the stretch after turn `k`.
+priv fn turns(start: Spot, end: Spot, entry: Side, via: Vec<Via>) -> Vec<Spot> {
+    let out: Vec<Spot> = [start]
+    let cur = start
+    for step in via {
+        if step.column {
+            cur = Spot { u: step.at, v: cur.v }
+        } else {
+            cur = Spot { u: cur.u, v: step.at }
+        }
+        out.push(cur)
+    }
+    out.push(if along_u(entry) { Spot { u: cur.u, v: end.v } } else { Spot { u: end.u, v: cur.v } })
+    out.push(end)
+    out
+}
+
+priv fn straightened(points: Vec<Spot>) -> Vec<Spot> {
+    let out: Vec<Spot> = []
+    for point in points {
+        if !out.is_empty() && out[out.len() - 1] == point { continue }
+        while out.len() > 1 {
+            let a = out[out.len() - 2]
+            let b = out[out.len() - 1]
+            if !((a.u == b.u && b.u == point.u) || (a.v == b.v && b.v == point.v)) { break }
+            out.truncate(out.len() - 1)
+        }
+        out.push(point)
+    }
+    out
+}
+
+// The coarse lattice puts gutter `g` at 4g and the card of cell `c` between 4c+1 and 4c+3.
+priv fn coarse_port(cell: Cell, side: Side) -> Spot {
+    let u = 4 * cell.col.to_i64() + 2
+    let v = 4 * cell.row.to_i64() + 2
+    match side {
+        .Back => Spot { u: u - 1, v },
+        .Front => Spot { u: u + 1, v },
+        .Top => Spot { u, v: v - 1 },
+        .Bottom => Spot { u, v: v + 1 },
+    }
+}
+
+priv fn heads(from: Spot, to: Spot, side: Side) -> bool {
+    match side {
+        .Back => to.u < from.u && to.v == from.v,
+        .Front => to.u > from.u && to.v == from.v,
+        .Top => to.v < from.v && to.u == from.u,
+        .Bottom => to.v > from.v && to.u == from.u,
+    }
+}
+
+priv fn hits_card(grid: Grid, a: Spot, b: Spot) -> bool {
+    let flat = a.v == b.v
+    let fixed = if flat { a.v } else { a.u }
+    if fixed % 4 != 2 { return false }
+    let low = if flat { std.num.min(a.u, b.u) } else { std.num.min(a.v, b.v) }
+    let high = if flat { std.num.max(a.u, b.u) } else { std.num.max(a.v, b.v) }
+    let line = (fixed / 4).to_u64()
+    for at in (low / 4).to_u64()..=(high / 4).to_u64() {
+        let start = 4 * at.to_i64() + 1
+        if low >= start + 2 || high <= start { continue }
+        let col = if flat { at } else { line }
+        let row = if flat { line } else { at }
+        if col < grid.cols && row < grid.rows && occupied(grid, col, row) { return true }
+    }
+    false
+}
+
+@derive(Copy)
+priv struct Stroke {
+    a: Spot
+    b: Spot
+    from: u64
+    to: u64
+    closing: bool
+}
+
+// None when the stretch would lie on an edge with no end in common, which no port offset can undo.
+priv fn clashes(a: Spot, b: Spot, drawn: Vec<Stroke>, from: u64, to: u64) -> Option<i64> {
+    let flat = a.v == b.v
+    let low = if flat { std.num.min(a.u, b.u) } else { std.num.min(a.v, b.v) }
+    let high = if flat { std.num.max(a.u, b.u) } else { std.num.max(a.v, b.v) }
+    let fixed = if flat { a.v } else { a.u }
+    let cost: i64 = 0
+    for other in drawn {
+        let level = other.a.v == other.b.v
+        let start = if level { std.num.min(other.a.u, other.b.u) } else { std.num.min(other.a.v, other.b.v) }
+        let end = if level { std.num.max(other.a.u, other.b.u) } else { std.num.max(other.a.v, other.b.v) }
+        let line = if level { other.a.v } else { other.a.u }
+        if level != flat {
+            if low < line && line < high && start < fixed && fixed < end { cost += if other.closing { 165 } else { 45 } }
+        } else if line == fixed && fixed % 4 == 2 && low < end && start < high {
+            if other.from == from || other.to == to { continue }
+            if other.from != to && other.to != from { return .None }
+            cost += 60
+        }
+    }
+    .Some(cost)
+}
+
+priv struct Traffic {
+    drawn: Vec<Stroke>
+    sides: Vec<u64>
+}
+
+priv fn exit_penalty(side: Side, ahead: i64) -> i64 {
+    if ahead > 0 {
+        match side { .Front => 0, .Top | .Bottom => 60, .Back => 90 }
+    } else if ahead < 0 {
+        match side { .Top => 0, .Bottom => 12, .Back => 15, .Front => 70 }
+    } else {
+        match side { .Top | .Bottom => 0, .Front => 25, .Back => 30 }
+    }
+}
+
+priv fn entry_penalty(side: Side, ahead: i64) -> i64 {
+    if ahead > 0 {
+        match side { .Back => 0, .Top | .Bottom => 45, .Front => 90 }
+    } else if ahead < 0 {
+        match side { .Top => 0, .Bottom => 12, .Front => 15, .Back => 70 }
+    } else {
+        match side { .Top | .Bottom => 0, .Front => 25, .Back => 30 }
+    }
+}
+
+// `past` is the gutter beyond the last column, the way round a closing line.
+priv fn candidates(exit: Side, entry: Side, a: Cell, b: Cell, past: u64, tier: u64) -> Vec<Route> {
+    let ac: [u64; 3] = [a.col + 1, a.col, past]
+    let bc: [u64; 2] = [b.col, b.col + 1]
+    let low = std.num.min(a.row, b.row)
+    let high = std.num.max(a.row, b.row) + 1
+    let rows: [u64; 6] = [low, high, a.row, a.row + 1, b.row, b.row + 1]
+    let out: Vec<Route> = []
+    let eu = along_u(exit)
+    let nu = along_u(entry)
+    if tier == 0 {
+        out.push(Route { exit, entry, via: [] })
+    } else if tier == 1 && eu && nu {
+        for i in 0..4 {
+            let g = if i < 2 { ac[i] } else { bc[i - 2] }
+            out.push(Route { exit, entry, via: [Via { column: true, at: 4 * g.to_i64() }] })
+        }
+    } else if tier == 1 && !eu && !nu {
+        for h in rows {
+            out.push(Route { exit, entry, via: [Via { column: false, at: 4 * h.to_i64() }] })
+        }
+    } else if tier == 2 && eu != nu {
+        let turns: u64 = if eu { 3 } else { 2 }
+        for i in 0..turns {
+            let g = if eu { ac[i] } else { bc[i] }
+            for h in rows {
+                let gutter = Via { column: true, at: 4 * g.to_i64() }
+                let corridor = Via { column: false, at: 4 * h.to_i64() }
+                let via: Vec<Via> = if eu { [gutter, corridor] } else { [corridor, gutter] }
+                out.push(Route { exit, entry, via })
+            }
+        }
+    } else if tier == 3 && eu && nu {
+        for g in ac {
+            for h in rows {
+                for k in bc {
+                    out.push(Route {
+                        exit,
+                        entry,
+                        via: [
+                            Via { column: true, at: 4 * g.to_i64() },
+                            Via { column: false, at: 4 * h.to_i64() },
+                            Via { column: true, at: 4 * k.to_i64() },
+                        ],
+                    })
+                }
+            }
+        }
+    }
+    out
+}
+
+priv fn choose_route(grid: Grid, traffic: Traffic, from: u64, to: u64) -> Route {
+    let a = grid.cells[from]
+    let b = grid.cells[to]
+    let ahead = b.col.to_i64() - a.col.to_i64()
+    let sides: [Side; 4] = [.Front, .Back, .Top, .Bottom]
+    let best = Route { exit: .Front, entry: .Back, via: [] }
+    let least = std.i64.MAX
+    for tier in 0..4 {
+        for exit in sides {
+            for entry in sides {
+                let base = exit_penalty(exit, ahead) + entry_penalty(entry, ahead)
+                if base + tier.to_i64() * 100 >= least { continue }
+                for route in candidates(exit, entry, a, b, grid.cols, tier) {
+                    let start = coarse_port(a, exit)
+                    let end = coarse_port(b, entry)
+                    let path = straightened(turns(start, end, entry, route.via))
+                    if path.len() < 2 || !heads(path[0], path[1], exit) { continue }
+                    if !heads(path[path.len() - 1], path[path.len() - 2], entry) { continue }
+                    let cost = base + (path.len().to_i64() - 2) * 100
+                    for i in 1..path.len() {
+                        cost += 3 * (dist(path[i].u, path[i - 1].u) + dist(path[i].v, path[i - 1].v))
+                    }
+                    if traffic.sides[from * 4 + side_index(exit)] % 4 >= 2 { cost += 55 }
+                    if traffic.sides[to * 4 + side_index(entry)] % 2 == 1 { cost += 55 }
+                    if cost >= least { continue }
+                    let blocked = for i in 1..path.len() {
+                        if hits_card(grid, path[i - 1], path[i]) { break true }
+                        let .Some(extra) = clashes(path[i - 1], path[i], traffic.drawn, from, to) else { break true }
+                        cost += extra
+                    } else {
+                        false
+                    }
+                    if blocked || cost >= least { continue }
+                    least = cost
+                    best = Route { exit: route.exit, entry: route.entry, via: route.via.clone() }
+                }
+            }
+        }
+    }
+    best
+}
+
+priv fn record_route(grid: Grid, mut traffic: Traffic, route: Route, from: u64, to: u64, closing: bool) {
+    let path = straightened(turns(coarse_port(grid.cells[from], route.exit), coarse_port(grid.cells[to], route.entry), route.entry, route.via))
+    for i in 1..path.len() {
+        traffic.drawn.push(Stroke { a: path[i - 1], b: path[i], from, to, closing })
+    }
+    let out = from * 4 + side_index(route.exit)
+    if traffic.sides[out] % 2 == 0 { traffic.sides[out] += 1 }
+    let into = to * 4 + side_index(route.entry)
+    if traffic.sides[into] % 4 < 2 { traffic.sides[into] += 2 }
+}
