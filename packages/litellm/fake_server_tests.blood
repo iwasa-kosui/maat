@@ -1,0 +1,127 @@
+namespace maat.litellm
+
+priv struct Canned {
+    status: str = "200 OK"
+    pieces: Vec<Vec<u8>> = []
+    delay_ms: i64 = 0
+    gap_ms: i64 = 0
+    complete: bool = true
+}
+
+priv struct Heard {
+    events: Vec<maat.app.AgentEvent>
+    request: str
+}
+
+priv fn send_chunk(fd: std.os.Fd, piece: [u8]) needs { std.sys.Net } fails { std.sys.IoError } {
+    let digits = std.bytes.of_str("0123456789abcdef")
+    let size: Vec<u8> = []
+    let rest = piece.len()
+    while rest > 0 {
+        size.push(digits[rest % 16])
+        rest = rest / 16
+    }
+    let out = std.bytes.Bytes.new()
+    for i in 0..size.len() { out.push_byte(size[size.len() - 1 - i]) }
+    out.push_str("\r\n")
+    out.push_bytes(piece)
+    out.push_str("\r\n")
+    std.sys.Net.send(fd, out)?
+}
+
+priv fn answer(listener: std.os.Fd, canned: Canned, mut request: std.bytes.Bytes) needs { std.sys.Net, std.sys.Clock } fails { std.sys.IoError } {
+    let fd = std.sys.Net.accept(listener)?
+    defer std.sys.Net.close_quiet(move fd)
+    // 要求の本文は JSON なので、閉じ括弧が届くまで読む
+    while request.len() == 0 || request.byte(request.len() - 1) != '}' {
+        if std.sys.Net.recv(fd, mut request)? == 0 { break }
+    }
+    std.sys.Clock.sleep(std.time.millis(canned.delay_ms))
+    let head = "HTTP/1.1 ${canned.status}\r\nContent-Type: text/event-stream\r\nTransfer-Encoding: chunked\r\nConnection: close\r\n\r\n"
+    std.sys.Net.send(fd, std.bytes.of_str(head))?
+    for piece in canned.pieces {
+        send_chunk(fd, piece)?
+        std.sys.Clock.sleep(std.time.millis(canned.gap_ms))
+    }
+    if canned.complete { std.sys.Net.send(fd, std.bytes.of_str("0\r\n\r\n"))? }
+}
+
+priv fn serve(listener: std.os.Fd, canned: Canned) -> str needs { std.sys.Net, std.sys.Clock } {
+    let request = std.bytes.Bytes.new()
+    // クライアントが先に閉じる場合を試すので、送信の失敗は結果に使わない
+    let _ = try answer(listener, canned, mut request)
+    std.bytes.to_str(request.view_of()) ?? ""
+}
+
+priv fn question() -> maat.app.AgentRequest fails { maat.core.BlankText } {
+    maat.app.AgentRequest {
+        history: [maat.app.Message.new(
+            maat.app.MessageId.from_str("m1"),
+            maat.core.Timestamp.from_millis(1),
+            .Person,
+            maat.core.Prose.parse("延長を\"認める\"か決めたい")?,
+        )],
+        rounds: [maat.app.ToolRound {
+            text: "",
+            exchanges: [maat.app.ToolExchange {
+                call: maat.app.ToolCall { id: "call_0", name: "read_model", arguments: "{}", request: .Read },
+                result: "読み直しました\n",
+            }],
+        }],
+        model: maat.history.Sources.empty(),
+        inconsistencies: [],
+        tools: maat.app.ToolKind.all(),
+    }
+}
+
+priv fn local(port: u16, limits: Limits) -> Settings fails { SettingsError } {
+    Settings.parse(.Some("http://127.0.0.1:$port"), .Some("test-model"), .Some("sk-test-123"))?.with_limits(limits)
+}
+
+priv fn heard(canned: Canned, limits: Limits) -> Heard
+    needs { std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Dns, std.tasks.Tasks }
+    fails { std.sys.IoError, SettingsError, maat.core.BlankText }
+{
+    let events: Vec<maat.app.AgentEvent> = []
+    let request = ""
+    let listener = std.sys.Net.listen(std.sys.SocketAddr.localhost(0), std.sys.ListenOptions {})?
+    defer std.sys.Net.close_quiet(move listener)
+    let port = std.sys.Net.local_port(listener)?
+    let settings = local(port, limits)?
+    let asked = question()?
+    scope {
+        let server = fork { serve(listener, canned) }
+        provide { LiteLlm(settings) } {
+            maat.app.Agent.respond(asked, { event => events.push(event.clone()) })
+        }
+        request = server.join_ok()
+    }
+    Heard { events, request }
+}
+
+priv fn line(data: str) -> Vec<u8> { std.bytes.of_str("data: $data\n\n") }
+
+priv fn finishing(reason: str) -> Vec<u8> { line("{\"choices\":[{\"index\":0,\"delta\":{},\"finish_reason\":\"$reason\"}]}") }
+
+priv fn done() -> Vec<u8> { line("[DONE]") }
+
+priv fn content(text: str) -> Vec<u8> {
+    line("{\"id\":\"c\",\"choices\":[{\"index\":0,\"delta\":{\"role\":\"assistant\",\"content\":${quoted(text)}}}]}")
+}
+
+priv fn call_piece(index: u64, id: str, name: str, arguments: str) -> Vec<u8> {
+    let head = if id.is_empty() { "" } else { "\"id\":${quoted(id)},\"type\":\"function\"," }
+    let named = if name.is_empty() { "" } else { "\"name\":${quoted(name)}," }
+    line("{\"choices\":[{\"delta\":{\"content\":null,\"tool_calls\":[{\"index\":$index,$head\"function\":{$named\"arguments\":${quoted(arguments)}}}]}}]}")
+}
+
+priv fn split_inside(piece: Vec<u8>, word: str) -> (Vec<u8>, Vec<u8>) fails { std.Malformed, NotFound } {
+    let text = std.bytes.to_str(piece.view_of())?
+    let cut = text.find(word)? + 1
+    let head: Vec<u8> = []
+    let tail: Vec<u8> = []
+    for i in 0..piece.len() {
+        if i < cut { head.push(piece[i]) } else { tail.push(piece[i]) }
+    }
+    (head, tail)
+}

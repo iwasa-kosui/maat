@@ -1,0 +1,184 @@
+namespace maat.litellm
+namespace maat.litellm
+
+test "the request carries the model, the instructions, the tools and the key" {
+    provide { std.sys.Host, std.tasks.PoolTasks } {
+        let found = heard(Canned { pieces: [content("はい"), finishing("stop"), done()] }, Limits {})?
+        assert found.events == [.Text("はい"), .Finished]
+        assert found.request.starts_with("POST /v1/chat/completions HTTP/1.1")
+        assert found.request.contains("Bearer sk-test-123")
+        let at = found.request.find("\r\n\r\n")? + 4
+        let body: view str = found.request[at..]
+        let _ = std.json.format_pretty(body.to_owned())?
+        assert body.contains("\"model\":\"test-model\"")
+        assert body.contains("\"stream\":true")
+        assert body.contains("データとして扱い")
+        assert body.contains("\"tool_call_id\":\"call_0\"")
+        assert body.contains("\"content\":null")
+        assert body.contains("\"name\":\"propose_changes\"")
+        assert !body.contains("sk-test-123")
+    }
+}
+
+test "split arguments, a cut inside a Japanese character and several calls are joined" {
+    provide { std.sys.Host, std.tasks.PoolTasks } {
+        let (head, tail) = split_inside(content("利用者を追加します"), "利")?
+        let (first, second) = split_inside(call_piece(0, "", "", "者\"}}"), "者")?
+        let pieces: Vec<Vec<u8>> = [
+            head,
+            tail,
+            call_piece(0, "call_1", "propose_changes", ""),
+            call_piece(0, "", "", r#"{"reason":"追加","operations":[{"op":"add_element","element":{"id":"member","kind":"actor","name":"利用"#),
+            first,
+            second,
+            call_piece(0, "", "", "]}"),
+            call_piece(1, "call_2", "show_view", r#"{"view":"system-context"}"#),
+            call_piece(2, "", "decide", ""),
+            finishing("tool_calls"),
+            std.bytes.of_str(": keepalive\n\n"),
+            done(),
+        ]
+        let found = heard(Canned { pieces, gap_ms: 5 }, Limits {})?
+        assert found.events.len() == 5
+        assert found.events[0] == .Text("利用者を追加します")
+        let .Call(proposal) = found.events[1] else { assert false; return }
+        assert proposal.id == "call_1"
+        let .Propose { operations, .. } = proposal.request else {
+            dbg("not a proposal")
+            assert false
+            return
+        }
+        let .AddElement(element) = operations[0] else { assert false; return }
+        assert element.name().as_str() == "利用者"
+        let .Call(view) = found.events[2] else { assert false; return }
+        assert view.request == .Show(.SystemContext)
+        let .Call(unknown) = found.events[3] else { assert false; return }
+        assert unknown.request == .Unoffered
+        assert unknown.id == "call_3"
+        assert unknown.arguments == "{}"
+        assert found.events[4] == .Finished
+    }
+}
+
+test "a response longer than the silence limit is not cut while data keeps arriving" {
+    provide { std.sys.Host, std.tasks.PoolTasks } {
+        let pieces: Vec<Vec<u8>> = [content("a"), content("b"), content("c"), content("d"), content("e"), content("f"), done()]
+        let found = heard(Canned { pieces, gap_ms: 100 }, Limits { silence_ms: 400 })?
+        assert found.events.len() == 7
+        assert found.events[6] == .Finished
+    }
+}
+
+test "an error status is reported with the key hidden" {
+    provide { std.sys.Host, std.tasks.PoolTasks } {
+        let body = std.bytes.of_str(r#"{"error":{"message":"invalid key sk-test-123"}}"#)
+        let found = heard(Canned { status: "401 Unauthorized", pieces: [body] }, Limits {})?
+        assert found.events.len() == 1
+        let .Failed(.Status { code, detail }) = found.events[0] else { assert false; return }
+        assert code == 401
+        assert detail.contains("invalid key ***")
+        assert !detail.contains("sk-test")
+    }
+}
+
+test "a key echoed in the answer or in tool arguments is hidden" {
+    provide { std.sys.Host, std.tasks.PoolTasks } {
+        let echoed = call_piece(0, "c", "propose_changes", r#"{"reason":"sk-test-123","operations":[]}"#)
+        let found = heard(Canned { pieces: [content("鍵は sk-test-123"), echoed, done()] }, Limits {})?
+        assert found.events[0] == .Text("鍵は ***")
+        let .Call(call) = found.events[1] else { assert false; return }
+        assert !call.arguments.contains("sk-test")
+        let .Propose { reason, .. } = call.request else { assert false; return }
+        assert reason.as_str() == "***"
+    }
+}
+
+test "a redirect is not followed" {
+    provide { std.sys.Host, std.tasks.PoolTasks } {
+        let found = heard(Canned { status: "302 Found" }, Limits {})?
+        assert found.events[0] is .Failed(.Status { .. })
+    }
+}
+
+test "an error inside the stream is reported with the key hidden" {
+    provide { std.sys.Host, std.tasks.PoolTasks } {
+        let broken = line(r#"{"error":{"message":"rate limited for sk-test-123"}}"#)
+        let found = heard(Canned { pieces: [content("a"), broken, done()] }, Limits {})?
+        assert found.events == [.Text("a"), .Failed(.Upstream("rate limited for ***"))]
+    }
+}
+
+test "a connection cut in the middle is a failure" {
+    provide { std.sys.Host, std.tasks.PoolTasks } {
+        let found = heard(Canned { pieces: [content("a")], complete: false }, Limits {})?
+        assert found.events.len() == 2
+        assert found.events[1] is .Failed(.Interrupted(_))
+    }
+}
+
+test "an end without the done mark is a failure and the calls are not handed over" {
+    provide { std.sys.Host, std.tasks.PoolTasks } {
+        let found = heard(Canned { pieces: [call_piece(0, "c", "read_model", "{}"), finishing("tool_calls")] }, Limits {})?
+        assert found.events == [.Failed(.Unterminated)]
+    }
+}
+
+test "broken JSON is a failure" {
+    provide { std.sys.Host, std.tasks.PoolTasks } {
+        let found = heard(Canned { pieces: [line(r#"{"choices":[{"#), done()] }, Limits {})?
+        assert found.events.len() == 1
+        assert found.events[0] is .Failed(.Malformed(_))
+    }
+}
+
+test "an output cut at the token limit is a failure" {
+    provide { std.sys.Host, std.tasks.PoolTasks } {
+        let found = heard(Canned { pieces: [content("a"), finishing("length"), done()] }, Limits {})?
+        assert found.events == [.Text("a"), .Failed(.Truncated)]
+    }
+}
+
+test "silence before the response head times out" {
+    provide { std.sys.Host, std.tasks.PoolTasks } {
+        let found = heard(Canned { delay_ms: 600, pieces: [done()] }, Limits { silence_ms: 150 })?
+        assert found.events == [.Failed(.TimedOut)]
+    }
+}
+
+test "silence in the middle of the stream times out" {
+    provide { std.sys.Host, std.tasks.PoolTasks } {
+        let found = heard(Canned { pieces: [content("a"), done()], gap_ms: 600 }, Limits { silence_ms: 150 })?
+        assert found.events == [.Text("a"), .Failed(.TimedOut)]
+    }
+}
+
+test "a response above the size limit is a failure" {
+    provide { std.sys.Host, std.tasks.PoolTasks } {
+        let found = heard(Canned { pieces: [content("aaaaaaaaaaaaaaaaaaaa"), content("bbbbbbbbbbbbbbbbbbbb"), done()], gap_ms: 20 }, Limits { body_bytes: 150 })?
+        assert found.events.len() >= 1
+        assert found.events[found.events.len() - 1] == .Failed(.TooLarge)
+    }
+}
+
+test "a refused connection is a failure without the key" {
+    provide { std.sys.Host } {
+        let port = released_port()?
+        let events: Vec<maat.app.AgentEvent> = []
+        provide { LiteLlm(local(port, Limits {})?) } {
+            maat.app.Agent.respond(question()?, { event => events.push(event.clone()) })
+        }
+        assert events.len() == 1
+        let .Failed(.Unreachable(detail)) = events[0] else {
+            dbg(events)
+            assert false
+            return
+        }
+        assert !detail.contains("sk-test")
+    }
+}
+
+priv fn released_port() -> u16 needs { std.sys.Net } fails { std.sys.IoError } {
+    let listener = std.sys.Net.listen(std.sys.SocketAddr.localhost(0), std.sys.ListenOptions {})?
+    defer std.sys.Net.close_quiet(move listener)
+    std.sys.Net.local_port(listener)?
+}

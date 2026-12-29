@@ -1,0 +1,120 @@
+namespace maat.litellm
+
+pub layer LiteLlm(settings: Settings): maat.app.Agent needs { std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Dns } {
+    fn respond(request: maat.app.AgentRequest, emit: maat.app.AgentEvent -> ()) {
+        // http.Tls はスレッド間で共有できないため、呼び出しごとに用意する
+        provide { http.TlsNone, http.DnsLookup } {
+            let outcome = try relay(settings, request, emit)
+            match move outcome {
+                .Ok(_) => emit(.Finished),
+                .Err(broken) => emit(.Failed(broken.failure.clone())),
+            }
+        }
+    }
+}
+
+priv fn relay(
+    settings: Settings,
+    request: maat.app.AgentRequest,
+    emit: maat.app.AgentEvent -> (),
+) needs { http.Tls, std.sys.Net, std.sys.Poll, std.sys.Clock, http.HostLookup } fails { Broken } {
+    try {
+        converse_over_http(settings, request, emit)?
+    } catch {
+        http.ClientError.Request { kind, .. } => fail broken(request_failure(kind, settings)),
+        http.ClientError.Response { kind, .. } => fail broken(response_failure(kind, settings)),
+        _ => ?,
+    }
+}
+
+priv fn request_failure(kind: http.RequestError, settings: Settings) -> maat.app.AgentFailure {
+    match kind {
+        .Timeout { .. } => .TimedOut,
+        .Connect { detail } => .Unreachable(scrubbed(detail, settings)),
+        .Transport { detail } => .Interrupted(scrubbed(detail, settings)),
+        .BodyRead { detail } => .Interrupted(scrubbed(detail, settings)),
+        _ => .Unreachable(scrubbed("$kind", settings)),
+    }
+}
+
+priv fn response_failure(kind: http.ResponseError, settings: Settings) -> maat.app.AgentFailure {
+    match kind {
+        .BodyTooLarge { .. } => .TooLarge,
+        .Malformed { detail } => .Malformed(scrubbed(detail, settings)),
+        _ => .Malformed(scrubbed("$kind", settings)),
+    }
+}
+
+priv fn converse_over_http(
+    settings: Settings,
+    request: maat.app.AgentRequest,
+    emit: maat.app.AgentEvent -> (),
+) needs { http.Tls, std.sys.Net, std.sys.Poll, std.sys.Clock, http.HostLookup }
+    fails { http.ClientError, Broken }
+{
+    let timeout = http.ClientTimeout {
+        connect_ms: settings.limits.connect_ms,
+        headers_ms: settings.limits.silence_ms,
+        total_ms: 0,
+        idle_ms: settings.limits.silence_ms,
+    }
+    let post = http.ClientRequest.post(settings.endpoint)
+        .with_json_body(request_body(settings, request))
+        .with_timeout(timeout)
+    if settings.key is .Some(secret) {
+        post = post.with_bearer(secret.expose()) catch {
+            _invalid => fail broken(.Unreachable("認証ヘッダーを作成できません")),
+        }
+    }
+    let stream = http.HttpStream.open(
+        post,
+        http.StreamConfig { allow_http: true, allow_private_ips: true, max_body_bytes: .Some(settings.limits.body_bytes) },
+    )?
+    defer stream.close()
+    if !stream.is_ok() {
+        let code = stream.status().to_u64()
+        let body = stream.read_all_text() ?? ""
+        fail broken(.Status { code, detail: scrubbed(body, settings) })
+    }
+    let parser = http.SseParser.new()
+    let draft = Draft { calls: [], finish: "" }
+    let done = false
+    while stream.next_sse(mut parser)? is .Some(event) {
+        if event.data == "[DONE]" {
+            done = true
+            break
+        }
+        if event.data.is_empty() { continue }
+        draft = take(move draft, event.data, settings, emit)?
+    }
+    if !done { fail broken(.Unterminated) }
+    if draft.finish == "length" { fail broken(.Truncated) }
+    for index in 0..draft.calls.len() { emit(.Call(call_of(draft.calls[index], index + 1, settings))) }
+}
+
+priv fn take(
+    move draft: Draft,
+    data: str,
+    settings: Settings,
+    emit: maat.app.AgentEvent -> (),
+) -> Draft fails { Broken } {
+    let chunk: WireChunk = std.json.decode<WireChunk>(data) catch {
+        bad => fail broken(.Malformed(scrubbed(bad.format(), settings))),
+    }
+    if chunk.error is .Some(error) {
+        let detail = ""
+        if error.message is .Some(message) { detail = scrubbed(message, settings) }
+        fail broken(.Upstream(detail))
+    }
+    let .Some(choices) = chunk.choices else { fail broken(.Malformed("choices がありません")) }
+    let next = move draft
+    for choice in choices {
+        if choice.finish_reason is .Some(reason) { next.finish = reason.clone() }
+        let .Some(delta) = choice.delta else { continue }
+        if delta.content is .Some(content) { emit(.Text(redacted(content, settings))) }
+        if delta.tool_calls is .Some(calls) {
+            for call in calls { next = absorb(move next, call)? }
+        }
+    }
+    next
+}
