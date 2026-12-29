@@ -1,0 +1,135 @@
+namespace maat.litellm
+
+priv fn sample(tag: OperationTag) -> str {
+    let element = r#""element":{"id":"loan","kind":"information","name":"貸出","attributes":["返却期限"]}"#
+    let relation = r#""relation":{"source":"lend","relation":"access","target":"loan","operations":["create"]}"#
+    let requirement = r#""requirement":{"id":"extend","statement":"延長したい","sources":["member"]}"#
+    let question = r#""question":{"id":"scope","title":"延長を認めるか","requirement_id":"extend","options":[{"id":"reject","label":"認めない"}],"assumptions":[{"id":"few","statement":"少ない"}],"evidence":[{"id":"count","summary":"集計","supports":["reject"]}]}"#
+    let criterion = r#""question_id":"scope","criterion":{"id":"fairness","label":"公平さ"}"#
+    let option = r#""question_id":"scope","option":{"id":"reject","label":"認めない","affects":["loan"]}"#
+    let assumption = r#""question_id":"scope","assumption":{"id":"few","statement":"少ない","status":"unverified"}"#
+    let evidence = r#""question_id":"scope","evidence":{"id":"count","summary":"集計","supports":[]}"#
+    let whole_element = r#""element":{"id":"loan","kind":"information","name":"貸出","description":null,"attributes":["返却期限"],"values":[],"state_mark":null}"#
+    let body: str = match tag {
+        .AddElement => element,
+        .ReplaceElement => whole_element,
+        .RemoveElement => r#""id":"loan""#,
+        .AddRelation => relation.clone(),
+        .RemoveRelation => relation.clone(),
+        .AddRequirement => requirement.clone(),
+        .ReplaceRequirement => requirement.clone(),
+        .RemoveRequirement => r#""id":"extend""#,
+        .AddQuestion => question,
+        .ReviseQuestion => r#""question_id":"scope","title":"延長","requirement_id":"extend""#,
+        .AddCriterion => criterion.clone(),
+        .ReplaceCriterion => criterion.clone(),
+        .RemoveCriterion => r#""question_id":"scope","id":"fairness""#,
+        .AddAlternative => option.clone(),
+        .ReplaceAlternative => option.clone(),
+        .RemoveAlternative => r#""question_id":"scope","id":"reject""#,
+        .AddAssumption => assumption,
+        .ReviseAssumption => r#""question_id":"scope","id":"few","statement":"多い""#,
+        .VerifyAssumption => r#""id":"few""#,
+        .FalsifyAssumption => r#""id":"few""#,
+        .RemoveAssumption => r#""question_id":"scope","id":"few""#,
+        .AddEvidence => evidence.clone(),
+        .ReplaceEvidence => evidence.clone(),
+        .RemoveEvidence => r#""question_id":"scope","id":"count""#,
+    }
+    "{\"op\":\"${tag_name(tag)}\",$body}"
+}
+
+test "every operation is offered in the schema and decoded back to the same operation" {
+    let schema = tools_json(maat.app.ToolKind.all())
+    let _ = std.json.format_pretty(schema)?
+    assert tags().len() == 24
+    for tag in tags() {
+        let arguments = "{\"reason\":\"整理\",\"operations\":[${sample(tag)}]}"
+        for member in members(tag) { assert sample(tag).contains("\"${member.name}\":") }
+        assert schema.contains("\"enum\":[\"${tag_name(tag)}\"]")
+        let decoded = request_of("propose_changes", arguments)
+        let .Propose { operations, .. } = decoded else {
+            dbg(decoded)
+            assert false
+            return
+        }
+        assert tag_of(operations[0]) == tag
+    }
+}
+
+test "the schema tells which kinds and relations are allowed" {
+    let schema = tools_json(maat.app.ToolKind.all())
+    assert schema.contains("\"actor-group\"")
+    assert schema.contains("contain: actor-group→actor")
+    assert schema.contains("access: usecase→information")
+    assert schema.contains("trigger は usecase")
+    assert !schema.contains("decide")
+}
+
+test "arguments that cannot be converted are explained instead of failing" {
+    let cases: Vec<str> = [
+        r#"{"reason":"r","operations":["#,
+        r#"{"reason":"r","operations":[{"op":"decide"}]}"#,
+        r#"{"reason":"r","operations":[{"op":"remove_element","id":"Bad Id"}]}"#,
+        r#"{"reason":" ","operations":[]}"#,
+        r#"{"reason":"r","operations":[{"op":"add_element","element":{"id":"a","kind":"robot","name":"n"}}]}"#,
+    ]
+    for arguments in cases {
+        let decoded = request_of("propose_changes", arguments)
+        let .Unreadable { kind, detail } = decoded else { assert false; return }
+        assert kind == .ProposeChanges
+        assert !detail.is_empty()
+    }
+    let .Unreadable { detail, .. } = request_of("propose_changes", cases[2]) else { assert false; return }
+    assert detail.contains("1 番目")
+    assert request_of("decide", "{}") == .Unoffered
+    assert request_of("read_model", "{}") == .Read
+}
+
+test "a view request is converted through the domain types" {
+    let decoded = request_of("show_view", r#"{"view":"impact","origins":["loan"],"max_distance":2}"#)
+    assert decoded == .Show(.Impact { origins: [maat.core.ElementRef.parse("loan")?], limit: maat.rdra.Distance.from_u64(2) })
+    assert request_of("show_view", r#"{"view":"system-context"}"#) == .Show(.SystemContext)
+    assert request_of("show_view", r#"{"view":"state-model"}"#) is .Unreadable { .. }
+}
+
+test "a relation with a branch condition is removed by its condition" {
+    let arguments = r#"{"reason":"r","operations":[{"op":"remove_relation","relation":{"source":"check","relation":"next","target":"lend","branch":"予約なし"}}]}"#
+    let .Propose { operations, .. } = request_of("propose_changes", arguments) else { assert false; return }
+    let link: maat.rdra.Link = .Next {
+        activity: maat.core.ElementRef.parse("lend")?,
+        branch: .Some(maat.rdra.BranchLabel.parse("予約なし")?),
+    }
+    assert operations[0] == .RemoveRelation { source: maat.core.ElementRef.parse("check")?, key: link.key() }
+    assert operation_schema(.RemoveRelation).contains("\"branch\":")
+}
+
+test "a replacement that omits fields is refused with the names of the fields" {
+    let cases: Vec<(str, str)> = [
+        (r#""op":"replace_element","element":{"id":"loan","kind":"information","name":"貸出"}"#, "description, attributes, values, state_mark"),
+        (r#""op":"replace_requirement","requirement":{"id":"extend","statement":"延長したい"}"#, "sources"),
+        (r#""op":"replace_option","question_id":"scope","option":{"id":"reject","label":"認めない"}"#, "affects"),
+        (r#""op":"replace_evidence","question_id":"scope","evidence":{"id":"count","summary":"集計"}"#, "supports"),
+    ]
+    for case in cases {
+        let decoded = request_of("propose_changes", "{\"reason\":\"r\",\"operations\":[{${case.0}}]}")
+        let .Unreadable { detail, .. } = decoded else {
+            dbg(decoded)
+            assert false
+            return
+        }
+        assert detail.contains(case.1)
+    }
+}
+
+test "a replacement clears a value only when null or an empty list says so" {
+    let arguments = r#"{"reason":"r","operations":[{"op":"replace_element","element":{"id":"loan","kind":"information","name":"貸出","description":null,"attributes":[],"values":[],"state_mark":null}}]}"#
+    assert request_of("propose_changes", arguments) is .Propose { .. }
+    let absent = request_of("propose_changes", r#"{"reason":"r","operations":[{"op":"replace_element","element":null}]}"#)
+    let .Unreadable { detail, .. } = absent else { assert false; return }
+    assert detail.contains("element がありません")
+    let schema = operation_schema(.ReplaceElement)
+    assert schema.contains(r#""required":["id","kind","name","description","attributes","values","state_mark"]"#)
+    assert operation_schema(.AddElement).contains(r#""required":["id","kind","name"]"#)
+    assert maat.app.ToolKind.ProposeChanges.description().contains("null")
+}

@@ -1,0 +1,148 @@
+namespace maat.litellm
+
+pub layer LiteLlm(settings: Settings): maat.app.Agent needs { std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Dns } {
+    fn respond(request: maat.app.AgentRequest, emit: maat.app.AgentEvent -> ()) {
+        // http.Tls はスレッド間で共有できないため、呼び出しごとに用意する
+        provide { http.TlsNone, http.DnsLookup } {
+            let held = ""
+            let outcome = try relay(settings, request, mut held, emit)
+            flush(mut held, emit)
+            match move outcome {
+                .Ok(_) => emit(.Finished),
+                .Err(broken) => emit(.Failed(broken.failure.clone())),
+            }
+        }
+    }
+}
+
+priv fn flush(mut held: str, emit: maat.app.AgentEvent -> ()) {
+    if held.is_empty() { return }
+    emit(.Text(std.mem.take(mut held)))
+}
+
+priv fn relay(
+    settings: Settings,
+    request: maat.app.AgentRequest,
+    mut held: str,
+    emit: maat.app.AgentEvent -> (),
+) needs { http.Tls, std.sys.Net, std.sys.Poll, std.sys.Clock, http.HostLookup } fails { Broken } {
+    try {
+        converse_over_http(settings, request, mut held, emit)?
+    } catch {
+        http.ClientError.Request { kind, .. } => fail broken(request_failure(kind, settings)),
+        http.ClientError.Response { kind, .. } => fail broken(response_failure(kind, settings)),
+        _ => ?,
+    }
+}
+
+priv fn request_failure(kind: http.RequestError, settings: Settings) -> maat.app.AgentFailure {
+    match kind {
+        .Timeout { .. } => .TimedOut,
+        .Connect { detail } => .Unreachable(scrubbed(detail, settings)),
+        .Transport { detail } => .Interrupted(scrubbed(detail, settings)),
+        .BodyRead { detail } => .Interrupted(scrubbed(detail, settings)),
+        _ => .Unreachable(scrubbed("$kind", settings)),
+    }
+}
+
+priv fn response_failure(kind: http.ResponseError, settings: Settings) -> maat.app.AgentFailure {
+    match kind {
+        .BodyTooLarge { .. } => .TooLarge,
+        .Malformed { detail } => .Malformed(scrubbed(detail, settings)),
+        _ => .Malformed(scrubbed("$kind", settings)),
+    }
+}
+
+priv fn converse_over_http(
+    settings: Settings,
+    request: maat.app.AgentRequest,
+    mut held: str,
+    emit: maat.app.AgentEvent -> (),
+) needs { http.Tls, std.sys.Net, std.sys.Poll, std.sys.Clock, http.HostLookup }
+    fails { http.ClientError, Broken }
+{
+    let timeout = http.ClientTimeout {
+        connect_ms: settings.limits.connect_ms,
+        headers_ms: settings.limits.silence_ms,
+        total_ms: 0,
+        idle_ms: settings.limits.silence_ms,
+    }
+    let post = http.ClientRequest.post(settings.endpoint)
+        .with_json_body(request_body(settings, request))
+        .with_timeout(timeout)
+    if settings.key is .Some(secret) {
+        post = post.with_bearer(secret.expose()) catch {
+            _invalid => fail broken(.Unreachable("認証ヘッダーを作成できません")),
+        }
+    }
+    let stream = http.HttpStream.open(
+        post,
+        http.StreamConfig { allow_http: true, allow_private_ips: true, max_body_bytes: .Some(settings.limits.body_bytes) },
+    )?
+    defer stream.close()
+    if !stream.is_ok() {
+        let code = stream.status().to_u64()
+        let body = stream.read_all_text() ?? ""
+        if code == 413 || (code == 400 && exceeds_input(body)) { fail broken(.InputTooLong) }
+        fail broken(.Status { code, detail: scrubbed(body, settings) })
+    }
+    let parser = http.SseParser.new()
+    let draft = Draft { calls: [], finish: "" }
+    let done = false
+    while stream.next_sse(mut parser)? is .Some(event) {
+        if event.data == "[DONE]" {
+            done = true
+            break
+        }
+        if event.data.is_empty() { continue }
+        draft = take(move draft, event.data, settings, mut held, emit)?
+    }
+    if !done { fail broken(.Unterminated) }
+    if refused_ending(draft.finish) is .Some(failure) { fail broken(scrubbed_failure(failure, settings)) }
+    let received = named_calls(draft)?
+    flush(mut held, emit)
+    let used: Set<str> = Set.new()
+    for round in request.rounds {
+        for exchange in round.exchanges { let _ = used.insert(exchange.call.id.clone()) }
+    }
+    for index in 0..received.len() {
+        let id = unused_id(redacted(received[index].id, settings), index + 1, used)
+        let _ = used.insert(id.clone())
+        emit(.Call(call_of(received[index], move id, settings)))
+    }
+}
+
+priv fn take(
+    move draft: Draft,
+    data: str,
+    settings: Settings,
+    mut held: str,
+    emit: maat.app.AgentEvent -> (),
+) -> Draft fails { Broken } {
+    let chunk: WireChunk = std.json.decode<WireChunk>(data) catch {
+        bad => fail broken(.Malformed(scrubbed(bad.format(), settings))),
+    }
+    if chunk.error is .Some(error) {
+        let detail = ""
+        if error.message is .Some(message) {
+            if exceeds_input(message) { fail broken(.InputTooLong) }
+            detail = scrubbed(message, settings)
+        }
+        fail broken(.Upstream(detail))
+    }
+    let .Some(choices) = chunk.choices else { fail broken(.Malformed("choices がありません")) }
+    let next = move draft
+    for choice in choices {
+        if choice.finish_reason is .Some(reason) { next.finish = reason.clone() }
+        let .Some(delta) = choice.delta else { continue }
+        if delta.content is .Some(content) {
+            let released = release(held, content, settings)
+            held = released.held.clone()
+            if !released.shown.is_empty() { emit(.Text(released.shown.clone())) }
+        }
+        if delta.tool_calls is .Some(calls) {
+            for call in calls { next = absorb(move next, call)? }
+        }
+    }
+    next
+}

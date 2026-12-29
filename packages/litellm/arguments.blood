@@ -1,0 +1,545 @@
+namespace maat.litellm
+
+@derive(std.Json)
+priv struct WireElement {
+    id: str
+    kind: str
+    name: str
+    description: Option<str>
+    attributes: Option<Vec<str>>
+    values: Option<Vec<str>>
+    state_mark: Option<str>
+}
+
+@derive(std.Json)
+priv struct WireRelation {
+    source: str
+    relation: str
+    target: str
+    target_kind: Option<str>
+    operations: Option<Vec<str>>
+    branch: Option<str>
+    trigger: Option<str>
+}
+
+@derive(std.Json)
+priv struct WireRequirement {
+    id: str
+    statement: str
+    sources: Option<Vec<str>>
+}
+
+@derive(std.Json)
+priv struct WireCriterion {
+    id: str
+    label: str
+}
+
+@derive(std.Json)
+priv struct WireOption {
+    id: str
+    label: str
+    affects: Option<Vec<str>>
+}
+
+@derive(std.Json)
+priv struct WireAssumption {
+    id: str
+    statement: str
+    status: Option<str>
+}
+
+@derive(std.Json)
+priv struct WireEvidence {
+    id: str
+    summary: str
+    supports: Option<Vec<str>>
+}
+
+@derive(std.Json)
+priv struct WireQuestion {
+    id: str
+    title: str
+    requirement_id: str
+    criteria: Option<Vec<WireCriterion>>
+    options: Option<Vec<WireOption>>
+    assumptions: Option<Vec<WireAssumption>>
+    evidence: Option<Vec<WireEvidence>>
+}
+
+@derive(std.Json)
+priv struct WireOperation {
+    op: str
+    id: Option<str>
+    question_id: Option<str>
+    title: Option<str>
+    requirement_id: Option<str>
+    statement: Option<str>
+    element: Option<WireElement>
+    relation: Option<WireRelation>
+    requirement: Option<WireRequirement>
+    question: Option<WireQuestion>
+    criterion: Option<WireCriterion>
+    option: Option<WireOption>
+    assumption: Option<WireAssumption>
+    evidence: Option<WireEvidence>
+}
+
+@derive(std.Json)
+priv struct WireProposal {
+    reason: str
+    operations: Vec<WireOperation>
+}
+
+@derive(std.Json)
+priv struct WireView {
+    view: str
+    question_id: Option<str>
+    element_id: Option<str>
+    origins: Option<Vec<str>>
+    max_distance: Option<u64>
+}
+
+priv struct Defect { detail: str }
+
+priv fn request_of(name: str, arguments: str) -> maat.app.ToolRequest {
+    for kind in maat.app.ToolKind.all() {
+        if kind.name() != name { continue }
+        let decoded = try {
+            match kind {
+                .ProposeChanges => proposal_of(arguments)?,
+                .ShowView => view_of(arguments)?,
+                .ReadModel => maat.app.ToolRequest.Read,
+            }
+        }
+        return match move decoded {
+            .Ok(request) => request,
+            .Err(defect) => .Unreadable { kind, detail: defect.detail.clone() },
+        }
+    }
+    .Unoffered
+}
+
+priv fn proposal_of(arguments: str) -> maat.app.ToolRequest fails { Defect } {
+    let wire: WireProposal = std.json.decode<WireProposal>(arguments) catch {
+        bad => fail Defect { detail: "引数の JSON がスキーマと一致しません（${bad.format()}）" },
+    }
+    let operations: Vec<maat.workspace.Operation> = []
+    for index in 0..wire.operations.len() {
+        let decoded = try checked_operation(arguments, index, wire.operations[index])
+        match move decoded {
+            .Ok(operation) => operations.push(operation),
+            .Err(defect) => fail Defect { detail: "operations の ${index + 1} 番目（1始まり）: ${defect.detail}" },
+        }
+    }
+    maat.app.ToolRequest.Propose { reason: prose(wire.reason, "reason")?, operations }
+}
+
+priv fn checked_operation(arguments: str, index: u64, wire: WireOperation) -> maat.workspace.Operation fails { Defect } {
+    for tag in tags() {
+        if tag_name(tag) != wire.op { continue }
+        let omitted = omitted_fields(arguments, index, members(tag)) catch {
+            bad => fail Defect { detail: "引数の JSON を読み取れません（${bad.format()}）" },
+        }
+        if !omitted.is_empty() {
+            fail Defect { detail: "置換では全ての項目が必要です。不足する項目: ${std.text.join(omitted, ", ")}" }
+        }
+        return tagged_operation(tag, wire)?
+    }
+    fail Defect { detail: "op ${wire.op} はありません" }
+}
+
+// 型に復号すると省略と null を区別できないので、元の JSON で項目の有無を調べる
+priv fn omitted_fields(arguments: str, index: u64, expected: Vec<Member>) -> Vec<str> fails { std.json.Bad } {
+    let bytes = std.bytes.of_str(arguments)
+    let operation = std.json.Cursor.new(bytes.view_of()).field("operations")?.index(index)?
+    let omitted: Vec<str> = []
+    for member in expected {
+        if member.mandatory.is_empty() { continue }
+        let .Some(content) = operation.opt_field(member.name)? else { continue }
+        for name in member.mandatory {
+            if content.get_field(name)?.is_none() { omitted.push(name.clone()) }
+        }
+    }
+    omitted
+}
+
+priv fn tagged_operation(tag: OperationTag, wire: WireOperation) -> maat.workspace.Operation fails { Defect } {
+    match tag {
+        .AddElement => maat.workspace.Operation.AddElement(element_of(wire.element)?),
+        .ReplaceElement => maat.workspace.Operation.ReplaceElement(element_of(wire.element)?),
+        .RemoveElement => maat.workspace.Operation.RemoveElement(element_id(required(wire.id, "id")?)?),
+        .AddRelation => maat.workspace.Operation.AddRelation(relation_of(wire.relation)?),
+        .RemoveRelation => removal_of(wire.relation)?,
+        .AddRequirement => maat.workspace.Operation.AddRequirement(requirement_of(wire.requirement)?),
+        .ReplaceRequirement => maat.workspace.Operation.ReplaceRequirement(requirement_of(wire.requirement)?),
+        .RemoveRequirement => maat.workspace.Operation.RemoveRequirement(requirement_id(required(wire.id, "id")?)?),
+        .AddQuestion => maat.workspace.Operation.AddQuestion(question_of(wire.question)?),
+        .ReviseQuestion => maat.workspace.Operation.ReviseQuestion {
+            question: asked(wire)?,
+            title: label(required(wire.title, "title")?, "title")?,
+            requirement: requirement_id(required(wire.requirement_id, "requirement_id")?)?,
+        },
+        .AddCriterion => maat.workspace.Operation.AddCriterion { question: asked(wire)?, criterion: criterion_in(wire)? },
+        .ReplaceCriterion => maat.workspace.Operation.ReplaceCriterion { question: asked(wire)?, criterion: criterion_in(wire)? },
+        .RemoveCriterion => maat.workspace.Operation.RemoveCriterion {
+            question: asked(wire)?,
+            criterion: criterion_id(required(wire.id, "id")?)?,
+        },
+        .AddAlternative => maat.workspace.Operation.AddAlternative { question: asked(wire)?, alternative: option_in(wire)? },
+        .ReplaceAlternative => maat.workspace.Operation.ReplaceAlternative { question: asked(wire)?, alternative: option_in(wire)? },
+        .RemoveAlternative => maat.workspace.Operation.RemoveAlternative {
+            question: asked(wire)?,
+            alternative: option_id(required(wire.id, "id")?)?,
+        },
+        .AddAssumption => maat.workspace.Operation.AddAssumption { question: asked(wire)?, assumption: assumption_in(wire)? },
+        .ReviseAssumption => maat.workspace.Operation.ReviseAssumption {
+            question: asked(wire)?,
+            assumption: assumption_id(required(wire.id, "id")?)?,
+            statement: prose(required(wire.statement, "statement")?, "statement")?,
+        },
+        .VerifyAssumption => maat.workspace.Operation.VerifyAssumption(assumption_id(required(wire.id, "id")?)?),
+        .FalsifyAssumption => maat.workspace.Operation.FalsifyAssumption(assumption_id(required(wire.id, "id")?)?),
+        .RemoveAssumption => maat.workspace.Operation.RemoveAssumption {
+            question: asked(wire)?,
+            assumption: assumption_id(required(wire.id, "id")?)?,
+        },
+        .AddEvidence => maat.workspace.Operation.AddEvidence { question: asked(wire)?, evidence: evidence_in(wire)? },
+        .ReplaceEvidence => maat.workspace.Operation.ReplaceEvidence { question: asked(wire)?, evidence: evidence_in(wire)? },
+        .RemoveEvidence => maat.workspace.Operation.RemoveEvidence {
+            question: asked(wire)?,
+            evidence: evidence_id(required(wire.id, "id")?)?,
+        },
+    }
+}
+
+priv fn missing(name: str) -> Defect { Defect { detail: "$name がありません" } }
+
+priv fn invalid(name: str) -> Defect { Defect { detail: "$name が不正です" } }
+
+priv fn required(value: Option<str>, name: str) -> str fails { Defect } {
+    let .Some(found) = value else { fail missing(name) }
+    found.clone()
+}
+
+priv fn texts(value: Option<Vec<str>>) -> Vec<str> {
+    let found: Vec<str> = []
+    if value is .Some(items) { found = items.clone() }
+    found
+}
+
+priv fn prose(raw: str, name: str) -> maat.core.Prose fails { Defect } {
+    maat.core.Prose.parse(raw) catch {
+        _blank => fail invalid(name),
+    }
+}
+
+priv fn label(raw: str, name: str) -> maat.core.DisplayName fails { Defect } {
+    maat.core.DisplayName.parse(raw) catch {
+        _blank => fail invalid(name),
+    }
+}
+
+priv fn not_identifier(raw: str) -> Defect { Defect { detail: "識別子 $raw は小文字の英数字とハイフンで指定してください" } }
+
+priv fn element_id(raw: str) -> maat.core.ElementRef fails { Defect } {
+    maat.core.ElementRef.parse(raw) catch { _bad => fail not_identifier(raw) }
+}
+
+priv fn requirement_id(raw: str) -> maat.core.RequirementId fails { Defect } {
+    maat.core.RequirementId.parse(raw) catch { _bad => fail not_identifier(raw) }
+}
+
+priv fn question_id(raw: str) -> maat.core.QuestionId fails { Defect } {
+    maat.core.QuestionId.parse(raw) catch { _bad => fail not_identifier(raw) }
+}
+
+priv fn criterion_id(raw: str) -> maat.core.CriterionId fails { Defect } {
+    maat.core.CriterionId.parse(raw) catch { _bad => fail not_identifier(raw) }
+}
+
+priv fn option_id(raw: str) -> maat.core.OptionId fails { Defect } {
+    maat.core.OptionId.parse(raw) catch { _bad => fail not_identifier(raw) }
+}
+
+priv fn assumption_id(raw: str) -> maat.core.AssumptionId fails { Defect } {
+    maat.core.AssumptionId.parse(raw) catch { _bad => fail not_identifier(raw) }
+}
+
+priv fn evidence_id(raw: str) -> maat.core.EvidenceId fails { Defect } {
+    maat.core.EvidenceId.parse(raw) catch { _bad => fail not_identifier(raw) }
+}
+
+priv fn asked(wire: WireOperation) -> maat.core.QuestionId fails { Defect } {
+    question_id(required(wire.question_id, "question_id")?)?
+}
+
+priv fn element_ids(value: Option<Vec<str>>) -> Vec<maat.core.ElementRef> fails { Defect } {
+    let found: Vec<maat.core.ElementRef> = []
+    for raw in texts(value) { found.push(element_id(raw)?) }
+    found
+}
+
+priv fn kind_of(word: str) -> maat.rdra.ElementKind fails { Defect } {
+    for kind in maat.rdra.dsl.kinds() {
+        if maat.rdra.dsl.kind_word(kind).as_str() == word { return kind }
+    }
+    fail Defect { detail: "要素の種類 $word はありません" }
+}
+
+priv fn element_of(value: Option<WireElement>) -> maat.rdra.Element fails { Defect } {
+    let .Some(wire) = value else { fail missing("element") }
+    let kind = kind_of(wire.kind)?
+    let attributes = texts(wire.attributes)
+    let values = texts(wire.values)
+    if kind != .Information && !attributes.is_empty() { fail Defect { detail: "attributes は information だけに指定できます" } }
+    if kind != .Variation && !values.is_empty() { fail Defect { detail: "values は variation だけに指定できます" } }
+    if kind != .State && wire.state_mark.is_some() { fail Defect { detail: "state_mark は state だけに指定できます" } }
+    let body: maat.rdra.Body = match kind {
+        .Information => maat.rdra.Body.Information(attributes_of(attributes)?),
+        .Variation => maat.rdra.Body.Variation(values_of(values)?),
+        .State => maat.rdra.Body.State(mark_of(wire.state_mark)?),
+        _ => maat.rdra.Body.empty(kind),
+    }
+    let description: Option<maat.core.Prose> = .None
+    if wire.description is .Some(text) { description = .Some(prose(text, "description")?) }
+    maat.rdra.Element.new(element_id(wire.id)?, label(wire.name, "name")?, move description, move body)
+}
+
+priv fn attributes_of(names: Vec<str>) -> maat.rdra.Attributes fails { Defect } {
+    let parsed: Vec<maat.rdra.AttributeName> = []
+    for name in names {
+        parsed.push(maat.rdra.AttributeName.parse(name) catch { _blank => fail invalid("attributes") })
+    }
+    maat.rdra.Attributes.new(move parsed) catch {
+        _repeated => fail invalid("attributes"),
+    }
+}
+
+priv fn values_of(items: Vec<str>) -> maat.rdra.Values fails { Defect } {
+    let parsed: Vec<maat.rdra.VariationValue> = []
+    for item in items {
+        parsed.push(maat.rdra.VariationValue.parse(item) catch { _blank => fail invalid("values") })
+    }
+    maat.rdra.Values.new(move parsed) catch {
+        _repeated => fail invalid("values"),
+    }
+}
+
+priv fn mark_of(value: Option<str>) -> maat.rdra.StateMark fails { Defect } {
+    let .Some(word) = value else { return .Plain }
+    if word == "initial" { return .Initial }
+    if word == "final" { return .Final }
+    if word == "initial-final" { return .InitialAndFinal }
+    fail invalid("state_mark")
+}
+
+priv fn operations_of(value: Option<Vec<str>>) -> maat.rdra.Operations fails { Defect } {
+    let parsed: Vec<maat.rdra.Operation> = []
+    for word in texts(value) {
+        let found: Option<maat.rdra.Operation> = .None
+        for operation in maat.rdra.dsl.operations() {
+            if maat.rdra.dsl.operation_word(operation).as_str() == word { found = .Some(operation) }
+        }
+        let .Some(operation) = found else { fail invalid("operations") }
+        parsed.push(operation)
+    }
+    maat.rdra.Operations.new(move parsed) catch {
+        _repeated => fail invalid("operations"),
+    }
+}
+
+priv fn target_kind(wire: WireRelation) -> maat.rdra.ElementKind fails { Defect } {
+    kind_of(required(wire.target_kind, "target_kind")?)?
+}
+
+priv fn link_of(wire: WireRelation) -> maat.rdra.Link fails { Defect } {
+    let target = element_id(wire.target)?
+    if wire.relation == "contain" {
+        maat.rdra.Link.Contain { kind: target_kind(wire)?, child: target }
+    } else if wire.relation == "use" {
+        maat.rdra.Link.Use { expected: .Kind(target_kind(wire)?), target }
+    } else if wire.relation == "access" {
+        maat.rdra.Link.Access { information: target, operations: operations_of(wire.operations)? }
+    } else if wire.relation == "next" {
+        maat.rdra.Link.Next { activity: target, branch: branch_of(wire)? }
+    } else if wire.relation == "transit" {
+        maat.rdra.Link.Transit { state: target, trigger: trigger_of(wire)? }
+    } else {
+        fail invalid("relation")
+    }
+}
+
+priv fn branch_of(wire: WireRelation) -> Option<maat.rdra.BranchLabel> fails { Defect } {
+    let branch: Option<maat.rdra.BranchLabel> = .None
+    if wire.branch is .Some(text) {
+        branch = .Some(maat.rdra.BranchLabel.parse(text) catch { _blank => fail invalid("branch") })
+    }
+    branch
+}
+
+priv fn trigger_of(wire: WireRelation) -> Option<maat.core.ElementRef> fails { Defect } {
+    let trigger: Option<maat.core.ElementRef> = .None
+    if wire.trigger is .Some(raw) { trigger = .Some(element_id(raw)?) }
+    trigger
+}
+
+priv fn relation_of(value: Option<WireRelation>) -> maat.rdra.Relation fails { Defect } {
+    let .Some(wire) = value else { fail missing("relation") }
+    maat.rdra.Relation.new(element_id(wire.source)?, link_of(wire)?)
+}
+
+priv fn removal_of(value: Option<WireRelation>) -> maat.workspace.Operation fails { Defect } {
+    let .Some(wire) = value else { fail missing("relation") }
+    let target = element_id(wire.target)?
+    // 関連のキーは種類と関連先と契機と分岐の条件で決まるので、ほかの値には仮のものを入れる
+    let link: maat.rdra.Link = if wire.relation == "contain" {
+        .Contain { kind: .Actor, child: target }
+    } else if wire.relation == "use" {
+        .Use { expected: .Measure, target }
+    } else if wire.relation == "access" {
+        .Access { information: target, operations: maat.rdra.Operations.empty() }
+    } else if wire.relation == "next" {
+        .Next { activity: target, branch: branch_of(wire)? }
+    } else if wire.relation == "transit" {
+        .Transit { state: target, trigger: trigger_of(wire)? }
+    } else {
+        fail invalid("relation")
+    }
+    maat.workspace.Operation.RemoveRelation { source: element_id(wire.source)?, key: link.key() }
+}
+
+priv fn requirement_of(value: Option<WireRequirement>) -> maat.core.Requirement fails { Defect } {
+    let .Some(wire) = value else { fail missing("requirement") }
+    maat.core.Requirement.new(requirement_id(wire.id)?, prose(wire.statement, "statement")?, element_ids(wire.sources)?) catch {
+        _repeated => fail invalid("sources"),
+    }
+}
+
+priv fn criterion_of(wire: WireCriterion) -> maat.core.Criterion fails { Defect } {
+    maat.core.Criterion.new(criterion_id(wire.id)?, label(wire.label, "label")?)
+}
+
+priv fn alternative_of(wire: WireOption) -> maat.core.Alternative fails { Defect } {
+    maat.core.Alternative.new(option_id(wire.id)?, label(wire.label, "label")?, element_ids(wire.affects)?) catch {
+        _repeated => fail invalid("affects"),
+    }
+}
+
+// 状態の指定がない前提は、確認できていないものとして扱う
+priv fn assumption_of(wire: WireAssumption) -> maat.core.Assumption fails { Defect } {
+    let status: maat.core.AssumptionStatus = .Unverified
+    if wire.status is .Some(word) {
+        if word == "verified" {
+            status = .Verified
+        } else if word == "falsified" {
+            status = .Falsified
+        } else if word != "unverified" {
+            fail invalid("status")
+        }
+    }
+    maat.core.Assumption.new(assumption_id(wire.id)?, prose(wire.statement, "statement")?, status)
+}
+
+priv fn evidence_of(wire: WireEvidence) -> maat.core.Evidence fails { Defect } {
+    let supports: Vec<maat.core.OptionId> = []
+    for raw in texts(wire.supports) { supports.push(option_id(raw)?) }
+    maat.core.Evidence.new(evidence_id(wire.id)?, prose(wire.summary, "summary")?, move supports) catch {
+        _repeated => fail invalid("supports"),
+    }
+}
+
+priv fn criterion_in(wire: WireOperation) -> maat.core.Criterion fails { Defect } {
+    let .Some(found) = wire.criterion else { fail missing("criterion") }
+    criterion_of(found)?
+}
+
+priv fn option_in(wire: WireOperation) -> maat.core.Alternative fails { Defect } {
+    let .Some(found) = wire.option else { fail missing("option") }
+    alternative_of(found)?
+}
+
+priv fn assumption_in(wire: WireOperation) -> maat.core.Assumption fails { Defect } {
+    let .Some(found) = wire.assumption else { fail missing("assumption") }
+    assumption_of(found)?
+}
+
+priv fn evidence_in(wire: WireOperation) -> maat.core.Evidence fails { Defect } {
+    let .Some(found) = wire.evidence else { fail missing("evidence") }
+    evidence_of(found)?
+}
+
+priv fn question_of(value: Option<WireQuestion>) -> maat.core.Question fails { Defect } {
+    let .Some(wire) = value else { fail missing("question") }
+    let criteria: Vec<maat.core.Criterion> = []
+    if wire.criteria is .Some(items) {
+        for item in items { criteria.push(criterion_of(item)?) }
+    }
+    let alternatives: Vec<maat.core.Alternative> = []
+    if wire.options is .Some(items) {
+        for item in items { alternatives.push(alternative_of(item)?) }
+    }
+    let assumptions: Vec<maat.core.Assumption> = []
+    if wire.assumptions is .Some(items) {
+        for item in items { assumptions.push(assumption_of(item)?) }
+    }
+    let evidence: Vec<maat.core.Evidence> = []
+    if wire.evidence is .Some(items) {
+        for item in items { evidence.push(evidence_of(item)?) }
+    }
+    maat.core.Question.new(
+        question_id(wire.id)?,
+        label(wire.title, "title")?,
+        requirement_id(wire.requirement_id)?,
+        move criteria,
+        move alternatives,
+        move assumptions,
+        move evidence,
+    ) catch {
+        _refused => fail Defect { detail: "問いの中の識別子が重複しているか、根拠が存在しない選択肢を支持しています" },
+    }
+}
+
+priv fn view_of(arguments: str) -> maat.app.ToolRequest fails { Defect } {
+    let wire: WireView = std.json.decode<WireView>(arguments) catch {
+        bad => fail Defect { detail: "引数の JSON がスキーマと一致しません（${bad.format()}）" },
+    }
+    maat.app.ToolRequest.Show(requested(wire)?)
+}
+
+priv fn requested(wire: WireView) -> maat.workspace.ViewRequest fails { Defect } {
+    if wire.view == "decision-tree" {
+        .DecisionTree(viewed_question(wire)?)
+    } else if wire.view == "option-comparison" {
+        .OptionComparison(viewed_question(wire)?)
+    } else if wire.view == "decision-history" {
+        .DecisionHistory(viewed_question(wire)?)
+    } else if wire.view == "impact" {
+        let .Some(limit) = wire.max_distance else { fail missing("max_distance") }
+        .Impact { origins: element_ids(wire.origins)?, limit: maat.rdra.Distance.from_u64(limit) }
+    } else if wire.view == "inconsistencies" {
+        .Inconsistencies
+    } else if wire.view == "business-flow" {
+        .BusinessFlow(viewed_element(wire)?)
+    } else if wire.view == "usecase-composite" {
+        .UsecaseComposite(viewed_element(wire)?)
+    } else if wire.view == "information-model" {
+        let context: Option<maat.core.ElementRef> = .None
+        if wire.element_id is .Some(raw) { context = .Some(element_id(raw)?) }
+        .InformationModel(context)
+    } else if wire.view == "state-model" {
+        .StateModelDiagram(viewed_element(wire)?)
+    } else if wire.view == "system-context" {
+        .SystemContext
+    } else {
+        fail Defect { detail: "表示の種類 ${wire.view} はありません" }
+    }
+}
+
+priv fn viewed_question(wire: WireView) -> maat.core.QuestionId fails { Defect } {
+    question_id(required(wire.question_id, "question_id")?)?
+}
+
+priv fn viewed_element(wire: WireView) -> maat.core.ElementRef fails { Defect } {
+    element_id(required(wire.element_id, "element_id")?)?
+}

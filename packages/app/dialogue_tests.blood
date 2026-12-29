@@ -1,0 +1,287 @@
+namespace maat.app.spec
+
+test "a proposed change set is applied, reported to the agent and saved with the conversation" {
+    provide { Probe.Memory, maat.app.AgentDesk.Live, Stage.Memory } {
+        Stage.script([[.Text("整理"), .Text("します。"), proposing(setup()?), .Finished], answering("登録しました。")])
+        let turn = maat.app.converse(prose("延長の扱いを決めたい")?)?
+        assert turn.applied() == [at_version(1)]
+        assert turn.failure().is_none()
+        assert replied()? == "整理します。\n\n登録しました。"
+        assert streamed(Stage.published()) == replied()?
+        assert Stage.published().contains(.Applied(at_version(1)))
+        let .Some(record) = turn.record() else { assert false; return }
+        assert maat.app.TurnStore.turns()? == [record.clone()]
+        let messages = maat.app.conversation()?
+        assert messages.len() == 2
+        assert messages[0].id() == record.prompt()
+        assert messages[1].id() == record.reply()
+        let requests = Stage.requests()
+        assert requests[0].history.len() == 1
+        assert requests[0].tools == maat.app.ToolKind.all()
+        assert !requests[0].model.decisions().as_str().contains("会員は延長したい")
+        assert requests[1].model.decisions().as_str().contains("会員は延長したい")
+        assert result_of(requests[1], 0).contains("版は 1")
+        let .ChangeSet { utterance, .. } = Probe.records()[0].action() else { assert false; return }
+        assert utterance.as_str() == "延長の扱いを決めたい"
+    }
+}
+
+test "a rejected change set is explained with its operation number and can be corrected" {
+    provide { Probe.Memory, maat.app.AgentDesk.Live, Stage.Memory } {
+        Stage.script([calling(proposing(twice()?)), calling(proposing(setup()?)), answering("直しました。")])
+        let turn = maat.app.converse(prose("整理して")?)?
+        assert turn.applied() == [at_version(1)]
+        let told = result_of(Stage.requests()[1], 0)
+        assert told.contains("2 番目")
+        assert told.contains("要素 member は既に存在します")
+        assert replied()? == "直しました。"
+    }
+}
+
+test "the turn ends when the change is refused again after three retries" {
+    provide { Probe.Memory, maat.app.AgentDesk.Live, Stage.Memory } {
+        let refused = calling(proposing(twice()?))
+        let unreadable = calling(called("propose_changes", .Unreadable { kind: .ProposeChanges, detail: "壊れた引数" }))
+        Stage.script([refused.clone(), unreadable, refused.clone(), refused.clone(), calling(proposing(setup()?))])
+        let turn = maat.app.converse(prose("整理して")?)?
+        assert Stage.requests().len() == 4
+        assert Probe.records().is_empty()
+        assert turn.applied().is_empty()
+        assert replied()?.contains("再試行が上限に達した")
+        assert streamed(Stage.published()) == replied()?
+        assert result_of(Stage.requests()[2], 1).contains("壊れた引数")
+    }
+}
+
+test "eight rounds of tools are processed and a ninth ends the turn" {
+    provide { Probe.Memory, maat.app.AgentDesk.Live, Stage.Memory } {
+        let replies: Vec<Vec<maat.app.AgentEvent>> = []
+        for _ in 0..10 { replies.push(calling(called("read_model", .Read))) }
+        Stage.script(replies)
+        let _ = maat.app.converse(prose("読んで")?)?
+        let requests = Stage.requests()
+        assert requests.len() == 9
+        assert requests[8].rounds.len() == 8
+        assert result_of(requests[8], 7).contains("中心の DSL")
+        assert replied()?.contains("呼び出しが上限に達した")
+    }
+}
+
+test "an answer after the eighth round ends without a notice" {
+    provide { Probe.Memory, maat.app.AgentDesk.Live, Stage.Memory } {
+        let replies: Vec<Vec<maat.app.AgentEvent>> = []
+        for _ in 0..8 { replies.push(calling(called("read_model", .Read))) }
+        replies.push(answering("読みました。"))
+        Stage.script(replies)
+        let _ = maat.app.converse(prose("読んで")?)?
+        assert replied()? == "読みました。"
+    }
+}
+
+test "after a version conflict the agent remakes the change from the latest model" {
+    provide { Probe.Memory, maat.app.AgentDesk.Live, Stage.Memory, maat.app.AgentDesk.Racing } {
+        Stage.race(1)
+        Stage.script([calling(proposing(setup()?)), calling(proposing(setup()?)), answering("登録しました。")])
+        let turn = maat.app.converse(prose("整理して")?)?
+        assert turn.applied() == [at_version(2)]
+        assert turn.failure().is_none()
+        assert Probe.records().len() == 2
+        assert result_of(Stage.requests()[1], 0).contains("side-0")
+    }
+}
+
+test "repeated version conflicts end the turn with the reason" {
+    provide { Probe.Memory, maat.app.AgentDesk.Live, Stage.Memory, maat.app.AgentDesk.Racing } {
+        Stage.race(10)
+        let proposal = calling(proposing(setup()?))
+        Stage.script([proposal.clone(), proposal.clone(), proposal.clone(), proposal.clone(), proposal.clone()])
+        let turn = maat.app.converse(prose("整理して")?)?
+        assert turn.applied().is_empty()
+        assert replied()?.contains("同時に更新され続けた")
+        assert Probe.records().len() == 4
+        assert Stage.requests().len() == 4
+    }
+}
+
+test "a busy store is waited for" {
+    provide { Probe.Memory, maat.app.AgentDesk.Live, Stage.Memory } {
+        Probe.hold()
+        Stage.release_at(2)
+        Stage.script([calling(proposing(setup()?)), answering("登録しました。")])
+        let turn = maat.app.converse(prose("整理して")?)?
+        assert Stage.pauses() == 2
+        assert turn.applied() == [at_version(1)]
+    }
+}
+
+test "a store that stays busy ends the turn with the reason" {
+    provide { Probe.Memory, maat.app.AgentDesk.Live, Stage.Memory } {
+        Probe.hold()
+        let turn = maat.app.converse(prose("整理して")?)?
+        assert Stage.pauses() == 20
+        assert Stage.requests().is_empty()
+        assert turn.failure().is_some()
+        assert replied()?.contains("他の処理が保存中です")
+    }
+}
+
+test "an agent failure keeps the applied changes and saves the reason" {
+    provide { Probe.Memory, maat.app.AgentDesk.Live, Stage.Memory } {
+        Stage.script([
+            calling(proposing(setup()?)),
+            [.Text("途中まで"), proposing(rename("利用者")?), .Failed(.Interrupted("reset"))],
+        ])
+        let turn = maat.app.converse(prose("整理して")?)?
+        assert turn.applied() == [at_version(1)]
+        assert Probe.records().len() == 1
+        let .Some(reason) = turn.failure() else { assert false; return }
+        assert reason.as_str().contains("reset")
+        assert replied()?.starts_with("途中まで")
+        assert replied()?.contains("適用済みの変更は残っています")
+        assert streamed(Stage.published()) == replied()?
+    }
+}
+
+test "a failure while saving a later change keeps the earlier one" {
+    provide { Probe.Memory, maat.app.AgentDesk.Live, Stage.Memory } {
+        Probe.break_replace(true)
+        Stage.script([calling(proposing(setup()?)), answering("使われない")])
+        let turn = maat.app.converse(prose("整理して")?)?
+        assert turn.applied() == [at_version(1)]
+        assert turn.failure().is_some()
+        assert Stage.requests().len() == 1
+        assert replied()?.contains("ファイルに書き込めません")
+    }
+}
+
+test "an agent that stops without finishing is a failure" {
+    provide { Probe.Memory, maat.app.AgentDesk.Live, Stage.Memory } {
+        Stage.script([[.Text("あ")]])
+        let turn = maat.app.converse(prose("整理して")?)?
+        assert turn.failure().is_some()
+        assert replied()?.contains("完了の通知なし")
+    }
+}
+
+test "a selected view is saved and a view of a wrong target is refused" {
+    provide { Probe.Memory, maat.app.AgentDesk.Live, Stage.Memory } {
+        let comparison: maat.workspace.ViewRequest = .OptionComparison(question_id()?)
+        Stage.script([
+            calling(proposing(setup()?)),
+            calling(called("show_view", .Show(comparison.clone()))),
+            calling(called("show_view", .Show(.BusinessFlow(element_id()?)))),
+            answering("比較を表示しました。"),
+        ])
+        let turn = maat.app.converse(prose("比べたい")?)?
+        assert turn.views() == [comparison.clone()]
+        assert Stage.published().contains(.Shown(comparison))
+        assert result_of(Stage.requests()[3], 2).contains("actor です。buc を指定してください")
+    }
+}
+
+test "a tool that would decide is not offered and leaves the decision alone" {
+    provide { Probe.Memory, maat.app.AgentDesk.Live, Stage.Memory } {
+        Stage.script([calling(proposing(setup()?)), calling(called("decide", .Unoffered)), answering("決定は画面で行ってください。")])
+        let turn = maat.app.converse(prose("認めないに決めて")?)?
+        assert turn.applied() == [at_version(1)]
+        assert status(maat.app.open()?)? == .Considering
+        assert Probe.records().len() == 1
+        assert result_of(Stage.requests()[2], 1).contains("決定の操作は人が画面で行います")
+    }
+}
+
+test "a manual edit that was not written is not taken for the agent's change" {
+    provide { Probe.Memory, maat.app.AgentDesk.Live, Stage.Memory, maat.app.AgentDesk.Racing } {
+        let _ = maat.app.apply_change_set(at_version(0), setup()?)?
+        let _ = maat.app.decide(at_version(1), question_id()?, resolution()?)?
+        Stage.edit_by_hand(with_actor_renamed(Probe.files()))
+        Stage.script([calling(proposing(rename("来館者")?))])
+        let turn = maat.app.converse(prose("整理して")?)?
+        assert turn.applied().is_empty()
+        assert turn.failure().is_some()
+        assert !Stage.published().contains(.Applied(at_version(3)))
+        assert replied()?.contains("手で編集した内容")
+    }
+}
+
+test "a change a person made while the agent answered is not overwritten" {
+    provide { Probe.Memory, maat.app.AgentDesk.Live, Stage.Memory, maat.app.AgentDesk.Racing } {
+        let _ = maat.app.apply_change_set(at_version(0), setup()?)?
+        Stage.interfere(rename("人の呼び方")?)
+        Stage.script([calling(proposing(rename("利用者")?)), answering("確認します。")])
+        let turn = maat.app.converse(prose("整理して")?)?
+        assert turn.applied().is_empty()
+        assert turn.failure().is_none()
+        assert Probe.records().len() == 2
+        assert Probe.files().rdra().as_str().contains("人の呼び方")
+        let told = result_of(Stage.requests()[1], 0)
+        assert told.contains("適用していません")
+        assert told.contains("人の呼び方")
+    }
+}
+
+test "proposals of one outdated answer spend one remake" {
+    provide { Probe.Memory, maat.app.AgentDesk.Live, Stage.Memory, maat.app.AgentDesk.Racing } {
+        Stage.race(1)
+        let proposal = proposing(setup()?)
+        Stage.script([
+            [proposal.clone(), proposal.clone(), proposal.clone(), proposal.clone(), .Finished],
+            calling(proposal.clone()),
+            answering("登録しました。"),
+        ])
+        let turn = maat.app.converse(prose("整理して")?)?
+        assert turn.applied() == [at_version(2)]
+        assert turn.failure().is_none()
+        assert replied()? == "登録しました。"
+    }
+}
+
+test "the agent's own changes in one answer do not conflict with each other" {
+    provide { Probe.Memory, maat.app.AgentDesk.Live, Stage.Memory } {
+        Stage.script([[proposing(setup()?), proposing(rename("利用者")?), .Finished], answering("登録しました。")])
+        let turn = maat.app.converse(prose("整理して")?)?
+        assert turn.applied() == [at_version(1), at_version(2)]
+    }
+}
+
+test "an answer of invisible characters is replaced by the fixed words" {
+    provide { Probe.Memory, maat.app.AgentDesk.Live, Stage.Memory } {
+        Stage.script([answering("\u{200B}\u{3000}\u{2060}")])
+        let _ = maat.app.converse(prose("整理して")?)?
+        assert replied()? == "応答がありませんでした。"
+    }
+}
+
+test "unreadable turn records stop the turn before the agent is called" {
+    provide { Probe.Memory, maat.app.AgentDesk.Live, Stage.Memory } {
+        Stage.break_turns(true, false)
+        Stage.script([answering("使われない")])
+        assert (try maat.app.converse(prose("整理して")?)).is_err()
+        assert Stage.requests().is_empty()
+        assert maat.app.conversation()?.is_empty()
+    }
+}
+
+test "the applied changes are returned when the turn record cannot be saved" {
+    provide { Probe.Memory, maat.app.AgentDesk.Live, Stage.Memory } {
+        Stage.break_turns(false, true)
+        Stage.script([calling(proposing(setup()?)), answering("登録しました。")])
+        let turn = maat.app.converse(prose("整理して")?)?
+        assert turn.applied() == [at_version(1)]
+        assert replied()? == "登録しました。"
+        assert turn.unsaved() == .Some(.Unavailable { path: "turns", detail: "broken" })
+        assert turn.record().is_none()
+    }
+}
+
+test "the applied changes are returned when the reply cannot be saved" {
+    provide { Probe.Memory, maat.app.AgentDesk.Live, Stage.Memory } {
+        Probe.break_reply(true)
+        Stage.script([calling(proposing(setup()?)), answering("登録しました。")])
+        let turn = maat.app.converse(prose("整理して")?)?
+        assert turn.applied() == [at_version(1)]
+        assert Stage.requests().len() == 2
+        assert turn.unsaved().is_some()
+        assert maat.app.TurnStore.turns()?.is_empty()
+    }
+}

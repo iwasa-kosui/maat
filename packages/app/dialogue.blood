@@ -1,0 +1,280 @@
+namespace maat.app
+
+priv const BUSY_LIMIT: u64 = 20
+
+priv struct Answer {
+    seen: maat.history.Sequence
+    text: str
+    calls: Vec<ToolCall>
+    failure: Option<str>
+}
+
+// needs に保存のポートを持たせないことで、エージェントの経路から決定の操作を呼べなくする
+pub fn converse(
+    utterance: maat.core.Prose,
+) -> TurnResult
+    needs { Agent, AgentDesk, ConversationStore, TurnStore, ReplyFeed, Backoff, Identifiers, Timekeeper }
+    fails { AppError }
+{
+    // 適用の後で読めないと分かると記録を残せないので、先に読めることを確かめる
+    let _ = TurnStore.turns() catch {
+        error => fail AppError.Store(error.clone()),
+    }
+    let prompt = say(.Person, utterance)?
+    let history = conversation()?
+    let turn = begun()
+    while !turn.closed {
+        turn = advance(move turn, history, utterance)
+    }
+    let words = closing_words(turn)
+    if words != turn.text { ReplyFeed.publish(.Text(words.clone())) }
+    let text = maat.core.Prose.parse(words) catch {
+        maat.core.BlankText { .. } => utterance.clone(),
+    }
+    let failure: Option<maat.core.Prose> = .None
+    if turn.failure is .Some(reason) { failure = .Some(maat.core.Prose.parse(reason) ?? text.clone()) }
+    let replied = try keep_message(.Agent, text)
+    let reply = match move replied {
+        .Ok(reply) => reply,
+        .Err(cause) => return unsaved(turn, move failure, cause),
+    }
+    let record = TurnRecord.new(prompt.id().to_owned(), reply.id().to_owned(), turn.applied.clone(), turn.views.clone(), failure.clone())
+    let kept = try TurnStore.keep(record)
+    match move kept {
+        .Ok(_) => .Saved(record),
+        .Err(cause) => unsaved(turn, move failure, cause),
+    }
+}
+
+priv fn unsaved(turn: Turn, move failure: Option<maat.core.Prose>, cause: StoreError) -> TurnResult {
+    .Unsaved { applied: turn.applied.clone(), views: turn.views.clone(), failure, cause: cause.clone() }
+}
+
+priv fn advance(
+    move turn: Turn,
+    history: Vec<Message>,
+    utterance: maat.core.Prose,
+) -> Turn needs { Agent, AgentDesk, ReplyFeed, Backoff } {
+    let asked = try ask(history, turn)
+    let answer = match move asked {
+        .Ok(answer) => answer,
+        .Err(error) => return broken(move turn, error_text(error)),
+    }
+    let next = said(observing(move turn, answer.seen), answer.text)
+    if answer.failure is .Some(reason) { return broken(move next, reason.clone()) }
+    if answer.calls.is_empty() {
+        next.closed = true
+        return next
+    }
+    let spent = try next.budget.spend_round()
+    match spent {
+        .Ok(budget) => next.budget = budget,
+        .Err(_) => return halted(move next),
+    }
+    let exchanges: Vec<ToolExchange> = []
+    for call in answer.calls {
+        if next.closed { break }
+        let (after, result) = handle(move next, call.request, utterance)
+        next = after
+        exchanges.push(ToolExchange { call: call.clone(), result })
+    }
+    exchanging(move next, ToolRound { text: answer.text.clone(), exchanges })
+}
+
+priv fn ask(history: Vec<Message>, turn: Turn) -> Answer needs { Agent, AgentDesk, ReplyFeed, Backoff } fails { AppError } {
+    let snapshot = patient_look()?
+    let request = AgentRequest {
+        history: history.clone(),
+        rounds: turn.rounds.clone(),
+        model: sources_of(snapshot),
+        inconsistencies: inconsistencies_of(snapshot),
+        tools: ToolKind.all(),
+    }
+    let text = ""
+    let calls: Vec<ToolCall> = []
+    let ended = false
+    let failure: Option<str> = .None
+    let follows = !turn.text.is_empty()
+    Agent.respond(request, { event =>
+        match event {
+            .Text(fragment) => {
+                if !fragment.is_empty() {
+                    if follows && text.is_empty() { ReplyFeed.publish(.Text("\n\n")) }
+                    ReplyFeed.publish(.Text(fragment.clone()))
+                    text.push(fragment)
+                }
+            },
+            .Call(call) => calls.push(call.clone()),
+            .Finished => ended = true,
+            .Failed(cause) => failure = .Some(failure_text(cause)),
+        }
+    })
+    if !ended && failure.is_none() { failure = .Some(failure_text(.Unterminated)) }
+    Answer { seen: snapshot.version(), text, calls, failure }
+}
+
+priv fn broken(move turn: Turn, reason: str) -> Turn needs { ReplyFeed } {
+    let before = turn.text.len()
+    let next = failing(move turn, reason)
+    publish_since(next, before)
+    next
+}
+
+priv fn halted(move turn: Turn) -> Turn needs { ReplyFeed } {
+    let before = turn.text.len()
+    let next = halting(move turn)
+    publish_since(next, before)
+    next
+}
+
+priv fn outdated(move turn: Turn, reason: str) -> Turn needs { ReplyFeed } {
+    let before = turn.text.len()
+    let next = remaking(turn, reason)
+    publish_since(next, before)
+    next
+}
+
+priv fn rejected(move turn: Turn) -> Turn needs { ReplyFeed } {
+    let before = turn.text.len()
+    let next = rejecting(move turn)
+    publish_since(next, before)
+    next
+}
+
+priv fn publish_since(turn: Turn, before: u64) needs { ReplyFeed } {
+    if turn.text.len() <= before { return }
+    let added: view str = turn.text[before..]
+    ReplyFeed.publish(.Text(added.to_owned()))
+}
+
+priv fn handle(
+    move turn: Turn,
+    request: ToolRequest,
+    utterance: maat.core.Prose,
+) -> (Turn, str) needs { AgentDesk, ReplyFeed, Backoff } {
+    match request {
+        .Propose { reason, operations } => propose(move turn, reason, operations, utterance),
+        .Show(view) => show(move turn, view),
+        .Read => {
+            let found = try patient_look()
+            match move found {
+                .Ok(snapshot) => {
+                    let text = describe_model(sources_of(snapshot), inconsistencies_of(snapshot))
+                    (turn, text)
+                },
+                .Err(error) => (broken(move turn, error_text(error)), ""),
+            }
+        },
+        .Unreadable { kind, detail } => {
+            let result = "引数を読み取れませんでした。理由: $detail"
+            if kind == .ProposeChanges { (rejected(move turn), result) } else { (turn, result) }
+        },
+        .Unoffered => {
+            let offered = std.text.join([k.name() for k in ToolKind.all()], ", ")
+            (turn, "そのツールはありません。使えるツールは $offered です。決定の操作は人が画面で行います。")
+        },
+    }
+}
+
+priv fn propose(
+    move turn: Turn,
+    reason: maat.core.Prose,
+    operations: Vec<maat.workspace.Operation>,
+    utterance: maat.core.Prose,
+) -> (Turn, str) needs { AgentDesk, ReplyFeed, Backoff } {
+    let built = try maat.workspace.ChangeSet.new(operations.clone(), reason.clone(), utterance.clone())
+    let change = match move built {
+        .Ok(change) => change,
+        .Err(refusal) => return (rejected(move turn), change_set_text(refusal)),
+    }
+    if turn.outdated { return (turn, "この変更は適用していません。直前の結果にある最新のモデルをもとに作り直してください。") }
+    let applied = try patient_apply(turn.seen, change)
+    match move applied {
+        .Ok(snapshot) => {
+            ReplyFeed.publish(.Applied(snapshot.version()))
+            (applying(move turn, snapshot.version()), "変更を適用しました。版は ${snapshot.version().to_u64()} です。")
+        },
+        .Err(error) => match error {
+            .Rejected(refusal) => {
+                let text = "${refusal_text(refusal)}。変更セット全体を適用していません。直して全ての操作を送り直してください。"
+                (rejected(move turn), text)
+            },
+            .CommittedButNotWritten { version, .. } => {
+                ReplyFeed.publish(.Applied(version))
+                (broken(applying(move turn, version), error_text(error)), "")
+            },
+            .Conflict { .. } => refreshed(move turn, error_text(error)),
+            _ => (broken(move turn, error_text(error)), ""),
+        },
+    }
+}
+
+priv fn refreshed(move turn: Turn, reason: str) -> (Turn, str) needs { AgentDesk, ReplyFeed, Backoff } {
+    let found = try patient_look()
+    match move found {
+        .Ok(snapshot) => {
+            let model = describe_model(sources_of(snapshot), inconsistencies_of(snapshot))
+            let text = "モデルが更新されたため、この変更は適用していません。同じ変更を送り直さず、次の最新のモデルをもとに作り直してください。\n\n$model"
+            (outdated(move turn, reason), text)
+        },
+        .Err(error) => (broken(move turn, error_text(error)), ""),
+    }
+}
+
+priv fn show(move turn: Turn, view: maat.workspace.ViewRequest) -> (Turn, str) needs { AgentDesk, ReplyFeed, Backoff } {
+    let found = try patient_look()
+    let snapshot = match move found {
+        .Ok(snapshot) => snapshot,
+        .Err(error) => return (broken(move turn, error_text(error)), ""),
+    }
+    let checked = try view.check(snapshot.workspace())
+    match checked {
+        .Ok(_) => {
+            ReplyFeed.publish(.Shown(view.clone()))
+            (showing(move turn, view), "表示を選びました。")
+        },
+        .Err(refusal) => (turn, "表示を選べません。理由: ${view_refusal_text(refusal)}"),
+    }
+}
+
+priv fn patient_look() -> Snapshot needs { AgentDesk, Backoff } fails { AppError } {
+    loop (waited: u64 = 0) {
+        let found = try AgentDesk.look()
+        match move found {
+            .Ok(snapshot) => break snapshot,
+            .Err(error) => {
+                if error != .Store(.Busy) || waited >= BUSY_LIMIT { fail error }
+                Backoff.pause()
+                continue(waited + 1)
+            },
+        }
+    }
+}
+
+priv fn patient_apply(
+    expected: maat.history.Sequence,
+    change: maat.workspace.ChangeSet,
+) -> Snapshot needs { AgentDesk, Backoff } fails { AppError } {
+    loop (waited: u64 = 0) {
+        let proposed = try AgentDesk.propose(expected, change)
+        match move proposed {
+            .Ok(snapshot) => break snapshot,
+            .Err(error) => {
+                if error != .Store(.Busy) || waited >= BUSY_LIMIT { fail error }
+                Backoff.pause()
+                continue(waited + 1)
+            },
+        }
+    }
+}
+
+priv fn sources_of(snapshot: Snapshot) -> maat.history.Sources {
+    let decisions = maat.dsl.Document.new(snapshot.workspace().decisions().to_owned(), [])
+    let elements = maat.dsl.Document.new(snapshot.workspace().elements().to_owned(), [])
+    maat.history.Sources.new(maat.dsl.printer.render(decisions), maat.dsl.printer.render_rdra(elements))
+}
+
+priv fn inconsistencies_of(snapshot: Snapshot) -> Vec<maat.rdra.Inconsistency> {
+    let refs = snapshot.workspace().decisions().element_refs()
+    snapshot.workspace().elements().inconsistencies(refs)
+}

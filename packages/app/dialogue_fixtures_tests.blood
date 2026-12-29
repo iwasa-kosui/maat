@@ -1,0 +1,189 @@
+namespace maat.app.spec
+
+priv struct Scene {
+    replies: Vec<Vec<maat.app.AgentEvent>>
+    requests: Vec<maat.app.AgentRequest>
+    progress: Vec<maat.app.Progress>
+    turns: Vec<maat.app.TurnRecord>
+    pauses: u64
+    release_at: u64
+    races: u64
+    interference: Option<maat.workspace.ChangeSet>
+    hand_edit: Option<maat.history.Sources>
+    unreadable_turns: bool
+    unwritable_turns: bool
+}
+
+pub service Stage {
+    fn script(replies: Vec<Vec<maat.app.AgentEvent>>);
+    fn requests() -> Vec<maat.app.AgentRequest>;
+    fn published() -> Vec<maat.app.Progress>;
+    fn pauses() -> u64;
+    fn release_at(pauses: u64);
+    fn race(times: u64);
+    fn take_race() -> bool;
+    fn interfere(change: maat.workspace.ChangeSet);
+    fn take_interference() -> Option<maat.workspace.ChangeSet>;
+    fn edit_by_hand(files: maat.history.Sources);
+    fn take_hand_edit() -> Option<maat.history.Sources>;
+    fn break_turns(unreadable: bool, unwritable: bool);
+}
+
+pub layer Stage.Memory: maat.app.Agent, maat.app.ReplyFeed, maat.app.TurnStore, maat.app.Backoff, Stage needs { maat.app.HistoryStore } {
+    let scene: std.sync.Shared<std.sync.Mutex<Scene>> = std.sync.Shared.new_mutex<Scene>(empty_scene())
+
+    fn respond(request: maat.app.AgentRequest, emit: maat.app.AgentEvent -> ()) {
+        let events = std.sync.Shared.with_mutex(scene, { mut s => next_reply(mut s, request) })
+        for event in events { emit(event.clone()) }
+    }
+    fn publish(progress: maat.app.Progress) {
+        std.sync.Shared.with_mutex(scene, { mut s => s.progress.push(progress.clone()) })
+    }
+    fn turns() -> Vec<maat.app.TurnRecord> fails { maat.app.StoreError } {
+        std.sync.Shared.with_mutex(scene, { mut s => listed(mut s)? })
+    }
+    fn keep(turn: maat.app.TurnRecord) fails { maat.app.StoreError } {
+        std.sync.Shared.with_mutex(scene, { mut s => kept(mut s, turn)? })
+    }
+    fn pause() {
+        let release = std.sync.Shared.with_mutex(scene, { mut s => waited(mut s) })
+        if release { maat.app.HistoryStore.release() }
+    }
+    fn script(replies: Vec<Vec<maat.app.AgentEvent>>) {
+        std.sync.Shared.with_mutex(scene, { mut s => s.replies = replies.clone() })
+    }
+    fn requests() -> Vec<maat.app.AgentRequest> {
+        std.sync.Shared.with_mutex(scene, { mut s => s.requests.clone() })
+    }
+    fn published() -> Vec<maat.app.Progress> {
+        std.sync.Shared.with_mutex(scene, { mut s => s.progress.clone() })
+    }
+    fn pauses() -> u64 {
+        std.sync.Shared.with_mutex(scene, { mut s => s.pauses })
+    }
+    fn release_at(pauses: u64) {
+        std.sync.Shared.with_mutex(scene, { mut s => s.release_at = pauses })
+    }
+    fn race(times: u64) {
+        std.sync.Shared.with_mutex(scene, { mut s => s.races = times })
+    }
+    fn take_race() -> bool {
+        std.sync.Shared.with_mutex(scene, { mut s => raced(mut s) })
+    }
+    fn interfere(change: maat.workspace.ChangeSet) {
+        std.sync.Shared.with_mutex(scene, { mut s => s.interference = .Some(change.clone()) })
+    }
+    fn take_interference() -> Option<maat.workspace.ChangeSet> {
+        std.sync.Shared.with_mutex(scene, { mut s => std.mem.take(mut s.interference) })
+    }
+    fn edit_by_hand(files: maat.history.Sources) {
+        std.sync.Shared.with_mutex(scene, { mut s => s.hand_edit = .Some(files.clone()) })
+    }
+    fn take_hand_edit() -> Option<maat.history.Sources> {
+        std.sync.Shared.with_mutex(scene, { mut s => std.mem.take(mut s.hand_edit) })
+    }
+    fn break_turns(unreadable: bool, unwritable: bool) {
+        std.sync.Shared.with_mutex(scene, { mut s =>
+            s.unreadable_turns = unreadable
+            s.unwritable_turns = unwritable
+        })
+    }
+}
+
+priv fn listed(mut scene: Scene) -> Vec<maat.app.TurnRecord> fails { maat.app.StoreError } {
+    if scene.unreadable_turns { fail maat.app.StoreError.CorruptConversation { line: 1 } }
+    scene.turns.clone()
+}
+
+priv fn kept(mut scene: Scene, turn: maat.app.TurnRecord) fails { maat.app.StoreError } {
+    if scene.unwritable_turns { fail maat.app.StoreError.Unavailable { path: "turns", detail: "broken" } }
+    scene.turns.push(turn.clone())
+}
+
+// 版を読んでから提案するまでの間に、別の変更が入る状況を作る
+pub layer maat.app.AgentDesk.Racing: maat.app.AgentDesk
+    needs { maat.app.AgentDesk, maat.app.ModelStore, maat.app.HistoryStore, maat.app.Timekeeper, Stage, Probe }
+{
+    fn look() -> maat.app.Snapshot fails { maat.app.AppError } { maat.app.AgentDesk.look()? }
+    fn propose(expected: maat.history.Sequence, change: maat.workspace.ChangeSet) -> maat.app.Snapshot fails { maat.app.AppError } {
+        if Stage.take_race() {
+            let _ = maat.app.apply_change_set(expected, side_change(expected))?
+        }
+        if Stage.take_interference() is .Some(made) {
+            let _ = maat.app.apply_change_set(expected, made)?
+        }
+        if Stage.take_hand_edit() is .Some(files) {
+            Probe.edit(files)
+            Probe.break_replace(true)
+        }
+        maat.app.AgentDesk.propose(expected, change)?
+    }
+}
+
+priv fn side_change(expected: maat.history.Sequence) -> maat.workspace.ChangeSet fails { maat.app.AppError } {
+    try {
+        let id = maat.core.ElementRef.parse("side-${expected.to_u64()}")?
+        change([.AddElement(maat.rdra.Element.new(id, label("横入り")?, .None, .Actor))])?
+    } catch {
+        _ => fail maat.app.AppError.Store(.OutOfOrder),
+    }
+}
+
+priv fn empty_scene() -> Scene {
+    Scene { replies: [], requests: [], progress: [], turns: [], pauses: 0, release_at: 0, races: 0, interference: .None, hand_edit: .None, unreadable_turns: false, unwritable_turns: false }
+}
+
+priv fn next_reply(mut scene: Scene, request: maat.app.AgentRequest) -> Vec<maat.app.AgentEvent> {
+    let at = scene.requests.len()
+    scene.requests.push(request.clone())
+    if at >= scene.replies.len() { return [] }
+    scene.replies[at].clone()
+}
+
+priv fn waited(mut scene: Scene) -> bool {
+    scene.pauses += 1
+    scene.pauses == scene.release_at
+}
+
+priv fn raced(mut scene: Scene) -> bool {
+    if scene.races == 0 { return false }
+    scene.races -= 1
+    true
+}
+
+priv fn called(name: str, move request: maat.app.ToolRequest) -> maat.app.AgentEvent {
+    .Call(maat.app.ToolCall { id: "call-$name", name: name.clone(), arguments: "{}", request })
+}
+
+priv fn proposing(change: maat.workspace.ChangeSet) -> maat.app.AgentEvent {
+    called("propose_changes", .Propose { reason: change.reason().to_owned(), operations: change.operations().to_owned() })
+}
+
+priv fn calling(move event: maat.app.AgentEvent) -> Vec<maat.app.AgentEvent> { [event, .Finished] }
+
+priv fn answering(text: str) -> Vec<maat.app.AgentEvent> { [.Text(text.clone()), .Finished] }
+
+priv fn twice() -> maat.workspace.ChangeSet fails {
+    maat.core.InvalidId,
+    maat.core.BlankText,
+    maat.workspace.ChangeSetRefusal,
+} {
+    change([.AddElement(actor("会員")?), .AddElement(actor("会員")?)])?
+}
+
+priv fn replied() -> str needs { maat.app.ConversationStore } fails { maat.app.AppError, NotFound } {
+    let messages = maat.app.conversation()?
+    if messages.is_empty() { fail NotFound {} }
+    let last = messages.len() - 1
+    messages[last].text().as_str().to_owned()
+}
+
+priv fn streamed(published: Vec<maat.app.Progress>) -> str {
+    let out = ""
+    for progress in published {
+        if progress is .Text(fragment) { out.push(fragment) }
+    }
+    out
+}
+
+priv fn result_of(request: maat.app.AgentRequest, round: u64) -> str { request.rounds[round].exchanges[0].result.clone() }

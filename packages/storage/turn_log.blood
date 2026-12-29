@@ -1,0 +1,152 @@
+namespace maat.storage
+
+// Directory が同じ root の排他ロックを持つ前提で、同じプロセス内の書き込みだけを直列にする
+pub layer TurnLog(root: str): maat.app.TurnStore needs { std.sys.Fs } {
+    let gate: std.sync.Shared<std.sync.Mutex<bool>> = std.sync.Shared.new_mutex<bool>(false)
+
+    fn turns() -> Vec<maat.app.TurnRecord> fails { maat.app.StoreError } {
+        std.sync.Shared.with_mutex(gate, { mut _held => read_turns(root)? })
+    }
+    fn keep(turn: maat.app.TurnRecord) fails { maat.app.StoreError } {
+        std.sync.Shared.with_mutex(gate, { mut _held => append_turn(root, turn)? })
+    }
+}
+
+@derive(std.Json)
+priv struct WireView {
+    view: str
+    id: str
+    origins: Vec<str>
+    limit: u64
+}
+
+@derive(std.Json)
+priv struct WireTurn {
+    format: u64
+    prompt: str
+    reply: str
+    applied: Vec<u64>
+    views: Vec<WireView>
+    failure: str
+}
+
+priv fn read_turns(root: str) -> Vec<maat.app.TurnRecord> needs { std.sys.Fs } fails { maat.app.StoreError } {
+    let turns: Vec<maat.app.TurnRecord> = []
+    let number: u64 = 0
+    for bytes in journal_lines("$root/turns.jsonl")? {
+        number += 1
+        let format = format_of(bytes) catch {
+            _unreadable => fail maat.app.StoreError.CorruptConversation { line: number },
+        }
+        if format != FORMAT { fail maat.app.StoreError.UnsupportedFormat { line: number, format } }
+        let text = std.bytes.to_str(bytes) catch {
+            _malformed => fail maat.app.StoreError.CorruptConversation { line: number },
+        }
+        turns.push(decode_turn(text) catch {
+            _unreadable => fail maat.app.StoreError.CorruptConversation { line: number },
+        })
+    }
+    turns
+}
+
+priv fn append_turn(root: str, turn: maat.app.TurnRecord) needs { std.sys.Fs } fails { maat.app.StoreError } {
+    let _ = read_turns(root)?
+    append_line(root, "$root/turns.jsonl", encode_turn(turn))?
+}
+
+priv fn encode_turn(turn: maat.app.TurnRecord) -> str {
+    let applied: Vec<u64> = [version.to_u64() for version in turn.applied()]
+    let views: Vec<WireView> = [wire_view(found) for found in turn.views()]
+    let failure = ""
+    if turn.failure() is .Some(reason) { failure.push(reason.as_str()) }
+    std.json.encode(WireTurn {
+        format: FORMAT,
+        prompt: turn.prompt().as_str().to_owned(),
+        reply: turn.reply().as_str().to_owned(),
+        applied,
+        views,
+        failure,
+    })
+}
+
+priv fn decode_turn(line: str) -> maat.app.TurnRecord fails { Unreadable } {
+    let wire: WireTurn = std.json.decode<WireTurn>(line) catch {
+        _bad => fail Unreadable {},
+    }
+    let applied: Vec<maat.history.Sequence> = [maat.history.Sequence.from_u64(version) for version in wire.applied]
+    let views: Vec<maat.workspace.ViewRequest> = []
+    for found in wire.views { views.push(view_of(found)?) }
+    let failure: Option<maat.core.Prose> = .None
+    if !wire.failure.is_empty() { failure = .Some(prose(wire.failure)?) }
+    maat.app.TurnRecord.new(
+        maat.app.MessageId.from_str(wire.prompt),
+        maat.app.MessageId.from_str(wire.reply),
+        move applied,
+        move views,
+        move failure,
+    )
+}
+
+priv fn plain_view(view: str, id: view str) -> WireView { WireView { view: view.clone(), id: id.to_owned(), origins: [], limit: 0 } }
+
+priv fn wire_view(request: maat.workspace.ViewRequest) -> WireView {
+    match request {
+        .DecisionTree(question) => plain_view("decision-tree", question.as_str()),
+        .OptionComparison(question) => plain_view("option-comparison", question.as_str()),
+        .DecisionHistory(question) => plain_view("decision-history", question.as_str()),
+        .Impact { origins, limit } => WireView {
+            view: "impact",
+            id: "",
+            origins: [origin.as_str().to_owned() for origin in origins],
+            limit: limit.to_u64(),
+        },
+        .Inconsistencies => plain_view("inconsistencies", ""),
+        .BusinessFlow(element) => plain_view("business-flow", element.as_str()),
+        .UsecaseComposite(element) => plain_view("usecase-composite", element.as_str()),
+        .InformationModel(context) => {
+            let id = ""
+            if context is .Some(element) { id.push(element.as_str()) }
+            plain_view("information-model", id)
+        },
+        .StateModelDiagram(element) => plain_view("state-model", element.as_str()),
+        .SystemContext => plain_view("system-context", ""),
+    }
+}
+
+priv fn view_of(wire: WireView) -> maat.workspace.ViewRequest fails { Unreadable } {
+    if wire.view == "decision-tree" {
+        .DecisionTree(stored_question(wire.id)?)
+    } else if wire.view == "option-comparison" {
+        .OptionComparison(stored_question(wire.id)?)
+    } else if wire.view == "decision-history" {
+        .DecisionHistory(stored_question(wire.id)?)
+    } else if wire.view == "impact" {
+        let origins: Vec<maat.core.ElementRef> = []
+        for origin in wire.origins { origins.push(stored_element(origin)?) }
+        .Impact { origins, limit: maat.rdra.Distance.from_u64(wire.limit) }
+    } else if wire.view == "inconsistencies" {
+        .Inconsistencies
+    } else if wire.view == "business-flow" {
+        .BusinessFlow(stored_element(wire.id)?)
+    } else if wire.view == "usecase-composite" {
+        .UsecaseComposite(stored_element(wire.id)?)
+    } else if wire.view == "information-model" {
+        let context: Option<maat.core.ElementRef> = .None
+        if !wire.id.is_empty() { context = .Some(stored_element(wire.id)?) }
+        .InformationModel(context)
+    } else if wire.view == "state-model" {
+        .StateModelDiagram(stored_element(wire.id)?)
+    } else if wire.view == "system-context" {
+        .SystemContext
+    } else {
+        fail Unreadable {}
+    }
+}
+
+priv fn stored_question(raw: str) -> maat.core.QuestionId fails { Unreadable } {
+    maat.core.QuestionId.parse(raw) catch { _invalid => fail Unreadable {} }
+}
+
+priv fn stored_element(raw: str) -> maat.core.ElementRef fails { Unreadable } {
+    maat.core.ElementRef.parse(raw) catch { _invalid => fail Unreadable {} }
+}

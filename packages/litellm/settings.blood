@@ -1,0 +1,107 @@
+namespace maat.litellm
+
+priv const DEFAULT_URL: str = "http://127.0.0.1:4000"
+
+@derive(Copy, std.Eq, std.Show)
+pub struct Limits {
+    pub connect_ms: u64 = 10_000,
+    pub silence_ms: u64 = 120_000,
+    pub body_bytes: u64 = 8_388_608,
+    pub history_chars: u64 = 60_000,
+}
+
+pub struct Settings {
+    priv endpoint: str
+    priv model: str
+    priv key: Option<std.Redacted<str>>
+    priv limits: Limits
+}
+
+@derive(Copy, std.Eq, std.Show)
+pub enum SettingsError {
+    MissingModel,
+    InvalidUrl,
+    PlainHttpToRemote,
+    TlsNotAccepted,
+    InvalidKey,
+}
+
+pub fn SettingsError.message(error: SettingsError) -> str {
+    match error {
+        .MissingModel => "MAAT_LITELLM_MODEL を指定してください",
+        .InvalidUrl => "MAAT_LITELLM_URL が URL の形式ではないか、利用者情報、クエリ、フラグメントを含んでいます",
+        .PlainHttpToRemote => "平文の http:// はループバックのアドレスにだけ接続できます",
+        .TlsNotAccepted => "Blood の TLS が未監査のため、https:// は受け付けません",
+        .InvalidKey => "MAAT_LITELLM_API_KEY に使用できない文字が含まれています",
+    }.clone()
+}
+
+pub fn Settings.parse(url: Option<str>, model: Option<str>, key: Option<str>) -> Settings fails { SettingsError } {
+    let address: str = DEFAULT_URL.clone()
+    if url is .Some(given) && !given.trim().is_empty() { address = given.trim() }
+    let name = ""
+    if model is .Some(given) { name = given.trim() }
+    if name.is_empty() { fail SettingsError.MissingModel }
+    let secret: Option<std.Redacted<str>> = .None
+    if key is .Some(given) && !given.trim().is_empty() {
+        let value = given.trim()
+        for c in value.chars() {
+            if c <= 0x20 || c >= 0x7F { fail SettingsError.InvalidKey }
+        }
+        secret = .Some(std.Redacted.new(move value))
+    }
+    Settings { endpoint: endpoint_of(address)?, model: name, key: secret, limits: Limits {} }
+}
+
+pub fn Settings.from_env() -> Settings needs { std.sys.Env } fails { SettingsError } {
+    Settings.parse(
+        std.sys.Env.var("MAAT_LITELLM_URL"),
+        std.sys.Env.var("MAAT_LITELLM_MODEL"),
+        std.sys.Env.var("MAAT_LITELLM_API_KEY"),
+    )?
+}
+
+pub fn Settings.with_limits(move settings: Settings, limits: Limits) -> Settings {
+    let next = move settings
+    next.limits = limits
+    next
+}
+
+pub fn Settings.endpoint(settings: Settings) -> view str { settings.endpoint }
+
+pub fn Settings.model(settings: Settings) -> view str { settings.model }
+
+// 接続先の解釈が HTTP クライアントと食い違わないように、解析した結果から URL を組み直す
+priv fn endpoint_of(address: str) -> str fails { SettingsError } {
+    let url = std.url.parse(address) catch {
+        _malformed => fail SettingsError.InvalidUrl,
+    }
+    if url.scheme == "https" { fail SettingsError.TlsNotAccepted }
+    if url.scheme != "http" || !url.userinfo.is_empty() || url.query.is_some() || url.fragment.is_some() {
+        fail SettingsError.InvalidUrl
+    }
+    let host = if url.host == "localhost" { "127.0.0.1" } else { url.host.clone() }
+    if host != "[::1]" && !is_loopback_v4(host) { fail SettingsError.PlainHttpToRemote }
+    let port: u16 = 80
+    if url.port is .Some(given) { port = given }
+    "http://$host:$port${trimmed_path(url.path)}/v1/chat/completions"
+}
+
+priv fn trimmed_path(path: str) -> str {
+    let end = path.len()
+    while end > 0 && path.byte(end - 1) == '/' { end -= 1 }
+    let head: view str = path[0..end]
+    head.to_owned()
+}
+
+priv fn is_loopback_v4(host: str) -> bool {
+    let parts = host.split(".")
+    if parts.len() != 4 || parts[0] != "127" { return false }
+    for part in parts {
+        if part.is_empty() { return false }
+        for c in part.chars() {
+            if c < '0' || c > '9' { return false }
+        }
+    }
+    true
+}
