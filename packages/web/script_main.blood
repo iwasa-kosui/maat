@@ -57,6 +57,9 @@ const ui = {
   confirm: null,
   review: null,
   closedReview: "",
+  emptied: false,
+  taken: null,
+  redrafted: null,
   edits: new Map(),
   later: new Set(),
   faults: new Map(),
@@ -71,13 +74,26 @@ function resetForm() {
   ui.accepted = "";
   ui.withdrawing = false;
   ui.withdrawReason = "";
+  ui.taken = null;
+  ui.redrafted = null;
 }
 
 function takeDraft(draft) {
-  if (!draft) return;
-  ui.pick = draft.option;
-  ui.reason = draft.reason;
-  ui.accepted = draft.accepted;
+  ui.taken = draft || null;
+  ui.redrafted = null;
+  ui.pick = draft?.option ?? null;
+  ui.reason = draft?.reason ?? "";
+  ui.accepted = draft?.accepted ?? "";
+}
+
+const edited = () => ui.pick !== (ui.taken?.option ?? null) || ui.reason !== (ui.taken?.reason ?? "") || ui.accepted !== (ui.taken?.accepted ?? "");
+
+// 案が差し替わった場合は、利用者が直していない入力だけを入れ替える
+function followDraft(draft) {
+  const same = draft?.option === ui.taken?.option && draft?.reason === ui.taken?.reason && draft?.accepted === ui.taken?.accepted;
+  if (same) ui.redrafted = null;
+  else if (edited()) ui.redrafted = { draft: draft || null };
+  else takeDraft(draft);
 }
 
 // 再起動が必要な状態では、案内を消さずに操作を止める
@@ -105,7 +121,7 @@ function follow(reply) {
   return reply === ui.stream.reply;
 }
 
-// 受け付けた問いより後の文章は、サーバーが取り消して置き換える
+// 受け付けた論点より後の文章は、サーバーが取り消して置き換える
 function restate({ reply, seq, fragment }) {
   if (!follow(reply) || seq <= ui.stream.seq) return;
   ui.stream.seq = seq;
@@ -142,13 +158,22 @@ function adopt(agent) {
   join();
 }
 
-// 案を1件破棄すると確認の問いは答えられなくなるので、開いた確認は画面の側で保持する
+// 案を1件破棄すると確認の論点は答えられなくなるので、開いた確認は画面の側で保持する
 function focused() {
+  const session = ui.notified?.said ? ui.notified : null;
+  // 別のセッションからの確認はチャット履歴にないので、届いた通知から一覧を開く
+  if (!state.agent.busy && !ui.sending && session?.review) {
+    ui.review = { origin: "session", key: "", said: session.said, headline: session.question, ids: session.review.drafts, next: session.review.next };
+    ui.notified = null;
+  }
   const asked = state.focus.asked;
   if (!state.agent.busy && !ui.sending && !ui.review && asked?.open && asked.review && asked.key !== ui.closedReview) {
     ui.review = { origin: "asked", key: asked.key, headline: asked.question, ids: asked.review.drafts, next: asked.review.next };
   }
-  if (ui.review && !reviewDrafts(state, ui.review).length) ui.review = null;
+  if (ui.review && !reviewDrafts(state, ui.review).length) {
+    ui.review = null;
+    ui.emptied = true;
+  }
   return focusModel(state, ui);
 }
 
@@ -182,7 +207,7 @@ function paint() {
   signalBeyond();
 }
 
-// 画面の外か問いの後ろに内容がある場合は、続きがあることを示す
+// 画面の外か論点の後ろに内容がある場合は、続きがあることを示す
 function beyond() {
   const main = $("main");
   const question = $("question");
@@ -209,10 +234,10 @@ function renderMove(model, away) {
   if ($("move").textContent !== reason) $("move").textContent = reason;
 }
 
-// 問いが変わったことを読み上げる
+// 論点が変わったことを読み上げる
 function speak(model) {
   if (model.busy) return;
-  const asked = model.mode === "asked" ? "問い: " + model.asked.question : model.mode === "review" ? model.review.headline : "";
+  const asked = model.mode === "asked" ? model.asked.question : model.mode === "review" ? model.review.headline : "";
   const text = [model.asked?.reason, model.reply?.text, asked].filter(Boolean).join(" ");
   if (spoken !== null && text !== spoken) $("announce").textContent = text;
   spoken = text;
@@ -237,7 +262,7 @@ function paintScreen() {
     const text = heading(state, ui.view);
     render($("title"), text, () => [document.createTextNode(text)]);
     for (const id of ["tabs", "review", "card"]) render($(id), "none", () => []);
-    if (kind === "history") renderHistory($("stage"), state.conversation, actions, "history", "対話はまだありません");
+    if (kind === "history") renderHistory($("stage"), state.conversation, actions, "history", "チャット履歴はありません");
     else if (kind === "records") renderRecords($("stage"), state, ui, actions);
     else renderList($("stage"), state, ui.view, actions);
   } else {
@@ -292,7 +317,7 @@ async function cancel(event) {
 
 const figureRoom = () => Math.max(320, Math.min(1070, Math.floor(($("main").clientWidth - 42) / 2) * 2));
 
-// 問いと図を同時に置き換えるため、図は描画の前に読み込む
+// 論点と図を同時に置き換えるため、図は描画の前に読み込む
 async function prepare() {
   if (!state || ui.view.kind !== "focus") return;
   const figure = focused().figure;
@@ -345,7 +370,7 @@ async function loadView() {
   if (ui.view.kind === "plan" && ui.view.screen !== "roadmap") {
     next = { kind: "plan" };
   } else if (!query) {
-    next = { kind: "empty", message: state.question ? "影響を受ける要素が選択肢に登録されていません。" : "問いはまだありません" };
+    next = { kind: "empty", message: state.question ? "影響を受ける要素が選択肢に登録されていません。" : "論点はありません" };
   } else {
     try {
       next = await getView(query);
@@ -395,6 +420,8 @@ async function load() {
     takeDraft(state.question?.draft);
     ui.questionId = state.question?.id || "";
     if (ui.view.kind === "question") ui.view.tab = state.question?.status === "needs-review" ? "history" : "tree";
+  } else {
+    followDraft(state.question?.draft);
   }
   report(state.agent);
   schedule();
@@ -469,16 +496,18 @@ async function operate(path, body, settles = true, refused = () => {}) {
   return done;
 }
 
-async function send(text, previous) {
+async function send(text, previous, answering = false) {
   if (!text.trim() || ui.sending || state.agent.busy) return false;
   fail(null);
   const shown = previous === undefined ? focusModel(state, ui).asked : previous;
-  Object.assign(ui, { previous: shown, sending: true, sent: text, heard: true, dismissed: false, notified: null, confirm: null, review: null, discarding: null, refocus: true, navOpen: false, view: { kind: "focus" } });
+  // 別のセッションの論点に答える場合は、サーバーが論点をチャット履歴に残す
+  const session = answering || Boolean(shown?.said || ui.review?.said);
+  Object.assign(ui, { previous: shown, sending: true, sent: text, heard: true, dismissed: false, emptied: false, notified: null, confirm: null, review: null, discarding: null, refocus: true, navOpen: false, view: { kind: "focus" } });
   ui.stream = silent(ui.stream.reply);
   paint();
   let accepted = false;
   try {
-    await post("/api/messages", { text });
+    await post("/api/messages", { text, session });
     accepted = true;
   } catch (error) {
     ui.sending = false;
@@ -493,7 +522,7 @@ const actions = {
   ...planActions({ ui, show, paint, operate, content: $("main"), latest: (id) => plan?.tasks.find((task) => task.id === id) }),
   organize(title) {
     const box = $("message");
-    const request = `決定「${title}」を実行する作業を整理してください`;
+    const request = `決定事項「${title}」の実行タスクを作成してください`;
     box.value = box.value.trim() ? box.value + "\n" + request : request;
     back().then(() => box.focus());
   },
@@ -518,7 +547,7 @@ const actions = {
   },
   showTab: (tab) => show({ ...ui.view, tab }),
   showFigure: (query) => open({ kind: "custom", query, title: "", from: ui.view.kind === "models" ? ui.view : undefined }),
-  // 見直しの欄は問いの画面にあるので、履歴は問いの画面で開く
+  // 見直しの欄は論点の画面にあるので、履歴は論点の画面で開く
   async showView(query) {
     const params = new URLSearchParams(query);
     if (params.get("view") === "roadmap") {
@@ -553,13 +582,22 @@ const actions = {
   },
   pick(id) {
     ui.pick = ui.pick === id ? null : id;
-    const draft = state.question?.draft;
-    if (draft && ui.pick === draft.option) takeDraft(draft);
+    const draft = ui.redrafted ? null : state.question?.draft;
+    if (draft && ui.pick === draft.option && !ui.reason && !ui.accepted) takeDraft(draft);
     else if (draft && ui.pick && ui.reason === draft.reason && ui.accepted === draft.accepted) ui.reason = ui.accepted = "";
     if (ui.pick && ui.view.tab !== "tree") {
       show({ ...ui.view, tab: "tree" });
       return;
     }
+    paint();
+  },
+  takeRedraft() {
+    takeDraft(ui.redrafted.draft);
+    paint();
+  },
+  keepInput() {
+    ui.taken = ui.redrafted.draft;
+    ui.redrafted = null;
     paint();
   },
   openWithdraw(open) {
@@ -593,12 +631,12 @@ const actions = {
     if (!done) return;
     ui.confirm = null;
     ui.notified = null;
-    if (state.agent.configured) await send(`「${choice.label}」に決定しました。次に進んでください。`, asked);
+    if (state.agent.configured) await send(`「${choice.label}」を採用しました。次に進んでください。`, asked);
     else await refresh();
   },
   openDrafts() {
     const asked = state.focus.asked?.open && state.focus.asked.review ? state.focus.asked : null;
-    ui.review = { origin: "footer", key: asked?.key || "", headline: "ここまでの決定の案の確認", ids: null, next: asked?.review.next || "" };
+    ui.review = { origin: "footer", key: asked?.key || "", headline: "決定案の確認", ids: null, next: asked?.review.next || "" };
     ui.confirm = null;
     refresh().then(() => $("asked")?.focus({ preventScroll: true }));
   },
@@ -634,9 +672,6 @@ const actions = {
     ui.edits.delete(question);
     ui.later.delete(question);
     ui.faults.delete(question);
-    if (ui.review) return;
-    ui.dismissed = true;
-    await refresh();
   },
   async confirmDrafts() {
     const review = ui.review;
@@ -661,15 +696,14 @@ const actions = {
     ui.review = null;
     ui.notified = null;
     ui.later.clear();
-    const what = drafts.length <= 3 ? drafts.map((draft) => `「${draft.title}」`).join("") : `${drafts.length}件の問い`;
-    const next = review.next ? `次の工程の${review.next}に進んでください。` : "いまの工程の続きを進めてください。";
-    if (state.agent.configured) return send(`${what}の決定の案を確定しました。${next}`, null);
-    ui.dismissed = true;
+    const what = drafts.length <= 3 ? drafts.map((draft) => `「${draft.title}」`).join("") : `${drafts.length}件の論点`;
+    const next = review.next ? `次の工程の${review.next}に進んでください。` : "現在の工程を引き続き進めてください。";
+    if (state.agent.configured) return send(`${what}の決定案を確定しました。${next}`, null, Boolean(review.said));
     await refresh();
   },
   resume(question) {
     if (question.status === "needs-review" || !state.agent.configured) return actions.selectQuestion(question.id);
-    return send(`「${question.title}」の検討を続けます。`, null);
+    return send(`「${question.title}」の検討を再開します。`, null);
   },
   async another() {
     ui.dismissed = true;
@@ -717,9 +751,12 @@ function listen() {
   source.addEventListener("said", (event) => {
     ui.said = JSON.parse(event.data).text;
   });
-  source.addEventListener("asked", (event) => {
-    ui.notified = { ...JSON.parse(event.data), said: ui.said };
+  source.addEventListener("asked", async (event) => {
+    const asked = { ...JSON.parse(event.data), said: ui.said };
     ui.said = "";
+    // 別のセッションの確認は、案の一覧を取得してから開く
+    if (asked.said) await load();
+    ui.notified = asked;
     ui.heard = true;
     refresh();
   });

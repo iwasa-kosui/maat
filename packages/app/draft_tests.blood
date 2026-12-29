@@ -189,7 +189,7 @@ test "a confirmation of drafts is asked, saved and recounted to the agent" {
         assert still_open()? == .Some(asked)
         let _ = maat.app.converse(prose("あとで")?)?
         let told = Stage.requests()[1].history[1].text().as_str().to_owned()
-        assert told.contains("決定の案の確認") && told.contains("次の工程は設計")
+        assert told.contains("決定案の確認") && told.contains("次の工程は設計")
     }
 }
 
@@ -247,5 +247,72 @@ test "drafts left out of a confirmation stay drafts" {
         assert status(confirmed)? == .Decided
         let left = confirmed.workspace().decisions().drafts()
         assert left.len() == 1 && left[0].question() == second_id()?
+    }
+}
+
+priv fn proposed(operations: Vec<maat.workspace.Operation>, version: u64) -> maat.app.ToolInvocation fails { maat.core.BlankText } {
+    maat.app.ToolInvocation {
+        request: .Propose { reason: prose("整理する")?, operations: operations.clone() },
+        version: .Some(at_version(version)),
+    }
+}
+
+test "the hosted agent cannot ask while a refused change is not repaired" {
+    provide { Probe.Memory, maat.app.AgentDesk.Live, Stage.Memory, maat.app.HostedTurns.Live } {
+        let _ = maat.app.apply_change_set(at_version(0), setup()?)?
+        let token = maat.app.TurnToken.from_str("t")
+        maat.app.HostedTurns.open(token, prose("整理して")?)
+        let broken = proposed([.RemoveElement(maat.core.ElementRef.parse("nobody")?)], 1)?
+        let .Some(refused) = maat.app.HostedTurns.call(token, broken) else { assert false; return }
+        assert refused.failed
+        let .Some(held) = maat.app.HostedTurns.call(token, valid_ask()) else { assert false; return }
+        assert held.failed
+        assert held.text == "変更を適用できなかったため、論点を示していません。変更を直してから ask を呼び直してください。"
+        assert !maat.app.HostedTurns.answered()
+
+        let .Some(applied) = maat.app.HostedTurns.call(token, proposed([.ReplaceElement(actor("利用者")?)], 1)?) else { assert false; return }
+        assert !applied.failed
+        let .Some(shown_question) = maat.app.HostedTurns.call(token, valid_ask()) else { assert false; return }
+        assert !shown_question.failed
+        assert maat.app.HostedTurns.answered()
+    }
+}
+
+priv fn wide_table() -> maat.workspace.Operation fails {
+    maat.core.BlankText,
+    maat.figure.FigureViolation,
+    maat.figure.InvalidFigureId,
+} {
+    let conditions: Vec<maat.figure.TableCondition> = []
+    for i in 0..9u64 {
+        conditions.push(maat.figure.TableCondition {
+            id: maat.figure.FigureItemId.parse("condition-$i")?,
+            name: label("条件$i")?,
+            values: [label("はい")?, label("いいえ")?],
+        })
+    }
+    let figure = maat.figure.Figure.new(
+        maat.figure.FigureId.parse("wide")?,
+        label("延長の条件")?,
+        [],
+        [],
+        [],
+        .Table(maat.figure.DecisionTable { conditions }),
+    )?
+    .AddFigure(figure)
+}
+
+test "a table with many gaps leaves the attention readable" {
+    provide { Probe.Memory, maat.app.AgentDesk.Live, Stage.Memory } {
+        let _ = maat.app.apply_change_set(at_version(0), setup()?)?
+        let _ = maat.app.decide(at_version(1), question_id()?, resolution()?)?
+        let outcome = maat.app.session_call(proposed([wide_table()?], 2)?)
+        assert !outcome.failed
+        assert outcome.text.contains("論点 scope は決定済みですが")
+        assert outcome.text.split("に当てはまる規則がありません").len() == 4
+        assert outcome.text.contains("表 wide には、他に 509 件の漏れがあります")
+        let read = maat.app.session_call(maat.app.ToolInvocation { request: .Read, version: .None })
+        assert read.text.split("に当てはまる規則がありません").len() == 4
+        assert read.text.split("## 注意が必要なタスクと決定")[0].split("## 図の内容の検査").len() == 1
     }
 }
