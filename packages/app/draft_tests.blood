@@ -80,13 +80,22 @@ priv fn accepted_prompt() -> maat.workspace.Prompt fails { maat.core.BlankText, 
 
 priv fn refused_prompt() -> maat.app.AgentEvent { called("ask", .Unreadable { kind: .Ask, detail: "壊れた引数" }) }
 
-test "words written after an accepted question are neither shown nor saved" {
+test "an accepted question replaces the words around it with the reply" {
     provide { Probe.Memory, maat.app.AgentDesk.Live, Stage.Memory } {
-        Stage.script([[.Text("待つ人を優先しますね。"), asking(accepted_prompt()?), .Text("待つ人を優先する方針ですね。"), .Finished]])
+        Stage.script([[.Text("前の文章。"), asking(accepted_prompt()?)?, .Text("後の文章。"), .Finished]])
         let _ = maat.app.converse(prose("待つ人を優先したい")?)?
-        assert replied()? == "待つ人を優先しますね。"
-        assert shown(Stage.published()) == replied()?
-        assert !streamed(Stage.published()).contains("方針ですね")
+        assert replied()? == UNDERSTOOD
+        assert shown(Stage.published()) == UNDERSTOOD
+        assert !streamed(Stage.published()).contains("後の文章")
+    }
+}
+
+test "a question without words around it shows the reply" {
+    provide { Probe.Memory, maat.app.AgentDesk.Live, Stage.Memory } {
+        Stage.script([[asking(accepted_prompt()?)?, .Finished]])
+        let _ = maat.app.converse(prose("待つ人を優先したい")?)?
+        assert replied()? == UNDERSTOOD
+        assert shown(Stage.published()) == UNDERSTOOD
     }
 }
 
@@ -99,35 +108,22 @@ test "words written after a refused question are kept when no other question fol
     }
 }
 
-test "a question asked again keeps only the words right before the accepted one" {
+test "a question asked again after a refusal shows only the reply" {
     provide { Probe.Memory, maat.app.AgentDesk.Live, Stage.Memory } {
         Stage.script([
             [.Text("待つ人を優先しますね。"), refused_prompt(), .Finished],
-            [.Text("待つ人を優先する方針ですね。"), asking(accepted_prompt()?), .Finished],
+            [.Text("待つ人を優先する方針ですね。"), asking(accepted_prompt()?)?, .Finished],
         ])
         let turn = maat.app.converse(prose("待つ人を優先したい")?)?
         assert turn.asked().is_some()
-        assert replied()? == "待つ人を優先する方針ですね。"
-        assert shown(Stage.published()) == replied()?
-    }
-}
-
-test "a question asked again without new words keeps the words before it" {
-    provide { Probe.Memory, maat.app.AgentDesk.Live, Stage.Memory } {
-        Stage.script([
-            [.Text("一つ目。"), proposing(setup()?), .Finished],
-            [.Text("二つ目。"), refused_prompt(), .Finished],
-            [asking(accepted_prompt()?), .Finished],
-        ])
-        let _ = maat.app.converse(prose("整理して")?)?
-        assert replied()? == "二つ目。"
-        assert shown(Stage.published()) == replied()?
+        assert replied()? == UNDERSTOOD
+        assert shown(Stage.published()) == UNDERSTOOD
     }
 }
 
 priv fn valid_ask() -> maat.app.ToolInvocation {
     let request: maat.app.ToolRequest = try {
-        maat.app.ToolRequest.Ask(accepted_prompt()?)
+        request_for(accepted_prompt()?)?
     } catch {
         maat.core.BlankText { .. } => .Unoffered,
         maat.workspace.PromptViolation.NotOneSentence(_) => .Unoffered,
@@ -139,27 +135,42 @@ priv fn valid_ask() -> maat.app.ToolInvocation {
 priv layer Retrying: maat.app.HostedAgent needs { maat.app.HostedTurns } {
     fn partner() -> maat.app.Partner { .Disabled }
     fn respond(request: maat.app.HostedRequest, emit: maat.app.HostedEvent -> (), cancelled: () -> bool) {
-        emit(.Text("待つ人を優先しますね。"))
-        emit(.Asking)
+        emit(.Text("前の文章。"))
         let broken = maat.app.ToolInvocation { request: .Unreadable { kind: .Ask, detail: "壊れた引数" }, version: .None }
         let _ = maat.app.HostedTurns.call(request.token, broken)
-        emit(.Text("\n\n待つ人を優先する方針ですね。"))
-        emit(.Asking)
-        let answer = valid_ask()
-        let _ = maat.app.HostedTurns.call(request.token, answer)
-        emit(.Text("\n\n続けて言い直します。"))
-        emit(.Asking)
+        emit(.Text("\n\n言い直した文章。"))
+        let _ = maat.app.HostedTurns.call(request.token, valid_ask())
+        emit(.Text("\n\n後の文章。"))
         emit(.Finished)
     }
 }
 
-test "the hosted agent follows the same rule for words around a question" {
+test "the hosted agent replaces the words around a question with the reply" {
     provide { Probe.Memory, maat.app.AgentDesk.Live, Stage.Memory, maat.app.HostedTurns.Live, Retrying } {
         let turn = maat.app.converse_hosted(prose("待つ人を優先したい")?)?
         assert turn.asked().is_some()
-        assert replied()? == "待つ人を優先する方針ですね。"
+        assert replied()? == UNDERSTOOD
+        assert shown(Stage.published()) == UNDERSTOOD
+        assert !streamed(Stage.published()).contains("後の文章")
+    }
+}
+
+priv layer Unanswered: maat.app.HostedAgent needs { maat.app.HostedTurns } {
+    fn partner() -> maat.app.Partner { .Disabled }
+    fn respond(request: maat.app.HostedRequest, emit: maat.app.HostedEvent -> (), cancelled: () -> bool) {
+        emit(.Text("前の文章。"))
+        let broken = maat.app.ToolInvocation { request: .Unreadable { kind: .Ask, detail: "壊れた引数" }, version: .None }
+        let _ = maat.app.HostedTurns.call(request.token, broken)
+        emit(.Text("\n\n後の文章。"))
+        emit(.Finished)
+    }
+}
+
+test "the hosted agent keeps all words when no question is accepted" {
+    provide { Probe.Memory, maat.app.AgentDesk.Live, Stage.Memory, maat.app.HostedTurns.Live, Unanswered } {
+        let _ = maat.app.converse_hosted(prose("整理して")?)?
+        assert replied()? == "前の文章。\n\n後の文章。"
         assert shown(Stage.published()) == replied()?
-        assert !streamed(Stage.published()).contains("言い直します")
     }
 }
 
@@ -168,51 +179,17 @@ test "a confirmation of drafts is asked, saved and recounted to the agent" {
         let _ = maat.app.apply_change_set(at_version(0), setup()?)?
         let confirming = maat.workspace.Prompt.confirmation(.Analysis, prose("ここまでの案を確認してください")?, [question_id()?], .Design)?
         Stage.script([
-            [proposing(change([draft_operation(question_id()?, .Unheard)?])?), asking(confirming), .Finished],
+            [proposing(change([draft_operation(question_id()?, .Unheard)?])?), asking(confirming)?, .Finished],
             answering("はい。"),
         ])
         let turn = maat.app.converse(prose("待つ人を優先したい")?)?
         let .Some(asked) = turn.asked() else { assert false; return }
         assert asked.prompt == confirming
-        assert replied()? == "ここまでの決定の案を確認してください。"
+        assert replied()? == UNDERSTOOD
         assert still_open()? == .Some(asked)
         let _ = maat.app.converse(prose("あとで")?)?
         let told = Stage.requests()[1].history[1].text().as_str().to_owned()
         assert told.contains("決定の案の確認") && told.contains("次の工程は設計")
-    }
-}
-
-test "words after a refused question are what remains when the next question has none" {
-    provide { Probe.Memory, maat.app.AgentDesk.Live, Stage.Memory } {
-        Stage.script([
-            [.Text("一つ目。"), refused_prompt(), .Text("二つ目。"), .Finished],
-            [asking(accepted_prompt()?), .Finished],
-        ])
-        let _ = maat.app.converse(prose("整理して")?)?
-        assert replied()? == "二つ目。"
-        assert shown(Stage.published()) == replied()?
-    }
-}
-
-priv layer Trailing: maat.app.HostedAgent needs { maat.app.HostedTurns } {
-    fn partner() -> maat.app.Partner { .Disabled }
-    fn respond(request: maat.app.HostedRequest, emit: maat.app.HostedEvent -> (), cancelled: () -> bool) {
-        emit(.Text("一つ目。"))
-        emit(.Asking)
-        let broken = maat.app.ToolInvocation { request: .Unreadable { kind: .Ask, detail: "壊れた引数" }, version: .None }
-        let _ = maat.app.HostedTurns.call(request.token, broken)
-        emit(.Text("\n\n二つ目。"))
-        emit(.Asking)
-        let _ = maat.app.HostedTurns.call(request.token, valid_ask())
-        emit(.Finished)
-    }
-}
-
-test "the hosted agent keeps the words after a refused question in the same way" {
-    provide { Probe.Memory, maat.app.AgentDesk.Live, Stage.Memory, maat.app.HostedTurns.Live, Trailing } {
-        let _ = maat.app.converse_hosted(prose("整理して")?)?
-        assert replied()? == "二つ目。"
-        assert shown(Stage.published()) == replied()?
     }
 }
 

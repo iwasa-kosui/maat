@@ -88,8 +88,6 @@ priv fn advance(
         .Err(error) => return broken(move turn, error_text(error)),
     }
     let next = said(observing(move turn, answer.seen), answer.text)
-    let separator = if next.speech.all.is_empty() || answer.text.is_empty() { "" } else { "\n\n" }
-    next.speech = paused(heard(heard(next.speech.clone(), separator), answer.text))
     if answer.failure is .Some(reason) { return broken(move next, reason.clone()) }
     if answer.calls.is_empty() {
         next.closed = true
@@ -120,8 +118,6 @@ priv fn advance(
         exchanges.push(ToolExchange { call: call.clone(), result })
     }
     if question is .Some(call) && !next.closed {
-        next = attempting(move next)
-        next.speech = cut(next.speech.clone())
         if next.declined != declined {
             let refusal = "変更を適用できなかったため、問いを示していません。変更を直してから ask を呼び直してください。"
             exchanges.push(ToolExchange { call: call.clone(), result: refusal })
@@ -133,12 +129,8 @@ priv fn advance(
     }
     let written = answer.text.clone()
     written.push(answer.trailing)
-    // ask を受け付けた後の文章は捨てる。受け付けなければ、ask の後に書いた文章も残す
-    if next.accepted > 0 {
-        next = restated(move next)
-    } else if !answer.trailing.is_empty() {
-        // Claude の経路と同じく、拒否された ask の後の文章も直近の文章として数える
-        next.speech = paused(heard(heard(next.speech.clone(), "\n\n"), answer.trailing))
+    // ask を受け付けなければ、ask の後に書いた文章も残す
+    if next.asked.is_none() && !answer.trailing.is_empty() {
         let before = next.text.len()
         next = said(move next, answer.trailing)
         publish_since(next, before)
@@ -147,18 +139,9 @@ priv fn advance(
 }
 
 priv fn attempts_ask(request: ToolRequest) -> bool {
-    if request is .Ask(_) { return true }
+    if request is .Ask { .. } { return true }
     if request is .Unreadable { kind, .. } { return kind == .Ask }
     false
-}
-
-priv fn restated(move turn: Turn) -> Turn needs { ReplyFeed } {
-    let .Some(words) = remaining(turn.speech, turn.accepted) else { return turn }
-    if words == turn.text { return turn }
-    let next = move turn
-    next.text = words.clone()
-    ReplyFeed.publish(.Restated(words.clone()))
-    next
 }
 
 priv fn ask(history: Vec<Message>, turn: Turn) -> Answer needs { Agent, AgentDesk, ReplyFeed, Backoff, Timekeeper } fails { AppError } {
@@ -245,7 +228,7 @@ priv fn handle(
     match request {
         .Propose { reason, operations } => propose(move turn, reason, operations, utterance),
         .Show(view) => show(move turn, view),
-        .Ask(question) => put_question(move turn, question),
+        .Ask { prompt, reply } => put_question(move turn, prompt, reply),
         .Read => {
             let found = try read_model()
             match move found {
@@ -339,7 +322,7 @@ priv fn show(move turn: Turn, view: maat.workspace.ViewRequest) -> (Turn, str) n
     }
 }
 
-priv fn put_question(move turn: Turn, question: maat.workspace.Prompt) -> (Turn, str) needs { AgentDesk, ReplyFeed, Backoff } {
+priv fn put_question(move turn: Turn, question: maat.workspace.Prompt, reply: maat.workspace.Reply) -> (Turn, str) needs { AgentDesk, ReplyFeed, Backoff } {
     let found = try patient_look()
     let snapshot = match move found {
         .Ok(snapshot) => snapshot,
@@ -349,8 +332,11 @@ priv fn put_question(move turn: Turn, question: maat.workspace.Prompt) -> (Turn,
     match checked {
         .Ok(_) => {
             let asked = maat.workspace.Asked { prompt: question.clone(), version: snapshot.version() }
+            let next = asking(move turn, asked, reply)
+            // 受信中に表示した ask の外の文章を、reply に置き換える
+            ReplyFeed.publish(.Restated(next.text.clone()))
             ReplyFeed.publish(.Asked(asked.clone()))
-            (asking(move turn, asked), "問いを示しました。ツールも文章も足さずに、応答を終えてください。")
+            (next, "問いを示しました。ツールも文章も足さずに、応答を終えてください。")
         },
         .Err(violation) => (turn, "問いを示せません。理由: ${prompt_violation_text(violation)}"),
     }
