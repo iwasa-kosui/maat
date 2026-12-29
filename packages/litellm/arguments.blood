@@ -126,7 +126,7 @@ priv fn proposal_of(arguments: str) -> maat.app.ToolRequest fails { Defect } {
     }
     let operations: Vec<maat.workspace.Operation> = []
     for index in 0..wire.operations.len() {
-        let decoded = try operation_of(wire.operations[index])
+        let decoded = try checked_operation(arguments, index, wire.operations[index])
         match move decoded {
             .Ok(operation) => operations.push(operation),
             .Err(defect) => fail Defect { detail: "operations の ${index + 1} 番目（1始まり）: ${defect.detail}" },
@@ -135,11 +135,33 @@ priv fn proposal_of(arguments: str) -> maat.app.ToolRequest fails { Defect } {
     maat.app.ToolRequest.Propose { reason: prose(wire.reason, "reason")?, operations }
 }
 
-priv fn operation_of(wire: WireOperation) -> maat.workspace.Operation fails { Defect } {
+priv fn checked_operation(arguments: str, index: u64, wire: WireOperation) -> maat.workspace.Operation fails { Defect } {
     for tag in tags() {
-        if tag_name(tag) == wire.op { return tagged_operation(tag, wire)? }
+        if tag_name(tag) != wire.op { continue }
+        let omitted = omitted_fields(arguments, index, members(tag)) catch {
+            bad => fail Defect { detail: "引数の JSON を読み取れません（${bad.format()}）" },
+        }
+        if !omitted.is_empty() {
+            fail Defect { detail: "置換では全ての項目が必要です。不足する項目: ${std.text.join(omitted, ", ")}" }
+        }
+        return tagged_operation(tag, wire)?
     }
     fail Defect { detail: "op ${wire.op} はありません" }
+}
+
+// 型に復号すると省略と null を区別できないので、元の JSON で項目の有無を調べる
+priv fn omitted_fields(arguments: str, index: u64, expected: Vec<Member>) -> Vec<str> fails { std.json.Bad } {
+    let bytes = std.bytes.of_str(arguments)
+    let operation = std.json.Cursor.new(bytes.view_of()).field("operations")?.index(index)?
+    let omitted: Vec<str> = []
+    for member in expected {
+        if member.mandatory.is_empty() { continue }
+        let .Some(content) = operation.opt_field(member.name)? else { continue }
+        for name in member.mandatory {
+            if content.get_field(name)?.is_none() { omitted.push(name.clone()) }
+        }
+    }
+    omitted
 }
 
 priv fn tagged_operation(tag: OperationTag, wire: WireOperation) -> maat.workspace.Operation fails { Defect } {
@@ -340,16 +362,20 @@ priv fn link_of(wire: WireRelation) -> maat.rdra.Link fails { Defect } {
     } else if wire.relation == "access" {
         maat.rdra.Link.Access { information: target, operations: operations_of(wire.operations)? }
     } else if wire.relation == "next" {
-        let branch: Option<maat.rdra.BranchLabel> = .None
-        if wire.branch is .Some(text) {
-            branch = .Some(maat.rdra.BranchLabel.parse(text) catch { _blank => fail invalid("branch") })
-        }
-        maat.rdra.Link.Next { activity: target, branch }
+        maat.rdra.Link.Next { activity: target, branch: branch_of(wire)? }
     } else if wire.relation == "transit" {
         maat.rdra.Link.Transit { state: target, trigger: trigger_of(wire)? }
     } else {
         fail invalid("relation")
     }
+}
+
+priv fn branch_of(wire: WireRelation) -> Option<maat.rdra.BranchLabel> fails { Defect } {
+    let branch: Option<maat.rdra.BranchLabel> = .None
+    if wire.branch is .Some(text) {
+        branch = .Some(maat.rdra.BranchLabel.parse(text) catch { _blank => fail invalid("branch") })
+    }
+    branch
 }
 
 priv fn trigger_of(wire: WireRelation) -> Option<maat.core.ElementRef> fails { Defect } {
@@ -366,7 +392,7 @@ priv fn relation_of(value: Option<WireRelation>) -> maat.rdra.Relation fails { D
 priv fn removal_of(value: Option<WireRelation>) -> maat.workspace.Operation fails { Defect } {
     let .Some(wire) = value else { fail missing("relation") }
     let target = element_id(wire.target)?
-    // 関連のキーは種類と関連先と契機だけで決まるため、ほかの値は仮のものを入れる
+    // 関連のキーは種類と関連先と契機と分岐の条件で決まるので、ほかの値には仮のものを入れる
     let link: maat.rdra.Link = if wire.relation == "contain" {
         .Contain { kind: .Actor, child: target }
     } else if wire.relation == "use" {
@@ -374,7 +400,7 @@ priv fn removal_of(value: Option<WireRelation>) -> maat.workspace.Operation fail
     } else if wire.relation == "access" {
         .Access { information: target, operations: maat.rdra.Operations.empty() }
     } else if wire.relation == "next" {
-        .Next { activity: target, branch: .None }
+        .Next { activity: target, branch: branch_of(wire)? }
     } else if wire.relation == "transit" {
         .Transit { state: target, trigger: trigger_of(wire)? }
     } else {

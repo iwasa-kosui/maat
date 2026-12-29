@@ -9,9 +9,10 @@ priv fn sample(tag: OperationTag) -> str {
     let option = r#""question_id":"scope","option":{"id":"reject","label":"認めない","affects":["loan"]}"#
     let assumption = r#""question_id":"scope","assumption":{"id":"few","statement":"少ない","status":"unverified"}"#
     let evidence = r#""question_id":"scope","evidence":{"id":"count","summary":"集計","supports":[]}"#
+    let whole_element = r#""element":{"id":"loan","kind":"information","name":"貸出","description":null,"attributes":["返却期限"],"values":[],"state_mark":null}"#
     let body: str = match tag {
-        .AddElement => element.clone(),
-        .ReplaceElement => element.clone(),
+        .AddElement => element,
+        .ReplaceElement => whole_element,
         .RemoveElement => r#""id":"loan""#,
         .AddRelation => relation.clone(),
         .RemoveRelation => relation.clone(),
@@ -90,4 +91,45 @@ test "a view request is converted through the domain types" {
     assert decoded == .Show(.Impact { origins: [maat.core.ElementRef.parse("loan")?], limit: maat.rdra.Distance.from_u64(2) })
     assert request_of("show_view", r#"{"view":"system-context"}"#) == .Show(.SystemContext)
     assert request_of("show_view", r#"{"view":"state-model"}"#) is .Unreadable { .. }
+}
+
+test "a relation with a branch condition is removed by its condition" {
+    let arguments = r#"{"reason":"r","operations":[{"op":"remove_relation","relation":{"source":"check","relation":"next","target":"lend","branch":"予約なし"}}]}"#
+    let .Propose { operations, .. } = request_of("propose_changes", arguments) else { assert false; return }
+    let link: maat.rdra.Link = .Next {
+        activity: maat.core.ElementRef.parse("lend")?,
+        branch: .Some(maat.rdra.BranchLabel.parse("予約なし")?),
+    }
+    assert operations[0] == .RemoveRelation { source: maat.core.ElementRef.parse("check")?, key: link.key() }
+    assert operation_schema(.RemoveRelation).contains("\"branch\":")
+}
+
+test "a replacement that omits fields is refused with the names of the fields" {
+    let cases: Vec<(str, str)> = [
+        (r#""op":"replace_element","element":{"id":"loan","kind":"information","name":"貸出"}"#, "description, attributes, values, state_mark"),
+        (r#""op":"replace_requirement","requirement":{"id":"extend","statement":"延長したい"}"#, "sources"),
+        (r#""op":"replace_option","question_id":"scope","option":{"id":"reject","label":"認めない"}"#, "affects"),
+        (r#""op":"replace_evidence","question_id":"scope","evidence":{"id":"count","summary":"集計"}"#, "supports"),
+    ]
+    for case in cases {
+        let decoded = request_of("propose_changes", "{\"reason\":\"r\",\"operations\":[{${case.0}}]}")
+        let .Unreadable { detail, .. } = decoded else {
+            dbg(decoded)
+            assert false
+            return
+        }
+        assert detail.contains(case.1)
+    }
+}
+
+test "a replacement clears a value only when null or an empty list says so" {
+    let arguments = r#"{"reason":"r","operations":[{"op":"replace_element","element":{"id":"loan","kind":"information","name":"貸出","description":null,"attributes":[],"values":[],"state_mark":null}}]}"#
+    assert request_of("propose_changes", arguments) is .Propose { .. }
+    let absent = request_of("propose_changes", r#"{"reason":"r","operations":[{"op":"replace_element","element":null}]}"#)
+    let .Unreadable { detail, .. } = absent else { assert false; return }
+    assert detail.contains("element がありません")
+    let schema = operation_schema(.ReplaceElement)
+    assert schema.contains(r#""required":["id","kind","name","description","attributes","values","state_mark"]"#)
+    assert operation_schema(.AddElement).contains(r#""required":["id","kind","name"]"#)
+    assert maat.app.ToolKind.ProposeChanges.description().contains("null")
 }

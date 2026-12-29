@@ -182,3 +182,132 @@ priv fn released_port() -> u16 needs { std.sys.Net } fails { std.sys.IoError } {
     defer std.sys.Net.close_quiet(move listener)
     std.sys.Net.local_port(listener)?
 }
+
+test "a key split between fragments of the answer is hidden" {
+    provide { std.sys.Host, std.tasks.PoolTasks } {
+        let pieces: Vec<Vec<u8>> = [content("鍵は sk-te"), content("st-12"), content("3 です"), finishing("stop"), done()]
+        let found = heard(Canned { pieces }, Limits {})?
+        assert said(found.events) == "鍵は *** です"
+        for event in found.events {
+            if event is .Text(fragment) { assert !fragment.contains("sk-te") && !fragment.contains("st-12") }
+        }
+        assert found.events[found.events.len() - 1] == .Finished
+    }
+}
+
+test "text held back as a possible start of the key is released when the answer ends" {
+    provide { std.sys.Host, std.tasks.PoolTasks } {
+        let whole = heard(Canned { pieces: [content("task"), content(" s"), done()] }, Limits {})?
+        assert said(whole.events) == "task s"
+        assert whole.events[whole.events.len() - 1] == .Finished
+        let cut = heard(Canned { pieces: [content("a s")], complete: false }, Limits {})?
+        assert said(cut.events) == "a s"
+        assert cut.events[cut.events.len() - 1] is .Failed(.Interrupted(_))
+        let calling = heard(Canned { pieces: [content("x s"), call_piece(0, "c", "read_model", "{}"), done()] }, Limits {})?
+        assert said(calling.events) == "x s"
+        assert calling.events[calling.events.len() - 2] is .Call(_)
+    }
+}
+
+test "a key split in a tool call and in an error body is hidden" {
+    provide { std.sys.Host, std.tasks.PoolTasks } {
+        let pieces: Vec<Vec<u8>> = [
+            call_piece(0, "c", "propose_changes", r#"{"reason":"sk-te"#),
+            call_piece(0, "", "", r#"st-123","operations":[]}"#),
+            call_piece(1, "d", "sk-te", "{}"),
+            call_piece(1, "", "st-123", ""),
+            done(),
+        ]
+        let calls = called(heard(Canned { pieces, gap_ms: 5 }, Limits {})?.events)
+        assert !calls[0].arguments.contains("sk-te")
+        assert calls[1].name == "***"
+        let body: Vec<Vec<u8>> = [std.bytes.of_str("invalid key sk-te"), std.bytes.of_str("st-123")]
+        let refused = heard(Canned { status: "401 Unauthorized", pieces: body, gap_ms: 5 }, Limits {})?
+        assert refused.events == [.Failed(.Status { code: 401, detail: "invalid key ***" })]
+    }
+}
+
+test "old messages above the length limit are not sent and the agent is told" {
+    provide { std.sys.Host, std.tasks.PoolTasks } {
+        let history: Vec<maat.app.Message> = [spoken(.Person, "以前の相談")?, spoken(.Agent, "返事")?, spoken(.Person, "最新の発言")?]
+        let trimmed = heard_asking(Canned { pieces: [done()] }, Limits { history_chars: 8 }, asked_with(history, "call_0")?)?
+        assert !trimmed.request.contains("以前の相談")
+        assert trimmed.request.contains("返事")
+        assert trimmed.request.contains("最新の発言")
+        assert trimmed.request.contains("古い発言の一部は送っていません")
+        let narrow = heard_asking(Canned { pieces: [done()] }, Limits { history_chars: 1 }, asked_with(history, "call_0")?)?
+        assert narrow.request.contains("最新の発言")
+        assert !narrow.request.contains("返事")
+        assert narrow.request.contains("中心の DSL")
+        let whole = heard_asking(Canned { pieces: [done()] }, Limits {}, asked_with(history, "call_0")?)?
+        assert whole.request.contains("以前の相談")
+        assert !whole.request.contains("送っていません")
+    }
+}
+
+test "an input longer than the model accepts is told apart from other errors" {
+    provide { std.sys.Host, std.tasks.PoolTasks } {
+        let body = std.bytes.of_str(r#"{"error":{"message":"litellm.ContextWindowExceededError: too long","code":"400"}}"#)
+        let refused = heard(Canned { status: "400 Bad Request", pieces: [body] }, Limits {})?
+        assert refused.events == [.Failed(.InputTooLong)]
+        let inside = line(r#"{"error":{"message":"This model's maximum context length is 8192 tokens"}}"#)
+        let streamed = heard(Canned { pieces: [inside, done()] }, Limits {})?
+        assert streamed.events == [.Failed(.InputTooLong)]
+        let large = heard(Canned { status: "413 Payload Too Large" }, Limits {})?
+        assert large.events == [.Failed(.InputTooLong)]
+    }
+}
+
+test "a filtered answer is a failure and the calls are not handed over" {
+    provide { std.sys.Host, std.tasks.PoolTasks } {
+        let pieces: Vec<Vec<u8>> = [content("a"), call_piece(0, "c", "read_model", "{}"), finishing("content_filter"), done()]
+        let found = heard(Canned { pieces }, Limits {})?
+        assert found.events.len() == 2
+        assert found.events[1] is .Failed(_)
+    }
+}
+
+test "an unknown finish reason is a failure and the calls are not handed over" {
+    provide { std.sys.Host, std.tasks.PoolTasks } {
+        let pieces: Vec<Vec<u8>> = [call_piece(0, "c", "read_model", "{}"), finishing("guardrail"), done()]
+        let found = heard(Canned { pieces }, Limits {})?
+        assert found.events.len() == 1
+        let .Failed(.Malformed(detail)) = found.events[0] else { assert false; return }
+        assert detail.contains("guardrail")
+    }
+}
+
+test "tool call ids are unique across the rounds of one turn" {
+    provide { std.sys.Host, std.tasks.PoolTasks } {
+        let pieces: Vec<Vec<u8>> = [
+            call_piece(0, "", "read_model", "{}"),
+            call_piece(1, "same", "read_model", "{}"),
+            call_piece(2, "same", "read_model", "{}"),
+            done(),
+        ]
+        let asked = asked_with([spoken(.Person, "読んで")?], "call_1")?
+        let calls = called(heard_asking(Canned { pieces }, Limits {}, asked)?.events)
+        assert calls.len() == 3
+        assert calls[0].id != "call_1"
+        assert calls[1].id == "same"
+        assert calls[2].id != "same"
+        assert calls[0].id != calls[2].id
+    }
+}
+
+test "a gap in the call indexes does not make an empty call" {
+    provide { std.sys.Host, std.tasks.PoolTasks } {
+        let found = heard(Canned { pieces: [call_piece(2, "c", "read_model", "{}"), done()] }, Limits {})?
+        assert found.events.len() == 2
+        assert called(found.events)[0].name == "read_model"
+    }
+}
+
+test "a call that ends without a name is a broken answer" {
+    provide { std.sys.Host, std.tasks.PoolTasks } {
+        let pieces: Vec<Vec<u8>> = [call_piece(0, "c", "read_model", "{}"), call_piece(1, "d", "", "{}"), done()]
+        let found = heard(Canned { pieces }, Limits {})?
+        assert found.events.len() == 1
+        assert found.events[0] is .Failed(.Malformed(_))
+    }
+}
