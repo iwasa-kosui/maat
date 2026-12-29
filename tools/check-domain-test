@@ -1,0 +1,101 @@
+#!/bin/sh
+set -eu
+
+here=$(cd "$(dirname "$0")" && pwd)
+work=$(mktemp -d)
+trap 'rm -rf "$work"' EXIT
+failed=0
+cases=0
+
+run() {
+    expected=$1
+    message=$2
+    file=$3
+    listed=$4
+    cases=$((cases + 1))
+    rm -rf "$work/domain"
+    mkdir -p "$work/domain"
+    printf '%s\n' "namespace sample" "$5" > "$work/domain/$file"
+    printf '%s\n' "$listed" > "$work/allow"
+    status=0
+    output=$("$here/check-domain" "$work/domain" "$work/allow" 2>&1) || status=$?
+    if [ "$status" -ne "$expected" ] || ! printf '%s\n' "$output" | grep -qF -- "$message"; then
+        echo "FAIL case $cases: expected status $expected with '$message', got status $status:" >&2
+        echo "$output" >&2
+        failed=1
+    fi
+}
+
+brand='pub struct Name { priv value: str }
+pub fn Name.parse(raw: str) -> Name { Name { value: raw.clone() } }'
+
+run 0 "ok" a.blood "a.blood Name.parse" "$brand"
+run 0 "ok" a.blood "" 'pub fn label() -> Name { "needs mut u64 // needs" } // needs
+priv fn helper(mut n: u64) -> str { "${n}" }
+priv struct Counter { at: u64 }'
+run 0 "ok" a_tests.blood "" 'pub fn helper(mut n: u64) -> str { "x" }'
+run 0 "ok" a_tests.blood "" 'pub fn text() -> str {
+    """
+    needs " mut
+    """
+}'
+run 1 "a block string" a.blood "" 'priv fn text() -> Name {
+    """
+    x
+    """
+}'
+run 1 "needs is not allowed" a.blood "" 'pub fn now() -> Name needs { std.sys.Clock } { x() }'
+run 1 "needs is not allowed" a.blood "" 'priv fn now() -> Name needs { std.sys.Clock } { x() }'
+run 1 "takes a mut argument" a.blood "" 'pub fn push(mut names: Vec<Name>) {}'
+run 1 "primitive type str" a.blood "" 'pub fn greet(name: str) -> Name { x() }'
+run 1 "primitive type u64" a.blood "" 'pub fn count() -> u64 { 0 }'
+run 1 "primitive type bool" a.blood "" 'pub fn ready() -> bool fails { Bad } { true }'
+run 1 "primitive type str" a.blood "" 'pub fn all() -> Vec<str> { [] }'
+run 1 "primitive type str" a.blood "" 'fn bare(name: str) {}'
+run 1 "must be declared pub or priv" a.blood "" 'fn bare() {}'
+run 1 "public field Row.title" a.blood "" 'pub struct Row { pub title: str }'
+run 1 "public field Row.count" a.blood "" 'pub struct Row {
+    priv id: Name
+    count: u64
+}'
+run 1 "public enum Kind" a.blood "" 'pub enum Kind { Named { at: u64 } }'
+run 1 "public item Alias" a.blood "" 'pub type Alias = str'
+run 1 "impl is not allowed" a.blood "" 'impl std.Show for Name {}'
+run 1 "deriving std.Json" a.blood "" '@derive(std.Json)
+pub struct Row { priv id: Name }'
+run 1 "deriving std.Json" a.blood "" '@derive(std.Eq,
+    std.Json)
+pub enum Kind { One }'
+run 1 "deriving std.Json" a.blood "" '@derive(Json)
+priv struct Row { id: Name }'
+run 1 "deriving std.Json" a_tests.blood "" '@derive(std.Json)
+pub struct Row { priv id: Name }'
+run 1 "matches no public function" a.blood "a.blood Gone.parse" "$brand"
+run 1 "one priv field" a.blood "a.blood Row.parse" 'pub struct Row { priv a: str, priv b: str }
+pub fn Row.parse(raw: str) -> Row { x() }'
+run 1 "takes a mut argument" a.blood "a.blood Name.fill" 'pub struct Name { priv value: str }
+pub fn Name.fill(mut name: Name, raw: str) {}'
+run 1 "inside an interpolation" a.blood "" 'priv fn f() -> Name { "${g("x")}" }'
+
+for declaration in 'priv type Alias = Name' 'priv const LIMIT: Name = x'; do
+    for keyword in impl trait service layer bundle extern; do
+        run 1 "$keyword is not allowed" a.blood "" "$declaration
+$keyword Name {}"
+    done
+    run 1 "bare must be declared" a.blood "" "$declaration
+fn bare() {}"
+    run 1 "Bare must be declared" a.blood "" "$declaration
+struct Bare {}"
+    run 1 "Bare must be declared" a.blood "" "$declaration
+enum Bare {}"
+    run 1 "Bare must be declared" a.blood "" "$declaration
+type Bare = Name"
+    run 1 "BARE must be declared" a.blood "" "$declaration
+const BARE: Name = x"
+    run 1 "needs is not allowed" a.blood "" "$declaration
+needs { std.sys.Clock }"
+done
+run 1 "public item Alias" a.blood "" 'pub type Alias = fn(u64) -> Name'
+
+[ "$failed" -eq 0 ] || exit 1
+echo "check-domain-test: ok ($cases cases)"

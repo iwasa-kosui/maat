@@ -1,0 +1,86 @@
+namespace maat.spec.core
+
+priv fn now() -> maat.core.Timestamp { maat.core.Timestamp.from_millis(100) }
+
+priv fn choice() -> maat.core.Resolution fails { maat.core.InvalidId, maat.core.BlankText } {
+    maat.core.Resolution.new(
+        maat.core.OptionId.parse("reject")?,
+        maat.core.Prose.parse("理由")?,
+        maat.core.Prose.parse("代償")?,
+    )
+}
+
+test "the model walks through every allowed transition" {
+    let start = maat.spec.model(maat.spec.undecided())?
+    let (decided, _) = start.decide(maat.spec.question_id()?, choice()?, now())?
+    assert maat.spec.status(decided)? == .Decided
+    let stale = maat.spec.stale(decided)?
+    let (again, _) = stale.clone().reaffirm(maat.spec.question_id()?, now())?
+    assert maat.spec.status(again)? == .Decided
+    let (open, record) = stale.reopen(maat.spec.question_id()?, now())?
+    assert maat.spec.status(open)? == .Considering
+    assert record.previous().is_some()
+}
+
+test "a loaded needs-review without its adopted option can only be reopened" {
+    let text = "${maat.spec.undecided()}decision extension-scope needs-review {\n  adopt gone\n  reason \"r\"\n  accept \"a\"\n  cause changed element can-extend\n}\n"
+    let loaded = maat.spec.model(text)?
+    let failure = (try loaded.clone().reaffirm(maat.spec.question_id()?, now())).err()
+    assert failure == .Some(.Unknown(.Alternative(maat.core.OptionId.parse("gone")?)))
+    let (open, _) = loaded.reopen(maat.spec.question_id()?, now())?
+    assert maat.spec.status(open)? == .Considering
+}
+
+priv fn refusals(model: maat.core.DecisionModel) -> Vec<bool> fails { maat.core.InvalidId, maat.core.BlankText } {
+    let id = maat.spec.question_id()?
+    let why = maat.core.Prose.parse("中止")?
+    let decide = (try model.clone().decide(id, choice()?, now())).err()
+    let withdraw = (try model.clone().withdraw(id, why, now())).err()
+    let reaffirm = (try model.clone().reaffirm(id, now())).err()
+    let reopen = (try model.clone().reopen(id, now())).err()
+    let results: Vec<bool> = []
+    for failure in [decide.clone(), withdraw.clone(), reaffirm.clone(), reopen.clone()] {
+        results.push(failure is .Some(.Refused { .. }))
+    }
+    results
+}
+
+test "transitions that a status does not allow are refused" {
+    let open = maat.spec.model(maat.spec.undecided())?
+    let decided = maat.spec.model(maat.spec.example())?
+    let stale = maat.spec.stale(decided)?
+    let (closed, _) = open.clone().withdraw(maat.spec.question_id()?, maat.core.Prose.parse("中止")?, now())?
+    assert refusals(open)? == [false, false, true, true]
+    assert refusals(decided)? == [true, true, true, true]
+    assert refusals(stale)? == [true, true, false, false]
+    assert refusals(closed)? == [true, true, true, true]
+}
+
+test "a transition on an unknown question is refused" {
+    let missing = maat.core.QuestionId.parse("missing")?
+    let failure = (try maat.spec.model(maat.spec.example())?.reopen(missing, now())).err()
+    assert failure == .Some(.Unknown(.Question(missing.clone())))
+}
+
+test "element references are listed once for the method side to resolve" {
+    let refs = maat.spec.model(maat.spec.example())?.element_refs()
+    let names: Vec<str> = []
+    for found in refs { names.push(found.as_str().to_owned()) }
+    assert std.text.join(names, ",") == "member,can-extend,loan"
+}
+
+test "identifiers are kebab-case" {
+    for raw in ["a", "a1", "can-extend", "1-b"] {
+        assert (try maat.core.ElementRef.parse(raw)).is_ok()
+    }
+    for raw in ["", "-a", "a-", "a--b", "A", "a_b", "a b", "予約"] {
+        assert (try maat.core.ElementRef.parse(raw)).is_err()
+    }
+}
+
+test "blank text is refused" {
+    for raw in ["", "  ", "\n"] {
+        assert (try maat.core.DisplayName.parse(raw)).is_err()
+        assert (try maat.core.Prose.parse(raw)).is_err()
+    }
+}

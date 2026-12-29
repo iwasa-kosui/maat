@@ -1,0 +1,229 @@
+namespace maat.dsl.lexer
+
+@derive(std.Eq, std.Show)
+pub enum TokenKind {
+    Word(Lexeme),
+    Quoted(Lexeme),
+    OpenBrace,
+    CloseBrace,
+    Comma,
+    LineBreak,
+    End,
+}
+
+@derive(std.Eq, std.Show)
+pub struct Token {
+    pub kind: TokenKind
+    pub span: Span
+    pub leading: Vec<Comment>
+    pub trailing: Option<Comment>
+}
+
+@derive(std.Eq, std.Show)
+pub enum Expectation {
+    Identifier,
+    Text,
+    NonBlankText,
+    OpenBrace,
+    ClosingQuote,
+    Escape,
+    OneOf(Vec<Lexeme>),
+}
+
+@derive(std.Eq, std.Show)
+pub struct SyntaxError {
+    pub span: Span
+    pub expected: Expectation
+    pub found: TokenKind
+}
+
+pub fn scan(source: Source) -> Vec<Token> fails { SyntaxError } {
+    let scanner = Scanner {
+        tokens: [],
+        pending: [],
+        mode: .Idle,
+        buffer: "",
+        start: Mark { line: 1, column: 1, offset: 0 },
+        here: Mark { line: 1, column: 1, offset: 0 },
+        escape: Mark { line: 1, column: 1, offset: 0 },
+    }
+    for c in source.text.chars() {
+        step(mut scanner, c)?
+        scanner.here = advanced(scanner.here, c)
+    }
+    finish(mut scanner)?
+    scanner.tokens.clone()
+}
+
+@derive(Copy)
+priv struct Mark {
+    line: u64
+    column: u64
+    offset: u64
+}
+
+@derive(Copy, std.Eq)
+priv enum Mode {
+    Idle,
+    Word,
+    Quoted,
+    Escaped,
+    Commented,
+}
+
+priv struct Scanner {
+    tokens: Vec<Token>
+    pending: Vec<Comment>
+    mode: Mode
+    buffer: str
+    start: Mark
+    here: Mark
+    escape: Mark
+}
+
+priv fn width(c: u32) -> u64 {
+    if c < 128 { 1 } else if c < 2048 { 2 } else if c < 65536 { 3 } else { 4 }
+}
+
+priv fn advanced(mark: Mark, c: u32) -> Mark {
+    if c == '\n' {
+        Mark { line: mark.line + 1, column: 1, offset: mark.offset + 1 }
+    } else {
+        Mark { line: mark.line, column: mark.column + 1, offset: mark.offset + width(c) }
+    }
+}
+
+priv fn between(from: Mark, to: Mark) -> Span {
+    Span {
+        line: LineNumber.from_u64(from.line),
+        column: ColumnNumber.from_u64(from.column),
+        offset: ByteOffset.from_u64(from.offset),
+        length: ByteLength.from_u64(to.offset - from.offset),
+    }
+}
+
+priv fn step(mut scanner: Scanner, c: u32) fails { SyntaxError } {
+    match scanner.mode {
+        .Idle => dispatch(mut scanner, c),
+        .Word => {
+            if is_delimiter(c) {
+                emit_word(mut scanner)
+                dispatch(mut scanner, c)
+            } else {
+                std.text.push_scalar(mut scanner.buffer, c)
+            }
+        },
+        .Quoted => {
+            if c == '"' {
+                let text = Lexeme.from_str(scanner.buffer)
+                let span = between(scanner.start, advanced(scanner.here, c))
+                emit(mut scanner, .Quoted(text), span)
+                scanner.mode = .Idle
+            } else if c == '\\' {
+                scanner.escape = scanner.here
+                scanner.mode = .Escaped
+            } else if c == '\n' || c == '\r' {
+                fail SyntaxError {
+                    span: between(scanner.here, advanced(scanner.here, c)),
+                    expected: .ClosingQuote,
+                    found: .LineBreak,
+                }
+            } else {
+                std.text.push_scalar(mut scanner.buffer, c)
+            }
+        },
+        .Escaped => {
+            if c == '"' || c == '\\' {
+                std.text.push_scalar(mut scanner.buffer, c)
+            } else if c == 'n' {
+                scanner.buffer.push("\n")
+            } else if c == 't' {
+                scanner.buffer.push("\t")
+            } else if c == 'r' {
+                scanner.buffer.push("\r")
+            } else {
+                let unknown = ""
+                std.text.push_scalar(mut unknown, c)
+                fail SyntaxError {
+                    span: between(scanner.escape, advanced(scanner.here, c)),
+                    expected: .Escape,
+                    found: .Word(Lexeme.from_str(unknown)),
+                }
+            }
+            scanner.mode = .Quoted
+        },
+        .Commented => {
+            if c == '\n' {
+                emit_comment(mut scanner)
+            } else {
+                std.text.push_scalar(mut scanner.buffer, c)
+            }
+        },
+    }
+}
+
+priv fn is_delimiter(c: u32) -> bool {
+    c == ' ' || c == '\t' || c == '\r' || c == '\n' || c == '{' || c == '}' || c == ',' || c == '"' || c == '#'
+}
+
+priv fn dispatch(mut scanner: Scanner, c: u32) {
+    if c == ' ' || c == '\t' || c == '\r' || c == '\n' { return }
+    scanner.start = scanner.here
+    scanner.buffer = ""
+    if c == '{' {
+        let span = between(scanner.here, advanced(scanner.here, c))
+        emit(mut scanner, .OpenBrace, span)
+    } else if c == '}' {
+        let span = between(scanner.here, advanced(scanner.here, c))
+        emit(mut scanner, .CloseBrace, span)
+    } else if c == ',' {
+        let span = between(scanner.here, advanced(scanner.here, c))
+        emit(mut scanner, .Comma, span)
+    } else if c == '"' {
+        scanner.mode = .Quoted
+    } else if c == '#' {
+        scanner.mode = .Commented
+    } else {
+        std.text.push_scalar(mut scanner.buffer, c)
+        scanner.mode = .Word
+    }
+}
+
+priv fn emit(mut scanner: Scanner, move kind: TokenKind, span: Span) {
+    let leading = std.mem.take(mut scanner.pending)
+    scanner.tokens.push(Token { kind, span, leading, trailing: .None })
+}
+
+priv fn emit_word(mut scanner: Scanner) {
+    let word = Lexeme.from_str(scanner.buffer)
+    let span = between(scanner.start, scanner.here)
+    emit(mut scanner, .Word(word), span)
+    scanner.mode = .Idle
+}
+
+priv fn emit_comment(mut scanner: Scanner) {
+    let comment = Comment.from_str(scanner.buffer)
+    scanner.mode = .Idle
+    let count = scanner.tokens.len()
+    if count > 0 && scanner.pending.is_empty() && scanner.tokens[count - 1].span.line.to_u64() == scanner.start.line {
+        scanner.tokens[count - 1].trailing = .Some(comment)
+    } else {
+        scanner.pending.push(comment)
+    }
+}
+
+priv fn finish(mut scanner: Scanner) fails { SyntaxError } {
+    match scanner.mode {
+        .Idle => {},
+        .Word => emit_word(mut scanner),
+        .Commented => emit_comment(mut scanner),
+        .Quoted => fail unterminated(scanner.here),
+        .Escaped => fail unterminated(scanner.here),
+    }
+    let span = between(scanner.here, scanner.here)
+    emit(mut scanner, .End, span)
+}
+
+priv fn unterminated(here: Mark) -> SyntaxError {
+    SyntaxError { span: between(here, here), expected: .ClosingQuote, found: .End }
+}
