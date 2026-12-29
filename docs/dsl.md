@@ -50,7 +50,7 @@ decision extension-scope decided {
 `decision` は、同じ識別子の問いに対する決定です。状態は `decided` `needs-review` `withdrawn` のいずれかです。
 
 - `decided`: `adopt` `reason` `accept` を書きます
-- `needs-review`: `decided` の3行と `cause` を書きます。`cause` は `cause changed element loan` の形で、変更か削除と、その対象を示します。変更は `changed`、削除は `removed` です。対象の種類は `element` `requirement` `assumption` `evidence` です
+- `needs-review`: `decided` の3行と `cause` を書きます。`cause` は `cause changed element loan` の形で、変更か削除と、その対象を示します。変更は `changed`、削除は `removed` です。対象の種類は `element` `requirement` `question` `assumption` `evidence` `option` です。`question` は、問いの表示名の変更を示します。`option` は、採用案の表示名か `affects` の変更と、採用案の削除を示します
 - `withdrawn`: `reason` だけを書きます
 
 ## RDRA の DSL

@@ -1,0 +1,217 @@
+namespace maat.spec.workspace
+
+priv fn at() -> maat.core.Timestamp { maat.core.Timestamp.from_millis(7) }
+
+priv fn prose(text: str) -> maat.core.Prose fails { maat.core.BlankText } { maat.core.Prose.parse(text)? }
+
+priv fn label(text: str) -> maat.core.DisplayName fails { maat.core.BlankText } { maat.core.DisplayName.parse(text)? }
+
+priv fn element(raw: str) -> maat.core.ElementRef fails { maat.core.InvalidId } { maat.core.ElementRef.parse(raw)? }
+
+priv fn question() -> maat.core.QuestionId fails { maat.core.InvalidId } { maat.spec.question_id()? }
+
+priv fn requirement() -> maat.core.RequirementId fails { maat.core.InvalidId } { maat.core.RequirementId.parse("extend-online")? }
+
+priv fn option(raw: str) -> maat.core.OptionId fails { maat.core.InvalidId } { maat.core.OptionId.parse(raw)? }
+
+priv fn assumption() -> maat.core.AssumptionId fails { maat.core.InvalidId } { maat.core.AssumptionId.parse("few-reserved")? }
+
+priv fn evidence_id() -> maat.core.EvidenceId fails { maat.core.InvalidId } { maat.core.EvidenceId.parse("reservation-count")? }
+
+priv fn elements_text() -> str {
+    "method rdra\n\nactor member \"会員\"\ninformation loan \"貸出\"\ncondition can-extend \"延長可否\"\nvariation loan-kind \"貸出区分\"\n"
+}
+
+priv fn workspace_of(decisions: str) -> maat.workspace.Workspace fails { maat.workspace.SourceFault } {
+    let sources = maat.history.Sources.new(maat.dsl.lexer.Source.from_str(decisions), maat.dsl.lexer.Source.from_str(elements_text()))
+    let manuscript = maat.workspace.Manuscript.read(sources)?
+    manuscript.workspace().to_owned()
+}
+
+priv fn decided() -> maat.workspace.Workspace fails { maat.workspace.SourceFault } { workspace_of(maat.spec.example())? }
+
+priv fn change(operations: Vec<maat.workspace.Operation>) -> maat.workspace.ChangeSet fails {
+    maat.core.BlankText,
+    maat.workspace.ChangeSetRefusal,
+} {
+    maat.workspace.ChangeSet.new(operations.clone(), prose("理由")?, prose("元の発言")?)?
+}
+
+priv fn alternative(id: str, name: str, affects: Vec<maat.core.ElementRef>) -> maat.core.Alternative fails {
+    maat.core.InvalidId,
+    maat.core.BlankText,
+    maat.core.Violation,
+} {
+    maat.core.Alternative.new(option(id)?, label(name)?, affects.clone())?
+}
+
+priv fn applied(before: maat.workspace.Workspace, operations: Vec<maat.workspace.Operation>) -> maat.workspace.Workspace fails {
+    maat.core.BlankText,
+    maat.workspace.ChangeSetRefusal,
+    maat.workspace.ApplyRefusal,
+} {
+    let (next, _) = before.apply(change(operations)?, at())?
+    next
+}
+
+priv fn cause_after(operations: Vec<maat.workspace.Operation>) -> maat.core.Change fails {
+    maat.core.InvalidId,
+    maat.core.BlankText,
+    maat.workspace.SourceFault,
+    maat.workspace.ChangeSetRefusal,
+    maat.workspace.ApplyRefusal,
+    NotFound,
+} {
+    let (next, records) = decided()?.apply(change(operations)?, at())?
+    assert records.len() == 1
+    let .Some(decision) = next.decisions().decision(question()?) else { fail NotFound {} }
+    let .NeedsReview(state) = decision else { fail NotFound {} }
+    state.cause().to_owned()
+}
+
+priv fn refusal(before: maat.workspace.Workspace, operations: Vec<maat.workspace.Operation>) -> maat.workspace.ApplyRefusal fails {
+    maat.core.BlankText,
+    maat.workspace.ChangeSetRefusal,
+    NotFound,
+} {
+    let outcome = try before.apply(change(operations)?, at())
+    let .Some(error) = outcome.err() else { fail NotFound {} }
+    error.clone()
+}
+
+test "a change set must hold between one and the limit of operations" {
+    let empty = try maat.workspace.ChangeSet.new([], prose("理由")?, prose("発言")?)
+    assert empty.err() == .Some(.Empty)
+    let limit = maat.workspace.OperationNumber.limit().to_u64()
+    let operations: Vec<maat.workspace.Operation> = []
+    for _ in 0..limit { operations.push(.RemoveElement(element("loan")?)) }
+    let _ = change(operations)?
+    operations.push(.RemoveElement(element("loan")?))
+    let over = try maat.workspace.ChangeSet.new(move operations, prose("理由")?, prose("発言")?)
+    assert over.err() == .Some(.TooManyOperations { limit: maat.workspace.OperationNumber.limit() })
+}
+
+test "the first failing operation is reported and nothing is applied" {
+    let before = decided()?
+    let removed: maat.workspace.Operation = .RemoveElement(element("loan")?)
+    let found = refusal(before, [removed, .RemoveElement(element("ghost")?), .RemoveElement(element("ghost")?)])?
+    assert found.operation == maat.workspace.OperationNumber.from_u64(2)
+    assert found.fault == .Elements(.UnknownElement(element("ghost")?))
+    assert before == decided()?
+}
+
+test "elements and relations are added, changed and removed" {
+    let before = decided()?
+    let relation = maat.rdra.Relation.new(element("can-extend")?, .Use { expected: .Measure, target: element("loan-kind")? })
+    let screen = maat.rdra.Element.new(element("form")?, label("申込画面")?, .None, .Screen)
+    let renamed = maat.rdra.Element.new(element("form")?, label("受付画面")?, .None, .Screen)
+    let added = applied(before, [.AddElement(screen), .ReplaceElement(renamed.clone()), .AddRelation(relation.clone())])?
+    assert added.elements().resolve(element("form")?) == .Some(renamed)
+    assert added.elements().nodes().len() == 5
+    let removed = applied(added, [.RemoveRelation { source: element("can-extend")?, key: relation.link().key() }, .RemoveElement(element("form")?)])?
+    assert removed.elements() == before.elements()
+}
+
+test "requirements, questions and their items are added and changed" {
+    let other = maat.core.RequirementId.parse("renew")?
+    let added = maat.core.Question.new(maat.core.QuestionId.parse("notice")?, label("通知するか")?, other.clone(), [], [], [], [])?
+    let criterion = maat.core.CriterionId.parse("cost")?
+    let next = applied(decided()?, [
+        .AddRequirement(maat.core.Requirement.new(other.clone(), prose("期限を知りたい")?, [])?),
+        .ReplaceRequirement(maat.core.Requirement.new(other.clone(), prose("返却期限を知りたい")?, [])?),
+        .AddQuestion(added),
+        .ReviseQuestion { question: maat.core.QuestionId.parse("notice")?, title: label("期限を通知するか")?, requirement: other.clone() },
+        .AddCriterion { question: question()?, criterion: maat.core.Criterion.new(criterion.clone(), label("費用")?) },
+        .ReplaceCriterion { question: question()?, criterion: maat.core.Criterion.new(criterion.clone(), label("運用費")?) },
+        .AddAlternative { question: question()?, alternative: alternative("later", "後で決める", [])? },
+        .AddAssumption { question: question()?, assumption: maat.core.Assumption.new(maat.core.AssumptionId.parse("more")?, prose("追加")?, .Unverified) },
+        .AddEvidence { question: question()?, evidence: maat.core.Evidence.new(maat.core.EvidenceId.parse("survey")?, prose("調査")?, [])? },
+    ])?
+    assert next.decisions().requirements().len() == 2
+    assert next.decisions().entries().len() == 2
+    assert next.decisions().entries()[1].question().title().as_str() == "期限を通知するか"
+    assert next.decisions().entries()[0].question().criteria()[1].label().as_str() == "運用費"
+    let pruned = applied(next, [
+        .RemoveCriterion { question: question()?, criterion },
+        .RemoveAlternative { question: question()?, alternative: option("later")? },
+        .RemoveAssumption { question: question()?, assumption: maat.core.AssumptionId.parse("more")? },
+        .RemoveEvidence { question: question()?, evidence: maat.core.EvidenceId.parse("survey")? },
+    ])?
+    assert pruned.decisions().entries()[0].question() == decided()?.decisions().entries()[0].question()
+    assert pruned.decisions().entries()[0].decision().status() == .NeedsReview
+}
+
+test "a change to what a decision refers to marks it for review" {
+    let member = maat.rdra.Element.new(element("can-extend")?, label("延長の条件")?, .None, .Condition)
+    assert cause_after([.ReplaceElement(member)])? == .Changed(.Element(element("can-extend")?))
+    let link = maat.rdra.Relation.new(element("can-extend")?, .Use { expected: .Measure, target: element("loan-kind")? })
+    assert cause_after([.AddRelation(link)])? == .Changed(.Element(element("can-extend")?))
+    assert cause_after([.RemoveElement(element("can-extend")?)])? == .Removed(.Element(element("can-extend")?))
+    let restated = maat.core.Requirement.new(requirement()?, prose("言い換え")?, [element("member")?])?
+    assert cause_after([.ReplaceRequirement(restated)])? == .Changed(.Requirement(requirement()?))
+    let renamed = alternative("reject", "断る", [element("can-extend")?])?
+    assert cause_after([.ReplaceAlternative { question: question()?, alternative: renamed }])? == .Changed(.Alternative(option("reject")?))
+    assert cause_after([.ReviseAssumption { question: question()?, assumption: assumption()?, statement: prose("まれ")? }])? ==
+        .Changed(.Assumption(assumption()?))
+    assert cause_after([.FalsifyAssumption(assumption()?)])? == .Changed(.Assumption(assumption()?))
+    assert cause_after([.RemoveAssumption { question: question()?, assumption: assumption()? }])? == .Removed(.Assumption(assumption()?))
+    let recounted = maat.core.Evidence.new(evidence_id()?, prose("再集計")?, [option("reject")?])?
+    assert cause_after([.ReplaceEvidence { question: question()?, evidence: recounted }])? == .Changed(.Evidence(evidence_id()?))
+    assert cause_after([.RemoveEvidence { question: question()?, evidence: evidence_id()? }])? == .Removed(.Evidence(evidence_id()?))
+}
+
+test "changes elsewhere leave the decision decided" {
+    let unchanged = maat.rdra.Element.new(element("can-extend")?, label("延長可否")?, .None, .Condition)
+    let (next, records) = decided()?.apply(change([
+        .ReplaceElement(unchanged),
+        .RemoveElement(element("loan-kind")?),
+        .VerifyAssumption(assumption()?),
+        .ReplaceAlternative { question: question()?, alternative: alternative("allow-once", "2回まで", [])? },
+    ])?, at())?
+    assert records.is_empty()
+    let .Some(decision) = next.decisions().decision(question()?) else { assert false; return }
+    assert decision.status() == .Decided
+}
+
+test "the adopted option cannot be removed while decided or under review" {
+    let remove: maat.workspace.Operation = .RemoveAlternative { question: question()?, alternative: option("reject")? }
+    let expected: maat.workspace.OperationFault = .Decisions(.AdoptedOption { question: question()?, option: option("reject")? })
+    let drop_support: maat.workspace.Operation = .RemoveEvidence { question: question()?, evidence: evidence_id()? }
+    assert refusal(decided()?, [drop_support.clone(), remove.clone()])?.fault == expected
+    let stale = applied(decided()?, [.FalsifyAssumption(assumption()?)])?
+    assert refusal(stale, [drop_support.clone(), remove.clone()])?.fault == expected
+    let open = workspace_of(maat.spec.undecided())?
+    let next = applied(open, [drop_support, remove])?
+    assert next.decisions().entries()[0].question().alternatives().len() == 1
+}
+
+test "an option that evidence supports cannot be removed" {
+    let open = workspace_of(maat.spec.undecided())?
+    let found = refusal(open, [.RemoveAlternative { question: question()?, alternative: option("reject")? }])?
+    assert found.fault == .Decisions(.Unknown(.Alternative(option("reject")?)))
+}
+
+test "a requirement that a question answers cannot be removed" {
+    let found = refusal(decided()?, [.RemoveRequirement(requirement()?)])?
+    assert found.fault == .Decisions(.RequirementInUse { requirement: requirement()?, question: question()? })
+    let spare = maat.core.RequirementId.parse("spare")?
+    let added = maat.core.Requirement.new(spare.clone(), prose("予備")?, [])?
+    assert applied(decided()?, [.AddRequirement(added), .RemoveRequirement(spare)])? == decided()?
+}
+
+test "items that do not exist or are duplicated are refused" {
+    let absent = maat.core.Criterion.new(maat.core.CriterionId.parse("ghost")?, label("無い")?)
+    assert refusal(decided()?, [.ReplaceCriterion { question: question()?, criterion: absent }])?.fault ==
+        .Decisions(.Unknown(.Criterion(maat.core.CriterionId.parse("ghost")?)))
+    let again = maat.core.Assumption.new(assumption()?, prose("重複")?, .Unverified)
+    assert refusal(decided()?, [.AddAssumption { question: question()?, assumption: again }])?.fault ==
+        .Decisions(.Duplicate(.Assumption(assumption()?)))
+}
+
+test "a cause naming an option survives printing and parsing" {
+    let renamed = alternative("reject", "断る", [element("can-extend")?])?
+    let stale = applied(decided()?, [.ReplaceAlternative { question: question()?, alternative: renamed }])?
+    let text = maat.dsl.printer.render(maat.dsl.Document.new(stale.decisions().to_owned(), [])).as_str().to_owned()
+    assert text.contains("cause changed option reject")
+    assert maat.spec.model(text)? == stale.decisions()
+}

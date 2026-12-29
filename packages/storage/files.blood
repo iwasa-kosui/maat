@@ -1,0 +1,93 @@
+namespace maat.storage
+
+priv const PRIVATE_FILE: u32 = 384
+priv const PRIVATE_DIRECTORY: u32 = 448
+
+priv fn unavailable(error: std.sys.IoError) -> maat.app.StoreError {
+    .Unavailable { path: error.path.clone(), detail: error.kind.message() }
+}
+
+priv fn exists(path: str) -> bool needs { std.sys.Fs } fails { maat.app.StoreError } {
+    std.sys.Fs.exists(path) catch {
+        error => fail unavailable(error),
+    }
+}
+
+priv fn read_bytes(path: str) -> Vec<u8> needs { std.sys.Fs } fails { maat.app.StoreError } {
+    if !exists(path)? { return [] }
+    std.sys.Fs.read(path) catch {
+        error => fail unavailable(error),
+    }
+}
+
+priv fn read_source(path: str) -> maat.dsl.lexer.Source needs { std.sys.Fs } fails { maat.app.StoreError } {
+    let bytes = read_bytes(path)?
+    let text = std.bytes.to_str(bytes) catch {
+        _malformed => fail maat.app.StoreError.Unavailable { path: path.clone(), detail: "not UTF-8" },
+    }
+    maat.dsl.lexer.Source.from_str(text)
+}
+
+priv fn write_file(path: str, text: str) needs { std.sys.Fs } fails { maat.app.StoreError } {
+    std.sys.Fs.write_durable(path, std.bytes.of_str(text), .Stable) catch {
+        error => fail unavailable(error),
+    }
+}
+
+// write_durable は本人専用の権限を指定できないので、権限を渡して置換する
+priv fn write_private(path: str, text: str) needs { std.sys.Fs } fails { maat.app.StoreError } {
+    try {
+        let staged = std.sys.AtomicFile.create(path, PRIVATE_FILE)?
+        staged.write_all(std.bytes.of_str(text)) catch {
+            error => {
+                std.sys.AtomicFile.abort(move staged)
+                fail error
+            },
+        }
+        staged.commit_durable(std.os.SyncMode.Stable)?
+    } catch {
+        std.sys.IoError { kind, path: failed } => fail maat.app.StoreError.Unavailable { path: failed.clone(), detail: kind.message() },
+    }
+}
+
+priv fn path_of(root: str, file: maat.workspace.SourceFile) -> str {
+    "$root/${maat.app.file_name(file)}"
+}
+
+priv fn read_present(path: str) -> Option<maat.dsl.lexer.Source> needs { std.sys.Fs } fails { maat.app.StoreError } {
+    if !exists(path)? { return .None }
+    .Some(read_source(path)?)
+}
+
+priv fn read_found(root: str) -> maat.history.Found needs { std.sys.Fs } fails { maat.app.StoreError } {
+    let decisions = read_present(path_of(root, .Decisions))?
+    let rdra = read_present(path_of(root, .Rdra))?
+    maat.history.Found.new(move decisions, move rdra)
+}
+
+priv fn replace_pair(root: str, expected: maat.history.Sources, next: maat.history.Sources) needs { std.sys.Fs } fails { maat.app.StoreError } {
+    let current = read_found(root)?.sources()
+    let decisions = current.decisions() != next.decisions()
+    let rdra = current.rdra() != next.rdra()
+    if decisions && current.decisions() != expected.decisions() { fail .Diverged }
+    if rdra && current.rdra() != expected.rdra() { fail .Diverged }
+    if decisions { replace_file(path_of(root, .Decisions), expected.decisions(), next.decisions())? }
+    if rdra { replace_file(path_of(root, .Rdra), expected.rdra(), next.rdra())? }
+}
+
+priv fn replace_file(path: str, expected: maat.dsl.lexer.Source, next: maat.dsl.lexer.Source) needs { std.sys.Fs } fails { maat.app.StoreError } {
+    if read_source(path)? != expected { fail .Diverged }
+    write_file(path, next.as_str())?
+}
+
+// 途中の親も含め、新しく作るディレクトリだけを本人専用にする
+priv fn create_private_directory(path: str) needs { std.sys.Fs } fails { maat.app.StoreError } {
+    if exists(path)? { return }
+    let parent = std.path.parent(path) ?? ""
+    if !parent.is_empty() { create_private_directory(parent)? }
+    std.sys.Fs.create_dir_mode(path, PRIVATE_DIRECTORY) catch {
+        error => {
+            if !(error.kind is .Exists) { fail unavailable(error) }
+        },
+    }
+}

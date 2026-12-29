@@ -1,0 +1,223 @@
+namespace maat.storage
+
+priv const FORMAT: u64 = 1
+
+@derive(std.Json)
+priv struct WireResolution {
+    adopted: str
+    reason: str
+    accepted: str
+}
+
+@derive(std.Json)
+priv struct WireTransition {
+    at: u64
+    question: str
+    from: str
+    to: str
+    previous: Vec<WireResolution>
+}
+
+@derive(std.Json)
+priv struct WireRecord {
+    format: u64
+    sequence: u64
+    at: u64
+    action: str
+    reason: str
+    utterance: str
+    target: u64
+    before_decisions: u64
+    before_rdra: u64
+    decisions: str
+    rdra: str
+    transitions: Vec<WireTransition>
+}
+
+@derive(std.Json)
+priv struct WireMessage {
+    format: u64
+    id: str
+    at: u64
+    speaker: str
+    text: str
+}
+
+@derive(Copy)
+priv struct Unreadable {}
+
+priv fn encode_record(record: maat.history.Record) -> str {
+    let action = ""
+    let reason = ""
+    let utterance = ""
+    let target: u64 = 0
+    match record.action() {
+        .ChangeSet { reason: why, utterance: said } => {
+            action.push("change-set")
+            reason.push(why.as_str())
+            utterance.push(said.as_str())
+        },
+        .HumanDecision => action.push("human-decision"),
+        .Undo(undone) => {
+            action.push("undo")
+            target = undone.to_u64()
+        },
+        .ManualEdit => action.push("manual-edit"),
+    }
+    let transitions: Vec<WireTransition> = []
+    for transition in record.transitions() {
+        let previous: Vec<WireResolution> = []
+        if transition.previous() is .Some(resolution) {
+            previous.push(WireResolution {
+                adopted: resolution.adopted().as_str().to_owned(),
+                reason: resolution.reason().as_str().to_owned(),
+                accepted: resolution.accepted().as_str().to_owned(),
+            })
+        }
+        transitions.push(WireTransition {
+            at: transition.at().to_millis(),
+            question: transition.question().as_str().to_owned(),
+            from: status_word(transition.from()),
+            to: status_word(transition.to()),
+            previous,
+        })
+    }
+    std.json.encode(WireRecord {
+        format: FORMAT,
+        sequence: record.sequence().to_u64(),
+        at: record.at().to_millis(),
+        action,
+        reason,
+        utterance,
+        target,
+        before_decisions: record.before().decisions().to_u64(),
+        before_rdra: record.before().rdra().to_u64(),
+        decisions: record.after().decisions().as_str().to_owned(),
+        rdra: record.after().rdra().as_str().to_owned(),
+        transitions,
+    })
+}
+
+priv fn decode_record(line: str) -> maat.history.Record fails { Unreadable } {
+    let wire: WireRecord = std.json.decode<WireRecord>(line) catch {
+        _bad => fail Unreadable {},
+    }
+    let action: maat.history.Action = if wire.action == "change-set" {
+        .ChangeSet { reason: prose(wire.reason)?, utterance: prose(wire.utterance)? }
+    } else if wire.action == "human-decision" {
+        .HumanDecision
+    } else if wire.action == "undo" {
+        .Undo(maat.history.Sequence.from_u64(wire.target))
+    } else if wire.action == "manual-edit" {
+        .ManualEdit
+    } else {
+        fail Unreadable {}
+    }
+    let transitions: Vec<maat.core.HistoryRecord> = []
+    for transition in wire.transitions { transitions.push(decode_transition(transition)?) }
+    maat.history.Record.restore(
+        maat.history.Sequence.from_u64(wire.sequence),
+        maat.core.Timestamp.from_millis(wire.at),
+        move action,
+        maat.history.Digests.new(
+            maat.history.Digest.from_u64(wire.before_decisions),
+            maat.history.Digest.from_u64(wire.before_rdra),
+        ),
+        maat.history.Sources.new(
+            maat.dsl.lexer.Source.from_str(wire.decisions),
+            maat.dsl.lexer.Source.from_str(wire.rdra),
+        ),
+        move transitions,
+    )
+}
+
+priv fn decode_transition(wire: WireTransition) -> maat.core.HistoryRecord fails { Unreadable } {
+    let previous: Option<maat.core.Resolution> = .None
+    for resolution in wire.previous {
+        let adopted = maat.core.OptionId.parse(resolution.adopted) catch {
+            _invalid => fail Unreadable {},
+        }
+        previous = .Some(maat.core.Resolution.new(move adopted, prose(resolution.reason)?, prose(resolution.accepted)?))
+    }
+    let question = maat.core.QuestionId.parse(wire.question) catch {
+        _invalid => fail Unreadable {},
+    }
+    maat.core.HistoryRecord.restore(
+        maat.core.Timestamp.from_millis(wire.at),
+        move question,
+        status_of(wire.from)?,
+        status_of(wire.to)?,
+        move previous,
+    )
+}
+
+priv fn encode_message(message: maat.app.Message) -> str {
+    let speaker = match message.speaker() {
+        .Person => "person",
+        .Agent => "agent",
+    }
+    std.json.encode(WireMessage {
+        format: FORMAT,
+        id: message.id().as_str().to_owned(),
+        at: message.at().to_millis(),
+        speaker: speaker.clone(),
+        text: message.text().as_str().to_owned(),
+    })
+}
+
+priv fn decode_message(line: str) -> maat.app.Message fails { Unreadable } {
+    let wire: WireMessage = std.json.decode<WireMessage>(line) catch {
+        _bad => fail Unreadable {},
+    }
+    let speaker: maat.app.Speaker = if wire.speaker == "person" {
+        .Person
+    } else if wire.speaker == "agent" {
+        .Agent
+    } else {
+        fail Unreadable {}
+    }
+    maat.app.Message.new(
+        maat.app.MessageId.from_str(wire.id),
+        maat.core.Timestamp.from_millis(wire.at),
+        speaker,
+        prose(wire.text)?,
+    )
+}
+
+priv fn prose(text: str) -> maat.core.Prose fails { Unreadable } {
+    maat.core.Prose.parse(text) catch {
+        _blank => fail Unreadable {},
+    }
+}
+
+priv fn status_word(status: maat.core.DecisionStatus) -> str {
+    let word = match status {
+        .Considering => "considering",
+        .Decided => "decided",
+        .NeedsReview => "needs-review",
+        .Withdrawn => "withdrawn",
+    }
+    word.clone()
+}
+
+priv fn status_of(word: str) -> maat.core.DecisionStatus fails { Unreadable } {
+    if word == "considering" {
+        .Considering
+    } else if word == "decided" {
+        .Decided
+    } else if word == "needs-review" {
+        .NeedsReview
+    } else if word == "withdrawn" {
+        .Withdrawn
+    } else {
+        fail Unreadable {}
+    }
+}
+
+priv fn format_of(line: [u8]) -> u64 fails { Unreadable } {
+    try {
+        std.json.Cursor.new(line).field("format")?.as_u64()?
+    } catch {
+        _bad => fail Unreadable {},
+    }
+}

@@ -1,0 +1,164 @@
+namespace maat.storage
+
+pub layer Directory(root: str): maat.app.ModelStore, maat.app.HistoryStore, maat.app.ConversationStore
+    needs { std.sys.Fs } fails { maat.app.StoreError }
+{
+    let guard: std.os.Fd = lock_directory(root)?
+    defer std.sys.Fs.close_quiet(move guard)
+    let busy: std.sync.Shared<std.sync.Mutex<bool>> = std.sync.Shared.new_mutex<bool>(false)
+    // 書き込み中の行を別のスレッドの読み込みが切り詰めないようにする
+    let journal: std.sync.Shared<std.sync.Mutex<bool>> = std.sync.Shared.new_mutex<bool>(false)
+
+    fn load() -> maat.history.Found fails { maat.app.StoreError } {
+        std.sync.Shared.with_mutex(journal, { mut lost => require_settled(lost)? })
+        read_found(root)?
+    }
+    fn replace(expected: maat.history.Sources, next: maat.history.Sources) fails { maat.app.StoreError } {
+        std.sync.Shared.with_mutex(journal, { mut lost => require_settled(lost)? })
+        replace_pair(root, expected, next)?
+    }
+    fn reserve() fails { maat.app.StoreError } {
+        std.sync.Shared.with_mutex(journal, { mut lost => require_settled(lost)? })
+        std.sync.Shared.with_mutex(busy, { mut taken => take_turn(mut taken)? })
+    }
+    fn release() {
+        std.sync.Shared.with_mutex(busy, { mut taken => taken = false })
+    }
+    fn trail() -> maat.history.Trail fails { maat.app.StoreError } {
+        std.sync.Shared.with_mutex(journal, { mut lost =>
+            require_settled(lost)?
+            read_history(root)?
+        })
+    }
+    fn append(record: maat.history.Record) fails { maat.app.StoreError } {
+        std.sync.Shared.with_mutex(journal, { mut lost =>
+            require_settled(lost)?
+            append_record(root, record) catch {
+                error => {
+                    if error is .Indeterminate { .. } { lost = true }
+                    fail error
+                },
+            }
+        })
+    }
+    fn applied() -> Option<maat.history.Sequence> fails { maat.app.StoreError } {
+        std.sync.Shared.with_mutex(journal, { mut lost =>
+            require_settled(lost)?
+            read_applied(root)?
+        })
+    }
+    fn mark_applied(sequence: maat.history.Sequence) fails { maat.app.StoreError } {
+        std.sync.Shared.with_mutex(journal, { mut lost =>
+            require_settled(lost)?
+            write_applied(root, sequence)?
+        })
+    }
+    fn transcript() -> Vec<maat.app.Message> fails { maat.app.StoreError } {
+        std.sync.Shared.with_mutex(journal, { mut lost =>
+            require_settled(lost)?
+            read_conversation(root)?
+        })
+    }
+    fn record(message: maat.app.Message) fails { maat.app.StoreError } {
+        std.sync.Shared.with_mutex(journal, { mut lost =>
+            require_settled(lost)?
+            append_message(root, message) catch {
+                error => {
+                    if error is .Indeterminate { .. } { lost = true }
+                    fail error
+                },
+            }
+        })
+    }
+}
+
+// flock はプロセスの終了で外れるので、異常終了の後もロックは残らない
+priv fn lock_directory(root: str) -> std.os.Fd needs { std.sys.Fs } fails { maat.app.StoreError } {
+    create_private_directory(root)?
+    try {
+        let fd = std.sys.Fs.open_mode_os(std.path.OsPath.from_str("$root/.maat.lock"), std.sys.OpenHow.ReadWriteCreateNoFollow, PRIVATE_FILE)?
+        errdefer std.sys.Fs.close_quiet(move fd)
+        std.sys.Fs.lock(fd, std.os.FlockMode.ExclusiveNonBlocking)?
+        fd
+    } catch {
+        std.sys.IoError { kind, path } => {
+            if kind is .WouldBlock { fail maat.app.StoreError.Locked }
+            fail maat.app.StoreError.Unavailable { path: path.clone(), detail: kind.message() }
+        },
+    }
+}
+
+priv fn require_settled(lost: bool) fails { maat.app.StoreError } {
+    if lost { fail .ReopenRequired }
+}
+
+priv fn take_turn(mut taken: bool) fails { maat.app.StoreError } {
+    if taken { fail .Busy }
+    taken = true
+}
+
+priv fn read_history(root: str) -> maat.history.Trail needs { std.sys.Fs } fails { maat.app.StoreError } {
+    let records: Vec<maat.history.Record> = []
+    let number: u64 = 0
+    for bytes in journal_lines("$root/history.jsonl")? {
+        number += 1
+        let format = format_of(bytes) catch {
+            _unreadable => fail maat.app.StoreError.CorruptHistory { line: number },
+        }
+        if format != FORMAT { fail maat.app.StoreError.UnsupportedFormat { line: number, format } }
+        let text = std.bytes.to_str(bytes) catch {
+            _malformed => fail maat.app.StoreError.CorruptHistory { line: number },
+        }
+        records.push(decode_record(text) catch {
+            _unreadable => fail maat.app.StoreError.CorruptHistory { line: number },
+        })
+    }
+    maat.history.Trail.of(move records) catch {
+        broken => fail maat.app.StoreError.CorruptHistory { line: broken.expected.to_u64() },
+    }
+}
+
+priv fn read_applied(root: str) -> Option<maat.history.Sequence> needs { std.sys.Fs } fails { maat.app.StoreError } {
+    let bytes = read_bytes("$root/applied")?
+    if bytes.is_empty() || bytes[bytes.len() - 1] != '\n' { return .None }
+    let value = try {
+        std.num.parse_u64(std.bytes.to_str(bytes)?.trim())?
+    } catch {
+        std.Malformed { .. } => return .None,
+        std.Overflow { .. } => return .None,
+    }
+    .Some(maat.history.Sequence.from_u64(value))
+}
+
+priv fn write_applied(root: str, sequence: maat.history.Sequence) needs { std.sys.Fs } fails { maat.app.StoreError } {
+    write_private("$root/applied", "${sequence.to_u64()}\n")?
+}
+
+priv fn append_record(root: str, record: maat.history.Record) needs { std.sys.Fs } fails { maat.app.StoreError } {
+    if record.sequence().to_u64() != read_history(root)?.version().to_u64() + 1 { fail maat.app.StoreError.OutOfOrder }
+    append_line(root, "$root/history.jsonl", encode_record(record))?
+}
+
+priv fn append_message(root: str, message: maat.app.Message) needs { std.sys.Fs } fails { maat.app.StoreError } {
+    let _ = read_conversation(root)?
+    append_line(root, "$root/conversation.jsonl", encode_message(message))?
+}
+
+priv fn read_conversation(root: str) -> Vec<maat.app.Message> needs { std.sys.Fs } fails { maat.app.StoreError } {
+    let messages: Vec<maat.app.Message> = []
+    let number: u64 = 0
+    for bytes in journal_lines("$root/conversation.jsonl")? {
+        number += 1
+        let format = format_of(bytes) catch {
+            _unreadable => fail maat.app.StoreError.CorruptConversation { line: number },
+        }
+        if format != FORMAT { fail maat.app.StoreError.UnsupportedFormat { line: number, format } }
+        let text = std.bytes.to_str(bytes) catch {
+            _malformed => fail maat.app.StoreError.CorruptConversation { line: number },
+        }
+        messages.push(decode_message(text) catch {
+            _unreadable => fail maat.app.StoreError.CorruptConversation { line: number },
+        })
+    }
+    messages
+}
