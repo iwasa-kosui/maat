@@ -16,6 +16,8 @@ priv struct WireTransition {
     from: str
     to: str
     previous: Vec<WireResolution>
+    resolution: Option<WireResolution>
+    withdrawal: Option<str>
 }
 
 @derive(std.Json)
@@ -67,12 +69,14 @@ priv fn encode_record(record: maat.history.Record) -> str {
     let transitions: Vec<WireTransition> = []
     for transition in record.transitions() {
         let previous: Vec<WireResolution> = []
-        if transition.previous() is .Some(resolution) {
-            previous.push(WireResolution {
-                adopted: resolution.adopted().as_str().to_owned(),
-                reason: resolution.reason().as_str().to_owned(),
-                accepted: resolution.accepted().as_str().to_owned(),
-            })
+        if transition.previous() is .Some(resolution) { previous.push(wire_resolution(resolution)) }
+        let resolved: Option<WireResolution> = .None
+        let withdrawal: Option<str> = .None
+        match transition.outcome() {
+            .Resolved(resolution) => resolved = .Some(wire_resolution(resolution)),
+            .Withdrawn(why) => withdrawal = .Some(why.as_str().to_owned()),
+            .Considering => {},
+            .Unrecorded => {},
         }
         transitions.push(WireTransition {
             at: transition.at().to_millis(),
@@ -80,6 +84,8 @@ priv fn encode_record(record: maat.history.Record) -> str {
             from: status_word(transition.from()),
             to: status_word(transition.to()),
             previous,
+            resolution: resolved,
+            withdrawal,
         })
     }
     std.json.encode(WireRecord {
@@ -96,6 +102,14 @@ priv fn encode_record(record: maat.history.Record) -> str {
         rdra: record.after().rdra().as_str().to_owned(),
         transitions,
     })
+}
+
+priv fn wire_resolution(resolution: maat.core.Resolution) -> WireResolution {
+    WireResolution {
+        adopted: resolution.adopted().as_str().to_owned(),
+        reason: resolution.reason().as_str().to_owned(),
+        accepted: resolution.accepted().as_str().to_owned(),
+    }
 }
 
 priv fn decode_record(line: str) -> maat.history.Record fails { Unreadable } {
@@ -133,22 +147,40 @@ priv fn decode_record(line: str) -> maat.history.Record fails { Unreadable } {
 
 priv fn decode_transition(wire: WireTransition) -> maat.core.HistoryRecord fails { Unreadable } {
     let previous: Option<maat.core.Resolution> = .None
-    for resolution in wire.previous {
-        let adopted = maat.core.OptionId.parse(resolution.adopted) catch {
-            _invalid => fail Unreadable {},
-        }
-        previous = .Some(maat.core.Resolution.new(move adopted, prose(resolution.reason)?, prose(resolution.accepted)?))
-    }
+    for resolution in wire.previous { previous = .Some(decode_resolution(resolution)?) }
     let question = maat.core.QuestionId.parse(wire.question) catch {
         _invalid => fail Unreadable {},
     }
+    let to = status_of(wire.to)?
+    let outcome = decode_outcome(to, wire)?
     maat.core.HistoryRecord.restore(
         maat.core.Timestamp.from_millis(wire.at),
         move question,
         status_of(wire.from)?,
-        status_of(wire.to)?,
+        to,
         move previous,
+        move outcome,
     )
+}
+
+priv fn decode_resolution(wire: WireResolution) -> maat.core.Resolution fails { Unreadable } {
+    let adopted = maat.core.OptionId.parse(wire.adopted) catch {
+        _invalid => fail Unreadable {},
+    }
+    maat.core.Resolution.new(move adopted, prose(wire.reason)?, prose(wire.accepted)?)
+}
+
+// 遷移後の内容を持たない以前の記録は、記録なしとして読む
+priv fn decode_outcome(to: maat.core.DecisionStatus, wire: WireTransition) -> maat.core.Outcome fails { Unreadable } {
+    match to {
+        .Considering => .Considering,
+        .Decided | .NeedsReview => {
+            if wire.resolution is .Some(resolution) { .Resolved(decode_resolution(resolution)?) } else { .Unrecorded }
+        },
+        .Withdrawn => {
+            if wire.withdrawal is .Some(why) { .Withdrawn(prose(why)?) } else { .Unrecorded }
+        },
+    }
 }
 
 priv fn encode_message(message: maat.app.Message) -> str {
