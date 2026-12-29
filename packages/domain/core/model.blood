@@ -62,8 +62,8 @@ pub fn DecisionModel.with_question(move model: DecisionModel, move question: Que
     for entry in model.entries {
         if entry.question.id == question.id { fail .Duplicate(.Question(question.id.clone())) }
         for assumption in question.assumptions {
-            if entry.question.assumptions.any({ a => a.id == assumption.id }) {
-                fail .Duplicate(.Assumption(assumption.id.clone()))
+            if entry.question.assumptions.any({ a => a.id() == assumption.id() }) {
+                fail .Duplicate(.Assumption(assumption.id().to_owned()))
             }
         }
         for evidence in question.evidence {
@@ -141,18 +141,135 @@ pub fn DecisionModel.reopen(
     (next, record)
 }
 
-pub fn DecisionModel.invalidate(move model: DecisionModel, change: Change, at: Timestamp) -> (DecisionModel, Vec<HistoryRecord>) {
-    let target = change.target()
-    let records: Vec<HistoryRecord> = []
+pub fn DecisionModel.verify_assumption(move model: DecisionModel, assumption: AssumptionId) -> DecisionModel fails { Violation } {
+    let index = holder(model, assumption)?
+    let verified: Assumption = match held(model.entries[index].question, assumption)? {
+        .Unverified(state) => .Verified(UnverifiedAssumption.verify(state.clone())),
+        .Falsified(state) => .Verified(FalsifiedAssumption.verify(state.clone())),
+        .Verified(_) => fail .RefusedAssumption { assumption: assumption.clone(), from: .Verified },
+    }
     let next = move model
-    for index in 0..next.entries.len() {
+    next.entries[index].question = replace_assumption(next.entries[index].question.clone(), move verified)
+    next
+}
+
+pub fn DecisionModel.falsify_assumption(move model: DecisionModel, assumption: AssumptionId) -> DecisionModel fails { Violation } {
+    let index = holder(model, assumption)?
+    let falsified: Assumption = match held(model.entries[index].question, assumption)? {
+        .Unverified(state) => .Falsified(UnverifiedAssumption.falsify(state.clone())),
+        .Verified(state) => .Falsified(VerifiedAssumption.falsify(state.clone())),
+        .Falsified(_) => fail .RefusedAssumption { assumption: assumption.clone(), from: .Falsified },
+    }
+    let next = move model
+    next.entries[index].question = replace_assumption(next.entries[index].question.clone(), move falsified)
+    next
+}
+
+pub fn DecisionModel.review_changes(
+    before: DecisionModel,
+    move after: DecisionModel,
+    elements: Vec<ElementChange>,
+    at: Timestamp,
+) -> (DecisionModel, Vec<HistoryRecord>) {
+    let records: Vec<HistoryRecord> = []
+    let next = move after
+    for old in before.entries {
+        let .Decided(decided) = old.decision else { continue }
+        let .Some(index) = (try position(next, old.question.id)).ok() else { continue }
         let .Decided(state) = next.entries[index].decision else { continue }
-        if !refers_to(next.entries[index].question, state.resolution, target) { continue }
-        let (stale, record) = Decided.invalidate(state.clone(), change.clone(), at)
+        let found = first_cause(before, next, old.question, next.entries[index].question, decided.resolution, elements)
+        let .Some(cause) = move found else { continue }
+        let (stale, record) = Decided.invalidate(state.clone(), decided.resolution.clone(), cause.clone(), at)
         next.entries[index].decision = .NeedsReview(stale)
         records.push(record)
     }
     (next, records)
+}
+
+priv fn first_cause(
+    before: DecisionModel,
+    after: DecisionModel,
+    asked: Question,
+    current: Question,
+    resolution: Resolution,
+    elements: Vec<ElementChange>,
+) -> Option<Change> {
+    if current.requirement != asked.requirement { return .Some(.Removed(.Requirement(asked.requirement.clone()))) }
+    if requirement_change(before, after, asked.requirement) is .Some(change) { return .Some(change.clone()) }
+    for alternative in asked.alternatives {
+        if alternative.id != resolution.adopted { continue }
+        for element in alternative.affects {
+            if element_change(elements, element) is .Some(change) { return .Some(change.clone()) }
+        }
+    }
+    for assumption in asked.assumptions {
+        if assumption_change(current, assumption) is .Some(change) { return .Some(change.clone()) }
+    }
+    for evidence in asked.evidence {
+        if evidence_change(current, evidence) is .Some(change) { return .Some(change.clone()) }
+    }
+    .None
+}
+
+priv fn requirement_change(before: DecisionModel, after: DecisionModel, id: RequirementId) -> Option<Change> {
+    for old in before.requirements {
+        if old.id != id { continue }
+        for current in after.requirements {
+            if current.id != id { continue }
+            if current.statement == old.statement && same_members(current.sources, old.sources) { return .None }
+            return .Some(.Changed(.Requirement(id.clone())))
+        }
+        return .Some(.Removed(.Requirement(id.clone())))
+    }
+    .None
+}
+
+priv fn element_change(changes: Vec<ElementChange>, element: ElementRef) -> Option<Change> {
+    if changes.contains(.Removed(element.clone())) { return .Some(.Removed(.Element(element.clone()))) }
+    if changes.contains(.Changed(element.clone())) { return .Some(.Changed(.Element(element.clone()))) }
+    .None
+}
+
+priv fn assumption_change(current: Question, old: Assumption) -> Option<Change> {
+    for assumption in current.assumptions {
+        if assumption.id() != old.id() { continue }
+        if assumption == old { return .None }
+        let confirmed = old.status() == .Unverified && assumption.status() == .Verified
+        if confirmed && assumption.statement() == old.statement() { return .None }
+        return .Some(.Changed(.Assumption(old.id().to_owned())))
+    }
+    .Some(.Removed(.Assumption(old.id().to_owned())))
+}
+
+priv fn evidence_change(current: Question, old: Evidence) -> Option<Change> {
+    for evidence in current.evidence {
+        if evidence.id != old.id { continue }
+        if evidence.summary == old.summary && same_members(evidence.supports, old.supports) { return .None }
+        return .Some(.Changed(.Evidence(old.id.clone())))
+    }
+    .Some(.Removed(.Evidence(old.id.clone())))
+}
+
+priv fn same_members<T: std.Eq>(left: Vec<T>, right: Vec<T>) -> bool {
+    if left.len() != right.len() { return false }
+    for item in left {
+        if !right.contains(item) { return false }
+    }
+    true
+}
+
+priv fn holder(model: DecisionModel, assumption: AssumptionId) -> u64 fails { Violation } {
+    for index in 0..model.entries.len() {
+        if model.entries[index].question.assumptions.any({ a => a.id() == assumption }) { return index }
+    }
+    fail .Unknown(.Assumption(assumption.clone()))
+}
+
+priv fn held(question: Question, assumption: AssumptionId) -> Assumption fails { Violation } {
+    for candidate in question.assumptions {
+        if candidate.id() == assumption { return candidate.clone() }
+    }
+    fail .Unknown(.Assumption(assumption.clone()))
 }
 
 priv fn position(model: DecisionModel, question: QuestionId) -> u64 fails { Violation } {
