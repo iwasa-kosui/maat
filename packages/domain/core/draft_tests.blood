@@ -1,0 +1,135 @@
+namespace maat.spec.core
+
+priv fn draft_of(option: str, reason: str) -> maat.core.Proposal fails { maat.core.InvalidId, maat.core.BlankText } {
+    maat.core.Proposal.new(
+        maat.core.OptionId.parse(option)?,
+        maat.core.Prose.parse(reason)?,
+        .Unheard,
+        maat.core.Prose.parse("待つ人を優先したい")?,
+    )
+}
+
+priv fn drafted_text(tail: str) -> str {
+    "${maat.spec.undecided()}\ndecision extension-scope drafted {\n  adopt reject\n  reason \"待つ人を優先する\"\n  said \"待つ人を優先したい\"\n}\n$tail"
+}
+
+priv fn mark_of(model: maat.core.DecisionModel) -> Option<maat.core.Change> { model.drafts()[0].change().to_owned() }
+
+priv fn expect_marked(after: str, changes: Vec<maat.core.ElementChange>, expected: maat.core.Change) fails {
+    maat.dsl.lexer.SyntaxError,
+    maat.dsl.assembler.Rejection,
+} {
+    let (next, records) = reviewed(drafted_text(""), after, changes)?
+    assert records.is_empty()
+    assert next.drafts().len() == 1
+    assert mark_of(next) == .Some(expected.clone())
+}
+
+test "a draft stays a draft and is marked when what it refers to changes" {
+    let before = drafted_text("")
+    expect_marked(before.replace("予約が入る本は少ない", "多い"), [], .Changed(assumed()?))?
+    expect_marked(before.replace("会員は、来館せずに", "会員は"), [], .Changed(need()?))?
+    expect_marked(before.replace("予約件数の集計", "集計し直し"), [], .Changed(shown()?))?
+    expect_marked(before.replace("\"予約が入っている本の延長を認めるか\"", "\"延長するか\""), [], .Changed(.Question(maat.spec.question_id()?)))?
+    let renamed = before.replace("\"認めない\"", "\"断る\"")
+    expect_marked(renamed, [], .Changed(.Alternative(maat.core.OptionId.parse("reject")?)))?
+    expect_marked(before, [.Changed(element("can-extend")?)], .Changed(.Element(element("can-extend")?)))?
+}
+
+test "an unrelated change leaves a draft without a mark" {
+    let before = drafted_text("")
+    let (next, _) = reviewed(before, before.replace("\"1回だけ認める\"", "\"一度だけ\""), [.Changed(element("loan")?)])?
+    assert mark_of(next) == .None
+}
+
+test "a replaced draft loses the mark and the same draft keeps it" {
+    let at_first = maat.spec.model(drafted_text("").replace("said \"待つ人を優先したい\"\n", "said \"待つ人を優先したい\"\n  cause changed element loan\n"))?
+    let same = at_first.clone().draft(maat.spec.question_id()?, draft_of("reject", "待つ人を優先する")?)?
+    assert same == at_first
+    let replaced = at_first.clone().draft(maat.spec.question_id()?, draft_of("allow-once", "1回なら待てる")?)?
+    assert mark_of(replaced) == .None
+    let records = at_first.transitions(replaced, at(3))
+    assert records.len() == 1
+    assert records[0].from() == .Drafted && records[0].to() == .Drafted
+    assert records[0].outcome() == .Drafted(draft_of("allow-once", "1回なら待てる")?)
+}
+
+test "a draft is made, cleared, decided and withdrawn only from the states that allow it" {
+    let open = maat.spec.model(maat.spec.undecided())?
+    let id = maat.spec.question_id()?
+    let drafted = open.clone().draft(id, draft_of("reject", "理由")?)?
+    assert maat.spec.status(drafted)? == .Drafted
+    assert drafted.clone().clear_draft(id)? == open
+    let (decided, record) = drafted.clone().decide(id, resolution("reject")?, at(1))?
+    assert record.from() == .Drafted && record.to() == .Decided
+    let (withdrawn, record) = drafted.clone().withdraw(id, maat.core.Prose.parse("中止")?, at(2))?
+    assert record.from() == .Drafted && record.to() == .Withdrawn
+    for settled in [decided, withdrawn] {
+        let failure = (try settled.clone().draft(id, draft_of("reject", "理由")?)).err()
+        assert failure is .Some(.Refused { .. })
+        assert (try settled.clone().clear_draft(id)).err() is .Some(.Refused { .. })
+    }
+    assert (try open.clone().clear_draft(id)).err() is .Some(.Refused { .. })
+    let unknown = (try open.clone().draft(id, draft_of("ghost", "理由")?)).err()
+    assert unknown == .Some(.Unknown(.Alternative(maat.core.OptionId.parse("ghost")?)))
+}
+
+test "a draft over a decision under review keeps the earlier decision in the history" {
+    let stale = maat.spec.stale(maat.spec.model(maat.spec.example())?)?
+    let drafted = stale.clone().draft(maat.spec.question_id()?, draft_of("allow-once", "1回なら待てる")?)?
+    assert maat.spec.status(drafted)? == .Drafted
+    let records = stale.transitions(drafted, at(4))
+    assert records.len() == 1
+    assert records[0].from() == .NeedsReview && records[0].to() == .Drafted
+    let .Some(previous) = records[0].previous() else { assert false; return }
+    assert previous.adopted().as_str() == "reject"
+}
+
+test "the adopted option of a draft cannot be removed" {
+    let drafted = maat.spec.model(drafted_text(""))?
+    let option = maat.core.OptionId.parse("reject")?
+    let failure = (try drafted.remove_alternative(maat.spec.question_id()?, option)).err()
+    assert failure == .Some(.AdoptedOption { question: maat.spec.question_id()?, option })
+}
+
+priv fn two_drafts() -> str {
+    let first = drafted_text("")
+    "${first}question second \"二つ目\" {\n  requirement extend-online\n  option yes \"認める\"\n}\ndecision second drafted {\n  adopt yes\n  reason \"r\"\n  accept \"c\"\n  said \"s\"\n}\nquestion third \"三つ目\" {\n  requirement extend-online\n}\n"
+}
+
+priv fn confirmation(question: str) -> maat.core.Confirmation fails { maat.core.InvalidId } {
+    maat.core.Confirmation { question: maat.core.QuestionId.parse(question)? }
+}
+
+test "drafts are confirmed together with the edited reason and cost" {
+    let model = maat.spec.model(two_drafts())?
+    let edited = maat.core.Confirmation {
+        question: maat.spec.question_id()?,
+        reason: .Some(maat.core.Prose.parse("直した理由")?),
+        accepted: .Some(maat.core.Prose.parse("延長できない")?),
+    }
+    let (next, records) = model.confirm([edited, confirmation("second")?], at(5))?
+    assert records.len() == 2
+    assert next.drafts().is_empty()
+    assert maat.spec.status(next)? == .Decided
+    let .Resolved(resolution) = records[0].outcome() else { assert false; return }
+    assert resolution.reason().as_str() == "直した理由" && resolution.accepted().as_str() == "延長できない"
+    let .Resolved(kept) = records[1].outcome() else { assert false; return }
+    assert kept.accepted().as_str() == "c"
+}
+
+test "one failure confirms nothing and every failure is told" {
+    let model = maat.spec.model(two_drafts())?
+    let asked: Vec<maat.core.Confirmation> = [confirmation("second")?, confirmation("extension-scope")?, confirmation("third")?, confirmation("ghost")?, confirmation("second")?]
+    let outcome = try model.clone().confirm(asked, at(5))
+    let .Some(refusal) = outcome.err() else { assert false; return }
+    assert refusal == .Failed([
+        maat.core.ConfirmFailure { question: maat.spec.question_id()?, fault: .CostMissing },
+        maat.core.ConfirmFailure { question: maat.core.QuestionId.parse("third")?, fault: .NotDrafted(.Considering) },
+        maat.core.ConfirmFailure { question: maat.core.QuestionId.parse("ghost")?, fault: .UnknownQuestion },
+        maat.core.ConfirmFailure { question: maat.core.QuestionId.parse("second")?, fault: .Repeated },
+    ])
+    assert model.drafts().len() == 2
+    let nothing = try model.clone().confirm([], at(5))
+    assert nothing.err() == .Some(.Nothing)
+}

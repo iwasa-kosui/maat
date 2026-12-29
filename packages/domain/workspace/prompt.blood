@@ -27,6 +27,13 @@ pub struct Choice {
     pub draft: Option<DecisionDraft> = .None
 }
 
+/// 問いの代わりに示す、決定の案の確認。drafts は確認する案の問い、next は確認の後に進む工程
+@derive(std.Eq, std.Show)
+pub struct Review {
+    pub drafts: Vec<maat.core.QuestionId>
+    pub next: maat.core.Phase
+}
+
 @derive(Copy, std.Eq, std.Show)
 pub enum PromptPart {
     Question,
@@ -51,6 +58,9 @@ pub enum PromptViolation {
     UnknownElement(maat.core.ElementRef),
     UnknownFigure(maat.figure.FigureId),
     UnknownItem(maat.figure.FigureItemId),
+    EmptyReview,
+    RepeatedDraft(maat.core.QuestionId),
+    NotDrafted(maat.core.QuestionId),
 }
 
 @derive(std.Eq, std.Show)
@@ -61,6 +71,31 @@ pub struct Prompt {
     priv figure: Option<Attachment>
     priv topic: Option<maat.core.QuestionId>
     priv reason: Option<maat.core.Prose>
+    priv review: Option<Review>
+}
+
+pub fn Prompt.confirmation(
+    phase: maat.core.Phase,
+    move headline: maat.core.Prose,
+    move drafts: Vec<maat.core.QuestionId>,
+    next: maat.core.Phase,
+) -> Prompt fails { PromptViolation } {
+    require_sentence(headline.as_str(), .Question, QUESTION_LIMIT)?
+    if drafts.is_empty() { fail .EmptyReview }
+    let seen: Vec<maat.core.QuestionId> = []
+    for draft in drafts {
+        if seen.contains(draft) { fail .RepeatedDraft(draft.clone()) }
+        seen.push(draft.clone())
+    }
+    Prompt {
+        phase,
+        question: headline,
+        choices: [],
+        figure: .None,
+        topic: .None,
+        reason: .None,
+        review: .Some(Review { drafts, next }),
+    }
 }
 
 pub fn Prompt.new(
@@ -87,7 +122,7 @@ pub fn Prompt.new(
             options.push(draft.option.clone())
         }
     }
-    Prompt { phase, question, choices, figure, topic, reason }
+    Prompt { phase, question, choices, figure, topic, reason, review: .None }
 }
 
 pub fn Prompt.phase(prompt: Prompt) -> maat.core.Phase { prompt.phase }
@@ -102,8 +137,15 @@ pub fn Prompt.topic(prompt: Prompt) -> view Option<maat.core.QuestionId> { promp
 
 pub fn Prompt.reason(prompt: Prompt) -> view Option<maat.core.Prose> { prompt.reason }
 
+pub fn Prompt.review(prompt: Prompt) -> view Option<Review> { prompt.review }
+
 // 参照先は後の変更で消えることがあるので、復元では検査せず、示す時に検査する
 pub fn Prompt.check(prompt: Prompt, workspace: Workspace, standing: Option<maat.core.Phase>) fails { PromptViolation } {
+    // 確認は見出し以外の文章を持たないので、工程を移る理由を求めない
+    if prompt.review is .Some(review) {
+        require_drafts(workspace, review)?
+        return
+    }
     if standing is .Some(from) && from != prompt.phase && prompt.reason.is_none() {
         fail .MissingMoveReason { from, to: prompt.phase }
     }
@@ -140,9 +182,18 @@ priv fn require_topic(prompt: Prompt, workspace: Workspace, topic: maat.core.Que
     for choice in prompt.choices {
         let .Some(draft) = choice.draft else { continue }
         if !offered.contains(draft.option) { fail .UnknownOption(draft.option.clone()) }
-        if workspace.decisions.decision(topic) is .Some(decision) && decision.status() != .Considering {
+        if workspace.decisions.decision(topic) is .Some(decision) && !decidable(decision.status()) {
             fail .TopicNotConsidering(topic.clone())
         }
+    }
+}
+
+priv fn decidable(status: maat.core.DecisionStatus) -> bool { status == .Considering || status == .Drafted }
+
+priv fn require_drafts(workspace: Workspace, review: Review) fails { PromptViolation } {
+    for question in review.drafts {
+        let .Some(decision) = workspace.decisions.decision(question) else { fail .UnknownTopic(question.clone()) }
+        if decision.status() != .Drafted { fail .NotDrafted(question.clone()) }
     }
 }
 

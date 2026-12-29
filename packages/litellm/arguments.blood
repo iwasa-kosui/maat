@@ -155,6 +155,8 @@ priv struct WireOperation {
     table: Option<WireTable>
     robustness: Option<WireRobustness>
     voices: Option<WireVoices>
+    accepted: Option<str>
+    said: Option<str>
 }
 
 @derive(std.Json)
@@ -348,6 +350,12 @@ priv struct WireAnswer {
 }
 
 @derive(std.Json)
+priv struct WireReview {
+    question_ids: Vec<str>
+    next_phase: str
+}
+
+@derive(std.Json)
 priv struct WireAsk {
     phase: str
     question: str
@@ -357,6 +365,7 @@ priv struct WireAsk {
     view: Option<WireView>
     figure_id: Option<str>
     focus: Option<Vec<str>>
+    review: Option<WireReview>
 }
 
 priv struct Defect { detail: str }
@@ -534,7 +543,17 @@ priv fn tagged_operation(tag: OperationTag, wire: WireOperation) -> maat.workspa
         .AddVoices => maat.workspace.Operation.AddFigure(voices_of(wire.voices)?),
         .ReplaceVoices => maat.workspace.Operation.ReplaceFigure(voices_of(wire.voices)?),
         .RemoveFigure => maat.workspace.Operation.RemoveFigure(figure_id(required(wire.id, "id")?)?),
+        .DraftDecision => maat.workspace.Operation.DraftDecision { question: asked(wire)?, proposal: draft_of(wire)? },
+        .ClearDraft => maat.workspace.Operation.ClearDraft(asked(wire)?),
     }
+}
+
+priv fn draft_of(wire: WireOperation) -> maat.core.Proposal fails { Defect } {
+    let adopted = option_id(required(wire.option_id, "option_id")?)?
+    let reason = prose(required(wire.reason, "reason")?, "reason")?
+    let cost: maat.core.Cost = .Unheard
+    if wire.accepted is .Some(text) { cost = .Stated(prose(text, "accepted")?) }
+    maat.core.Proposal.new(adopted, reason, move cost, prose(required(wire.said, "said")?, "said")?)
 }
 
 priv fn missing(name: str) -> Defect { Defect { detail: "$name がありません" } }
@@ -1290,6 +1309,7 @@ priv fn ask_of(arguments: str) -> maat.app.ToolRequest fails { Defect } {
     let wire: WireAsk = std.json.decode<WireAsk>(arguments) catch {
         bad => fail Defect { detail: "引数の JSON がスキーマと一致しません（${bad.format()}）" },
     }
+    if wire.review is .Some(found) { return review_of(wire, found)? }
     let choices: Vec<maat.workspace.Choice> = []
     if wire.choices is .Some(items) {
         for item in items { choices.push(answer_of(item)?) }
@@ -1300,6 +1320,25 @@ priv fn ask_of(arguments: str) -> maat.app.ToolRequest fails { Defect } {
     let topic = optional_question(wire.question_id)?
     let reason = optional_prose(wire.move_reason, "move_reason")?
     let prompt = maat.workspace.Prompt.new(phase, move question, move choices, move figure, move topic, move reason) catch {
+        violation => fail Defect { detail: maat.app.prompt_violation_text(violation) },
+    }
+    maat.app.ToolRequest.Ask(prompt)
+}
+
+priv fn review_of(wire: WireAsk, review: WireReview) -> maat.app.ToolRequest fails { Defect } {
+    let choices: u64 = 0
+    if wire.choices is .Some(items) { choices = items.len() }
+    let extra = choices > 0 || wire.question_id.is_some() || wire.move_reason.is_some()
+    let attached = wire.view.is_some() || wire.figure_id.is_some() || !texts(wire.focus).is_empty()
+    if extra || attached {
+        fail Defect { detail: "review を指定する場合は、choices, question_id, move_reason, view, figure_id, focus を指定しないでください" }
+    }
+    let drafts: Vec<maat.core.QuestionId> = []
+    for raw in review.question_ids { drafts.push(question_id(raw)?) }
+    let phase = phase_of(wire.phase)?
+    let headline = prose(wire.question, "question")?
+    let next = phase_of(review.next_phase)?
+    let prompt = maat.workspace.Prompt.confirmation(phase, move headline, move drafts, next) catch {
         violation => fail Defect { detail: maat.app.prompt_violation_text(violation) },
     }
     maat.app.ToolRequest.Ask(prompt)

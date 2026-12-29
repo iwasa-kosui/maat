@@ -18,6 +18,41 @@ pub fn Resolution.reason(resolution: Resolution) -> view Prose { resolution.reas
 pub fn Resolution.accepted(resolution: Resolution) -> view Prose { resolution.accepted }
 
 @derive(std.Eq, std.Show)
+pub enum Cost {
+    Unheard,
+    Stated(Prose),
+}
+
+@derive(std.Eq, std.Show)
+pub struct Proposal {
+    priv adopted: OptionId
+    priv reason: Prose
+    priv cost: Cost
+    priv utterance: Prose
+}
+
+pub fn Proposal.new(move adopted: OptionId, move reason: Prose, move cost: Cost, move utterance: Prose) -> Proposal {
+    Proposal { adopted, reason, cost, utterance }
+}
+
+pub fn Proposal.adopted(proposal: Proposal) -> view OptionId { proposal.adopted }
+
+pub fn Proposal.reason(proposal: Proposal) -> view Prose { proposal.reason }
+
+pub fn Proposal.cost(proposal: Proposal) -> view Cost { proposal.cost }
+
+pub fn Proposal.utterance(proposal: Proposal) -> view Prose { proposal.utterance }
+
+pub fn Proposal.resolution(proposal: Proposal, move reason: Option<Prose>, move accepted: Option<Prose>) -> Option<Resolution> {
+    let why = proposal.reason.clone()
+    if reason is .Some(text) { why = text.clone() }
+    let cost = proposal.cost.clone()
+    if accepted is .Some(text) { cost = .Stated(text.clone()) }
+    let .Stated(stated) = cost else { return .None }
+    .Some(Resolution { adopted: proposal.adopted.clone(), reason: why, accepted: stated.clone() })
+}
+
+@derive(std.Eq, std.Show)
 pub enum Target {
     Element(ElementRef),
     Requirement(RequirementId),
@@ -49,6 +84,7 @@ pub enum ElementChange {
 @derive(Copy, std.Eq, std.Show)
 pub enum DecisionStatus {
     Considering,
+    Drafted,
     Decided,
     NeedsReview,
     Withdrawn,
@@ -57,6 +93,7 @@ pub enum DecisionStatus {
 @derive(std.Eq, std.Show)
 pub enum Outcome {
     Considering,
+    Drafted(Proposal),
     Resolved(Resolution),
     Withdrawn(Prose),
     Unrecorded,
@@ -108,7 +145,7 @@ pub fn Considering.decide(
     move resolution: Resolution,
     at: Timestamp,
 ) -> (Decided, HistoryRecord) fails { Violation } {
-    require_offered(state.question, question, resolution)?
+    require_offered(state.question, question, resolution.adopted)?
     let record = HistoryRecord {
         at,
         question: state.question.clone(),
@@ -125,6 +162,69 @@ pub fn Considering.withdraw(move state: Considering, move reason: Prose, at: Tim
         at,
         question: state.question.clone(),
         from: .Considering,
+        to: .Withdrawn,
+        previous: .None,
+        outcome: .Withdrawn(reason.clone()),
+    }
+    (Withdrawn { question: state.question.clone(), reason }, record)
+}
+
+pub fn Considering.draft(move state: Considering, question: Question, move proposal: Proposal) -> Drafted fails { Violation } {
+    require_offered(state.question, question, proposal.adopted)?
+    Drafted { question: state.question.clone(), proposal, change: .None }
+}
+
+@derive(std.Eq, std.Show)
+pub struct Drafted {
+    priv question: QuestionId
+    priv proposal: Proposal
+    priv change: Option<Change>
+}
+
+pub fn Drafted.question(state: Drafted) -> view QuestionId { state.question }
+
+pub fn Drafted.proposal(state: Drafted) -> view Proposal { state.proposal }
+
+/// 案を作った後に、案が参照する内容が変わった場合の、最初の変更
+pub fn Drafted.change(state: Drafted) -> view Option<Change> { state.change }
+
+pub fn Drafted.redraft(move state: Drafted, question: Question, move proposal: Proposal) -> Drafted fails { Violation } {
+    require_offered(state.question, question, proposal.adopted)?
+    // 同じ内容の差し替えで、人が確認する前の印が消えないようにする
+    if state.proposal == proposal { return state }
+    Drafted { question: state.question.clone(), proposal, change: .None }
+}
+
+pub fn Drafted.disturb(move state: Drafted, move cause: Change) -> Drafted {
+    if state.change.is_some() { return state }
+    Drafted { question: state.question.clone(), proposal: state.proposal.clone(), change: .Some(cause) }
+}
+
+pub fn Drafted.clear(move state: Drafted) -> Considering { Considering { question: state.question.clone() } }
+
+pub fn Drafted.decide(
+    move state: Drafted,
+    question: Question,
+    move resolution: Resolution,
+    at: Timestamp,
+) -> (Decided, HistoryRecord) fails { Violation } {
+    require_offered(state.question, question, resolution.adopted)?
+    let record = HistoryRecord {
+        at,
+        question: state.question.clone(),
+        from: .Drafted,
+        to: .Decided,
+        previous: .None,
+        outcome: .Resolved(resolution.clone()),
+    }
+    (Decided { question: state.question.clone(), resolution }, record)
+}
+
+pub fn Drafted.withdraw(move state: Drafted, move reason: Prose, at: Timestamp) -> (Withdrawn, HistoryRecord) {
+    let record = HistoryRecord {
+        at,
+        question: state.question.clone(),
+        from: .Drafted,
         to: .Withdrawn,
         previous: .None,
         outcome: .Withdrawn(reason.clone()),
@@ -173,7 +273,7 @@ pub fn NeedsReview.previous(state: NeedsReview) -> view Resolution { state.previ
 pub fn NeedsReview.cause(state: NeedsReview) -> view Change { state.cause }
 
 pub fn NeedsReview.reaffirm(move state: NeedsReview, question: Question, at: Timestamp) -> (Decided, HistoryRecord) fails { Violation } {
-    require_offered(state.question, question, state.previous)?
+    require_offered(state.question, question, state.previous.adopted)?
     let record = HistoryRecord {
         at,
         question: state.question.clone(),
@@ -183,6 +283,11 @@ pub fn NeedsReview.reaffirm(move state: NeedsReview, question: Question, at: Tim
         outcome: .Resolved(state.previous.clone()),
     }
     (Decided { question: state.question.clone(), resolution: state.previous.clone() }, record)
+}
+
+pub fn NeedsReview.draft(move state: NeedsReview, question: Question, move proposal: Proposal) -> Drafted fails { Violation } {
+    require_offered(state.question, question, proposal.adopted)?
+    Drafted { question: state.question.clone(), proposal, change: .None }
 }
 
 pub fn NeedsReview.reopen(move state: NeedsReview, at: Timestamp) -> (Considering, HistoryRecord) {
@@ -210,6 +315,7 @@ pub fn Withdrawn.reason(state: Withdrawn) -> view Prose { state.reason }
 @derive(std.Eq, std.Show)
 pub enum Decision {
     Considering(Considering),
+    Drafted(Drafted),
     Decided(Decided),
     NeedsReview(NeedsReview),
     Withdrawn(Withdrawn),
@@ -218,6 +324,7 @@ pub enum Decision {
 pub fn Decision.status(decision: Decision) -> DecisionStatus {
     match decision {
         .Considering(_) => .Considering,
+        .Drafted(_) => .Drafted,
         .Decided(_) => .Decided,
         .NeedsReview(_) => .NeedsReview,
         .Withdrawn(_) => .Withdrawn,
@@ -227,6 +334,7 @@ pub fn Decision.status(decision: Decision) -> DecisionStatus {
 pub fn Decision.outcome(decision: Decision) -> Outcome {
     match decision {
         .Considering(_) => .Considering,
+        .Drafted(state) => .Drafted(state.proposal.clone()),
         .Decided(state) => .Resolved(state.resolution.clone()),
         .NeedsReview(state) => .Resolved(state.previous.clone()),
         .Withdrawn(state) => .Withdrawn(state.reason.clone()),
@@ -235,6 +343,7 @@ pub fn Decision.outcome(decision: Decision) -> Outcome {
 
 @derive(std.Eq, std.Show)
 pub enum Stored {
+    Drafted { proposal: Proposal, change: Option<Change> },
     Decided(Resolution),
     NeedsReview { previous: Resolution, cause: Change },
     Withdrawn(Prose),
@@ -242,14 +351,20 @@ pub enum Stored {
 
 pub fn Decision.restore(question: Question, move stored: Stored) -> Decision fails { Violation } {
     match stored {
+        .Drafted { proposal, change } => .Drafted(Drafted.restore(question, proposal.clone(), change.clone())?),
         .Decided(resolution) => .Decided(Decided.restore(question, resolution.clone())?),
         .NeedsReview { previous, cause } => .NeedsReview(NeedsReview.restore(question, previous.clone(), cause.clone())),
         .Withdrawn(reason) => .Withdrawn(Withdrawn.restore(question, reason.clone())),
     }
 }
 
+priv fn Drafted.restore(question: Question, move proposal: Proposal, move change: Option<Change>) -> Drafted fails { Violation } {
+    require_offered(question.id, question, proposal.adopted)?
+    Drafted { question: question.id.clone(), proposal, change }
+}
+
 priv fn Decided.restore(question: Question, move resolution: Resolution) -> Decided fails { Violation } {
-    require_offered(question.id, question, resolution)?
+    require_offered(question.id, question, resolution.adopted)?
     Decided { question: question.id.clone(), resolution }
 }
 
@@ -261,9 +376,9 @@ priv fn Withdrawn.restore(question: Question, move reason: Prose) -> Withdrawn {
     Withdrawn { question: question.id.clone(), reason }
 }
 
-priv fn require_offered(expected: QuestionId, question: Question, resolution: Resolution) fails { Violation } {
+priv fn require_offered(expected: QuestionId, question: Question, adopted: OptionId) fails { Violation } {
     if question.id != expected {
         fail .QuestionMismatch { expected: expected.clone(), found: question.id.clone() }
     }
-    if !offers(question, resolution.adopted) { fail .Unknown(.Alternative(resolution.adopted.clone())) }
+    if !offers(question, adopted) { fail .Unknown(.Alternative(adopted.clone())) }
 }

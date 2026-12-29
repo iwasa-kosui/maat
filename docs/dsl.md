@@ -71,11 +71,27 @@ decision extension-scope decided {
 
 ### 決定
 
-`decision` は、同じ識別子の問いに対する決定です。状態は `decided` `needs-review` `withdrawn` のいずれかです。
+`decision` は、同じ識別子の問いに対する決定です。状態は `drafted` `decided` `needs-review` `withdrawn` のいずれかです。
 
+- `drafted`: 決定の案です。`adopt` `reason` `said` を書きます。`accept` と `cause` は任意です
 - `decided`: `adopt` `reason` `accept` を書きます
 - `needs-review`: `decided` の3行と `cause` を書きます。`cause` は `cause changed element loan` の形で、変更か削除と、その対象を示します。変更は `changed`、削除は `removed` です。対象の種類は `element` `requirement` `question` `assumption` `evidence` `option` です。`question` は、問いの表示名の変更を示します。`option` は、採用案の表示名、`affects`、評価のいずれかの変更と、採用案の削除を示します。評価の追加は、この変更に含みません
 - `withdrawn`: `reason` だけを書きます
+
+決定の案は、次の形で書きます。
+
+```
+decision extension-scope drafted {
+  adopt allow-once
+  reason "待っている人を優先しながら、1回は延ばせるようにする"
+  accept "次の予約者の受け取りが遅くなる"
+  said "基本は待ってる人優先、でも1回くらいは延ばしたい"
+}
+```
+
+`said` には、案のもとになった利用者の発言を書きます。利用者が受け入れる代償をまだ話していない案は、`accept` の行を持ちません。システムは、`adopt` `reason` `accept` `said` `cause` の順に出力します。
+
+案を作った後に、案が参照する要素・要求・前提・根拠・選択肢か問いの題名が変わると、システムは `cause` の行を追加します。`cause` の行の形は `needs-review` と同じです。システムは、案の状態を「見直しが必要」にしません。システムは、案が採用する選択肢の削除を拒否します。
 
 ### 工程
 

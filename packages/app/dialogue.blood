@@ -5,6 +5,7 @@ priv const BUSY_LIMIT: u64 = 20
 priv struct Answer {
     seen: maat.history.Sequence
     text: str
+    trailing: str
     calls: Vec<ToolCall>
     failure: Option<str>
 }
@@ -87,6 +88,8 @@ priv fn advance(
         .Err(error) => return broken(move turn, error_text(error)),
     }
     let next = said(observing(move turn, answer.seen), answer.text)
+    let separator = if next.speech.all.is_empty() || answer.text.is_empty() { "" } else { "\n\n" }
+    next.speech = paused(heard(heard(next.speech.clone(), separator), answer.text))
     if answer.failure is .Some(reason) { return broken(move next, reason.clone()) }
     if answer.calls.is_empty() {
         next.closed = true
@@ -103,7 +106,7 @@ priv fn advance(
     for call in answer.calls {
         if next.closed { break }
         // 同じ応答の変更をすべて適用してから問いを示す
-        if call.request is .Ask(_) {
+        if attempts_ask(call.request) {
             if question.is_none() {
                 question = .Some(call.clone())
             } else {
@@ -117,6 +120,8 @@ priv fn advance(
         exchanges.push(ToolExchange { call: call.clone(), result })
     }
     if question is .Some(call) && !next.closed {
+        next = attempting(move next)
+        next.speech = cut(next.speech.clone())
         if next.declined != declined {
             let refusal = "変更を適用できなかったため、問いを示していません。変更を直してから ask を呼び直してください。"
             exchanges.push(ToolExchange { call: call.clone(), result: refusal })
@@ -126,7 +131,32 @@ priv fn advance(
             exchanges.push(ToolExchange { call: call.clone(), result })
         }
     }
-    exchanging(move next, ToolRound { text: answer.text.clone(), exchanges })
+    let written = answer.text.clone()
+    written.push(answer.trailing)
+    // ask を受け付けた後の文章は捨てる。受け付けなければ、ask の後に書いた文章も残す
+    if next.accepted > 0 {
+        next = restated(move next)
+    } else if !answer.trailing.is_empty() {
+        let before = next.text.len()
+        next = said(move next, answer.trailing)
+        publish_since(next, before)
+    }
+    exchanging(move next, ToolRound { text: written, exchanges })
+}
+
+priv fn attempts_ask(request: ToolRequest) -> bool {
+    if request is .Ask(_) { return true }
+    if request is .Unreadable { kind, .. } { return kind == .Ask }
+    false
+}
+
+priv fn restated(move turn: Turn) -> Turn needs { ReplyFeed } {
+    let .Some(words) = remaining(turn.speech, turn.accepted) else { return turn }
+    if words == turn.text { return turn }
+    let next = move turn
+    next.text = words.clone()
+    ReplyFeed.publish(.Restated(words.clone()))
+    next
 }
 
 priv fn ask(history: Vec<Message>, turn: Turn) -> Answer needs { Agent, AgentDesk, ReplyFeed, Backoff, Timekeeper } fails { AppError } {
@@ -142,6 +172,8 @@ priv fn ask(history: Vec<Message>, turn: Turn) -> Answer needs { Agent, AgentDes
         tools: ToolKind.all(),
     }
     let text = ""
+    let trailing = ""
+    let asked_in_stream = false
     let calls: Vec<ToolCall> = []
     let ended = false
     let failure: Option<str> = .None
@@ -149,19 +181,24 @@ priv fn ask(history: Vec<Message>, turn: Turn) -> Answer needs { Agent, AgentDes
     Agent.respond(request, { event =>
         match event {
             .Text(fragment) => {
-                if !fragment.is_empty() {
+                if asked_in_stream {
+                    trailing.push(fragment)
+                } else if !fragment.is_empty() {
                     if follows && text.is_empty() { ReplyFeed.publish(.Text("\n\n")) }
                     ReplyFeed.publish(.Text(fragment.clone()))
                     text.push(fragment)
                 }
             },
-            .Call(call) => calls.push(call.clone()),
+            .Call(call) => {
+                if attempts_ask(call.request) { asked_in_stream = true }
+                calls.push(call.clone())
+            },
             .Finished => ended = true,
             .Failed(cause) => failure = .Some(failure_text(cause)),
         }
     })
     if !ended && failure.is_none() { failure = .Some(failure_text(.Unterminated)) }
-    Answer { seen: snapshot.version(), text, calls, failure }
+    Answer { seen: snapshot.version(), text, trailing, calls, failure }
 }
 
 priv fn broken(move turn: Turn, reason: str) -> Turn needs { ReplyFeed } {

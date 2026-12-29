@@ -77,6 +77,8 @@ priv fn sample(tag: OperationTag) -> str {
         .AddVoices => voices.clone(),
         .ReplaceVoices => voices.clone(),
         .RemoveFigure => r#""id":"visit""#,
+        .DraftDecision => r#""question_id":"scope","option_id":"reject","reason":"待つ人を優先する","accepted":null,"said":"待ってる人を優先したい""#,
+        .ClearDraft => r#""question_id":"scope""#,
     }
     "{\"op\":\"${tag_name(tag)}\",$body}"
 }
@@ -84,7 +86,7 @@ priv fn sample(tag: OperationTag) -> str {
 test "every operation is offered in the schema and decoded back to the same operation" {
     let schema = tools_json(maat.app.ToolKind.all())
     let _ = std.json.format_pretty(schema)?
-    assert tags().len() == 55
+    assert tags().len() == 57
     for tag in tags() {
         let arguments = "{\"reason\":\"整理\",\"operations\":[${sample(tag)}]}"
         for member in members(tag) { assert sample(tag).contains("\"${member.name}\":") }
@@ -263,4 +265,34 @@ test "a question is converted with its choices, figure and reason" {
         assert kind == .Ask
         assert detail.contains(case.1)
     }
+}
+
+test "a draft keeps the cost apart from an unheard one, and no operation decides" {
+    let arguments = r#"{"reason":"r","operations":[{"op":"draft_decision","question_id":"scope","option_id":"once","reason":"理由","accepted":"延長は1回まで","said":"1回くらいは延ばしたい"}]}"#
+    let .Propose { operations, .. } = request_of("propose_changes", arguments) else { assert false; return }
+    let .DraftDecision { proposal, .. } = operations[0] else { assert false; return }
+    assert proposal.cost() is .Stated(_)
+    let unheard = arguments.replace("\"延長は1回まで\"", "null")
+    let .Propose { operations, .. } = request_of("propose_changes", unheard) else { assert false; return }
+    let .DraftDecision { proposal, .. } = operations[0] else { assert false; return }
+    assert proposal.cost() == .Unheard
+    let silent = r#"{"reason":"r","operations":[{"op":"draft_decision","question_id":"scope","option_id":"once","reason":"理由"}]}"#
+    let .Unreadable { detail, .. } = request_of("propose_changes", silent) else { assert false; return }
+    assert detail.contains("said")
+    let schema = tools_json(maat.app.ToolKind.all())
+    assert schema.contains("\"enum\":[\"clear_draft\"]")
+    assert !schema.contains("confirm_draft") && !schema.contains("decide")
+}
+
+test "a confirmation of drafts is converted and takes nothing but the headline" {
+    let arguments = r#"{"phase":"definition","question":"ここまでの案を確認してください","review":{"question_ids":["scope"],"next_phase":"design"}}"#
+    let .Ask(prompt) = request_of("ask", arguments) else { assert false; return }
+    let .Some(review) = prompt.review() else { assert false; return }
+    assert review.next == .Design && review.drafts == [maat.core.QuestionId.parse("scope")?]
+    for extra in [r#""choices":[{"label":"a"}]"#, r#""move_reason":"理由です。""#, r#""question_id":"scope""#, r#""figure_id":"rule""#] {
+        let mixed = arguments.replace("\"phase\":", "$extra,\"phase\":")
+        assert request_of("ask", mixed) is .Unreadable { .. }
+    }
+    let empty = arguments.replace("[\"scope\"]", "[]")
+    assert request_of("ask", empty) is .Unreadable { .. }
 }
