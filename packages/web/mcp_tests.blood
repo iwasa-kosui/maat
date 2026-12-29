@@ -1,0 +1,175 @@
+namespace maat.web
+
+priv fn mcp_raw(port: u16, extra: str, content_type: str, body: str) -> Answer needs { std.sys.Net } fails { std.sys.IoError } {
+    exchange_raw(port, "POST /mcp HTTP/1.1\r\nHost: 127.0.0.1:$port\r\n${extra}Content-Type: $content_type\r\nContent-Length: ${body.len()}\r\nConnection: close\r\n\r\n$body")?
+}
+
+priv fn call_tool(port: u16, name: str, arguments: str) -> Answer needs { std.sys.Net } fails { std.sys.IoError } {
+    let body = "{\"jsonrpc\":\"2.0\",\"id\":1,\"method\":\"tools/call\",\"params\":{\"name\":\"$name\",\"arguments\":$arguments}}"
+    mcp_raw(port, "MCP-Protocol-Version: 2025-11-25\r\n", "application/json", body)?
+}
+
+priv fn proposal(version: u64, operations: str) -> str {
+    "{\"version\":$version,\"reason\":\"セッションで整理した\",\"operations\":$operations}"
+}
+
+priv fn guarded(port: u16) needs { std.sys.Net } fails { std.sys.IoError } {
+    let ping = "{\"jsonrpc\":\"2.0\",\"id\":1,\"method\":\"ping\"}"
+    let plain = mcp_raw(port, "", "application/json", ping)?
+    assert plain.status == 200
+    assert plain.head.contains("Content-Security-Policy")
+    assert mcp_raw(port, "Origin: http://127.0.0.1:$port\r\n", "application/json", ping)?.status == 200
+    for origin in ["http://evil.example", "null", "http://127.0.0.1:1"] {
+        assert mcp_raw(port, "Origin: $origin\r\n", "application/json", ping)?.status == 403
+    }
+    let rebound = exchange_raw(port, "POST /mcp HTTP/1.1\r\nHost: evil.example\r\nContent-Type: application/json\r\nContent-Length: ${ping.len()}\r\nConnection: close\r\n\r\n$ping")?
+    assert rebound.status == 403
+    assert mcp_raw(port, "", "text/plain", ping)?.status == 415
+    for method in ["GET", "DELETE", "OPTIONS"] {
+        assert exchange_raw(port, "$method /mcp HTTP/1.1\r\nHost: 127.0.0.1:$port\r\nConnection: close\r\n\r\n")?.status == 405
+    }
+    for authorization in ["Bearer stale", "Bearer ", "Basic abc"] {
+        assert mcp_raw(port, "Authorization: $authorization\r\n", "application/json", ping)?.status == 401
+    }
+    let large = "{\"jsonrpc\":\"2.0\",\"id\":1,\"method\":\"ping\",\"params\":{\"x\":\"${std.text.repeat("a", 200000)}\"}}"
+    assert mcp_raw(port, "", "application/json", large)?.status == 200
+    let oversized = "{\"jsonrpc\":\"2.0\",\"id\":1,\"method\":\"ping\",\"params\":{\"x\":\"${std.text.repeat("a", 1_048_576)}\"}}"
+    assert mcp_raw(port, "", "application/json", oversized)?.status == 413
+    assert mcp_raw(port, "", "application/json", "{")?.status == 400
+    let initialized = mcp_raw(port, "", "application/json", "{\"jsonrpc\":\"2.0\",\"method\":\"notifications/initialized\"}")?
+    assert initialized.status == 202
+    assert initialized.body.is_empty()
+    assert get(port, "/")?.status == 200
+}
+
+priv fn session(port: u16) needs { std.sys.Net } fails { std.sys.IoError } {
+    let events = std.sys.Net.connect(std.sys.SocketAddr.localhost(port), .None)?
+    defer std.sys.Net.close_quiet(move events)
+    std.sys.Net.send(events, std.bytes.of_str("GET /api/events HTTP/1.1\r\nHost: 127.0.0.1:$port\r\n\r\n"))?
+    let got = std.bytes.Bytes.new()
+    assert read_until(events, mut got, "\r\n\r\n")
+
+    let read = call_tool(port, "read_model", "{}")?
+    assert read.status == 200
+    assert read.body.contains("版: 1")
+    assert read.body.contains("extension-scope")
+    assert read.body.contains("\"isError\":false")
+    let part = call_tool(port, "read_model", "{\"ids\":[\"loan\"]}")?
+    assert part.body.contains("information loan")
+    assert !part.body.contains("actor member")
+
+    let added = "[{\"op\":\"add_element\",\"element\":{\"id\":\"librarian\",\"kind\":\"actor\",\"name\":\"司書\"}}]"
+    let unversioned = call_tool(port, "propose_changes", "{\"reason\":\"a\",\"operations\":$added}")?
+    assert unversioned.body.contains("\"isError\":true")
+    let stale = call_tool(port, "propose_changes", proposal(0, added))?
+    assert stale.body.contains("版が一致しないため")
+    assert stale.body.contains("版: 1")
+    assert stale.body.contains("\"isError\":true")
+    let refused = call_tool(port, "propose_changes", proposal(1, "[{\"op\":\"remove_element\",\"id\":\"nobody\"}]"))?
+    assert refused.body.contains("要素 nobody は存在しません")
+    assert refused.body.contains("\"isError\":true")
+    let malformed = call_tool(port, "propose_changes", "{\"version\":1,\"reason\":\"a\",\"operations\":[{\"op\":\"decide\"}]}")?
+    assert malformed.body.contains("op decide はありません")
+    assert get(port, "/api/workspace")?.body.contains("\"version\":1")
+
+    let applied = call_tool(port, "propose_changes", proposal(1, added))?
+    assert applied.body.contains("版は 2 です")
+    assert applied.body.contains("適用した変更: 要素の追加 1件")
+    assert applied.body.contains("見直しになった決定: なし")
+    assert applied.body.contains("不整合: ")
+    assert applied.body.contains("\"isError\":false")
+    assert read_until(events, mut got, "event: applied")
+
+    let shown = call_tool(port, "show_view", "{\"view\":\"system-context\"}")?
+    assert shown.body.contains("表示を選びました")
+    assert read_until(events, mut got, "event: shown")
+    assert call_tool(port, "show_view", "{\"view\":\"state-model\",\"element_id\":\"loan\"}")?.body.contains("\"isError\":true")
+
+    let state = get(port, "/api/workspace")?
+    assert state.body.contains("\"version\":2")
+    assert state.body.contains("\"busy\":false")
+    assert state.body.contains("\"unrecorded\":[]")
+
+    let partner = get(port, "/api/agent")?
+    assert partner.status == 200
+    assert partner.body.contains("\"partner\":\"none\"")
+    assert post(port, "/api/agent/cancel", "{}")?.status == 409
+
+    assert post(port, "/api/undo", "{\"version\":2,\"target\":2}")?.status == 200
+    assert !call_tool(port, "read_model", "{}")?.body.contains("librarian")
+}
+
+priv fn decided_review(port: u16) needs { std.sys.Net } fails { std.sys.IoError } {
+    let decide = "{\"version\":3,\"question\":\"extension-scope\",\"option\":\"allow-once\",\"reason\":\"手間を減らす\",\"accepted\":\"待ち時間が延びる\"}"
+    assert post(port, "/api/decide", decide)?.status == 200
+    let changed = call_tool(port, "propose_changes", proposal(4, "[{\"op\":\"falsify_assumption\",\"id\":\"few-reserved\"}]"))?
+    assert changed.body.contains("見直しになった決定: 予約が入っている本の延長を認めるか（extension-scope）")
+
+    let many: Vec<str> = [
+        "{\"op\":\"add_element\",\"element\":{\"id\":\"actor-$i\",\"kind\":\"actor\",\"name\":\"${std.text.repeat("名", 200)}\"}}"
+        for i in 0..100
+    ]
+    assert call_tool(port, "propose_changes", proposal(5, "[${std.text.join(many, ",")}]"))?.body.contains("版は 6 です")
+    let large = call_tool(port, "read_model", "{}")?
+    assert large.body.contains("要素の一覧だけを返します")
+    assert large.body.contains("actor-99")
+    let one = call_tool(port, "read_model", "{\"ids\":[\"actor-7\"]}")?
+    assert one.body.contains("actor actor-7")
+    assert !one.body.contains("actor actor-8 ")
+}
+
+priv fn mcp_client(port: u16, handle: http.ServerHandle) needs { std.sys.Net } {
+    try {
+        guarded(port)?
+        session(port)?
+        decided_review(port)?
+    } catch {
+        std.sys.IoError { .. } => assert false,
+    }
+    handle.shutdown()
+}
+
+test "a Claude Code session reads and changes the model through /mcp" {
+    provide { std.sys.Host, std.tasks.PoolTasks } {
+        let temp = std.r#test.TempDir.with_prefix("maat-mcp")?
+        let root = temp.path()
+        defer std.r#test.TempDir.close_quiet(move temp)
+        seed(root, LIBRARY_DECISIONS, LIBRARY_RDRA)?
+        provide { maat.storage.Directory(root) } {
+            provide { maat.storage.SystemTime, maat.storage.RandomIds, maat.storage.TurnLog(root), maat.storage.ShortPause } {
+                check_data()?
+                let signals = std.sys.Signals.open([.Usr1])?
+                defer signals.close() ?? ()
+                provide {
+                    maat.litellm.LiteLlm(offline_agent()?),
+                    maat.app.AgentDesk.Live,
+                    maat.app.HostedAgent.None(.Disabled),
+                    maat.app.HostedTurns.Live,
+                    LiveChatDesk,
+                    HubFeed,
+                    MaatExchange(site_of(false)),
+                    http.SseHub.Memory(hub_config()),
+                    http.Ticker.None,
+                    http.WorkerLane.None,
+                    http.PipeLane.None
+                } {
+                    let (server, handle) = bind(0)?
+                    defer handle.release()
+                    let port = handle.port()
+                    scope {
+                        let client = fork { mcp_client(port, handle) }
+                        try { run_server(move server, signals)? } catch { ServeFailure { .. } => assert false }
+                        client.join_ok()
+                    }
+                }
+                let trail = maat.app.HistoryStore.trail()?
+                let session_changes = trail.session_changes()
+                assert session_changes.len() == 3
+                assert trail.records()[1].action().reason() == .Some(maat.core.Prose.parse("セッションで整理した")?)
+                assert maat.app.ConversationStore.transcript()?.is_empty()
+            }
+        }
+        let history = std.sys.Fs.read_text("$root/history.jsonl")?
+        assert history.contains("\"action\":\"session-change\"")
+    }
+}

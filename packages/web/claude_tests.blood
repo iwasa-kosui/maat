@@ -1,0 +1,345 @@
+namespace maat.web
+
+priv const FAKE_CLAUDE: str = r##"#!/usr/bin/env node
+"use strict";
+const fs = require("fs");
+const path = require("path");
+const childProcess = require("child_process");
+const here = path.dirname(process.argv[1]);
+const argv = process.argv.slice(2);
+const save = (name, value) => fs.writeFileSync(path.join(here, name), value);
+const emit = (value) => process.stdout.write(JSON.stringify(value) + "\n");
+const event = (inner) => emit({ type: "stream_event", parent_tool_use_id: null, event: inner });
+const text = (value) => event({ type: "content_block_delta", index: 0, delta: { type: "text_delta", text: value } });
+const names = ["mcp__maat__propose_changes", "mcp__maat__show_view", "mcp__maat__read_model"];
+const init = (tools) => emit({ type: "system", subtype: "init", tools, mcp_servers: [{ name: "maat", status: "connected" }] });
+const done = () => emit({ type: "result", subtype: "success", is_error: false, result: "done" });
+
+let input = "";
+process.stdin.setEncoding("utf8");
+process.stdin.on("data", (chunk) => { input += chunk; });
+process.stdin.on("end", () => main().catch((error) => { process.stderr.write(String(error.stack)); process.exit(70); }));
+
+async function main() {
+  const configPath = argv[argv.indexOf("--mcp-config") + 1];
+  const config = JSON.parse(fs.readFileSync(configPath, "utf8")).mcpServers.maat;
+  save("argv.json", JSON.stringify(argv));
+  save("env.json", JSON.stringify(process.env));
+  save("input.txt", input);
+  save("pid", String(process.pid));
+  save("config-mode", (fs.statSync(configPath).mode & 0o777).toString(8));
+  save("config-path", configPath);
+  save("cwd-entries", JSON.stringify(fs.readdirSync(process.cwd())));
+  save("token", config.headers.Authorization);
+  const scenario = input.slice(input.lastIndexOf("SCENARIO:") + 9).split(/\s/)[0];
+
+  let id = 0;
+  const rpc = async (method, params) => {
+    const response = await fetch(config.url, {
+      method: "POST",
+      headers: Object.assign({ "content-type": "application/json", "mcp-protocol-version": "2025-11-25" }, config.headers),
+      body: JSON.stringify({ jsonrpc: "2.0", id: ++id, method, params }),
+    });
+    return response.status + " " + (await response.text());
+  };
+  const call = (name, args) => rpc("tools/call", { name, arguments: args });
+  const element = (suffix) => ({ op: "add_element", element: { id: "staff-" + suffix, kind: "actor", name: "職員" + suffix } });
+
+  if (scenario === "foreign") { init(names.concat(["Bash"])); return hang(); }
+  init(names);
+  if (scenario === "talk" || scenario === "propose") {
+    event({ type: "message_start" });
+    text("確認");
+    text("します。");
+    emit({ type: "assistant", message: { content: [{ type: "text", text: "確認します。" }] } });
+  }
+  if (scenario === "propose") {
+    const seen = [await rpc("initialize", { protocolVersion: "2025-11-25", capabilities: {}, clientInfo: { name: "fake", version: "1" } })];
+    const read = await call("read_model", {});
+    seen.push(read);
+    const version = Number(/版: (\d+)/.exec(read)[1]);
+    seen.push(await call("propose_changes", { version, reason: "職員を追加する", operations: [element("a")] }));
+    seen.push(await call("propose_changes", { version, reason: "古い版", operations: [element("b")] }));
+    seen.push(await call("show_view", { view: "system-context" }));
+    save("responses.json", JSON.stringify(seen));
+    event({ type: "message_start" });
+    text("追加しました。");
+  }
+  if (scenario === "rejected") {
+    const seen = [];
+    const bad = { version: 2, reason: "壊れた変更", operations: [{ op: "remove_element", id: "nobody" }] };
+    for (let i = 0; i < 6; i++) seen.push(await call("propose_changes", bad));
+    save("responses.json", JSON.stringify(seen));
+    text("拒否されました。");
+  }
+  if (scenario === "rounds") {
+    const seen = [];
+    for (let i = 0; i < 10; i++) seen.push(await call("read_model", {}));
+    save("responses.json", JSON.stringify(seen));
+    text("読みました。");
+  }
+  if (scenario === "login") {
+    emit({ type: "result", subtype: "success", is_error: true, result: "Invalid API key · Please run /login" });
+    process.exit(1);
+  }
+  if (scenario === "limit") {
+    emit({ type: "assistant", error: "rate_limit", message: { content: [{ type: "text", text: "limit" }] } });
+    emit({ type: "result", subtype: "success", is_error: true, result: "limit" });
+    process.exit(1);
+  }
+  if (scenario === "crash") { process.stderr.write("boom\n"); process.exit(3); }
+  if (scenario === "hang") return hang();
+  done();
+}
+
+function hang() {
+  const helper = childProcess.spawn("sleep", ["60"], { stdio: "ignore" });
+  save("helper-pid", String(helper.pid));
+  setInterval(() => {}, 1000);
+}
+"##
+
+priv fn install_fake(path: str) needs { std.sys.Fs } fails { std.sys.IoError } {
+    let file = std.sys.Fs.open_mode_os(std.path.OsPath.from_str(path), .CreateNew, 0o755)?
+    defer std.sys.Fs.close_quiet(move file)
+    std.sys.Fs.write_all(file, std.bytes.of_str(FAKE_CLAUDE))?
+}
+
+priv fn saved(root: str, name: str) -> str needs { std.sys.Fs } {
+    let read: Option<str> = try std.sys.Fs.read_text("$root/$name")
+    read ?? ""
+}
+
+priv fn alive(root: str, name: str) -> bool needs { std.sys.Fs, std.sys.Process, std.sys.Clock } {
+    let pid = std.num.parse_u64(saved(root, name)) ?? 0
+    assert pid != 0
+    // 終了させた子孫は、回収されるまで少しの間残る
+    for _ in 0..100 {
+        if (try std.sys.Process.kill(pid, 0)).is_err() { return false }
+        std.sys.Clock.sleep(std.time.millis(20))
+    }
+    true
+}
+
+priv fn await_file(root: str, name: str) needs { std.sys.Fs, std.sys.Clock } {
+    for _ in 0..500 {
+        if !saved(root, name).is_empty() { return }
+        std.sys.Clock.sleep(std.time.millis(20))
+    }
+    assert false
+}
+
+priv fn fake_settings(program: str, port: u16, limits: maat.claude.Limits) -> maat.claude.Settings needs { std.sys.Env } {
+    let variables = std.sys.Env.vars()
+    variables.push(("ANTHROPIC_API_KEY", "sk-test-claude"))
+    maat.claude.Settings.new(program, .None, variables, false)
+        .with_limits(limits)
+        .with_endpoint("http://127.0.0.1:$port/mcp")
+}
+
+priv fn asked(scenario: str) -> maat.app.HostedRequest {
+    maat.app.HostedRequest { history: [], briefing: "SCENARIO:$scenario\n", token: maat.app.TurnToken.from_str("secret-token") }
+}
+
+priv fn outcome(settings: maat.claude.Settings, scenario: str, stop_after_ms: u64) -> Vec<maat.app.HostedEvent>
+    needs { std.sys.Process, std.sys.Fs, std.sys.Random, std.sys.Clock }
+{
+    let events: Vec<maat.app.HostedEvent> = []
+    let began = std.sys.Clock.now()
+    provide { maat.claude.Companion(.ClaudeCode { model: .None }, .Some(settings.clone())) } {
+        maat.app.HostedAgent.respond(
+            asked(scenario),
+            { event => events.push(event.clone()) },
+            { => stop_after_ms != 0 && std.sys.Clock.now() - began > stop_after_ms * 1_000_000 },
+        )
+    }
+    events
+}
+
+test "the claude adapter tells failures apart and leaves no process behind" {
+    provide { std.sys.Host } {
+        let temp = std.r#test.TempDir.with_prefix("maat-claude-fake")?
+        let root = temp.path()
+        defer std.r#test.TempDir.close_quiet(move temp)
+        let program = "$root/claude"
+        install_fake(program)?
+        let quick = fake_settings(program, 1, maat.claude.Limits {})
+        let ended: Vec<maat.app.HostedEvent> = [.Failed(.NotLoggedIn)]
+        assert outcome(quick, "login", 0) == ended
+        assert outcome(quick, "limit", 0) == [maat.app.HostedEvent.Failed(.UsageLimit)]
+        assert outcome(quick, "crash", 0) == [maat.app.HostedEvent.Failed(.Exited("終了コード 3: boom"))]
+        let talked = outcome(quick, "talk", 0)
+        assert talked == [maat.app.HostedEvent.Text("確認"), .Text("します。"), .Finished]
+
+        assert saved(root, "config-mode") == "600"
+        assert saved(root, "cwd-entries") == "[]"
+        assert !saved(root, "argv.json").contains("SCENARIO")
+        assert !saved(root, "argv.json").contains("secret-token")
+        assert !saved(root, "env.json").contains("secret-token")
+        assert !saved(root, "env.json").contains("sk-test-claude")
+        assert !saved(root, "env.json").contains("SCENARIO")
+        assert saved(root, "token") == "Bearer secret-token"
+        assert saved(root, "input.txt").contains("SCENARIO:talk")
+        assert !std.sys.Fs.exists(saved(root, "config-path"))?
+
+        assert outcome(quick, "foreign", 0) == [maat.app.HostedEvent.Failed(.ForeignTool("Bash"))]
+        assert !alive(root, "pid")
+        assert !alive(root, "helper-pid")
+
+        assert outcome(quick, "hang", 400) == [maat.app.HostedEvent.Failed(.Cancelled)]
+        assert !alive(root, "pid")
+        assert !alive(root, "helper-pid")
+
+        let impatient = fake_settings(program, 1, maat.claude.Limits { silence_ms: 1500 })
+        assert outcome(impatient, "hang", 0) == [maat.app.HostedEvent.Failed(.Silent)]
+        assert !alive(root, "pid")
+        assert !alive(root, "helper-pid")
+        assert !std.sys.Fs.exists(saved(root, "config-path"))?
+
+        let absent = fake_settings("$root/nothing", 1, maat.claude.Limits {})
+        assert outcome(absent, "talk", 0) == [maat.app.HostedEvent.Failed(.NotInstalled)]
+    }
+}
+
+test "a cancelled task kills claude" {
+    provide { std.sys.Host, std.tasks.PoolTasks } {
+        let temp = std.r#test.TempDir.with_prefix("maat-claude-cancel")?
+        let root = temp.path()
+        defer std.r#test.TempDir.close_quiet(move temp)
+        let program = "$root/claude"
+        install_fake(program)?
+        let settings = fake_settings(program, 1, maat.claude.Limits {})
+        scope {
+            let waiting = fork { outcome(settings, "hang", 0) }
+            await_file(root, "helper-pid")
+            std.tasks.Task.cancel(move waiting)
+        }
+        assert !alive(root, "pid")
+        assert !alive(root, "helper-pid")
+    }
+}
+
+priv fn finished_reply(port: u16) -> str needs { std.sys.Net, std.sys.Clock } fails { std.sys.IoError } {
+    for _ in 0..500 {
+        let state = get(port, "/api/workspace")?
+        if state.body.contains("\"busy\":false") { return state.body.clone() }
+        std.sys.Clock.sleep(std.time.millis(20))
+    }
+    ""
+}
+
+priv fn ask(port: u16, scenario: str) -> str needs { std.sys.Net, std.sys.Clock } fails { std.sys.IoError } {
+    assert post(port, "/api/messages", "{\"text\":\"SCENARIO:$scenario\"}")?.status == 202
+    finished_reply(port)?
+}
+
+priv fn hosted_client(port: u16, root: str, handle: http.ServerHandle) needs { std.sys.Net, std.sys.Clock, std.sys.Fs } {
+    try {
+        let partner = get(port, "/api/agent")?
+        assert partner.body.contains("\"partner\":\"claude\"")
+        assert partner.body.contains("Anthropic")
+
+        let events = std.sys.Net.connect(std.sys.SocketAddr.localhost(port), .None)?
+        defer std.sys.Net.close_quiet(move events)
+        std.sys.Net.send(events, std.bytes.of_str("GET /api/events HTTP/1.1\r\nHost: 127.0.0.1:$port\r\n\r\n"))?
+        let got = std.bytes.Bytes.new()
+        assert read_until(events, mut got, "\r\n\r\n")
+
+        let state = ask(port, "propose")?
+        assert read_until(events, mut got, "event: done")
+        let stream = std.bytes.to_str(got.view_of()) ?? ""
+        assert stream.contains("event: text")
+        assert stream.contains("event: applied")
+        assert stream.contains("event: shown")
+        assert state.contains("\"version\":2")
+        assert state.contains("確認します。\\n\\n追加しました。")
+        assert state.contains("職員を追加する")
+        assert state.contains("\"undoable\":true")
+        assert state.contains("view=system-context")
+        let responses = saved(root, "responses.json")
+        assert responses.contains("版は 2 です")
+        assert responses.contains("版が一致しないため")
+
+        let token = saved(root, "token")
+        let ping = "{\"jsonrpc\":\"2.0\",\"id\":1,\"method\":\"ping\"}"
+        assert mcp_raw(port, "Authorization: $token\r\n", "application/json", ping)?.status == 401
+        assert !saved(root, "argv.json").contains("SCENARIO")
+
+        let refused = ask(port, "rejected")?
+        assert refused.contains("再試行が上限に達した")
+        assert saved(root, "responses.json").contains("ツールの利用は終了しました")
+
+        let exhausted = ask(port, "rounds")?
+        assert exhausted.contains("ツールの呼び出しが上限に達した")
+
+        let failed = ask(port, "login")?
+        assert failed.contains("/login を実行してから")
+
+        assert post(port, "/api/messages", "{\"text\":\"SCENARIO:hang\"}")?.status == 202
+        std.sys.Fs.remove("$root/helper-pid") ?? ()
+        await_file(root, "helper-pid")
+        assert post(port, "/api/agent/cancel", "{}")?.status == 202
+        assert finished_reply(port)?.contains("利用者の操作で応答を中止しました")
+
+        // 応答の途中で maat を終了しても、claude を残さない
+        std.sys.Fs.remove("$root/helper-pid") ?? ()
+        assert post(port, "/api/messages", "{\"text\":\"SCENARIO:hang\"}")?.status == 202
+        await_file(root, "helper-pid")
+    } catch {
+        std.sys.IoError { .. } => assert false,
+    }
+    handle.shutdown()
+}
+
+test "a dialogue with claude applies changes through /mcp within one turn" {
+    provide { std.sys.Host, std.tasks.PoolTasks } {
+        let temp = std.r#test.TempDir.with_prefix("maat-web-claude")?
+        let root = temp.path()
+        defer std.r#test.TempDir.close_quiet(move temp)
+        seed(root, LIBRARY_DECISIONS, LIBRARY_RDRA)?
+        let program = "$root/claude"
+        install_fake(program)?
+        provide { maat.storage.Directory(root) } {
+            provide { maat.storage.SystemTime, maat.storage.RandomIds, maat.storage.TurnLog(root), maat.storage.ShortPause } {
+                check_data()?
+                let signals = std.sys.Signals.open([.Usr2])?
+                defer signals.close() ?? ()
+                provide {
+                    maat.litellm.LiteLlm(offline_agent()?),
+                    maat.app.AgentDesk.Live,
+                    LiveChatDesk,
+                    HubFeed,
+                    http.SseHub.Memory(hub_config()),
+                    http.Ticker.None,
+                    http.WorkerLane.None,
+                    http.PipeLane.None
+                } {
+                    let (server, handle) = bind(0)?
+                    defer handle.release()
+                    let port = handle.port()
+                    let claude = fake_settings(program, port, maat.claude.Limits {})
+                    provide {
+                        maat.claude.Companion(.ClaudeCode { model: .None }, .Some(claude)),
+                        maat.app.HostedTurns.Live,
+                        MaatExchange(site_of(true))
+                    } {
+                        scope {
+                            let client = fork { hosted_client(port, root, handle) }
+                            try { run_server(move server, signals)? } catch { ServeFailure { .. } => assert false }
+                            client.join_ok()
+                        }
+                    }
+                }
+                assert !alive(root, "pid")
+                assert !alive(root, "helper-pid")
+                let trail = maat.app.HistoryStore.trail()?
+                assert trail.version() == maat.history.Sequence.from_u64(2)
+                assert trail.session_changes().is_empty()
+                let turns = maat.app.TurnStore.turns()?
+                assert turns[0].applied().len() == 1
+                assert turns[0].views().len() == 1
+                assert turns.len() == 6
+            }
+        }
+    }
+}

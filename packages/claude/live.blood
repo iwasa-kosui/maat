@@ -1,0 +1,184 @@
+namespace maat.claude
+
+priv struct Halt { failure: maat.app.HostedFailure }
+
+priv fn halt(move failure: maat.app.HostedFailure) -> Halt { Halt { failure } }
+
+// 対話の相手が claude でない場合は、設定を持たず、相手の情報だけを返す
+pub layer Companion(partner_of: maat.app.Partner, claude: Option<Settings>): maat.app.HostedAgent
+    needs { std.sys.Process, std.sys.Fs, std.sys.Random, std.sys.Clock }
+{
+    fn partner() -> maat.app.Partner { partner_of.clone() }
+    fn respond(request: maat.app.HostedRequest, emit: maat.app.HostedEvent -> (), cancelled: () -> bool) {
+        let .Some(settings) = claude else { return emit(.Failed(.NotInstalled)) }
+        let done = try run(settings, request, emit, cancelled)
+        match move done {
+            .Ok(_) => emit(.Finished),
+            .Err(stopped) => emit(.Failed(stopped.failure.clone())),
+        }
+    }
+}
+
+priv fn run(settings: Settings, request: maat.app.HostedRequest, emit: maat.app.HostedEvent -> (), cancelled: () -> bool)
+    needs { std.sys.Process, std.sys.Fs, std.sys.Random, std.sys.Clock }
+    fails { Halt }
+{
+    let base = scratch_name(settings.scratch_root)?
+    make_private_dir(base)?
+    defer discard(base)
+    let work = "$base/work"
+    make_private_dir(work)?
+    let config = "$base/mcp.json"
+    write_private(config, mcp_config(settings.endpoint, request.token))?
+
+    let command = std.sys.command(settings.program)
+    for argument in arguments(settings, config) { std.sys.arg(mut command, argument) }
+    std.sys.in_dir(mut command, work)
+    command.env = .Some(settings.env.clone())
+    let child = std.sys.spawn_io(command, std.sys.SpawnOptions.piped()) catch {
+        std.sys.IoError { kind, .. } => {
+            if kind == .NotFound { fail halt(.NotInstalled) }
+            fail halt(.Unprepared(kind.message()))
+        },
+    }
+    converse(settings, move child, prompt(settings, request), emit, cancelled)?
+}
+
+// 応答のタスクは共有できない外部呼び出しを使えないので、環境変数は起動時に読んだ値を使う
+priv fn scratch_name(root: str) -> str needs { std.sys.Random } fails { Halt } {
+    let bytes = std.sys.Random.bytes(12) catch {
+        _errno => fail halt(.Unprepared("乱数を取得できません")),
+    }
+    let name = ""
+    for byte in bytes { std.text.push_u64(mut name, byte.to_u64()) }
+    "$root/maat-claude-$name"
+}
+
+priv fn make_private_dir(path: str) needs { std.sys.Fs } fails { Halt } {
+    std.sys.Fs.create_dir_mode(path, 0o700) catch {
+        std.sys.IoError { kind, .. } => fail halt(.Unprepared("一時ディレクトリを作成できません: ${kind.message()}")),
+    }
+}
+
+// トークンを含むので、本人だけが読める権限で新しく作る
+priv fn write_private(path: str, text: str) needs { std.sys.Fs } fails { Halt } {
+    try {
+        let file = std.sys.Fs.open_mode_os(std.path.OsPath.from_str(path), .CreateNew, 0o600)?
+        defer std.sys.Fs.close_quiet(move file)
+        std.sys.Fs.write_all(file, std.bytes.of_str(text))?
+    } catch {
+        std.sys.IoError { kind, .. } => fail halt(.Unprepared("設定ファイルを作成できません: ${kind.message()}")),
+    }
+}
+
+priv fn discard(path: str) needs { std.sys.Fs } {
+    std.sys.Fs.remove_tree(path) ?? ()
+}
+
+priv struct Output {
+    state: StreamState
+    pending: std.bytes.Bytes
+    received: u64
+}
+
+priv fn feed(move output: Output, chunk: [u8], limit: u64, emit: maat.app.HostedEvent -> ()) -> Output fails { Halt } {
+    let next = move output
+    next.received += chunk.len()
+    if next.received > limit { fail halt(.TooLarge) }
+    for byte in chunk {
+        if byte != '\n' {
+            next.pending.push_byte(byte)
+            continue
+        }
+        let decoded = try std.bytes.to_str(next.pending.view_of())
+        next.pending.clear()
+        let .Some(line) = (move decoded).ok() else { continue }
+        let advanced = next.state.read(line)
+        next.state = advanced.state
+        for fragment in advanced.fragments { emit(.Text(fragment.clone())) }
+    }
+    next
+}
+
+// どの経路で終わっても子プロセスを残さないように、終了の処理はここで一度だけ行う
+priv fn converse(
+    settings: Settings,
+    move child: std.sys.IoChild,
+    input: str,
+    emit: maat.app.HostedEvent -> (),
+    cancelled: () -> bool,
+) needs { std.sys.Process, std.sys.Clock } fails { Halt } {
+    // 入力を読まずに終了した場合も、出力にある理由を読む
+    child.write_all(std.bytes.of_str(input)) ?? ()
+    child.close_stdin()
+    let listened = try listen(settings, mut child, emit, cancelled)
+    match move listened {
+        .Ok(output) => {
+            let diagnostics = diagnostics_of(mut child)
+            let exited = try child.wait_within(settings.limits.exit_ms * 1_000_000)
+            let exit = "終了しません"
+            if (move exited).ok() is .Some(found) && found is .Some(status) { exit = exit_text(status) }
+            let conclusion = output.state.conclusion(exit, diagnostics)
+            child.abort()
+            if conclusion is .Some(failure) { fail halt(failure.clone()) }
+        },
+        .Err(stopped) => {
+            child.abort()
+            fail stopped
+        },
+    }
+}
+
+priv fn listen(settings: Settings, mut child: std.sys.IoChild, emit: maat.app.HostedEvent -> (), cancelled: () -> bool) -> Output
+    needs { std.sys.Clock }
+    fails { Halt }
+{
+    let output = Output { state: StreamState.start(), pending: std.bytes.Bytes.new(), received: 0 }
+    let heard = std.sys.Clock.now()
+    loop {
+        if cancelled() { fail halt(.Cancelled) }
+        let chunk = std.bytes.Bytes.new()
+        let got = try child.read_stdout_within(mut chunk, settings.limits.tick_ms * 1_000_000)
+        match move got {
+            .Ok(count) => {
+                if count == 0 { break }
+                heard = std.sys.Clock.now()
+                output = feed(move output, chunk.view_of(), settings.limits.output_bytes, emit)?
+            },
+            .Err(error) => {
+                if error.kind != .TimedOut {
+                    if error.kind == (std.sys.IoKind.Other { code: std.os.ECANCELED }) || error.kind == (std.sys.IoKind.Other { code: std.os.EINTR }) {
+                        fail halt(.Cancelled)
+                    }
+                    fail halt(.Exited(error.kind.message()))
+                }
+                if std.sys.Clock.now() - heard >= settings.limits.silence_ms * 1_000_000 { fail halt(.Silent) }
+                // 本体が終了した後も子孫が出力を開いたままだと、終端が届かない
+                let waited = try child.try_wait()
+                if (move waited).ok() is .Some(status) && status.is_some() { break }
+            },
+        }
+        if output.state.must_stop() || output.state.finished() { break }
+    }
+    output
+}
+
+priv fn diagnostics_of(mut child: std.sys.IoChild) -> str {
+    let collected = std.bytes.Bytes.new()
+    while collected.len() < 8192 {
+        let chunk = std.bytes.Bytes.new()
+        let got = try child.read_stderr_within(mut chunk, 100_000_000)
+        let .Some(count) = (move got).ok() else { break }
+        if count == 0 { break }
+        collected.push_bytes(chunk.view_of())
+    }
+    std.bytes.to_str(collected.view_of()) ?? ""
+}
+
+priv fn exit_text(exit: std.sys.Exit) -> str {
+    match exit {
+        .Code { code } => "終了コード $code",
+        .Signal { number } => "シグナル $number",
+        .Unknown => "終了の理由は不明です",
+    }
+}

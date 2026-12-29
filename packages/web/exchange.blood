@@ -11,6 +11,9 @@ priv const ROUTE_WITHDRAW: u32 = 8
 priv const ROUTE_REAFFIRM: u32 = 9
 priv const ROUTE_REOPEN: u32 = 10
 priv const ROUTE_UNDO: u32 = 11
+priv const ROUTE_CANCEL: u32 = 12
+priv const ROUTE_AGENT: u32 = 13
+priv const ROUTE_MCP: u32 = 14
 
 priv const MAX_BODY_BYTES: u64 = 65_536
 
@@ -53,7 +56,7 @@ priv fn add_post(mut b: http.RouterBuilder, path: str, route: u32) fails { http.
 }
 
 priv layer MaatExchange(site: Site): http.Exchange
-    needs { ChatDesk, http.SseHub, maat.app.ModelStore, maat.app.HistoryStore, maat.app.ConversationStore, maat.app.TurnStore, maat.app.Timekeeper, std.sys.Clock }
+    needs { ChatDesk, http.SseHub, maat.app.HostedAgent, maat.app.HostedTurns, maat.app.AgentDesk, maat.app.ReplyFeed, maat.app.Backoff, maat.app.ModelStore, maat.app.HistoryStore, maat.app.ConversationStore, maat.app.TurnStore, maat.app.Timekeeper, std.sys.Clock }
 {
     fn routes(mut b: http.RouterBuilder) fails { http.RouteConflict } {
         add_get(mut b, "/", ROUTE_PAGE)?
@@ -67,10 +70,14 @@ priv layer MaatExchange(site: Site): http.Exchange
         add_post(mut b, "/api/reaffirm", ROUTE_REAFFIRM)?
         add_post(mut b, "/api/reopen", ROUTE_REOPEN)?
         add_post(mut b, "/api/undo", ROUTE_UNDO)?
+        add_post(mut b, "/api/agent/cancel", ROUTE_CANCEL)?
+        add_get(mut b, "/api/agent", ROUTE_AGENT)?
+        add_post(mut b, "/mcp", ROUTE_MCP)?
     }
 
-    fn check_head(_meta: http.RequestMeta, req: http.Request) -> http.ExchangeHeadVerdict {
-        let checked = try require_bounded_body(req.header("content-length"), req.header("transfer-encoding"))
+    fn check_head(meta: http.RequestMeta, req: http.Request) -> http.ExchangeHeadVerdict {
+        let limit = if meta.route_id == ROUTE_MCP { maat.mcp.MAX_BODY_BYTES } else { MAX_BODY_BYTES }
+        let checked = try require_bounded_body(req.header("content-length"), req.header("transfer-encoding"), limit)
         match move checked {
             .Ok(_) => .Proceed,
             .Err(found) => .Reply(refusal_reply(found)),
@@ -94,12 +101,14 @@ priv layer MaatExchange(site: Site): http.Exchange
 }
 
 priv fn route(site: Site, meta: http.RequestMeta, req: http.Request) -> http.Outcome
-    needs { ChatDesk, maat.app.ModelStore, maat.app.HistoryStore, maat.app.ConversationStore, maat.app.TurnStore, maat.app.Timekeeper, std.sys.Clock }
+    needs { ChatDesk, http.SseHub, maat.app.HostedAgent, maat.app.HostedTurns, maat.app.AgentDesk, maat.app.ReplyFeed, maat.app.Backoff, maat.app.ModelStore, maat.app.HistoryStore, maat.app.ConversationStore, maat.app.TurnStore, maat.app.Timekeeper, std.sys.Clock }
     fails { Refusal }
 {
     let host = require_local_host(req.header("host"))?
     if meta.match_status == 404 { fail refusal(404, "not-found", "該当する内容がありません") }
     if meta.match_status == 405 { fail refusal(405, "method", "この方法では要求できません") }
+    if meta.route_id == ROUTE_MCP { return .Reply(mcp_reply(host, req)?) }
+    if meta.route_id == ROUTE_AGENT { return .Reply(partner_reply(site)) }
     if meta.route_id >= ROUTE_MESSAGE {
         require_same_origin(host, req.header("origin"))?
         require_json(req.header("content-type"))?
@@ -129,6 +138,8 @@ priv fn route(site: Site, meta: http.RequestMeta, req: http.Request) -> http.Out
         let query = std.bytes.to_str(req.query()) catch { _malformed => fail bad_view() }
         let request = view_of_query(query)?
         .Reply(json_reply(200, std.json.encode(rendered_view(request)?)))
+    } else if id == ROUTE_CANCEL {
+        .Reply(cancel_reply()?)
     } else if id == ROUTE_MESSAGE {
         submit(site, body_text(req)?)?
     } else {
