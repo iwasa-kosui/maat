@@ -1,0 +1,152 @@
+namespace maat.dsl.assembler
+
+@derive(std.Eq, std.Show)
+pub struct Rejection {
+    pub span: maat.dsl.lexer.Span
+    pub violation: maat.core.Violation
+}
+
+priv struct Mark {
+    subject: maat.core.Subject
+    span: maat.dsl.lexer.Span
+}
+
+pub fn assemble(tree: maat.dsl.tree.Tree) -> maat.dsl.Document fails { Rejection } {
+    let model = maat.core.DecisionModel.empty()
+    for block in tree.requirements {
+        let built = requirement(block)?
+        let marks: Vec<Mark> = [Mark { subject: .Requirement(block.id.value.clone()), span: block.id.span }]
+        model = maat.core.DecisionModel.with_requirement(move model, move built) catch {
+            violation => fail rejected(violation, marks, block.id.span),
+        }
+    }
+    for block in tree.questions {
+        let built = question(block)?
+        let marks: Vec<Mark> = [
+            Mark { subject: .Question(block.id.value.clone()), span: block.id.span },
+            Mark { subject: .Requirement(block.requirement.value.clone()), span: block.requirement.span },
+        ]
+        for line in block.assumptions { marks.push(Mark { subject: .Assumption(line.id.value.clone()), span: line.id.span }) }
+        for line in block.evidence { marks.push(Mark { subject: .Evidence(line.id.value.clone()), span: line.id.span }) }
+        model = maat.core.DecisionModel.with_question(move model, move built) catch {
+            violation => fail rejected(violation, marks, block.id.span),
+        }
+    }
+    for block in tree.decisions {
+        let marks: Vec<Mark> = [Mark { subject: .Question(block.question.value.clone()), span: block.question.span }]
+        match block.body {
+            .Decided(lines) => marks.push(Mark { subject: .Alternative(lines.adopt.value.clone()), span: lines.adopt.span }),
+            .NeedsReview { previous, .. } => marks.push(Mark { subject: .Alternative(previous.adopt.value.clone()), span: previous.adopt.span }),
+            .Withdrawn(_) => {},
+        }
+        model = maat.core.DecisionModel.restore(move model, block.question.value, stored(block.body)) catch {
+            violation => fail rejected(violation, marks, block.question.span),
+        }
+    }
+    maat.dsl.Document.new(move model, tree.notes.clone())
+}
+
+priv fn requirement(block: maat.dsl.tree.RequirementBlock) -> maat.core.Requirement fails { Rejection } {
+    let sources: Vec<maat.core.ElementRef> = []
+    let marks: Vec<Mark> = []
+    for name in block.sources {
+        sources.push(name.value.clone())
+        marks.push(Mark { subject: .Element(name.value.clone()), span: name.span })
+    }
+    maat.core.Requirement.new(block.id.value.clone(), block.statement.value.clone(), move sources) catch {
+        violation => fail rejected(violation, marks, block.id.span),
+    }
+}
+
+priv fn question(block: maat.dsl.tree.QuestionBlock) -> maat.core.Question fails { Rejection } {
+    let definitions: Vec<Mark> = []
+    let supported: Vec<Mark> = []
+    let criteria: Vec<maat.core.Criterion> = []
+    for line in block.criteria {
+        criteria.push(maat.core.Criterion.new(line.id.value.clone(), line.label.value.clone()))
+        definitions.push(Mark { subject: .Criterion(line.id.value.clone()), span: line.id.span })
+    }
+    let alternatives: Vec<maat.core.Alternative> = []
+    for line in block.alternatives {
+        alternatives.push(alternative(line)?)
+        definitions.push(Mark { subject: .Alternative(line.id.value.clone()), span: line.id.span })
+    }
+    let assumptions: Vec<maat.core.Assumption> = []
+    for line in block.assumptions {
+        assumptions.push(maat.core.Assumption.new(line.id.value.clone(), line.statement.value.clone(), line.status.value))
+        definitions.push(Mark { subject: .Assumption(line.id.value.clone()), span: line.id.span })
+    }
+    let evidence: Vec<maat.core.Evidence> = []
+    for line in block.evidence {
+        evidence.push(evidence_of(line)?)
+        definitions.push(Mark { subject: .Evidence(line.id.value.clone()), span: line.id.span })
+        for name in line.supports { supported.push(Mark { subject: .Alternative(name.value.clone()), span: name.span }) }
+    }
+    maat.core.Question.new(
+        block.id.value.clone(),
+        block.title.value.clone(),
+        block.requirement.value.clone(),
+        move criteria,
+        move alternatives,
+        move assumptions,
+        move evidence,
+    ) catch {
+        violation => {
+            let marks = if violation is .Unknown(_) { supported.clone() } else { definitions.clone() }
+            fail rejected(violation, marks, block.id.span)
+        },
+    }
+}
+
+priv fn alternative(line: maat.dsl.tree.AlternativeLine) -> maat.core.Alternative fails { Rejection } {
+    let affects: Vec<maat.core.ElementRef> = []
+    let marks: Vec<Mark> = []
+    for name in line.affects {
+        affects.push(name.value.clone())
+        marks.push(Mark { subject: .Element(name.value.clone()), span: name.span })
+    }
+    maat.core.Alternative.new(line.id.value.clone(), line.label.value.clone(), move affects) catch {
+        violation => fail rejected(violation, marks, line.id.span),
+    }
+}
+
+priv fn evidence_of(line: maat.dsl.tree.EvidenceLine) -> maat.core.Evidence fails { Rejection } {
+    let supports: Vec<maat.core.OptionId> = []
+    let marks: Vec<Mark> = []
+    for name in line.supports {
+        supports.push(name.value.clone())
+        marks.push(Mark { subject: .Alternative(name.value.clone()), span: name.span })
+    }
+    maat.core.Evidence.new(line.id.value.clone(), line.summary.value.clone(), move supports) catch {
+        violation => fail rejected(violation, marks, line.id.span),
+    }
+}
+
+priv fn stored(body: maat.dsl.tree.DecisionBody) -> maat.core.Stored {
+    match body {
+        .Decided(lines) => .Decided(resolution(lines)),
+        .NeedsReview { previous, cause } => .NeedsReview { previous: resolution(previous), cause: cause.change.clone() },
+        .Withdrawn(reason) => .Withdrawn(reason.value.clone()),
+    }
+}
+
+priv fn resolution(lines: maat.dsl.tree.ResolutionLines) -> maat.core.Resolution {
+    maat.core.Resolution.new(lines.adopt.value.clone(), lines.reason.value.clone(), lines.accept.value.clone())
+}
+
+priv fn rejected(violation: maat.core.Violation, marks: Vec<Mark>, fallback: maat.dsl.lexer.Span) -> Rejection {
+    let subject: Option<maat.core.Subject> = match violation {
+        .Duplicate(found) => .Some(found.clone()),
+        .Unknown(found) => .Some(found.clone()),
+        .DuplicateDecision(question) => .Some(.Question(question.clone())),
+        .QuestionMismatch { .. } => .None,
+        .Refused { .. } => .None,
+    }
+    let span = fallback
+    if subject is .Some(wanted) {
+        for mark in marks {
+            if mark.subject == wanted { span = mark.span }
+        }
+    }
+    Rejection { span, violation: violation.clone() }
+}

@@ -1,0 +1,82 @@
+namespace maat.spec.dsl
+
+priv fn rejection(text: str) -> maat.dsl.assembler.Rejection fails { maat.dsl.lexer.SyntaxError, NotFound } {
+    let tree = maat.dsl.parser.parse(maat.dsl.lexer.Source.from_str(text))?
+    let .Some(failure) = (try maat.dsl.assembler.assemble(tree)).err() else { fail NotFound {} }
+    failure.clone()
+}
+
+priv fn points_at(failure: maat.dsl.assembler.Rejection, text: str, name: str) -> u64 {
+    let from = failure.span.offset.to_u64()
+    let to = from + failure.span.length.to_u64()
+    assert text[from..to] == name
+    failure.span.line.to_u64()
+}
+
+priv fn base() -> str {
+    "requirement r \"要求\" {}\nquestion q \"問い\" {\n  requirement r\n  option a \"案\"\n  assumption s \"前提\" verified\n  evidence e \"根拠\"\n}\n"
+}
+
+test "duplicates point at the second definition" {
+    let text = "requirement dup \"一\" {}\nrequirement dup \"二\" {}"
+    let failure = rejection(text)?
+    assert failure.violation == .Duplicate(.Requirement(maat.core.RequirementId.parse("dup")?))
+    assert points_at(failure, text, "dup") == 2
+    let again = "${base()}question q \"別\" { requirement r }\n"
+    assert rejection(again)?.violation == .Duplicate(.Question(maat.core.QuestionId.parse("q")?))
+    assert points_at(rejection(again)?, again, "q") == 8
+}
+
+test "duplicates inside a block point at the second one" {
+    for (line, name) in [
+        ("criterion dup \"一\"\n criterion dup \"二\"", "dup"),
+        ("option dup \"一\"\n option dup \"二\" evidence x \"根拠\" { supports dup }", "dup"),
+        ("assumption dup \"一\" verified\n assumption dup \"二\" verified", "dup"),
+        ("evidence dup \"一\"\n evidence dup \"二\"", "dup"),
+        ("option a \"案\" { affects dup,\n dup }", "dup"),
+        ("option dup \"案\" evidence x \"根拠\" { supports dup,\n dup }", "dup"),
+    ] {
+        let text = "requirement r \"要求\" {}\nquestion q \"問い\" { requirement r\n $line }"
+        assert rejection(text)?.violation is .Duplicate(_)
+        assert points_at(rejection(text)?, text, name) == 4
+    }
+    let from = "requirement r \"要求\" { from dup,\n dup }"
+    assert points_at(rejection(from)?, from, "dup") == 2
+}
+
+test "assumption and evidence identifiers are unique across questions" {
+    let assumption = "${base()}question p \"別\" { requirement r\n assumption s \"前提\" verified }"
+    assert rejection(assumption)?.violation == .Duplicate(.Assumption(maat.core.AssumptionId.parse("s")?))
+    assert points_at(rejection(assumption)?, assumption, "s") == 9
+    let evidence = "${base()}question p \"別\" { requirement r\n evidence e \"根拠\" }"
+    assert rejection(evidence)?.violation == .Duplicate(.Evidence(maat.core.EvidenceId.parse("e")?))
+    assert points_at(rejection(evidence)?, evidence, "e") == 9
+}
+
+test "an unknown requirement" {
+    let text = "question q \"問い\" {\n requirement nowhere }"
+    let failure = rejection(text)?
+    assert failure.violation == .Unknown(.Requirement(maat.core.RequirementId.parse("nowhere")?))
+    assert points_at(failure, text, "nowhere") == 2
+}
+
+test "an unknown supported or adopted option" {
+    let supports = "requirement r \"要求\" {}\nquestion q \"問い\" { requirement r\n evidence e \"根拠\" { supports ghost } }"
+    assert rejection(supports)?.violation == .Unknown(.Alternative(maat.core.OptionId.parse("ghost")?))
+    assert points_at(rejection(supports)?, supports, "ghost") == 3
+    for state in ["decided", "needs-review"] {
+        let cause = if state == "needs-review" { "cause changed element x" } else { "" }
+        let text = "${base()}decision q $state { reason \"r\" accept \"c\" $cause\n adopt ghost }"
+        assert rejection(text)?.violation == .Unknown(.Alternative(maat.core.OptionId.parse("ghost")?))
+        assert points_at(rejection(text)?, text, "ghost") == 9
+    }
+}
+
+test "a decision for an unknown question or a second decision" {
+    let unknown = "${base()}decision nothing withdrawn { reason \"r\" }"
+    assert rejection(unknown)?.violation == .Unknown(.Question(maat.core.QuestionId.parse("nothing")?))
+    assert points_at(rejection(unknown)?, unknown, "nothing") == 8
+    let twice = "${base()}decision q withdrawn { reason \"r\" }\ndecision q withdrawn { reason \"r\" }"
+    assert rejection(twice)?.violation == .DuplicateDecision(maat.core.QuestionId.parse("q")?)
+    assert points_at(rejection(twice)?, twice, "q") == 9
+}

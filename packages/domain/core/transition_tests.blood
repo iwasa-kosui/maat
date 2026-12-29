@@ -1,0 +1,106 @@
+namespace maat.spec.core
+
+priv fn question(options: [str]) -> maat.core.Question fails { maat.core.InvalidId, maat.core.BlankText, maat.core.Violation } {
+    let alternatives: Vec<maat.core.Alternative> = []
+    for option in options {
+        alternatives.push(maat.core.Alternative.new(maat.core.OptionId.parse(option)?, maat.core.DisplayName.parse("案")?, [])?)
+    }
+    maat.core.Question.new(
+        maat.core.QuestionId.parse("scope")?,
+        maat.core.DisplayName.parse("問い")?,
+        maat.core.RequirementId.parse("need")?,
+        [],
+        move alternatives,
+        [],
+        [],
+    )?
+}
+
+priv fn resolution(option: str) -> maat.core.Resolution fails { maat.core.InvalidId, maat.core.BlankText } {
+    maat.core.Resolution.new(
+        maat.core.OptionId.parse(option)?,
+        maat.core.Prose.parse("理由")?,
+        maat.core.Prose.parse("代償")?,
+    )
+}
+
+priv fn cause() -> maat.core.Change fails { maat.core.InvalidId } {
+    .Changed(.Element(maat.core.ElementRef.parse("loan")?))
+}
+
+priv fn at(millis: u64) -> maat.core.Timestamp { maat.core.Timestamp.from_millis(millis) }
+
+test "considering becomes decided with a history record" {
+    let asked = question(["yes"])?
+    let (decided, record) = maat.core.Considering.of(asked).decide(asked, resolution("yes")?, at(10))?
+    assert decided.resolution() == resolution("yes")?
+    assert record.at() == at(10)
+    assert record.question() == asked.id()
+    assert record.from() == .Considering && record.to() == .Decided
+    assert record.previous().is_none()
+}
+
+test "considering becomes withdrawn" {
+    let asked = question(["yes"])?
+    let (withdrawn, record) = maat.core.Considering.of(asked).withdraw(maat.core.Prose.parse("不要になった")?, at(1))
+    assert withdrawn.reason().as_str() == "不要になった"
+    assert record.to() == .Withdrawn && record.previous().is_none()
+}
+
+test "decided becomes needs-review and keeps the previous resolution and the cause" {
+    let asked = question(["yes"])?
+    let (decided, _) = maat.core.Considering.of(asked).decide(asked, resolution("yes")?, at(1))?
+    let (stale, record) = decided.invalidate(cause()?, at(2))
+    assert stale.previous() == resolution("yes")?
+    assert stale.cause() == cause()?
+    assert record.from() == .Decided && record.to() == .NeedsReview
+    assert record.previous() == .Some(resolution("yes")?)
+}
+
+test "needs-review is reaffirmed with the same content" {
+    let asked = question(["yes"])?
+    let (decided, _) = maat.core.Considering.of(asked).decide(asked, resolution("yes")?, at(1))?
+    let (stale, _) = decided.invalidate(cause()?, at(2))
+    let (again, record) = stale.reaffirm(asked, at(3))?
+    assert again.resolution() == resolution("yes")?
+    assert record.from() == .NeedsReview && record.to() == .Decided
+    assert record.previous() == .Some(resolution("yes")?)
+}
+
+test "needs-review goes back to considering and records the previous resolution" {
+    let asked = question(["yes"])?
+    let (decided, _) = maat.core.Considering.of(asked).decide(asked, resolution("yes")?, at(1))?
+    let (stale, _) = decided.invalidate(cause()?, at(2))
+    let (open, record) = stale.reopen(at(3))
+    assert open.question() == asked.id()
+    assert record.to() == .Considering && record.previous() == .Some(resolution("yes")?)
+}
+
+test "deciding an option the question does not offer is refused" {
+    let asked = question(["yes"])?
+    let failure = (try maat.core.Considering.of(asked).decide(asked, resolution("no")?, at(1))).err()
+    assert failure == .Some(.Unknown(.Alternative(maat.core.OptionId.parse("no")?)))
+}
+
+test "deciding with another question is refused" {
+    let asked = question(["yes"])?
+    let other = maat.core.Question.new(
+        maat.core.QuestionId.parse("other")?,
+        maat.core.DisplayName.parse("別の問い")?,
+        maat.core.RequirementId.parse("need")?,
+        [],
+        [],
+        [],
+        [],
+    )?
+    let failure = (try maat.core.Considering.of(asked).decide(other, resolution("yes")?, at(1))).err()
+    assert failure == .Some(.QuestionMismatch { expected: asked.id().to_owned(), found: other.id().to_owned() })
+}
+
+test "reaffirming a removed option is refused" {
+    let before = question(["yes", "no"])?
+    let (decided, _) = maat.core.Considering.of(before).decide(before, resolution("yes")?, at(1))?
+    let (stale, _) = decided.invalidate(cause()?, at(2))
+    let failure = (try stale.reaffirm(question(["no"])?, at(3))).err()
+    assert failure == .Some(.Unknown(.Alternative(maat.core.OptionId.parse("yes")?)))
+}

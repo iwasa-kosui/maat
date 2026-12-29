@@ -1,0 +1,167 @@
+namespace maat.core
+
+@derive(std.Eq, std.Show)
+pub struct Entry {
+    priv question: Question
+    priv decision: Decision
+}
+
+pub fn Entry.question(entry: Entry) -> view Question { entry.question }
+
+pub fn Entry.decision(entry: Entry) -> view Decision { entry.decision }
+
+@derive(std.Eq, std.Show)
+pub struct DecisionModel {
+    priv requirements: Vec<Requirement>
+    priv entries: Vec<Entry>
+}
+
+pub fn DecisionModel.empty() -> DecisionModel { DecisionModel { requirements: [], entries: [] } }
+
+pub fn DecisionModel.requirements(model: DecisionModel) -> view Vec<Requirement> { model.requirements }
+
+pub fn DecisionModel.entries(model: DecisionModel) -> view Vec<Entry> { model.entries }
+
+pub fn DecisionModel.decision(model: DecisionModel, question: QuestionId) -> Option<Decision> {
+    for entry in model.entries {
+        if entry.question.id == question { return .Some(entry.decision.clone()) }
+    }
+    .None
+}
+
+pub fn DecisionModel.element_refs(model: DecisionModel) -> Vec<ElementRef> {
+    let refs: Vec<ElementRef> = []
+    for requirement in model.requirements {
+        for element in requirement.sources {
+            if !refs.contains(element) { refs.push(element.clone()) }
+        }
+    }
+    for entry in model.entries {
+        for alternative in entry.question.alternatives {
+            for element in alternative.affects {
+                if !refs.contains(element) { refs.push(element.clone()) }
+            }
+        }
+    }
+    refs
+}
+
+pub fn DecisionModel.with_requirement(move model: DecisionModel, move requirement: Requirement) -> DecisionModel fails { Violation } {
+    for existing in model.requirements {
+        if existing.id == requirement.id { fail .Duplicate(.Requirement(requirement.id.clone())) }
+    }
+    let next = move model
+    next.requirements.push(requirement)
+    next
+}
+
+pub fn DecisionModel.with_question(move model: DecisionModel, move question: Question) -> DecisionModel fails { Violation } {
+    if !model.requirements.any({ r => r.id == question.requirement }) {
+        fail .Unknown(.Requirement(question.requirement.clone()))
+    }
+    for entry in model.entries {
+        if entry.question.id == question.id { fail .Duplicate(.Question(question.id.clone())) }
+        for assumption in question.assumptions {
+            if entry.question.assumptions.any({ a => a.id == assumption.id }) {
+                fail .Duplicate(.Assumption(assumption.id.clone()))
+            }
+        }
+        for evidence in question.evidence {
+            if entry.question.evidence.any({ e => e.id == evidence.id }) {
+                fail .Duplicate(.Evidence(evidence.id.clone()))
+            }
+        }
+    }
+    let next = move model
+    let decision: Decision = .Considering(Considering.of(question))
+    next.entries.push(Entry { question, decision })
+    next
+}
+
+pub fn DecisionModel.restore(move model: DecisionModel, question: QuestionId, move stored: Stored) -> DecisionModel fails { Violation } {
+    let at = position(model, question)?
+    let .Considering(_) = model.entries[at].decision else { fail .DuplicateDecision(question.clone()) }
+    let decision = Decision.restore(model.entries[at].question, move stored)?
+    let next = move model
+    next.entries[at].decision = decision
+    next
+}
+
+pub fn DecisionModel.decide(
+    move model: DecisionModel,
+    question: QuestionId,
+    move resolution: Resolution,
+    at: Timestamp,
+) -> (DecisionModel, HistoryRecord) fails { Violation } {
+    let index = position(model, question)?
+    let .Considering(state) = model.entries[index].decision else { fail refused(model.entries[index]) }
+    let (decided, record) = Considering.decide(state.clone(), model.entries[index].question, resolution, at)?
+    let next = move model
+    next.entries[index].decision = .Decided(decided)
+    (next, record)
+}
+
+pub fn DecisionModel.withdraw(
+    move model: DecisionModel,
+    question: QuestionId,
+    move reason: Prose,
+    at: Timestamp,
+) -> (DecisionModel, HistoryRecord) fails { Violation } {
+    let index = position(model, question)?
+    let .Considering(state) = model.entries[index].decision else { fail refused(model.entries[index]) }
+    let (withdrawn, record) = Considering.withdraw(state.clone(), reason, at)
+    let next = move model
+    next.entries[index].decision = .Withdrawn(withdrawn)
+    (next, record)
+}
+
+pub fn DecisionModel.reaffirm(
+    move model: DecisionModel,
+    question: QuestionId,
+    at: Timestamp,
+) -> (DecisionModel, HistoryRecord) fails { Violation } {
+    let index = position(model, question)?
+    let .NeedsReview(state) = model.entries[index].decision else { fail refused(model.entries[index]) }
+    let (decided, record) = NeedsReview.reaffirm(state.clone(), model.entries[index].question, at)?
+    let next = move model
+    next.entries[index].decision = .Decided(decided)
+    (next, record)
+}
+
+pub fn DecisionModel.reopen(
+    move model: DecisionModel,
+    question: QuestionId,
+    at: Timestamp,
+) -> (DecisionModel, HistoryRecord) fails { Violation } {
+    let index = position(model, question)?
+    let .NeedsReview(state) = model.entries[index].decision else { fail refused(model.entries[index]) }
+    let (considering, record) = NeedsReview.reopen(state.clone(), at)
+    let next = move model
+    next.entries[index].decision = .Considering(considering)
+    (next, record)
+}
+
+pub fn DecisionModel.invalidate(move model: DecisionModel, change: Change, at: Timestamp) -> (DecisionModel, Vec<HistoryRecord>) {
+    let target = change.target()
+    let records: Vec<HistoryRecord> = []
+    let next = move model
+    for index in 0..next.entries.len() {
+        let .Decided(state) = next.entries[index].decision else { continue }
+        if !refers_to(next.entries[index].question, state.resolution, target) { continue }
+        let (stale, record) = Decided.invalidate(state.clone(), change.clone(), at)
+        next.entries[index].decision = .NeedsReview(stale)
+        records.push(record)
+    }
+    (next, records)
+}
+
+priv fn position(model: DecisionModel, question: QuestionId) -> u64 fails { Violation } {
+    for index in 0..model.entries.len() {
+        if model.entries[index].question.id == question { return index }
+    }
+    fail .Unknown(.Question(question.clone()))
+}
+
+priv fn refused(entry: Entry) -> Violation {
+    .Refused { question: entry.question.id.clone(), from: entry.decision.status() }
+}

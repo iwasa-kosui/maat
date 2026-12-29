@@ -1,0 +1,497 @@
+namespace maat.dsl.parser
+
+priv struct Cursor {
+    tokens: Vec<maat.dsl.lexer.Token>
+    at: u64
+    last: maat.dsl.lexer.Span
+    notes: Vec<maat.dsl.Note>
+}
+
+pub fn parse(source: maat.dsl.lexer.Source) -> maat.dsl.tree.Tree fails { maat.dsl.lexer.SyntaxError } {
+    let cursor = Cursor {
+        tokens: maat.dsl.lexer.scan(source)?,
+        at: 0,
+        last: maat.dsl.lexer.Span {
+            line: maat.dsl.lexer.LineNumber.from_u64(1),
+            column: maat.dsl.lexer.ColumnNumber.from_u64(1),
+            offset: maat.dsl.lexer.ByteOffset.from_u64(0),
+            length: maat.dsl.lexer.ByteLength.from_u64(0),
+        },
+        notes: [],
+    }
+    let requirements: Vec<maat.dsl.tree.RequirementBlock> = []
+    let questions: Vec<maat.dsl.tree.QuestionBlock> = []
+    let decisions: Vec<maat.dsl.tree.DecisionBlock> = []
+    while !at_kind(cursor, .End) {
+        if at_word(cursor, "requirement") {
+            requirements.push(requirement_block(mut cursor)?)
+        } else if at_word(cursor, "question") {
+            questions.push(question_block(mut cursor)?)
+        } else if at_word(cursor, "decision") {
+            decisions.push(decision_block(mut cursor)?)
+        } else {
+            fail unexpected(cursor, one_of(["requirement", "question", "decision"]))
+        }
+    }
+    keep_end(mut cursor)
+    maat.dsl.tree.Tree { requirements, questions, decisions, notes: cursor.notes.clone() }
+}
+
+priv fn requirement_block(mut cursor: Cursor) -> maat.dsl.tree.RequirementBlock fails { maat.dsl.lexer.SyntaxError } {
+    let from = cursor.at
+    let start = keyword(mut cursor, "requirement")?
+    let id = requirement_id(mut cursor)?
+    let statement = prose(mut cursor)?
+    open_brace(mut cursor)?
+    keep(mut cursor, .RequirementOpen(id.value.clone()), from)
+    let sources: Vec<maat.dsl.tree.Name<maat.core.ElementRef>> = []
+    if at_word(cursor, "from") {
+        let line = cursor.at
+        keyword(mut cursor, "from")?
+        sources = elements(mut cursor)?
+        keep(mut cursor, .RequirementSources(id.value.clone()), line)
+    }
+    let close = cursor.at
+    let end = close_brace(mut cursor, ["from", "}"])?
+    keep(mut cursor, .RequirementClose(id.value.clone()), close)
+    maat.dsl.tree.RequirementBlock { span: joined(start, end), id, statement, sources }
+}
+
+priv fn question_block(mut cursor: Cursor) -> maat.dsl.tree.QuestionBlock fails { maat.dsl.lexer.SyntaxError } {
+    let from = cursor.at
+    let start = keyword(mut cursor, "question")?
+    let id = question_id(mut cursor)?
+    let title = display_name(mut cursor)?
+    open_brace(mut cursor)?
+    keep(mut cursor, .QuestionOpen(id.value.clone()), from)
+    let requirement: Option<maat.dsl.tree.Name<maat.core.RequirementId>> = .None
+    let criteria: Vec<maat.dsl.tree.CriterionLine> = []
+    let alternatives: Vec<maat.dsl.tree.AlternativeLine> = []
+    let assumptions: Vec<maat.dsl.tree.AssumptionLine> = []
+    let evidence: Vec<maat.dsl.tree.EvidenceLine> = []
+    while !at_kind(cursor, .CloseBrace) {
+        let line = cursor.at
+        if at_word(cursor, "requirement") && requirement.is_none() {
+            keyword(mut cursor, "requirement")?
+            requirement = .Some(requirement_id(mut cursor)?)
+            keep(mut cursor, .QuestionRequirement(id.value.clone()), line)
+        } else if at_word(cursor, "criterion") {
+            let item = criterion_line(mut cursor)?
+            keep(mut cursor, .Criterion(id.value.clone(), item.id.value.clone()), line)
+            criteria.push(item)
+        } else if at_word(cursor, "option") {
+            let item = alternative_line(mut cursor)?
+            keep(mut cursor, .Alternative(id.value.clone(), item.id.value.clone()), line)
+            alternatives.push(item)
+        } else if at_word(cursor, "assumption") {
+            let item = assumption_line(mut cursor)?
+            keep(mut cursor, .Assumption(id.value.clone(), item.id.value.clone()), line)
+            assumptions.push(item)
+        } else if at_word(cursor, "evidence") {
+            let item = evidence_line(mut cursor)?
+            keep(mut cursor, .Evidence(id.value.clone(), item.id.value.clone()), line)
+            evidence.push(item)
+        } else if requirement.is_none() {
+            fail unexpected(cursor, one_of(["requirement", "criterion", "option", "assumption", "evidence"]))
+        } else {
+            fail unexpected(cursor, one_of(["criterion", "option", "assumption", "evidence", "}"]))
+        }
+    }
+    let .Some(found) = requirement.clone() else { fail unexpected(cursor, one_of(["requirement"])) }
+    let close = cursor.at
+    let end = close_brace(mut cursor, ["}"])?
+    keep(mut cursor, .QuestionClose(id.value.clone()), close)
+    maat.dsl.tree.QuestionBlock {
+        span: joined(start, end),
+        id,
+        title,
+        requirement: found.clone(),
+        criteria,
+        alternatives,
+        assumptions,
+        evidence,
+    }
+}
+
+priv fn criterion_line(mut cursor: Cursor) -> maat.dsl.tree.CriterionLine fails { maat.dsl.lexer.SyntaxError } {
+    let start = keyword(mut cursor, "criterion")?
+    let id = criterion_id(mut cursor)?
+    let label = display_name(mut cursor)?
+    maat.dsl.tree.CriterionLine { span: joined(start, cursor.last), id, label }
+}
+
+priv fn alternative_line(mut cursor: Cursor) -> maat.dsl.tree.AlternativeLine fails { maat.dsl.lexer.SyntaxError } {
+    let start = keyword(mut cursor, "option")?
+    let id = option_id(mut cursor)?
+    let label = display_name(mut cursor)?
+    let affects: Vec<maat.dsl.tree.Name<maat.core.ElementRef>> = []
+    if at_kind(cursor, .OpenBrace) {
+        open_brace(mut cursor)?
+        if at_word(cursor, "affects") {
+            keyword(mut cursor, "affects")?
+            affects = elements(mut cursor)?
+        }
+        close_brace(mut cursor, ["affects", "}"])?
+    }
+    maat.dsl.tree.AlternativeLine { span: joined(start, cursor.last), id, label, affects }
+}
+
+priv fn assumption_line(mut cursor: Cursor) -> maat.dsl.tree.AssumptionLine fails { maat.dsl.lexer.SyntaxError } {
+    let start = keyword(mut cursor, "assumption")?
+    let id = assumption_id(mut cursor)?
+    let statement = prose(mut cursor)?
+    let status: maat.core.AssumptionStatus = if at_word(cursor, "unverified") {
+        .Unverified
+    } else if at_word(cursor, "verified") {
+        .Verified
+    } else if at_word(cursor, "falsified") {
+        .Falsified
+    } else {
+        fail unexpected(cursor, one_of(["unverified", "verified", "falsified"]))
+    }
+    let span = current_span(cursor)
+    advance(mut cursor)
+    maat.dsl.tree.AssumptionLine {
+        span: joined(start, span),
+        id,
+        statement,
+        status: maat.dsl.tree.Name { value: status, span },
+    }
+}
+
+priv fn evidence_line(mut cursor: Cursor) -> maat.dsl.tree.EvidenceLine fails { maat.dsl.lexer.SyntaxError } {
+    let start = keyword(mut cursor, "evidence")?
+    let id = evidence_id(mut cursor)?
+    let summary = prose(mut cursor)?
+    let supports: Vec<maat.dsl.tree.Name<maat.core.OptionId>> = []
+    if at_kind(cursor, .OpenBrace) {
+        open_brace(mut cursor)?
+        if at_word(cursor, "supports") {
+            keyword(mut cursor, "supports")?
+            supports.push(option_id(mut cursor)?)
+            while at_kind(cursor, .Comma) {
+                advance(mut cursor)
+                supports.push(option_id(mut cursor)?)
+            }
+        }
+        close_brace(mut cursor, ["supports", "}"])?
+    }
+    maat.dsl.tree.EvidenceLine { span: joined(start, cursor.last), id, summary, supports }
+}
+
+priv fn decision_block(mut cursor: Cursor) -> maat.dsl.tree.DecisionBlock fails { maat.dsl.lexer.SyntaxError } {
+    let from = cursor.at
+    let start = keyword(mut cursor, "decision")?
+    let question = question_id(mut cursor)?
+    let needs_review = at_word(cursor, "needs-review")
+    let withdrawn = at_word(cursor, "withdrawn")
+    if !needs_review && !withdrawn && !at_word(cursor, "decided") {
+        fail unexpected(cursor, one_of(["decided", "needs-review", "withdrawn"]))
+    }
+    advance(mut cursor)
+    open_brace(mut cursor)?
+    keep(mut cursor, .DecisionOpen(question.value.clone()), from)
+    let adopt: Option<maat.dsl.tree.Name<maat.core.OptionId>> = .None
+    let reason: Option<maat.dsl.tree.Literal<maat.core.Prose>> = .None
+    let accept: Option<maat.dsl.tree.Literal<maat.core.Prose>> = .None
+    let cause: Option<maat.dsl.tree.CauseLine> = .None
+    while !at_kind(cursor, .CloseBrace) {
+        let line = cursor.at
+        if !withdrawn && adopt.is_none() && at_word(cursor, "adopt") {
+            keyword(mut cursor, "adopt")?
+            adopt = .Some(option_id(mut cursor)?)
+            keep(mut cursor, .DecisionAdopt(question.value.clone()), line)
+        } else if reason.is_none() && at_word(cursor, "reason") {
+            keyword(mut cursor, "reason")?
+            reason = .Some(prose(mut cursor)?)
+            keep(mut cursor, .DecisionReason(question.value.clone()), line)
+        } else if !withdrawn && accept.is_none() && at_word(cursor, "accept") {
+            keyword(mut cursor, "accept")?
+            accept = .Some(prose(mut cursor)?)
+            keep(mut cursor, .DecisionAccept(question.value.clone()), line)
+        } else if needs_review && cause.is_none() && at_word(cursor, "cause") {
+            cause = .Some(cause_line(mut cursor)?)
+            keep(mut cursor, .DecisionCause(question.value.clone()), line)
+        } else {
+            fail unexpected(cursor, missing(withdrawn, needs_review, adopt.is_some(), reason.is_some(), accept.is_some(), cause.is_some()))
+        }
+    }
+    let incomplete = missing(withdrawn, needs_review, adopt.is_some(), reason.is_some(), accept.is_some(), cause.is_some())
+    let body: maat.dsl.tree.DecisionBody = if withdrawn {
+        let .Some(why) = reason.clone() else { fail unexpected(cursor, incomplete) }
+        .Withdrawn(why.clone())
+    } else {
+        let .Some(adopted) = adopt.clone() else { fail unexpected(cursor, incomplete) }
+        let .Some(why) = reason.clone() else { fail unexpected(cursor, incomplete) }
+        let .Some(cost) = accept.clone() else { fail unexpected(cursor, incomplete) }
+        let lines = maat.dsl.tree.ResolutionLines { adopt: adopted.clone(), reason: why.clone(), accept: cost.clone() }
+        if needs_review {
+            let .Some(trigger) = cause.clone() else { fail unexpected(cursor, incomplete) }
+            .NeedsReview { previous: lines, cause: trigger.clone() }
+        } else {
+            .Decided(lines)
+        }
+    }
+    let close = cursor.at
+    let end = close_brace(mut cursor, ["}"])?
+    keep(mut cursor, .DecisionClose(question.value.clone()), close)
+    maat.dsl.tree.DecisionBlock { span: joined(start, end), question, body }
+}
+
+priv fn missing(
+    withdrawn: bool,
+    needs_review: bool,
+    adopted: bool,
+    reasoned: bool,
+    accepted: bool,
+    caused: bool,
+) -> maat.dsl.lexer.Expectation {
+    let words: Vec<maat.dsl.lexer.Lexeme> = []
+    if !withdrawn && !adopted { words.push(maat.dsl.lexer.Lexeme.from_str("adopt")) }
+    if !reasoned { words.push(maat.dsl.lexer.Lexeme.from_str("reason")) }
+    if !withdrawn && !accepted { words.push(maat.dsl.lexer.Lexeme.from_str("accept")) }
+    if needs_review && !caused { words.push(maat.dsl.lexer.Lexeme.from_str("cause")) }
+    if words.is_empty() { words.push(maat.dsl.lexer.Lexeme.from_str("}")) }
+    .OneOf(words)
+}
+
+priv fn cause_line(mut cursor: Cursor) -> maat.dsl.tree.CauseLine fails { maat.dsl.lexer.SyntaxError } {
+    let start = keyword(mut cursor, "cause")?
+    let removed = at_word(cursor, "removed")
+    if !removed && !at_word(cursor, "changed") { fail unexpected(cursor, one_of(["changed", "removed"])) }
+    advance(mut cursor)
+    let (target, span) = cause_target(mut cursor)?
+    let change: maat.core.Change = if removed { .Removed(target.clone()) } else { .Changed(target.clone()) }
+    maat.dsl.tree.CauseLine { span: joined(start, span), change, target: span }
+}
+
+priv fn cause_target(mut cursor: Cursor) -> (maat.core.Target, maat.dsl.lexer.Span) fails { maat.dsl.lexer.SyntaxError } {
+    if at_word(cursor, "element") {
+        advance(mut cursor)
+        let name = element_ref(mut cursor)?
+        (.Element(name.value.clone()), name.span)
+    } else if at_word(cursor, "requirement") {
+        advance(mut cursor)
+        let name = requirement_id(mut cursor)?
+        (.Requirement(name.value.clone()), name.span)
+    } else if at_word(cursor, "assumption") {
+        advance(mut cursor)
+        let name = assumption_id(mut cursor)?
+        (.Assumption(name.value.clone()), name.span)
+    } else if at_word(cursor, "evidence") {
+        advance(mut cursor)
+        let name = evidence_id(mut cursor)?
+        (.Evidence(name.value.clone()), name.span)
+    } else {
+        fail unexpected(cursor, one_of(["element", "requirement", "assumption", "evidence"]))
+    }
+}
+
+priv fn elements(mut cursor: Cursor) -> Vec<maat.dsl.tree.Name<maat.core.ElementRef>> fails { maat.dsl.lexer.SyntaxError } {
+    let names: Vec<maat.dsl.tree.Name<maat.core.ElementRef>> = []
+    names.push(element_ref(mut cursor)?)
+    while at_kind(cursor, .Comma) {
+        advance(mut cursor)
+        names.push(element_ref(mut cursor)?)
+    }
+    names
+}
+
+priv fn requirement_id(mut cursor: Cursor) -> maat.dsl.tree.Name<maat.core.RequirementId> fails { maat.dsl.lexer.SyntaxError } {
+    let (word, span) = next_word(mut cursor)?
+    let raw = word.as_str().to_owned()
+    let parsed = (try maat.core.RequirementId.parse(raw)).ok()
+    named(word, span, move parsed)?
+}
+
+priv fn question_id(mut cursor: Cursor) -> maat.dsl.tree.Name<maat.core.QuestionId> fails { maat.dsl.lexer.SyntaxError } {
+    let (word, span) = next_word(mut cursor)?
+    let raw = word.as_str().to_owned()
+    let parsed = (try maat.core.QuestionId.parse(raw)).ok()
+    named(word, span, move parsed)?
+}
+
+priv fn criterion_id(mut cursor: Cursor) -> maat.dsl.tree.Name<maat.core.CriterionId> fails { maat.dsl.lexer.SyntaxError } {
+    let (word, span) = next_word(mut cursor)?
+    let raw = word.as_str().to_owned()
+    let parsed = (try maat.core.CriterionId.parse(raw)).ok()
+    named(word, span, move parsed)?
+}
+
+priv fn option_id(mut cursor: Cursor) -> maat.dsl.tree.Name<maat.core.OptionId> fails { maat.dsl.lexer.SyntaxError } {
+    let (word, span) = next_word(mut cursor)?
+    let raw = word.as_str().to_owned()
+    let parsed = (try maat.core.OptionId.parse(raw)).ok()
+    named(word, span, move parsed)?
+}
+
+priv fn assumption_id(mut cursor: Cursor) -> maat.dsl.tree.Name<maat.core.AssumptionId> fails { maat.dsl.lexer.SyntaxError } {
+    let (word, span) = next_word(mut cursor)?
+    let raw = word.as_str().to_owned()
+    let parsed = (try maat.core.AssumptionId.parse(raw)).ok()
+    named(word, span, move parsed)?
+}
+
+priv fn evidence_id(mut cursor: Cursor) -> maat.dsl.tree.Name<maat.core.EvidenceId> fails { maat.dsl.lexer.SyntaxError } {
+    let (word, span) = next_word(mut cursor)?
+    let raw = word.as_str().to_owned()
+    let parsed = (try maat.core.EvidenceId.parse(raw)).ok()
+    named(word, span, move parsed)?
+}
+
+priv fn element_ref(mut cursor: Cursor) -> maat.dsl.tree.Name<maat.core.ElementRef> fails { maat.dsl.lexer.SyntaxError } {
+    let (word, span) = next_word(mut cursor)?
+    let raw = word.as_str().to_owned()
+    let parsed = (try maat.core.ElementRef.parse(raw)).ok()
+    named(word, span, move parsed)?
+}
+
+priv fn named<T>(
+    word: maat.dsl.lexer.Lexeme,
+    span: maat.dsl.lexer.Span,
+    move parsed: Option<T>,
+) -> maat.dsl.tree.Name<T> fails { maat.dsl.lexer.SyntaxError } {
+    let .Some(value) = move parsed else {
+        fail maat.dsl.lexer.SyntaxError { span, expected: .Identifier, found: .Word(word.clone()) }
+    }
+    maat.dsl.tree.Name { value, span }
+}
+
+priv fn display_name(mut cursor: Cursor) -> maat.dsl.tree.Literal<maat.core.DisplayName> fails { maat.dsl.lexer.SyntaxError } {
+    let (text, span) = next_text(mut cursor)?
+    let raw = text.as_str().to_owned()
+    let parsed = (try maat.core.DisplayName.parse(raw)).ok()
+    literal(text, span, move parsed)?
+}
+
+priv fn prose(mut cursor: Cursor) -> maat.dsl.tree.Literal<maat.core.Prose> fails { maat.dsl.lexer.SyntaxError } {
+    let (text, span) = next_text(mut cursor)?
+    let raw = text.as_str().to_owned()
+    let parsed = (try maat.core.Prose.parse(raw)).ok()
+    literal(text, span, move parsed)?
+}
+
+priv fn literal<T>(
+    text: maat.dsl.lexer.Lexeme,
+    span: maat.dsl.lexer.Span,
+    move parsed: Option<T>,
+) -> maat.dsl.tree.Literal<T> fails { maat.dsl.lexer.SyntaxError } {
+    let .Some(value) = move parsed else {
+        fail maat.dsl.lexer.SyntaxError { span, expected: .NonBlankText, found: .Quoted(text.clone()) }
+    }
+    maat.dsl.tree.Literal { value, outer: span, inner: unquoted(span) }
+}
+
+priv fn unquoted(span: maat.dsl.lexer.Span) -> maat.dsl.lexer.Span {
+    maat.dsl.lexer.Span {
+        line: span.line,
+        column: maat.dsl.lexer.ColumnNumber.from_u64(span.column.to_u64() + 1),
+        offset: maat.dsl.lexer.ByteOffset.from_u64(span.offset.to_u64() + 1),
+        length: maat.dsl.lexer.ByteLength.from_u64(span.length.to_u64() - 2),
+    }
+}
+
+priv fn joined(start: maat.dsl.lexer.Span, end: maat.dsl.lexer.Span) -> maat.dsl.lexer.Span {
+    let length = end.offset.to_u64() + end.length.to_u64() - start.offset.to_u64()
+    maat.dsl.lexer.Span {
+        line: start.line,
+        column: start.column,
+        offset: start.offset,
+        length: maat.dsl.lexer.ByteLength.from_u64(length),
+    }
+}
+
+priv fn current_kind(cursor: Cursor) -> maat.dsl.lexer.TokenKind {
+    match cursor.tokens.get_view(cursor.at) {
+        .Some(token) => token.kind.clone(),
+        .None => .End,
+    }
+}
+
+priv fn current_span(cursor: Cursor) -> maat.dsl.lexer.Span {
+    match cursor.tokens.get_view(cursor.at) {
+        .Some(token) => token.span,
+        .None => cursor.last,
+    }
+}
+
+priv fn advance(mut cursor: Cursor) {
+    cursor.last = current_span(cursor)
+    if !at_kind(cursor, .End) { cursor.at += 1 }
+}
+
+priv fn at_kind(cursor: Cursor, kind: maat.dsl.lexer.TokenKind) -> bool { current_kind(cursor) == kind }
+
+priv fn at_word(cursor: Cursor, expected: str) -> bool {
+    match current_kind(cursor) {
+        .Word(word) => word.as_str() == expected,
+        _ => false,
+    }
+}
+
+priv fn one_of(words: [str]) -> maat.dsl.lexer.Expectation {
+    let lexemes: Vec<maat.dsl.lexer.Lexeme> = []
+    for word in words { lexemes.push(maat.dsl.lexer.Lexeme.from_str(word)) }
+    .OneOf(lexemes)
+}
+
+priv fn unexpected(cursor: Cursor, move expected: maat.dsl.lexer.Expectation) -> maat.dsl.lexer.SyntaxError {
+    maat.dsl.lexer.SyntaxError { span: current_span(cursor), expected, found: current_kind(cursor) }
+}
+
+priv fn next_word(mut cursor: Cursor) -> (maat.dsl.lexer.Lexeme, maat.dsl.lexer.Span) fails { maat.dsl.lexer.SyntaxError } {
+    let .Word(word) = current_kind(cursor) else { fail unexpected(cursor, .Identifier) }
+    let span = current_span(cursor)
+    advance(mut cursor)
+    (word.clone(), span)
+}
+
+priv fn next_text(mut cursor: Cursor) -> (maat.dsl.lexer.Lexeme, maat.dsl.lexer.Span) fails { maat.dsl.lexer.SyntaxError } {
+    let .Quoted(text) = current_kind(cursor) else { fail unexpected(cursor, .Text) }
+    let span = current_span(cursor)
+    advance(mut cursor)
+    (text.clone(), span)
+}
+
+priv fn keyword(mut cursor: Cursor, expected: str) -> maat.dsl.lexer.Span fails { maat.dsl.lexer.SyntaxError } {
+    if !at_word(cursor, expected) { fail unexpected(cursor, one_of([expected.clone()])) }
+    let span = current_span(cursor)
+    advance(mut cursor)
+    span
+}
+
+priv fn open_brace(mut cursor: Cursor) fails { maat.dsl.lexer.SyntaxError } {
+    if !at_kind(cursor, .OpenBrace) { fail unexpected(cursor, .OpenBrace) }
+    advance(mut cursor)
+}
+
+priv fn close_brace(mut cursor: Cursor, words: [str]) -> maat.dsl.lexer.Span fails { maat.dsl.lexer.SyntaxError } {
+    if !at_kind(cursor, .CloseBrace) { fail unexpected(cursor, one_of(words)) }
+    let span = current_span(cursor)
+    advance(mut cursor)
+    span
+}
+
+priv fn keep(mut cursor: Cursor, move anchor: maat.dsl.Anchor, from: u64) {
+    let leading: Vec<maat.dsl.lexer.Comment> = []
+    let trailing: Option<maat.dsl.lexer.Comment> = .None
+    for index in from..cursor.at {
+        if cursor.tokens.get_view(index) is .Some(token) {
+            for comment in token.leading { leading.push(comment.clone()) }
+            if index + 1 == cursor.at {
+                trailing = token.trailing.clone()
+            } else if token.trailing is .Some(comment) {
+                leading.push(comment.clone())
+            }
+        }
+    }
+    if !leading.is_empty() || trailing.is_some() {
+        cursor.notes.push(maat.dsl.Note { anchor, leading, trailing })
+    }
+}
+
+priv fn keep_end(mut cursor: Cursor) {
+    if cursor.tokens.get_view(cursor.at) is .Some(token) && !token.leading.is_empty() {
+        cursor.notes.push(maat.dsl.Note { anchor: .EndOfFile, leading: token.leading.clone(), trailing: .None })
+    }
+}
