@@ -66,6 +66,9 @@ pub enum PromptViolation {
     NotDrafted(maat.core.QuestionId),
     TooManySentences,
     RepeatsQuestion,
+    NarrowedByConstraints { question: maat.core.QuestionId, narrowing: maat.core.Narrowing },
+    ExcludedChoice { option: maat.core.OptionId, constraint: maat.core.ConstraintId },
+    UncheckedChoice(maat.core.DisplayName),
 }
 
 /// 論点と一緒に示す、利用者の答えをどう理解したかを伝える文章
@@ -208,11 +211,50 @@ priv fn require_topic(prompt: Prompt, workspace: Workspace, topic: maat.core.Que
         for alternative in entry.question().alternatives() { offered.push(alternative.id().to_owned()) }
     }
     if !found { fail .UnknownTopic(topic.clone()) }
+    require_conforming(prompt, workspace, topic)?
+    // 除外する案がある論点の option_id は、決定の状態にかかわらず制約との照合に使う
+    let compared = excludes_any(workspace, topic)
     for choice in prompt.choices {
         let .Some(draft) = choice.draft else { continue }
         if !offered.contains(draft.option) { fail .UnknownOption(draft.option.clone()) }
-        if workspace.decisions.decision(topic) is .Some(decision) && !decidable(decision.status()) {
+        if !compared && workspace.decisions.decision(topic) is .Some(decision) && !decidable(decision.status()) {
             fail .TopicNotConsidering(topic.clone())
+        }
+    }
+}
+
+priv fn excludes_any(workspace: Workspace, topic: maat.core.QuestionId) -> bool {
+    for entry in workspace.decisions.entries() {
+        let question = entry.question()
+        if question.id() != topic { continue }
+        let bearing = workspace.decisions.bearing(question.to_owned())
+        return question.alternatives().any({ a => bearing.forbidding(a).is_some() })
+    }
+    false
+}
+
+// 制約に違反する案を、利用者が自由に選べる案に並べない
+priv fn require_conforming(prompt: Prompt, workspace: Workspace, topic: maat.core.QuestionId) fails { PromptViolation } {
+    if prompt.choices.is_empty() { return }
+    for entry in workspace.decisions.entries() {
+        let question = entry.question()
+        if question.id() != topic { continue }
+        let bearing = workspace.decisions.bearing(question.to_owned())
+        let narrowing = bearing.narrowing(question.to_owned())
+        if narrowing != .Open { fail .NarrowedByConstraints { question: topic.clone(), narrowing: narrowing.clone() } }
+        let excluded: Vec<maat.core.OptionId> = []
+        for alternative in question.alternatives() {
+            let .Some(constraint) = bearing.forbidding(alternative) else { continue }
+            excluded.push(alternative.id().to_owned())
+            for choice in prompt.choices {
+                if choice.draft is .Some(draft) && draft.option == alternative.id() {
+                    fail .ExcludedChoice { option: alternative.id().to_owned(), constraint: constraint.id().to_owned() }
+                }
+            }
+        }
+        if excluded.is_empty() { continue }
+        for choice in prompt.choices {
+            if choice.draft.is_none() { fail .UncheckedChoice(choice.label.clone()) }
         }
     }
 }

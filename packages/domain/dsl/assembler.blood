@@ -20,6 +20,14 @@ pub fn assemble(tree: maat.dsl.tree.Tree) -> maat.dsl.Document<maat.core.Decisio
             violation => fail rejected(violation, marks, block.id.span),
         }
     }
+    for block in tree.constraints {
+        let built = constraint(block)?
+        let marks: Vec<Mark> = [Mark { subject: .Constraint(block.id.value.clone()), span: block.id.span }]
+        for name in block.requirements { marks.push(Mark { subject: .Requirement(name.value.clone()), span: name.span }) }
+        model = maat.core.DecisionModel.with_constraint(move model, move built) catch {
+            violation => fail rejected(violation, marks, block.id.span),
+        }
+    }
     for block in tree.questions {
         let built = question(block)?
         let marks: Vec<Mark> = [
@@ -28,6 +36,15 @@ pub fn assemble(tree: maat.dsl.tree.Tree) -> maat.dsl.Document<maat.core.Decisio
         ]
         for line in block.assumptions { marks.push(Mark { subject: .Assumption(line.id.value.clone()), span: line.id.span }) }
         for line in block.evidence { marks.push(Mark { subject: .Evidence(line.id.value.clone()), span: line.id.span }) }
+        for name in block.constraints { marks.push(Mark { subject: .Constraint(name.value.clone()), span: name.span }) }
+        for line in block.exemptions {
+            marks.push(Mark { subject: .Constraint(line.constraint.value.clone()), span: line.constraint.span })
+        }
+        for option in block.alternatives {
+            for line in option.compliances {
+                marks.push(Mark { subject: .Constraint(line.constraint.value.clone()), span: line.constraint.span })
+            }
+        }
         model = maat.core.DecisionModel.with_question(move model, move built) catch {
             violation => fail rejected(violation, marks, block.id.span),
         }
@@ -41,6 +58,9 @@ pub fn assemble(tree: maat.dsl.tree.Tree) -> maat.dsl.Document<maat.core.Decisio
     }
     for block in tree.decisions {
         let marks: Vec<Mark> = [Mark { subject: .Question(block.question.value.clone()), span: block.question.span }]
+        for line in deviation_lines(block.body) {
+            marks.push(Mark { subject: .Constraint(line.constraint.value.clone()), span: line.constraint.span })
+        }
         match block.body {
             .Drafted { lines, .. } => marks.push(Mark { subject: .Alternative(lines.adopt.value.clone()), span: lines.adopt.span }),
             .Decided(lines) => marks.push(Mark { subject: .Alternative(lines.adopt.value.clone()), span: lines.adopt.span }),
@@ -82,10 +102,43 @@ pub fn repeats(tree: maat.dsl.tree.Tree) -> Vec<maat.dsl.lexer.Span> {
             repeated_names(line.supports, mut found)
         }
     }
+    let constraints: Vec<maat.core.ConstraintId> = []
+    for block in tree.constraints {
+        note(mut constraints, block.id.value, block.id.span, mut found)
+        repeated_names(block.elements, mut found)
+        repeated_names(block.requirements, mut found)
+    }
+    for block in tree.questions {
+        repeated_names(block.constraints, mut found)
+        repeated_names([line.constraint.clone() for line in block.exemptions], mut found)
+        for line in block.alternatives { repeated_names([c.constraint.clone() for c in line.compliances], mut found) }
+    }
     let decisions: Vec<maat.core.QuestionId> = []
-    for block in tree.decisions { note(mut decisions, block.question.value, block.question.span, mut found) }
+    for block in tree.decisions {
+        note(mut decisions, block.question.value, block.question.span, mut found)
+        repeated_names([line.constraint.clone() for line in deviation_lines(block.body)], mut found)
+    }
     let parked: Vec<maat.core.ParkedId> = []
     for block in tree.parked { note(mut parked, block.id.value, block.id.span, mut found) }
+    found
+}
+
+priv fn deviation_lines(body: maat.dsl.tree.DecisionBody) -> Vec<maat.dsl.tree.ReasonLine> {
+    let found: Vec<maat.dsl.tree.ReasonLine> = []
+    match body {
+        .Drafted { review, .. } => {
+            if review is .Some(suspended) {
+                for line in suspended.previous.deviations { found.push(line.clone()) }
+            }
+        },
+        .Decided(lines) => {
+            for line in lines.deviations { found.push(line.clone()) }
+        },
+        .NeedsReview { previous, .. } => {
+            for line in previous.deviations { found.push(line.clone()) }
+        },
+        .Withdrawn(_) => {},
+    }
     found
 }
 
@@ -157,7 +210,20 @@ priv fn question(block: maat.dsl.tree.QuestionBlock) -> maat.core.Question fails
     }
     let phase: Option<maat.core.Phase> = .None
     if block.phase is .Some(name) { phase = .Some(name.value) }
-    built.in_phase(phase)
+    let applied: Vec<maat.core.ConstraintId> = []
+    let marks: Vec<Mark> = []
+    for name in block.constraints {
+        applied.push(name.value.clone())
+        marks.push(Mark { subject: .Constraint(name.value.clone()), span: name.span })
+    }
+    let exemptions: Vec<maat.core.Exemption> = []
+    for line in block.exemptions {
+        exemptions.push(maat.core.Exemption.new(line.constraint.value.clone(), line.reason.value.clone()))
+        marks.push(Mark { subject: .Constraint(line.constraint.value.clone()), span: line.constraint.span })
+    }
+    maat.core.Question.under(built.in_phase(phase), move applied, move exemptions) catch {
+        violation => fail rejected(violation, marks, block.id.span),
+    }
 }
 
 priv fn parked_of(block: maat.dsl.tree.ParkedBlock) -> maat.core.Parked {
@@ -193,8 +259,18 @@ priv fn alternative(line: maat.dsl.tree.AlternativeLine) -> maat.core.Alternativ
         let subject: maat.core.Subject = .Assessment { option: line.id.value.clone(), criterion: item.criterion.value.clone() }
         marks.push(Mark { subject, span: item.criterion.span })
     }
-    maat.core.Alternative.new(line.id.value.clone(), line.label.value.clone(), move affects, move assessments) catch {
+    let built = maat.core.Alternative.new(line.id.value.clone(), line.label.value.clone(), move affects, move assessments) catch {
         violation => fail rejected(violation, marks, line.id.span),
+    }
+    let compliances: Vec<maat.core.Compliance> = []
+    let judged: Vec<Mark> = []
+    for item in line.compliances {
+        compliances.push(maat.core.Compliance.new(item.constraint.value.clone(), item.verdict.clone()))
+        let subject: maat.core.Subject = .Compliance { option: line.id.value.clone(), constraint: item.constraint.value.clone() }
+        judged.push(Mark { subject, span: item.constraint.span })
+    }
+    maat.core.Alternative.complying(move built, move compliances) catch {
+        violation => fail rejected(violation, judged, line.id.span),
     }
 }
 
@@ -234,7 +310,43 @@ priv fn proposal(lines: maat.dsl.tree.DraftLines) -> maat.core.Proposal {
 }
 
 priv fn resolution(lines: maat.dsl.tree.ResolutionLines) -> maat.core.Resolution {
+    let deviations: Vec<maat.core.Deviation> = [
+        maat.core.Deviation.new(line.constraint.value.clone(), line.reason.value.clone())
+        for line in lines.deviations
+    ]
     maat.core.Resolution.new(lines.adopt.value.clone(), lines.reason.value.clone(), lines.accept.value.clone())
+        .deviating(deviations)
+}
+
+priv fn constraint(block: maat.dsl.tree.ConstraintBlock) -> maat.core.Constraint fails { Rejection } {
+    let applied: Vec<maat.core.ElementRef> = []
+    let requirements: Vec<maat.core.RequirementId> = []
+    let marks: Vec<Mark> = []
+    for name in block.elements {
+        applied.push(name.value.clone())
+        marks.push(Mark { subject: .Element(name.value.clone()), span: name.span })
+    }
+    for name in block.requirements {
+        requirements.push(name.value.clone())
+        marks.push(Mark { subject: .Requirement(name.value.clone()), span: name.span })
+    }
+    let address: Option<maat.core.WebAddress> = .None
+    if block.address is .Some(found) { address = .Some(found.value.clone()) }
+    let citation = maat.core.Citation.new(block.document.value.clone(), block.section.value.clone(), move address)
+    let content = maat.core.ConstraintContent.new(
+        block.id.value.clone(),
+        block.statement.value.clone(),
+        block.kind.value,
+        move citation,
+        block.level.value,
+        move applied,
+        move requirements,
+    ) catch {
+        violation => fail rejected(violation, marks, block.id.span),
+    }
+    let audience: Option<maat.core.DisplayName> = .None
+    if block.audience is .Some(found) { audience = .Some(found.value.clone()) }
+    maat.core.Constraint.restore(content.addressed(move audience), block.verification.value)
 }
 
 priv fn rejected(violation: maat.core.Violation, marks: Vec<Mark>, fallback: maat.dsl.lexer.Span) -> Rejection {
@@ -249,6 +361,15 @@ priv fn rejected(violation: maat.core.Violation, marks: Vec<Mark>, fallback: maa
         .AdoptedOption { .. } => .None,
         .CriterionInUse { .. } => .None,
         .ParkedSettled(_) => .None,
+        .ConstraintViolated { .. } => .None,
+        .ConstraintUnconfirmed { .. } => .None,
+        .ComplianceMissing { .. } => .None,
+        .DeviationUnexplained { .. } => .None,
+        .ConstraintLocked(_) => .None,
+        .ConstraintAlreadyVerified(_) => .None,
+        .JudgementLocked { .. } => .None,
+        .ConstraintNotApplied { .. } => .None,
+        .RequirementConstrained { .. } => .None,
     }
     let span = fallback
     if subject is .Some(wanted) {

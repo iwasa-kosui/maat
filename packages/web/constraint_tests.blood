@@ -1,0 +1,113 @@
+namespace maat.web
+
+priv fn ruled(decisions: str) -> maat.workspace.Workspace fails { maat.workspace.SourceFault } {
+    let sources = maat.history.Sources.new(
+        maat.dsl.lexer.Source.from_str(decisions),
+        maat.dsl.lexer.Source.from_str(""),
+        maat.dsl.lexer.Source.from_str(""),
+        maat.dsl.lexer.Source.from_str(""),
+    )
+    let manuscript = maat.workspace.Manuscript.read(sources)?
+    manuscript.workspace().to_owned()
+}
+
+priv fn base(tail: str) -> str {
+    "requirement r \"要求\" {\n}\n\nconstraint tls \"TLS を求める\" {\n  kind standard\n  source \"架空の規格\" section \"1\"\n  level should\n  unverified\n}\n$tail"
+}
+
+test "the list of changes shows constraints, judgements, applications and exemptions" {
+    let question = "question q \"論点\" {\n  requirement r\n  option a \"案A\"\n}\n"
+    let before = ruled(base(question))?
+    let judged = question.replace("option a \"案A\"", "option a \"案A\" {\n    violates tls \"TLS を使わない\"\n  }")
+    let today = maat.plan.Date.parse("2027-01-20")?
+    let added = differences(ruled("requirement r \"要求\" {\n}\n\n$question")?, before, today)
+    assert summary_of(added) == "制約を1件追加"
+    let revised = differences(before, ruled(base(question).replace("level should", "level must"))?, today)
+    assert summary_of(revised) == "制約を1件変更"
+    assert revised[0].detail.contains("強さを「必須」に変更")
+    let verdict = differences(before, ruled(base(judged))?, today)
+    assert summary_of(verdict) == "選択肢を1件変更"
+    assert verdict[0].detail.contains("違反")
+    let applied = differences(before, ruled(base(question.replace("requirement r\n", "requirement r\n  constraint tls\n")))?, today)
+    assert summary_of(applied) == "論点を1件変更"
+    assert applied[0].detail.contains("適用する制約「TLS を求める」を追加")
+    let exempted = differences(before, ruled(base(question.replace("requirement r\n", "requirement r\n  exempt tls \"社内だけで使う\"\n")))?, today)
+    assert summary_of(exempted) == "論点を1件変更"
+    assert exempted[0].detail.contains("社内だけで使う")
+}
+
+test "a draft that adopts another option does not take over the earlier deviation reason" {
+    let question = "question q \"論点\" {\n  requirement r\n  option a \"案A\" { violates tls \"A\" }\n  option b \"案B\" { violates tls \"B\" }\n}\n"
+    let draft = "decision q drafted {\n  adopt b\n  reason \"理由\"\n  said \"発言\"\n  needs-review {\n    adopt a\n    reason \"以前\"\n    accept \"代わり\"\n    deviate tls \"案Aだけの理由\"\n    cause changed constraint tls\n  }\n}\n"
+    let ruling = wire_rulings(ruled(base("$question\n$draft"))?)
+    assert ruling[0].options[1].gate.deviations[0].reason == ""
+    assert ruling[0].options[0].gate.deviations[0].reason == "案Aだけの理由"
+}
+
+test "an emptied deviation reason is refused instead of keeping the earlier one" {
+    let decide = r#"{"version":1,"question":"q","option":"a","reason":"理由","accepted":"代わり","deviations":[{"constraint":"tls","reason":" "}]}"#
+    assert (try command_of(ROUTE_DECIDE, decide)).is_err()
+    let reaffirm = r#"{"version":1,"question":"q","deviations":[{"constraint":"tls","reason":""}]}"#
+    assert (try command_of(ROUTE_REAFFIRM, reaffirm)).is_err()
+}
+
+priv const SCRIPT_STUB: str = r##"
+const node = (tag) => ({
+  tag,
+  children: [],
+  listeners: {},
+  attributes: {},
+  setAttribute(name, value) { this.attributes[name] = value; },
+  addEventListener(name, listener) { this.listeners[name] = listener; },
+  append(...children) { this.children.push(...children); },
+});
+globalThis.document = { createElement: node };
+"##
+
+priv const SCRIPT_RUN: str = r##"
+const rules = await import("./constraints.js");
+const slot = () => ({ forbidden: [], unconfirmed: [], unjudged: [], deviations: [{ cite: { id: "tls", level: "推奨", statement: "s", source: "x" }, reason: "" }] });
+const state = { version: 9, rulings: [{ question: "q", options: [{ id: "a", gate: slot() }, { id: "b", gate: slot() }] }] };
+const ui = { deviations: new Map(), exempting: null };
+const find = (found) => found.tag === "textarea" ? found : found.children.filter((child) => typeof child !== "string").map(find).find(Boolean);
+find(rules.gate(state, "q", "a", ui, {}, "card")).listeners.input({ target: { value: "案Aの理由" } });
+console.log(rules.deviationsOf(ui, state, "q", "a")[0].reason);
+console.log(JSON.stringify(rules.deviationsOf(ui, state, "q", "b")[0].reason));
+rules.forgetReasons(ui, "q");
+console.log(JSON.stringify(rules.deviationsOf(ui, state, "q", "a")[0].reason));
+const request = rules.importRequest({ version: 4, source: "定義" }, new Map([["x", "replace"], ["y", "keep"]]));
+console.log(JSON.stringify(request));
+const listed = [{ id: "1", audience: "認可サーバー" }, { id: "2", audience: "クライアント" }, { id: "3", audience: "" }];
+console.log(rules.audiences(listed).join(","));
+console.log([null, "認可サーバー", ""].map((audience) => rules.addressed(listed, audience).map((item) => item.id).join("")).join(","));
+"##
+
+priv fn script_lines(root: str) -> str
+    needs { std.sys.Fs, std.sys.Process }
+    fails { std.sys.IoError, std.sys.Nonzero }
+{
+    std.sys.write_text("$root/package.json", "{\"type\":\"module\"}")?
+    std.sys.write_text("$root/dom.js", DOM_JS)?
+    std.sys.write_text("$root/constraints.js", CONSTRAINTS_JS)?
+    std.sys.write_text("$root/run.js", "$SCRIPT_STUB$SCRIPT_RUN")?
+    let command = std.sys.command("node")
+    std.sys.arg(mut command, "run.js")
+    std.sys.in_dir(mut command, root)
+    let output = std.sys.Process.run(command)?
+    output.stdout.clone()
+}
+
+test "typed deviation reasons stay with their option, and an import carries the version it was checked at" {
+    provide { std.sys.Host } {
+        let temp = std.r#test.TempDir.with_prefix("maat-constraints")?
+        let root = temp.path()
+        defer std.r#test.TempDir.close_quiet(move temp)
+        let shown = script_lines(root)?.lines()
+        assert shown[0] == "案Aの理由"
+        assert shown[1] == "\"\""
+        assert shown[2] == "\"\""
+        assert shown[3] == "{\"version\":4,\"source\":\"定義\",\"replace\":[\"x\"],\"keep\":[\"y\"]}"
+        assert shown[4] == "クライアント,認可サーバー"
+        assert shown[5] == "123,1,3"
+    }
+}

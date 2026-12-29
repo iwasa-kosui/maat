@@ -70,6 +70,15 @@ import type { questions } from "./library.maat";
 export const assessed: (typeof questions)["extension-scope"]["options"]["reject"]["assessed"] = ["fairness"];
 ```
 
+制約を定義した論点と決定の DSL のファイルは、`constraints` と `ConstraintId` も公開します。各制約は、強さを `level` に、確認の状態を `verification` に、出典を `source` に持ちます。対象者を指定した制約は、`audience` も持ちます。選択肢の型は、適合する制約を `satisfies` に、違反する制約を `violates` に持ちます。論点の型は、指定した制約を `constraints` に、適用外の制約を `exempted` に持ちます。定義のない制約への参照は、制約の定義が1件もないファイルでも型エラーになります。
+
+```ts
+import type { constraints, questions } from "./library.maat";
+
+export const level: (typeof constraints)["any-port"]["level"] = "must";
+export const violated: (typeof questions)["port"]["options"]["exact"]["violates"] = ["any-port"];
+```
+
 RDRA の DSL のファイルは、要素の種類ごとの一覧を公開します。一覧の名前は `actors` や `usecases` です。識別子の型の名前は `ActorId` や `UsecaseId` です。全ての要素の識別子の型は `ElementId` です。
 
 計画の DSL のファイルは、次の名前を公開します。

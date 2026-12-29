@@ -81,12 +81,13 @@ pub fn withdraw(
 pub fn reaffirm(
     expected: maat.history.Sequence,
     question: maat.core.QuestionId,
+    deviations: Vec<maat.core.Deviation>,
 ) -> Snapshot needs { ModelStore, HistoryStore, Timekeeper } fails { AppError } {
     claim()?
     defer HistoryStore.release()
     let session = synchronize_at(expected)?
     let at = Timekeeper.now()
-    let (workspace, record) = session.manuscript.workspace().to_owned().reaffirm(question, at) catch {
+    let (workspace, record) = session.manuscript.workspace().to_owned().reaffirm(question, deviations, at) catch {
         violation => fail AppError.Refused(violation.clone()),
     }
     record_decision(move session, at, move workspace, move record)?
@@ -104,6 +105,49 @@ pub fn reopen(
         violation => fail AppError.Refused(violation.clone()),
     }
     record_decision(move session, at, move workspace, move record)?
+}
+
+/// 人の制約の操作。確認の状態を変える操作と適用外の操作を含むので、AgentDesk には含めない
+pub enum ConstraintEdit {
+    Add(maat.core.ConstraintContent),
+    Verify(maat.core.ConstraintId),
+    Remove(maat.core.ConstraintId),
+    Exempt { question: maat.core.QuestionId, exemption: maat.core.Exemption },
+    Revoke { question: maat.core.QuestionId, constraint: maat.core.ConstraintId },
+    Import { incoming: Vec<maat.core.Constraint>, choices: Vec<maat.core.Resolve> },
+}
+
+pub fn edit_constraints(
+    expected: maat.history.Sequence,
+    edit: ConstraintEdit,
+) -> Snapshot needs { ModelStore, HistoryStore, Timekeeper } fails { AppError } {
+    claim()?
+    defer HistoryStore.release()
+    let session = synchronize_at(expected)?
+    let at = Timekeeper.now()
+    let before = session.manuscript.workspace().to_owned()
+    let (workspace, records) = constrained(before.clone(), edit, at) catch {
+        violation => fail AppError.Refused(violation.clone()),
+    }
+    // 内容が変わらない取り込みを記録すると、直前の変更を取り消せなくなる
+    if workspace == before { return Snapshot.new(session.trail.version(), workspace, []) }
+    let after = rendered(session.manuscript, workspace)
+    commit(move session, at, .HumanConstraint, move workspace, move after, move records, [])?
+}
+
+priv fn constrained(
+    move workspace: maat.workspace.Workspace,
+    edit: ConstraintEdit,
+    at: maat.core.Timestamp,
+) -> (maat.workspace.Workspace, Vec<maat.core.HistoryRecord>) fails { maat.core.Violation } {
+    match edit {
+        .Add(content) => workspace.add_constraint(content.clone(), at)?,
+        .Verify(id) => workspace.verify_constraint(id, at)?,
+        .Remove(id) => workspace.remove_constraint(id, at)?,
+        .Exempt { question, exemption } => workspace.exempt(question, exemption.clone(), at)?,
+        .Revoke { question, constraint } => workspace.revoke_exemption(question, constraint, at)?,
+        .Import { incoming, choices } => workspace.import_constraints(incoming, choices, at)?,
+    }
 }
 
 priv fn record_decision(

@@ -1,0 +1,453 @@
+namespace maat.web
+
+@derive(std.Json)
+priv struct WireLinked {
+    id: str
+    title: str
+}
+
+@derive(std.Json)
+priv struct WireConstraint {
+    id: str
+    statement: str
+    kind: str
+    source: str
+    url: str
+    audience: str
+    level: str
+    verified: bool
+    state: str
+    elements: Vec<str>
+    requirements: Vec<str>
+    questions: Vec<WireLinked>
+}
+
+@derive(std.Json)
+priv struct WireCite {
+    id: str
+    statement: str
+    source: str
+    audience: str
+    level: str
+    verified: bool
+}
+
+@derive(std.Json)
+priv struct WireUnjudged {
+    option: str
+    cite: WireCite
+}
+
+@derive(std.Json)
+priv struct WireSlot {
+    cite: WireCite
+    reason: str
+}
+
+@derive(std.Json)
+priv struct WireGate {
+    forbidden: Vec<WireCite>
+    unconfirmed: Vec<WireCite>
+    unjudged: Vec<WireUnjudged>
+    deviations: Vec<WireSlot>
+}
+
+@derive(std.Json)
+priv struct WireRuledOption {
+    id: str
+    label: str
+    notes: Vec<str>
+    gate: WireGate
+}
+
+@derive(std.Json)
+priv struct WireRuling {
+    question: str
+    narrowing: str
+    applied: Vec<WireCite>
+    exempted: Vec<WireSlot>
+    options: Vec<WireRuledOption>
+}
+
+priv fn cite_of(constraint: maat.core.Constraint) -> WireCite {
+    let content = constraint.content().to_owned()
+    WireCite {
+        id: content.id().as_str().to_owned(),
+        statement: content.statement().as_str().to_owned(),
+        source: maat.views.source_label(content.citation().to_owned()),
+        audience: audience_of(content),
+        level: maat.views.strength_label(content.strength()),
+        verified: constraint.verification() == .Verified,
+    }
+}
+
+priv fn audience_of(content: maat.core.ConstraintContent) -> str {
+    if content.audience() is .Some(audience) { return audience.as_str().to_owned() }
+    ""
+}
+
+priv fn cite_in(bearing: maat.core.Bearing, id: maat.core.ConstraintId) -> Option<WireCite> {
+    for constraint in bearing.constraints() {
+        if constraint.id() == id { return .Some(cite_of(constraint)) }
+    }
+    .None
+}
+
+// 逸脱の理由は採用案についての理由なので、resolution も返して採用案と照合する
+priv fn recorded_resolution(decision: maat.core.Decision) -> Option<maat.core.Resolution> {
+    let found: Option<maat.core.Resolution> = .None
+    match decision {
+        .Decided(state) => found = .Some(state.resolution().to_owned()),
+        .NeedsReview(state) => found = .Some(state.previous().to_owned()),
+        .Drafted(state) => {
+            if state.origin() is .UnderReview { previous, .. } { found = .Some(previous.clone()) }
+        },
+        .Considering(_) | .Withdrawn(_) => {},
+    }
+    found
+}
+
+priv fn gate_of(
+    bearing: maat.core.Bearing,
+    question: maat.core.Question,
+    option: maat.core.OptionId,
+    recorded: Option<maat.core.Resolution>,
+) -> WireGate {
+    let gate = WireGate { forbidden: [], unconfirmed: [], unjudged: [], deviations: [] }
+    for hurdle in bearing.hurdles(question, option) {
+        match hurdle {
+            .Forbidden(id) => {
+                if cite_in(bearing, id) is .Some(cite) { gate.forbidden.push(cite.clone()) }
+            },
+            .Unconfirmed(id) => {
+                if cite_in(bearing, id) is .Some(cite) { gate.unconfirmed.push(cite.clone()) }
+            },
+            .Unjudged { option: judged, constraint } => {
+                if cite_in(bearing, constraint) is .Some(cite) {
+                    gate.unjudged.push(WireUnjudged { option: option_label(question, judged), cite: cite.clone() })
+                }
+            },
+            .Deviates(id) => {
+                let reason = ""
+                if recorded is .Some(resolution) && resolution.adopted() == option {
+                    for deviation in resolution.deviations() {
+                        if deviation.constraint() == id { reason = deviation.reason().as_str().to_owned() }
+                    }
+                }
+                if cite_in(bearing, id) is .Some(cite) { gate.deviations.push(WireSlot { cite: cite.clone(), reason }) }
+            },
+        }
+    }
+    gate
+}
+
+priv fn notes_of(gate: WireGate) -> Vec<str> {
+    let notes: Vec<str> = []
+    for cite in gate.forbidden { notes.push("採用できません。${cite.level}の制約に違反: ${cite.source}") }
+    for cite in gate.unconfirmed { notes.push("未確認の制約に違反: ${cite.source}") }
+    for slot in gate.deviations { notes.push("推奨からの逸脱: ${slot.cite.source}") }
+    notes
+}
+
+priv fn narrowing_word(narrowing: maat.core.Narrowing) -> str {
+    match narrowing {
+        .Open => "",
+        .Determined(_) => "制約により確定",
+        .Unsettled(_) => "残る案は確認が必要",
+        .NoneConforms => "適合する案なし",
+    }.clone()
+}
+
+priv fn wire_rulings(workspace: maat.workspace.Workspace) -> Vec<WireRuling> {
+    let found: Vec<WireRuling> = []
+    let model = workspace.decisions()
+    for entry in model.entries() {
+        let question = entry.question().to_owned()
+        let bearing = model.bearing(question)
+        if bearing.constraints().is_empty() && bearing.waived().is_empty() { continue }
+        let recorded = recorded_resolution(entry.decision().to_owned())
+        let options: Vec<WireRuledOption> = []
+        for alternative in question.alternatives() {
+            let gate = gate_of(bearing, question, alternative.id().to_owned(), recorded)
+            options.push(WireRuledOption {
+                id: alternative.id().as_str().to_owned(),
+                label: alternative.label().as_str().to_owned(),
+                notes: notes_of(gate),
+                gate,
+            })
+        }
+        found.push(WireRuling {
+            question: question.id().as_str().to_owned(),
+            narrowing: narrowing_word(bearing.narrowing(question)),
+            applied: [cite_of(c) for c in bearing.constraints()],
+            exempted: [
+                WireSlot { cite: cite_of(w.constraint().to_owned()), reason: w.reason().as_str().to_owned() }
+                for w in bearing.waived()
+            ],
+            options,
+        })
+    }
+    found
+}
+
+priv fn wire_constraint(workspace: maat.workspace.Workspace, constraint: maat.core.Constraint) -> WireConstraint {
+    let content = constraint.content().to_owned()
+    let citation = content.citation().to_owned()
+    let url = ""
+    if citation.address() is .Some(address) { url = address.as_str().to_owned() }
+    let requirements: Vec<str> = [requirement_text(workspace, r) for r in content.requirements()]
+    let questions: Vec<WireLinked> = []
+    let model = workspace.decisions()
+    for entry in model.entries() {
+        let question = entry.question().to_owned()
+        let bearing = model.bearing(question)
+        let related = bearing.constraints().any({ c => c.id() == content.id() })
+            || bearing.waived().any({ w => w.constraint().id() == content.id() })
+        if related {
+            questions.push(WireLinked { id: question.id().as_str().to_owned(), title: question.title().as_str().to_owned() })
+        }
+    }
+    WireConstraint {
+        id: content.id().as_str().to_owned(),
+        statement: content.statement().as_str().to_owned(),
+        kind: maat.views.constraint_kind_label(content.kind()),
+        source: maat.views.source_label(citation),
+        url,
+        audience: audience_of(content),
+        level: maat.views.strength_label(content.strength()),
+        verified: constraint.verification() == .Verified,
+        state: maat.views.verification_label(constraint.verification()),
+        elements: [element_name(workspace, e) for e in content.elements()],
+        requirements,
+        questions,
+    }
+}
+
+priv fn wire_constraints(workspace: maat.workspace.Workspace) -> Vec<WireConstraint> {
+    [wire_constraint(workspace, c) for c in workspace.decisions().constraints()]
+}
+
+@derive(std.Json)
+priv struct WireAddConstraint {
+    version: u64
+    id: str
+    statement: str
+    kind: str
+    document: str
+    section: str
+    url: str
+    audience: str
+    level: str
+    elements: str
+    requirements: str
+}
+
+@derive(std.Json)
+priv struct WireConstraintOp {
+    version: u64
+    constraint: str
+}
+
+@derive(std.Json)
+priv struct WireExempt {
+    version: u64
+    question: str
+    constraint: str
+    reason: str
+}
+
+@derive(std.Json)
+priv struct WireRevoke {
+    version: u64
+    question: str
+    constraint: str
+}
+
+@derive(std.Json)
+priv struct WireImport {
+    version: u64
+    source: str
+    replace: Vec<str>
+    keep: Vec<str>
+}
+
+@derive(std.Json)
+priv struct WirePasted { source: str }
+
+@derive(std.Json)
+priv struct WireSide {
+    statement: str
+    kind: str
+    source: str
+    url: str
+    audience: str
+    level: str
+    state: str
+    targets: str
+}
+
+@derive(std.Json)
+priv struct WireIncoming {
+    id: str
+    status: str
+    before: Option<WireSide>
+    after: WireSide
+}
+
+@derive(std.Json)
+priv struct WirePreview {
+    version: u64
+    entries: Vec<WireIncoming>
+}
+
+priv fn is_constraint_route(route: u32) -> bool {
+    route == ROUTE_CONSTRAINT_ADD || route == ROUTE_CONSTRAINT_VERIFY || route == ROUTE_CONSTRAINT_REMOVE
+        || route == ROUTE_EXEMPT || route == ROUTE_REVOKE || route == ROUTE_IMPORT
+}
+
+priv fn constraint_id(raw: str) -> maat.core.ConstraintId fails { Refusal } {
+    maat.core.ConstraintId.parse(raw.trim()) catch { _invalid => fail bad_input("制約の識別子は小文字の英数字とハイフンで入力してください") }
+}
+
+priv fn named(raw: str, label: str) -> maat.core.DisplayName fails { Refusal } {
+    maat.core.DisplayName.parse(raw.trim()) catch { _blank => fail bad_input("${label}を入力してください") }
+}
+
+priv fn listed_words(raw: str) -> Vec<str> {
+    let found: Vec<str> = []
+    for part in raw.split(",") {
+        for piece in part.split("、") {
+            if !piece.trim().is_empty() { found.push(piece.trim()) }
+        }
+    }
+    found
+}
+
+priv fn added_content(wire: WireAddConstraint) -> maat.core.ConstraintContent fails { Refusal } {
+    let kind: Option<maat.core.ConstraintKind> = .None
+    for candidate in maat.core.ConstraintKind.all() {
+        if maat.dsl.parser.constraint_kind_word(candidate).as_str() == wire.kind { kind = .Some(candidate) }
+    }
+    let .Some(found_kind) = kind else { fail bad_input("種別を選択してください") }
+    let level: Option<maat.core.Strength> = .None
+    for candidate in maat.core.Strength.all() {
+        if maat.dsl.parser.strength_word(candidate).as_str() == wire.level { level = .Some(candidate) }
+    }
+    let .Some(found_level) = level else { fail bad_input("強さを選択してください") }
+    let address: Option<maat.core.WebAddress> = .None
+    if !wire.url.trim().is_empty() {
+        address = .Some(maat.core.WebAddress.parse(wire.url.trim()) catch {
+            _invalid => fail bad_input("URL は http か https で始まる形で入力してください")
+        })
+    }
+    let elements: Vec<maat.core.ElementRef> = []
+    for raw in listed_words(wire.elements) {
+        elements.push(maat.core.ElementRef.parse(raw) catch { _invalid => fail bad_input("適用対象の要素の識別子が正しくありません") })
+    }
+    let requirements: Vec<maat.core.RequirementId> = []
+    for raw in listed_words(wire.requirements) {
+        requirements.push(maat.core.RequirementId.parse(raw) catch { _invalid => fail bad_input("適用対象の要求の識別子が正しくありません") })
+    }
+    let citation = maat.core.Citation.new(named(wire.document, "出典の文書名")?, named(wire.section, "出典の節や条")?, move address)
+    let audience: Option<maat.core.DisplayName> = .None
+    if !wire.audience.trim().is_empty() { audience = .Some(named(wire.audience, "対象者")?) }
+    let built = maat.core.ConstraintContent.new(
+        constraint_id(wire.id)?,
+        prose(wire.statement, "内容")?,
+        found_kind,
+        move citation,
+        found_level,
+        move elements,
+        move requirements,
+    ) catch { _repeated => fail bad_input("適用対象が重複しています") }
+    built.addressed(move audience)
+}
+
+priv fn fragment_of(source: str) -> Vec<maat.core.Constraint> fails { Refusal } {
+    let parsed = try maat.dsl.assembler.constraint_fragment(maat.dsl.lexer.Source.from_str(source))
+    match move parsed {
+        .Ok(found) => {
+            if found.is_empty() { fail bad_input("取り込む制約がありません") }
+            found.clone()
+        },
+        .Err(fault) => fail bad_input(fragment_message(fault.clone())),
+    }
+}
+
+priv fn fragment_message(fault: maat.dsl.assembler.FragmentFault) -> str {
+    match fault {
+        .Syntax(error) =>
+            "${error.span.line.to_u64()} 行 ${error.span.column.to_u64()} 列: 構文の誤りです。${expectation_word(error.expected)}が必要です",
+        .Refused(rejection) => "${rejection.span.line.to_u64()} 行: ${violation_message(rejection.violation)}",
+        .NotOnlyConstraints(span) => "${span.line.to_u64()} 行: 取り込めるのは制約の定義だけです",
+    }
+}
+
+priv fn constraint_command(route: u32, body: str) -> Command fails { Refusal } {
+    let (version, edit): (u64, maat.app.ConstraintEdit) = if route == ROUTE_CONSTRAINT_ADD {
+        let wire = decode<WireAddConstraint>(body)?
+        (wire.version, .Add(added_content(wire)?))
+    } else if route == ROUTE_CONSTRAINT_VERIFY || route == ROUTE_CONSTRAINT_REMOVE {
+        let wire = decode<WireConstraintOp>(body)?
+        let id = constraint_id(wire.constraint)?
+        (wire.version, if route == ROUTE_CONSTRAINT_VERIFY { .Verify(id) } else { .Remove(id) })
+    } else if route == ROUTE_EXEMPT {
+        let wire = decode<WireExempt>(body)?
+        let exemption = maat.core.Exemption.new(constraint_id(wire.constraint)?, prose(wire.reason, "適用外の理由")?)
+        (wire.version, .Exempt { question: question_id(wire.question)?, exemption })
+    } else if route == ROUTE_REVOKE {
+        let wire = decode<WireRevoke>(body)?
+        (wire.version, .Revoke { question: question_id(wire.question)?, constraint: constraint_id(wire.constraint)? })
+    } else {
+        let wire = decode<WireImport>(body)?
+        let choices: Vec<maat.core.Resolve> = []
+        for raw in wire.replace { choices.push(.Replace(constraint_id(raw)?)) }
+        for raw in wire.keep { choices.push(.Keep(constraint_id(raw)?)) }
+        (wire.version, .Import { incoming: fragment_of(wire.source)?, choices })
+    }
+    Command { expected: maat.history.Sequence.from_u64(version), op: .Constraints(edit) }
+}
+
+priv fn side_of(constraint: maat.core.Constraint) -> WireSide {
+    let content = constraint.content().to_owned()
+    let citation = content.citation().to_owned()
+    let url = ""
+    if citation.address() is .Some(address) { url = address.as_str().to_owned() }
+    let targets: Vec<str> = [e.as_str().to_owned() for e in content.elements()]
+    for requirement in content.requirements() { targets.push(requirement.as_str().to_owned()) }
+    WireSide {
+        statement: content.statement().as_str().to_owned(),
+        kind: maat.views.constraint_kind_label(content.kind()),
+        source: maat.views.source_label(citation),
+        url,
+        audience: audience_of(content),
+        level: maat.views.strength_label(content.strength()),
+        state: maat.views.verification_label(constraint.verification()),
+        targets: std.text.join(targets, "、"),
+    }
+}
+
+priv fn preview_reply(body: str) -> http.Response
+    needs { maat.app.ModelStore, maat.app.HistoryStore, maat.app.Timekeeper, std.sys.Clock }
+    fails { Refusal }
+{
+    let wire = decode<WirePasted>(body)?
+    let incoming = fragment_of(wire.source)?
+    let loaded = try current()
+    let snapshot = match move loaded {
+        .Ok(found) => found,
+        .Err(error) => fail app_refusal(error),
+    }
+    let entries: Vec<WireIncoming> = []
+    for entry in snapshot.workspace().decisions().compare_constraints(incoming) {
+        let (status, before, after): (str, Option<maat.core.Constraint>, maat.core.Constraint) = match entry {
+            .Added(found) => ("added", .None, found.clone()),
+            .Unchanged(found) => ("unchanged", .None, found.clone()),
+            .Conflicting { before, after } => ("conflicting", .Some(before.clone()), after.clone()),
+        }
+        let previous: Option<WireSide> = .None
+        if before is .Some(found) { previous = .Some(side_of(found)) }
+        entries.push(WireIncoming { id: after.id().as_str().to_owned(), status: status.clone(), before: previous, after: side_of(after) })
+    }
+    json_reply(200, std.json.encode(WirePreview { version: snapshot.version().to_u64(), entries }))
+}

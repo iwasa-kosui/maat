@@ -42,11 +42,33 @@ priv struct WireAssessment {
 }
 
 @derive(std.Json)
+priv struct WireCompliance {
+    constraint_id: str
+    verdict: str
+    reason: Option<str>
+}
+
+@derive(std.Json)
+priv struct WireConstraint {
+    id: str
+    statement: str
+    kind: str
+    document: str
+    section: str
+    url: Option<str>
+    audience: Option<str>
+    level: str
+    elements: Option<Vec<str>>
+    requirements: Option<Vec<str>>
+}
+
+@derive(std.Json)
 priv struct WireOption {
     id: str
     label: str
     affects: Option<Vec<str>>
     assessments: Option<Vec<WireAssessment>>
+    compliances: Option<Vec<WireCompliance>>
 }
 
 @derive(std.Json)
@@ -73,6 +95,7 @@ priv struct WireQuestion {
     assumptions: Option<Vec<WireAssumption>>
     evidence: Option<Vec<WireEvidence>>
     phase: Option<str>
+    constraints: Option<Vec<str>>
 }
 
 @derive(std.Json)
@@ -157,6 +180,9 @@ priv struct WireOperation {
     voices: Option<WireVoices>
     accepted: Option<str>
     said: Option<str>
+    constraint: Option<WireConstraint>
+    constraint_id: Option<str>
+    compliance: Option<WireCompliance>
 }
 
 @derive(std.Json)
@@ -546,6 +572,21 @@ priv fn tagged_operation(tag: OperationTag, wire: WireOperation) -> maat.workspa
         .RemoveFigure => maat.workspace.Operation.RemoveFigure(figure_id(required(wire.id, "id")?)?),
         .DraftDecision => maat.workspace.Operation.DraftDecision { question: asked(wire)?, proposal: draft_of(wire)? },
         .ClearDraft => maat.workspace.Operation.ClearDraft(asked(wire)?),
+        .AddConstraint => maat.workspace.Operation.AddConstraint(constraint_of(wire.constraint)?),
+        .ReplaceConstraint => maat.workspace.Operation.ReplaceConstraint(constraint_of(wire.constraint)?),
+        .RemoveConstraint => maat.workspace.Operation.RemoveConstraint(constraint_id(required(wire.id, "id")?)?),
+        .ApplyConstraint => maat.workspace.Operation.ApplyConstraint { question: asked(wire)?, constraint: named_constraint(wire)? },
+        .UnapplyConstraint => maat.workspace.Operation.UnapplyConstraint { question: asked(wire)?, constraint: named_constraint(wire)? },
+        .SetCompliance => maat.workspace.Operation.SetCompliance {
+            question: asked(wire)?,
+            alternative: assessed_option(wire)?,
+            compliance: compliance_in(wire)?,
+        },
+        .RemoveCompliance => maat.workspace.Operation.RemoveCompliance {
+            question: asked(wire)?,
+            alternative: assessed_option(wire)?,
+            constraint: named_constraint(wire)?,
+        },
     }
 }
 
@@ -772,12 +813,80 @@ priv fn alternative_of(wire: WireOption) -> maat.core.Alternative fails { Defect
     let id = option_id(wire.id)?
     let name = label(wire.label, "label")?
     let affects = element_ids(wire.affects)?
-    maat.core.Alternative.new(move id, move name, move affects, move assessments) catch {
+    let built = maat.core.Alternative.new(move id, move name, move affects, move assessments) catch {
         violation => {
             let field = if violation is .Duplicate(.Assessment { .. }) { "assessments" } else { "affects" }
             fail invalid(field)
         },
     }
+    let compliances: Vec<maat.core.Compliance> = []
+    if wire.compliances is .Some(items) {
+        for item in items { compliances.push(compliance_of(item)?) }
+    }
+    maat.core.Alternative.complying(move built, move compliances) catch {
+        _repeated => fail invalid("compliances"),
+    }
+}
+
+priv fn compliance_of(wire: WireCompliance) -> maat.core.Compliance fails { Defect } {
+    let reason = optional_prose(wire.reason, "reason")?
+    let verdict: maat.core.Verdict = if wire.verdict == "satisfies" {
+        .Satisfies(reason)
+    } else if wire.verdict == "violates" {
+        let .Some(why) = move reason else { fail Defect { detail: "violates には reason が必要です" } }
+        .Violates(why.clone())
+    } else {
+        fail invalid("verdict")
+    }
+    maat.core.Compliance.new(constraint_id(wire.constraint_id)?, move verdict)
+}
+
+priv fn constraint_id(raw: str) -> maat.core.ConstraintId fails { Defect } {
+    maat.core.ConstraintId.parse(raw) catch { _bad => fail not_identifier(raw) }
+}
+
+priv fn named_constraint(wire: WireOperation) -> maat.core.ConstraintId fails { Defect } {
+    constraint_id(required(wire.constraint_id, "constraint_id")?)?
+}
+
+priv fn compliance_in(wire: WireOperation) -> maat.core.Compliance fails { Defect } {
+    let .Some(found) = wire.compliance else { fail missing("compliance") }
+    compliance_of(found)?
+}
+
+priv fn constraint_of(value: Option<WireConstraint>) -> maat.core.ConstraintContent fails { Defect } {
+    let .Some(wire) = value else { fail missing("constraint") }
+    let kind: Option<maat.core.ConstraintKind> = .None
+    for candidate in maat.core.ConstraintKind.all() {
+        if maat.dsl.parser.constraint_kind_word(candidate).as_str() == wire.kind { kind = .Some(candidate) }
+    }
+    let .Some(found_kind) = kind else { fail invalid("kind") }
+    let level: Option<maat.core.Strength> = .None
+    for candidate in maat.core.Strength.all() {
+        if maat.dsl.parser.strength_word(candidate).as_str() == wire.level { level = .Some(candidate) }
+    }
+    let .Some(found_level) = level else { fail invalid("level") }
+    let address: Option<maat.core.WebAddress> = .None
+    if wire.url is .Some(raw) {
+        address = .Some(maat.core.WebAddress.parse(raw) catch { _invalid => fail Defect { detail: "url は http か https で始まる URL を指定してください" } })
+    }
+    let citation = maat.core.Citation.new(label(wire.document, "document")?, label(wire.section, "section")?, move address)
+    let requirements: Vec<maat.core.RequirementId> = []
+    for raw in texts(wire.requirements) { requirements.push(requirement_id(raw)?) }
+    let audience: Option<maat.core.DisplayName> = .None
+    if wire.audience is .Some(raw) { audience = .Some(label(raw, "audience")?) }
+    let built = maat.core.ConstraintContent.new(
+        constraint_id(wire.id)?,
+        prose(wire.statement, "statement")?,
+        found_kind,
+        move citation,
+        found_level,
+        element_ids(wire.elements)?,
+        move requirements,
+    ) catch {
+        _repeated => fail Defect { detail: "適用対象が重複しています" },
+    }
+    built.addressed(move audience)
 }
 
 priv fn assessment_of(wire: WireAssessment) -> maat.core.Assessment fails { Defect } {
@@ -866,7 +975,11 @@ priv fn question_of(value: Option<WireQuestion>) -> maat.core.Question fails { D
     ) catch {
         _refused => fail Defect { detail: "論点の中の識別子が重複しているか、根拠か評価が存在しない選択肢や評価基準を指しています" },
     }
-    built.in_phase(phase)
+    let applied: Vec<maat.core.ConstraintId> = []
+    for raw in texts(wire.constraints) { applied.push(constraint_id(raw)?) }
+    maat.core.Question.under(built.in_phase(phase), move applied, []) catch {
+        _repeated => fail invalid("constraints"),
+    }
 }
 
 priv fn view_of(arguments: str) -> maat.app.ToolRequest fails { Defect } {

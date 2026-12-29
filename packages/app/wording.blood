@@ -60,6 +60,10 @@ priv fn attention_text(found: maat.plan.Attention) -> str {
         .EpicWithoutTasks(epic) => "エピック ${epic.as_str()} が基づく決定は決定済みですが、タスクがありません",
         .DecisionWithoutWork(question) =>
             "論点 ${question.as_str()} は決定済みですが、どのエピックと中止していないタスクも基づいていません",
+        .ConstraintUnconfirmed { constraint, questions } => {
+            let ids = std.text.join([q.as_str().to_owned() for q in questions], "、")
+            "制約 ${constraint.as_str()} は未確認の必須か禁止の制約です。関係する論点は $ids です"
+        },
     }
 }
 
@@ -159,6 +163,8 @@ priv fn subject_text(subject: maat.core.Subject) -> str {
         .Evidence(id) => "根拠 ${id.as_str()}",
         .Element(id) => "要素 ${id.as_str()}",
         .Parked(id) => "保留事項 ${id.as_str()}",
+        .Constraint(id) => "制約 ${id.as_str()}",
+        .Compliance { option, constraint } => "選択肢 ${option.as_str()} の制約 ${constraint.as_str()} の判定",
     }
 }
 
@@ -177,7 +183,28 @@ priv fn decision_violation_text(violation: maat.core.Violation) -> str {
         .CriterionInUse { question, criterion, option } =>
             "評価基準 ${criterion.as_str()} は論点 ${question.as_str()} の選択肢 ${option.as_str()} に評価が残っているため削除できません",
         .ParkedSettled(id) => "保留事項 ${id.as_str()} は検討開始済みか対象外です",
+        .ConstraintViolated { option, constraint, citation, .. } =>
+            "選択肢 ${option.as_str()} は確認済みの制約 ${constraint.as_str()} に違反するため、決定案にも決定にもできません。出典は ${citation_text(citation)} です",
+        .ConstraintUnconfirmed { option, constraint, .. } =>
+            "選択肢 ${option.as_str()} が違反する制約 ${constraint.as_str()} は未確認です。利用者が画面で出典を確認する必要があります",
+        .ComplianceMissing { option, constraint, .. } =>
+            "選択肢 ${option.as_str()} が制約 ${constraint.as_str()} に適合するかを判定していません。set_compliance で判定してください",
+        .DeviationUnexplained { option, constraint, .. } =>
+            "選択肢 ${option.as_str()} は制約 ${constraint.as_str()} から逸脱します。逸脱の理由は利用者が画面で入力します",
+        .ConstraintLocked(id) =>
+            "制約 ${id.as_str()} は確認済みです。変更と削除は利用者が画面で実行します",
+        .ConstraintAlreadyVerified(id) => "制約 ${id.as_str()} は確認済みです",
+        .JudgementLocked { option, constraint, .. } =>
+            "選択肢 ${option.as_str()} は確認済みの制約 ${constraint.as_str()} に違反すると判定した案に当たります。判定の取り消しと選択肢の削除と同じ名称の案の追加はできません。適用外の判断は利用者が実行します",
+        .ConstraintNotApplied { question, constraint } =>
+            "論点 ${question.as_str()} に制約 ${constraint.as_str()} は適用されていません",
+        .RequirementConstrained { requirement, constraint } =>
+            "要求 ${requirement.as_str()} は制約 ${constraint.as_str()} の適用対象のため削除できません",
     }
+}
+
+priv fn citation_text(citation: maat.core.Citation) -> str {
+    "${citation.document().as_str()} ${citation.section().as_str()}"
 }
 
 priv fn element_violation_text(violation: maat.rdra.Violation) -> str {
@@ -272,6 +299,18 @@ pub fn confirm_fault_text(fault: maat.core.ConfirmFault) -> str {
         .CostMissing => "デメリットを入力してください",
         .Repeated => "同じ論点が2回指定されています",
         .UnknownOption(_) => "案の選択肢が論点にありません",
+        .Constrained(violation) => constraint_fault_text(violation),
+    }.clone()
+}
+
+// 画面の確定の操作に出すので、識別子ではなく次の操作を示す
+priv fn constraint_fault_text(violation: maat.core.Violation) -> str {
+    match violation {
+        .ConstraintViolated { citation, .. } => "制約に違反する案は決定できません。出典は ${citation_text(citation)} です",
+        .ConstraintUnconfirmed { .. } => "違反する制約が未確認です。出典を確認してください",
+        .ComplianceMissing { .. } => "制約への適合を判定していない案があります",
+        .DeviationUnexplained { .. } => "逸脱の理由を入力してください",
+        _ => "制約により決定できません",
     }.clone()
 }
 
@@ -439,5 +478,20 @@ pub fn prompt_violation_text(violation: maat.workspace.PromptViolation) -> str {
         .RepeatedDraft(question) => "確認する論点 ${question.as_str()} が重複しています",
         .NotDrafted(question) =>
             "論点 ${question.as_str()} には決定案がありません。draft_decision で案を作ってから指定してください",
+        .NarrowedByConstraints { question, narrowing } => narrowed_text(question, narrowing),
+        .ExcludedChoice { option, constraint } =>
+            "選択肢 ${option.as_str()} は確認済みの制約 ${constraint.as_str()} に違反するので、ほかの案と並べて示せません。choices から外してください",
+        .UncheckedChoice(label) =>
+            "この論点には制約に違反する案があります。選択肢「${label.as_str()}」に option_id を指定してください",
     }
+}
+
+priv fn narrowed_text(question: maat.core.QuestionId, narrowing: maat.core.Narrowing) -> str {
+    let found = match narrowing {
+        .Determined(option) => "適合する案は ${option.as_str()} だけです。choices を指定せず、制約と出典を reply に示して draft_decision で決定案にするか、次の論点に進んでください",
+        .Unsettled(option) => "残る案は ${option.as_str()} だけですが、制約への適合を確認できていません。choices を指定せず、判定か出典の確認が必要なことを reply で伝えてください",
+        .NoneConforms => "適合する案がありません。choices を指定せず、そのことを reply で伝えて、適合する選択肢を追加してください",
+        .Open => "選択肢を示せません",
+    }
+    "論点 ${question.as_str()} は制約により選ばせる内容がありません。$found"
 }

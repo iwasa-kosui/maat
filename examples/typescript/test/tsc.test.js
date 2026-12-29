@@ -59,6 +59,15 @@ const cases = [
       "test/fixtures/plan-references/plan.maat:6:13 TS2339",
     ],
   ],
+  ["test/fixtures/constraints", ["test/fixtures/constraints/index.ts:9:14 TS2322", "test/fixtures/constraints/model.maat:23:15 TS2339"]],
+  [
+    "test/fixtures/undefined-constraints",
+    [
+      "test/fixtures/undefined-constraints/model.maat:6:14 TS2339",
+      "test/fixtures/undefined-constraints/model.maat:7:10 TS2339",
+      "test/fixtures/undefined-constraints/model.maat:9:15 TS2339",
+    ],
+  ],
   ["test/fixtures/unused", ["test/fixtures/unused/index.ts:6:7 TS6133"]],
 ];
 

@@ -7,10 +7,11 @@ import { renderCard, renderHistory, renderRecords } from "./chat.js";
 import { focusModel, place, renderDrafts, renderFocus, renderHeld, unplace } from "./focus.js";
 import { heading, renderList, renderMenu, renderPhases } from "./menu.js";
 import { editOf, reviewDrafts } from "./review.js";
+import { deviationsOf, forgetReasons, importRequest, renderConstraints } from "./constraints.js";
 import { planActions, renderPlanHead, renderPlanNotices, renderPlanStage, startPlan } from "./plan.js";
 
 const $ = (id) => document.getElementById(id);
-const PAGES = ["questions", "models", "phase", "records", "history"];
+const PAGES = ["questions", "constraints", "models", "phase", "records", "history"];
 let state = null;
 let plan = null;
 let content = { kind: "loading" };
@@ -65,6 +66,13 @@ const ui = {
   faults: new Map(),
   discarding: null,
   refocus: false,
+  deviations: new Map(),
+  exempting: null,
+  deleting: null,
+  folds: new Set(),
+  addForm: { id: "", statement: "", kind: "standard", level: "must", document: "", section: "", url: "", audience: "", elements: "", requirements: "" },
+  audience: null,
+  importForm: { source: "", preview: null, choices: new Map() },
   figure: { key: "", query: "", content: null },
 };
 
@@ -264,6 +272,7 @@ function paintScreen() {
     for (const id of ["tabs", "review", "card"]) render($(id), "none", () => []);
     if (kind === "history") renderHistory($("stage"), state.conversation, actions, "history", "チャット履歴はありません");
     else if (kind === "records") renderRecords($("stage"), state, ui, actions);
+    else if (kind === "constraints") renderConstraints($("stage"), state, ui, actions);
     else renderList($("stage"), state, ui.view, actions);
   } else {
     renderHead($("title"), $("tabs"), state, ui, actions);
@@ -407,6 +416,8 @@ async function load() {
   if (ticket !== loads) return;
   if (alerted.source === "load") fail(null);
   const previous = state?.question?.id;
+  const topic = state?.focus.asked?.topic;
+  if (topic && topic !== next.focus.asked?.topic) forgetReasons(ui, topic);
   state = next;
   plan = planned;
   adopt(state.agent);
@@ -416,6 +427,7 @@ async function load() {
     ui.previous = undefined;
   }
   if (state.question?.id !== previous) {
+    if (previous) forgetReasons(ui, previous);
     resetForm();
     takeDraft(state.question?.draft);
     ui.questionId = state.question?.id || "";
@@ -605,10 +617,74 @@ const actions = {
     paint();
   },
   decide() {
-    operate("/api/decide", { question: state.question.id, option: ui.pick, reason: ui.reason, accepted: ui.accepted });
+    const question = state.question.id;
+    const deviations = deviationsOf(ui, state, question, ui.pick);
+    operate("/api/decide", { question, option: ui.pick, reason: ui.reason, accepted: ui.accepted, deviations })
+      .then((done) => done && forgetReasons(ui, question));
   },
   withdraw: () => operate("/api/withdraw", { question: state.question.id, reason: ui.withdrawReason }),
-  reaffirm: () => operate("/api/reaffirm", { question: state.question.id }),
+  async reaffirm() {
+    const question = state.question.id;
+    const deviations = deviationsOf(ui, state, question, state.question.resolution.option);
+    if (await operate("/api/reaffirm", { question, deviations })) forgetReasons(ui, question);
+  },
+  verifyConstraint: (constraint) => operate("/api/constraint/verify", { constraint }, false),
+  async removeConstraint(constraint) {
+    if (await operate("/api/constraint/remove", { constraint }, false)) ui.deleting = null;
+    paint();
+  },
+  askDelete(constraint) {
+    ui.deleting = constraint;
+    paint();
+  },
+  openExemption(question, constraint) {
+    ui.exempting = question ? { question, constraint, reason: "" } : null;
+    paint();
+    if (question) document.querySelector(".exemption textarea")?.focus({ preventScroll: true });
+  },
+  async exempt() {
+    const { question, constraint, reason } = ui.exempting;
+    if (await operate("/api/constraint/exempt", { question, constraint, reason }, false)) ui.exempting = null;
+    paint();
+  },
+  revokeExemption: (question, constraint) => operate("/api/constraint/revoke", { question, constraint }, false),
+  filterAudience(audience) {
+    ui.audience = audience;
+    paint();
+  },
+  toggleFold(name) {
+    if (!ui.folds.delete(name)) ui.folds.add(name);
+    paint();
+  },
+  async addConstraint() {
+    if (!(await operate("/api/constraint/add", { ...ui.addForm }, false))) return;
+    for (const name of ["id", "statement", "document", "section", "url", "audience", "elements", "requirements"]) ui.addForm[name] = "";
+    ui.folds.delete("add");
+    paint();
+  },
+  async previewImport() {
+    fail(null);
+    ui.importForm.choices.clear();
+    try {
+      const source = ui.importForm.source;
+      ui.importForm.preview = { ...(await post("/api/constraint/preview", { source })), source };
+    } catch (error) {
+      ui.importForm.preview = null;
+      fail(error);
+    }
+    paint();
+  },
+  resolveImport(id, value) {
+    ui.importForm.choices.set(id, value);
+    paint();
+  },
+  async importConstraints() {
+    const request = importRequest(ui.importForm.preview, ui.importForm.choices);
+    if (!(await operate("/api/constraint/import", request, false))) return;
+    Object.assign(ui.importForm, { source: "", preview: null });
+    ui.folds.delete("import");
+    paint();
+  },
   reopen: () => operate("/api/reopen", { question: state.question.id }),
   undo: (target) => operate("/api/undo", { target }, false),
   choose(asked, choice) {
@@ -627,8 +703,10 @@ const actions = {
   async confirm() {
     const { asked, choice, reason, accepted } = ui.confirm;
     ui.heard = true;
-    const done = await operate("/api/decide", { question: asked.topic, option: choice.draft.option, reason, accepted }, false);
+    const deviations = deviationsOf(ui, state, asked.topic, choice.draft.option);
+    const done = await operate("/api/decide", { question: asked.topic, option: choice.draft.option, reason, accepted, deviations }, false);
     if (!done) return;
+    forgetReasons(ui, asked.topic);
     ui.confirm = null;
     ui.notified = null;
     if (state.agent.configured) await send(`「${choice.label}」を採用しました。次に進んでください。`, asked);
@@ -680,6 +758,7 @@ const actions = {
       const edit = editOf(ui, draft);
       const item = { question: draft.question };
       for (const name of ["reason", "accepted"]) if (edit[name] !== undefined && edit[name] !== draft[name]) item[name] = edit[name];
+      item.deviations = deviationsOf(ui, state, draft.question, draft.option);
       return item;
     });
     ui.faults.clear();
@@ -691,7 +770,10 @@ const actions = {
       document.querySelector(".fault")?.scrollIntoView({ block: "center" });
       return;
     }
-    for (const draft of drafts) ui.edits.delete(draft.question);
+    for (const draft of drafts) {
+      ui.edits.delete(draft.question);
+      forgetReasons(ui, draft.question);
+    }
     if (review.key) ui.closedReview = review.key;
     ui.review = null;
     ui.notified = null;

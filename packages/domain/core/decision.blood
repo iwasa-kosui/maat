@@ -5,11 +5,21 @@ pub struct Resolution {
     priv adopted: OptionId
     priv reason: Prose
     priv accepted: Prose
+    priv deviations: Vec<Deviation>
 }
 
 pub fn Resolution.new(move adopted: OptionId, move reason: Prose, move accepted: Prose) -> Resolution {
-    Resolution { adopted, reason, accepted }
+    Resolution { adopted, reason, accepted, deviations: [] }
 }
+
+/// 同じ制約の理由は、後から指定した内容に置き換える
+pub fn Resolution.deviating(move resolution: Resolution, deviations: Vec<Deviation>) -> Resolution {
+    let next = move resolution
+    next.deviations = overridden(next.deviations.clone(), deviations)
+    next
+}
+
+pub fn Resolution.deviations(resolution: Resolution) -> view Vec<Deviation> { resolution.deviations }
 
 pub fn Resolution.adopted(resolution: Resolution) -> view OptionId { resolution.adopted }
 
@@ -49,7 +59,7 @@ pub fn Proposal.resolution(proposal: Proposal, move reason: Option<Prose>, move 
     let cost = proposal.cost.clone()
     if accepted is .Some(text) { cost = .Stated(text.clone()) }
     let .Stated(stated) = cost else { return .None }
-    .Some(Resolution { adopted: proposal.adopted.clone(), reason: why, accepted: stated.clone() })
+    .Some(Resolution { adopted: proposal.adopted.clone(), reason: why, accepted: stated.clone(), deviations: [] })
 }
 
 @derive(std.Eq, std.Show)
@@ -60,6 +70,7 @@ pub enum Target {
     Assumption(AssumptionId),
     Evidence(EvidenceId),
     Alternative(OptionId),
+    Constraint(ConstraintId),
 }
 
 @derive(std.Eq, std.Show)
@@ -142,19 +153,21 @@ pub fn Considering.question(state: Considering) -> view QuestionId { state.quest
 pub fn Considering.decide(
     move state: Considering,
     question: Question,
+    bearing: Bearing,
     move resolution: Resolution,
     at: Timestamp,
 ) -> (Decided, HistoryRecord) fails { Violation } {
     require_offered(state.question, question, resolution.adopted)?
+    let admitted = bearing.admit(question, move resolution)?
     let record = HistoryRecord {
         at,
         question: state.question.clone(),
         from: .Considering,
         to: .Decided,
         previous: .None,
-        outcome: .Resolved(resolution.clone()),
+        outcome: .Resolved(admitted.clone()),
     }
-    (Decided { question: state.question.clone(), resolution }, record)
+    (Decided { question: state.question.clone(), resolution: admitted }, record)
 }
 
 pub fn Considering.withdraw(move state: Considering, move reason: Prose, at: Timestamp) -> (Withdrawn, HistoryRecord) {
@@ -169,8 +182,14 @@ pub fn Considering.withdraw(move state: Considering, move reason: Prose, at: Tim
     (Withdrawn { question: state.question.clone(), reason }, record)
 }
 
-pub fn Considering.draft(move state: Considering, question: Question, move proposal: Proposal) -> Drafted fails { Violation } {
+pub fn Considering.draft(
+    move state: Considering,
+    question: Question,
+    bearing: Bearing,
+    move proposal: Proposal,
+) -> Drafted fails { Violation } {
     require_offered(state.question, question, proposal.adopted)?
+    bearing.admit_draft(question, proposal.adopted)?
     Drafted { question: state.question.clone(), proposal, origin: .Open, change: .None }
 }
 
@@ -204,8 +223,14 @@ pub fn Drafted.origin(state: Drafted) -> view DraftOrigin { state.origin }
 /// 案を作った後に、案が参照する内容が変わった場合の、最初の変更
 pub fn Drafted.change(state: Drafted) -> view Option<Change> { state.change }
 
-pub fn Drafted.redraft(move state: Drafted, question: Question, move proposal: Proposal) -> Drafted fails { Violation } {
+pub fn Drafted.redraft(
+    move state: Drafted,
+    question: Question,
+    bearing: Bearing,
+    move proposal: Proposal,
+) -> Drafted fails { Violation } {
     require_offered(state.question, question, proposal.adopted)?
+    bearing.admit_draft(question, proposal.adopted)?
     // 同じ内容の差し替えで、人が確認する前の印が消えないようにする
     if state.proposal == proposal { return state }
     Drafted { question: state.question.clone(), proposal, origin: state.origin.clone(), change: .None }
@@ -239,19 +264,21 @@ pub fn Drafted.discard(move state: Drafted, at: Timestamp) -> (Cleared, HistoryR
 pub fn Drafted.decide(
     move state: Drafted,
     question: Question,
+    bearing: Bearing,
     move resolution: Resolution,
     at: Timestamp,
 ) -> (Decided, HistoryRecord) fails { Violation } {
     require_offered(state.question, question, resolution.adopted)?
+    let admitted = bearing.admit(question, move resolution)?
     let record = HistoryRecord {
         at,
         question: state.question.clone(),
         from: .Drafted,
         to: .Decided,
         previous: reviewed_resolution(state.origin),
-        outcome: .Resolved(resolution.clone()),
+        outcome: .Resolved(admitted.clone()),
     }
-    (Decided { question: state.question.clone(), resolution }, record)
+    (Decided { question: state.question.clone(), resolution: admitted }, record)
 }
 
 pub fn Drafted.withdraw(move state: Drafted, move reason: Prose, at: Timestamp) -> (Withdrawn, HistoryRecord) {
@@ -306,21 +333,34 @@ pub fn NeedsReview.previous(state: NeedsReview) -> view Resolution { state.previ
 
 pub fn NeedsReview.cause(state: NeedsReview) -> view Change { state.cause }
 
-pub fn NeedsReview.reaffirm(move state: NeedsReview, question: Question, at: Timestamp) -> (Decided, HistoryRecord) fails { Violation } {
+pub fn NeedsReview.reaffirm(
+    move state: NeedsReview,
+    question: Question,
+    bearing: Bearing,
+    deviations: Vec<Deviation>,
+    at: Timestamp,
+) -> (Decided, HistoryRecord) fails { Violation } {
     require_offered(state.question, question, state.previous.adopted)?
+    let admitted = bearing.admit(question, state.previous.clone().deviating(deviations))?
     let record = HistoryRecord {
         at,
         question: state.question.clone(),
         from: .NeedsReview,
         to: .Decided,
         previous: .Some(state.previous.clone()),
-        outcome: .Resolved(state.previous.clone()),
+        outcome: .Resolved(admitted.clone()),
     }
-    (Decided { question: state.question.clone(), resolution: state.previous.clone() }, record)
+    (Decided { question: state.question.clone(), resolution: admitted }, record)
 }
 
-pub fn NeedsReview.draft(move state: NeedsReview, question: Question, move proposal: Proposal) -> Drafted fails { Violation } {
+pub fn NeedsReview.draft(
+    move state: NeedsReview,
+    question: Question,
+    bearing: Bearing,
+    move proposal: Proposal,
+) -> Drafted fails { Violation } {
     require_offered(state.question, question, proposal.adopted)?
+    bearing.admit_draft(question, proposal.adopted)?
     let origin: DraftOrigin = .UnderReview { previous: state.previous.clone(), cause: state.cause.clone() }
     Drafted { question: state.question.clone(), proposal, origin, change: .None }
 }
@@ -385,6 +425,14 @@ pub enum Stored {
 }
 
 pub fn Decision.restore(question: Question, move stored: Stored) -> Decision fails { Violation } {
+    match stored {
+        .Drafted { origin, .. } => {
+            if origin is .UnderReview { previous, .. } { require_single_reasons(previous.deviations)? }
+        },
+        .Decided(resolution) => require_single_reasons(resolution.deviations)?,
+        .NeedsReview { previous, .. } => require_single_reasons(previous.deviations)?,
+        .Withdrawn(_) => {},
+    }
     match stored {
         .Drafted { proposal, origin, change } =>
             .Drafted(Drafted.restore(question, proposal.clone(), origin.clone(), change.clone())?),

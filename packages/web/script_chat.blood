@@ -3,8 +3,9 @@ namespace maat.web
 priv const CHAT_JS: str = r##"import { h, icon, render } from "./dom.js";
 import { decisionWork } from "./plan.js";
 import { markdown } from "./markdown.js";
+import { applied, blocked, excluded, gate, gateOf, gateSignature, notesOf, rulingOf } from "./constraints.js";
 
-const ICONS = { "論点": "question", "決定案": "drafted", "根拠": "evidence", "前提条件": "assumption", "情報": "information", "条件": "condition", "ユースケース": "usecase", "画面": "screen", "アクター": "actor", "状態": "state", "状態モデル": "state", "選択肢": "question", "テーマ": "information", "エピック": "tree", "タスク": "list", "マイルストーン": "condition" };
+const ICONS = { "論点": "question", "決定案": "drafted", "根拠": "evidence", "前提条件": "assumption", "情報": "information", "条件": "condition", "ユースケース": "usecase", "画面": "screen", "アクター": "actor", "状態": "state", "状態モデル": "state", "選択肢": "question", "テーマ": "information", "エピック": "tree", "タスク": "list", "マイルストーン": "condition", "制約": "condition", "適用外": "condition" };
 
 const WHEN = new Intl.DateTimeFormat("ja-JP", { month: "long", day: "numeric", hour: "2-digit", minute: "2-digit" });
 
@@ -80,36 +81,40 @@ function redrafted(question, ui, actions) {
       h("button", { type: "button", class: "button", "data-key": "keep-mine", onclick: actions.keepInput }, "入力内容を維持")));
 }
 
-function considering(question, ui, actions) {
+function considering(question, state, ui, actions) {
   if (!question.options.length) {
     return h("section", { class: "choose", "aria-label": "決定" },
       h("h2", {}, "選択肢がありません"),
       h("p", {}, "チャットで選択肢を追加すると決定できます。"),
+      applied(state, question.id, ui, actions, "card"),
       withdrawal(question, ui, actions));
   }
   const picked = question.options.find((option) => option.id === ui.pick);
   return h("section", { class: "choose", "aria-label": "決定" },
     h("h2", {}, question.draft ? "決定案" : "採用する案を選択してください。"),
     redrafted(question, ui, actions),
+    applied(state, question.id, ui, actions, "card"),
     question.options.map((option, index) => {
       const about = option.assessments.slice(0, 2);
       if (!about.length) {
         if (option.affects.length) about.push("影響: " + option.affects.map((element) => element.name).join("、"));
         if (option.evidence.length) about.push("根拠: " + option.evidence.join("、"));
       }
-      return h("button", { type: "button", class: "option", "data-key": "option:" + option.id, "aria-pressed": String(option.id === ui.pick), disabled: !option.decidable, onclick: () => actions.pick(option.id) },
+      return h("button", { type: "button", "data-key": "option:" + option.id, "aria-pressed": String(option.id === ui.pick), disabled: !option.decidable && !excluded(state, question.id, option.id), class: excluded(state, question.id, option.id) ? "option barred" : "option", onclick: () => actions.pick(option.id) },
         h("span", { class: "number", "aria-hidden": "true" }, String(index + 1)),
-        h("span", {}, h("b", {}, option.label), about.map((line) => h("small", {}, line))));
+        h("span", {}, h("b", {}, option.label), about.map((line) => h("small", {}, line)),
+          notesOf(state, question.id, option.id).map((note) => h("small", { class: "ruled" }, note))));
     }),
     picked && h("form", { class: "form", onsubmit: (event) => { event.preventDefault(); actions.decide(); } },
       doubts(question),
+      gate(state, question.id, picked.id, ui, actions, "card"),
       textarea("採用理由", "reason", ui.reason, (value) => { ui.reason = value; }),
       textarea("デメリット", "accepted", ui.accepted, (value) => { ui.accepted = value; }),
-      h("button", { type: "submit", class: "button primary", "data-key": "decide", disabled: ui.working || Boolean(ui.redrafted) }, "決定する")),
+      h("button", { type: "submit", class: "button primary", "data-key": "decide", disabled: ui.working || Boolean(ui.redrafted) || blocked(gateOf(state, question.id, picked.id)) }, "決定する")),
     withdrawal(question, ui, actions));
 }
 
-function settled(question, state, plan, actions) {
+function settled(question, state, plan, ui, actions) {
   if (question.status === "withdrawn") {
     return h("section", { class: "choose", "aria-label": "取り下げた論点" },
       h("div", { class: "result" },
@@ -121,17 +126,21 @@ function settled(question, state, plan, actions) {
       h("h2", {}, h("span", { role: "img", "aria-label": "決定済み" }, icon("decided", 18)), h("span", {}, resolution.label)),
       h("dl", { class: "facts" },
         h("dt", {}, "採用理由"), h("dd", {}, resolution.reason),
-        h("dt", {}, "デメリット"), h("dd", {}, resolution.accepted))),
+        h("dt", {}, "デメリット"), h("dd", {}, resolution.accepted),
+        (gateOf(state, question.id, resolution.option)?.deviations || []).filter((slot) => slot.reason).flatMap((slot) =>
+          [h("dt", {}, "逸脱の理由"), h("dd", {}, `出典 ${slot.cite.source}: ${slot.reason}`)]))),
+    rulingOf(state, question.id) ? applied(state, question.id, ui, actions, "card") : null,
     question.status === "decided" ? decisionWork(question, state, plan, actions) : null);
 }
 
 export function renderCard(container, state, plan, ui, actions) {
   const question = ui.view.kind === "question" ? state.question : null;
   const work = question?.status === "decided" && plan?.work.find((found) => found.question === question.id);
-  render(container, [question, ui.pick, ui.redrafted, ui.withdrawing, ui.working, work, work && [plan.epics, plan.tasks], state.agent.configured], () => {
+  const ruled = gateSignature(state, ui);
+  render(container, [question, ui.pick, ui.redrafted, ui.withdrawing, ui.working, work, work && [plan.epics, plan.tasks], state.agent.configured, ruled], () => {
     if (!question || question.status === "needs-review") return [];
     const open = question.status === "considering" || question.status === "drafted";
-    return [open ? considering(question, ui, actions) : settled(question, state, plan, actions)];
+    return [open ? considering(question, state, ui, actions) : settled(question, state, plan, ui, actions)];
   });
 }
 "##
