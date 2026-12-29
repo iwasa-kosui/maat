@@ -1,0 +1,227 @@
+namespace maat.spec.plan
+
+priv fn text() -> str {
+    let out = """
+        plan
+
+        theme self-service "来館せずに使えるようにする" {
+          achieves extend-online
+        }
+
+        epic online-extension "貸出の延長をオンラインで受け付ける" {
+          theme self-service
+          based-on extension-scope
+          milestone spring-release
+          touches loan, can-extend
+        }
+
+        milestone spring-release "春の公開" due 2027-03-31
+
+        task extend-api "延長の処理を追加する" in-progress {
+          epic online-extension
+          assignee "開発担当"
+          start 2027-01-12
+          due 2027-02-05
+          after define-limit
+        }
+
+        task define-limit "延長の上限を定義する" done 2027-01-08 {
+          epic online-extension
+        }
+
+        task old-form "紙の申込書を廃止する" cancelled "窓口の運用で継続するため"
+
+        task notify "会員に案内する"
+        """
+    out.push("\n")
+    out
+}
+
+priv fn load(source: str) -> maat.plan.Plan fails { maat.dsl.lexer.SyntaxError, maat.dsl.assembler.PlanRejection } {
+    let tree = maat.dsl.parser.parse_plan(maat.dsl.lexer.Source.from_str(source))?
+    maat.dsl.assembler.assemble_plan(tree)?.model().to_owned()
+}
+
+priv fn normalized(source: str) -> str fails { maat.dsl.lexer.SyntaxError, maat.dsl.assembler.PlanRejection } {
+    let tree = maat.dsl.parser.parse_plan(maat.dsl.lexer.Source.from_str(source))?
+    let document = maat.dsl.assembler.assemble_plan(tree)?
+    maat.dsl.printer.render_plan(document).as_str().to_owned()
+}
+
+priv fn rejected(source: str) -> maat.dsl.assembler.PlanRejection fails { maat.dsl.lexer.SyntaxError, NotFound } {
+    let tree = maat.dsl.parser.parse_plan(maat.dsl.lexer.Source.from_str(source))?
+    let outcome = try maat.dsl.assembler.assemble_plan(tree)
+    let .Some(found) = outcome.err() else { fail NotFound {} }
+    found.clone()
+}
+
+priv fn task(raw: str) -> maat.plan.TaskId fails { maat.plan.InvalidPlanId } { maat.plan.TaskId.parse(raw)? }
+
+priv fn epic() -> maat.plan.EpicId fails { maat.plan.InvalidPlanId } { maat.plan.EpicId.parse("online-extension")? }
+
+priv fn theme() -> maat.plan.ThemeId fails { maat.plan.InvalidPlanId } { maat.plan.ThemeId.parse("self-service")? }
+
+priv fn question() -> maat.core.QuestionId fails { maat.core.InvalidId } { maat.spec.question_id()? }
+
+priv fn date(raw: str) -> maat.plan.Date fails { maat.plan.InvalidDate } { maat.plan.Date.parse(raw)? }
+
+priv fn decisions() -> maat.core.DecisionModel fails { maat.dsl.lexer.SyntaxError, maat.dsl.assembler.Rejection } {
+    maat.spec.model(maat.spec.example())?
+}
+
+priv fn at() -> maat.core.Timestamp { maat.core.Timestamp.from_millis(3) }
+
+test "a plan is parsed and printed back in the same form" {
+    let first = normalized(text())?
+    assert first == text()
+    assert normalized(first)? == first
+}
+
+test "comments stay where they were written" {
+    let source = "# 先頭\nplan\n\n# テーマの前\ntheme a \"A\" # 見出し\n\n# 節目\nmilestone m \"M\" due 2027-01-01 # 日付\n\ntask t \"T\" {\n  # 担当\n  assignee \"x\"\n}\n\n# 末尾\n"
+    assert normalized(source)? == source
+}
+
+test "a date must exist in the calendar" {
+    assert (try maat.plan.Date.parse("2028-02-29")).is_ok()
+    for raw in ["2027-02-29", "2027-13-01", "2027-1-2", "2027-04-31", "tomorrow"] {
+        assert (try maat.plan.Date.parse(raw)).is_err()
+    }
+    let source = maat.dsl.lexer.Source.from_str("plan\ntask t \"T\" {\n  due 2027-02-30\n}\n")
+    let outcome = try maat.dsl.parser.parse_plan(source)
+    let .Some(error) = outcome.err() else { assert false; return }
+    assert error.expected == .Date
+}
+
+test "references, repeats, dates and the order of predecessors are checked" {
+    let unknown = rejected("plan\ntask a \"A\" {\n  after ghost\n}\n")?
+    assert unknown.violation == .Unknown(.Task(task("ghost")?))
+    assert unknown.span.line.to_u64() == 3
+    let twice = rejected("plan\ntask a \"A\"\ntask a \"B\"\n")?
+    assert twice.violation == .Duplicate(.Task(task("a")?))
+    assert twice.span.line.to_u64() == 3
+    let cycle = rejected("plan\ntask a \"A\" { after b }\ntask b \"B\" { after c }\ntask c \"C\" { after a }\ntask d \"D\" { after a }\n")?
+    assert cycle.violation == .Cycle([task("a")?, task("b")?, task("c")?, task("a")?])
+    let itself = rejected("plan\ntask a \"A\" { after a }\n")?
+    assert itself.violation == .Cycle([task("a")?, task("a")?])
+    let reversed = rejected("plan\ntask a \"A\" {\n  start 2027-02-02\n  due 2027-02-01\n}\n")?
+    assert reversed.violation == .StartsAfterDue { task: task("a")?, start: date("2027-02-02")?, due: date("2027-02-01")? }
+    assert reversed.span.line.to_u64() == 4
+    let repeated = rejected("plan\nepic e \"E\" { based-on q }\ntask a \"A\" {\n  epic e\n  based-on q\n}\n")?
+    assert repeated.violation == .RedundantBasis { task: task("a")?, question: maat.core.QuestionId.parse("q")? }
+    assert repeated.span.line.to_u64() == 5
+    assert rejected("plan\nepic e \"E\" { milestone none }\n")?.violation ==
+        .Unknown(.Milestone(maat.plan.MilestoneId.parse("none")?))
+}
+
+test "only the eight transitions of a task are allowed" {
+    let done: maat.plan.Progress = .Done(date("2027-01-01")?)
+    let cancelled: maat.plan.Progress = .Cancelled(maat.core.Prose.parse("中止")?)
+    let states: Vec<maat.plan.Progress> = [.NotStarted, .InProgress, done, cancelled]
+    let allowed: Vec<(u64, u64)> = [(0, 1), (0, 2), (1, 2), (1, 0), (0, 3), (1, 3), (2, 1), (3, 0)]
+    for from in 0..states.len() {
+        for to in 0..states.len() {
+            let content = maat.plan.TaskContent { id: task("t")?, name: maat.core.DisplayName.parse("T")? }
+            let start = maat.plan.Task.restore(content, states[from].clone())?
+            let outcome = try start.advance(states[to].clone())
+            assert outcome.is_ok() == allowed.contains((from, to))
+        }
+    }
+}
+
+test "referenced items cannot be removed" {
+    let plan = load(text())?
+    let removed_theme = try plan.clone().remove_theme(theme()?)
+    assert removed_theme.err() == .Some(.InUse { subject: .Theme(theme()?), by: .Epic(epic()?) })
+    assert (try plan.clone().remove_epic(epic()?)).is_err()
+    assert (try plan.clone().remove_milestone(maat.plan.MilestoneId.parse("spring-release")?)).is_err()
+    let removed_task = try plan.clone().remove_task(task("define-limit")?)
+    assert removed_task.err() == .Some(.InUse { subject: .Task(task("define-limit")?), by: .Task(task("extend-api")?) })
+    assert plan.clone().remove_task(task("notify")?)?.tasks().len() == 3
+}
+
+test "replacing the content of a task keeps its state" {
+    let plan = load(text())?
+    let renamed = maat.plan.TaskContent { id: task("define-limit")?, name: maat.core.DisplayName.parse("上限を決める")? }
+    let next = plan.replace_task(renamed)?
+    let .Some(found) = next.task(task("define-limit")?) else { assert false; return }
+    assert found.progress() == .Done(date("2027-01-08")?)
+    assert found.content().name.as_str() == "上限を決める"
+}
+
+test "state changes between two versions are recorded" {
+    let before = load(text())?
+    let after = before.clone().advance_task(task("extend-api")?, .Done(date("2027-02-01")?))?
+    let records = maat.plan.Plan.transitions(before, after, at())
+    assert records.len() == 1
+    assert records[0].task() == task("extend-api")?
+    assert records[0].from() == .InProgress
+    assert records[0].to() == .Done(date("2027-02-01")?)
+}
+
+test "the state and period of an epic and a theme are derived from their tasks" {
+    let plan = load(text())?
+    let outlook = plan.epic_outlook(epic()?)
+    assert outlook.standing == .InProgress
+    assert outlook.start == .Tentative(date("2027-01-12")?)
+    assert outlook.due == .Tentative(date("2027-02-05")?)
+    assert outlook.tally.done.to_u64() == 1 && outlook.tally.in_progress.to_u64() == 1
+    assert plan.theme_outlook(theme()?).standing == .InProgress
+    let finished = plan.clone().advance_task(task("extend-api")?, .Done(date("2027-02-01")?))?
+    assert finished.epic_outlook(epic()?).standing == .Done
+    let hollow = finished.add_epic(maat.plan.Epic {
+        id: maat.plan.EpicId.parse("later")?,
+        name: maat.core.DisplayName.parse("次")?,
+        theme: .Some(theme()?),
+    })?
+    assert hollow.epic_outlook(maat.plan.EpicId.parse("later")?).standing == .NoTasks
+    assert hollow.theme_outlook(theme()?).standing == .InProgress
+    let dropped = load("plan\nepic e \"E\"\ntask a \"A\" cancelled \"不要\" { epic e }\n")?
+    assert dropped.epic_outlook(maat.plan.EpicId.parse("e")?).standing == .AllCancelled
+    let dated = load("plan\nepic e \"E\"\ntask a \"A\" { epic e\n start 2027-01-02\n due 2027-01-09 }\ntask b \"B\" { epic e\n start 2027-01-01\n due 2027-01-08 }\n")?
+    let firm = dated.epic_outlook(maat.plan.EpicId.parse("e")?)
+    assert firm.start == .Firm(date("2027-01-01")?) && firm.due == .Firm(date("2027-01-09")?)
+    assert firm.standing == .NotStarted
+}
+
+test "tasks of a milestone are counted through their epics" {
+    let tallies = load(text())?.milestone_tallies()
+    assert tallies.len() == 1
+    assert tallies[0].tally.done.to_u64() == 1
+    assert tallies[0].tally.in_progress.to_u64() == 1
+    assert tallies[0].tally.not_started.to_u64() == 0
+}
+
+test "a reviewed decision draws attention to its epic and every task based on it" {
+    let plan = load(text())?
+    let reviewed = maat.spec.stale(decisions()?)?
+    let found = plan.attentions(reviewed, date("2027-01-20")?)
+    assert found.contains(.BasisNeedsReview { task: task("extend-api")?, question: question()? })
+    assert found.contains(.BasisNeedsReview { task: task("define-limit")?, question: question()? })
+    assert found.contains(.EpicNeedsReview { epic: epic()?, question: question()? })
+}
+
+test "unsettled basis, waiting, dates and unplanned decisions draw attention" {
+    let source = "plan\nmilestone m \"M\" due 2027-01-31\ntask first \"1\" { due 2027-02-10 }\ntask second \"2\" in-progress {\n  based-on extension-scope\n  milestone m\n  due 2027-02-01\n  after first\n}\ntask third \"3\" {\n  start 2027-02-01\n  after first\n}\n"
+    let plan = load(source)?
+    let undecided = maat.spec.model(maat.spec.undecided())?
+    let found = plan.attentions(undecided, date("2027-03-01")?)
+    assert found.contains(.BasisConsidering { task: task("second")?, question: question()? })
+    assert found.contains(.WaitingOnPredecessor { task: task("second")?, predecessor: task("first")? })
+    assert found.contains(.Overdue { task: task("second")?, due: date("2027-02-01")? })
+    assert found.contains(.DueAfterMilestone { task: task("second")?, milestone: maat.plan.MilestoneId.parse("m")? })
+    assert found.contains(.StartsBeforePredecessorDue { task: task("third")?, predecessor: task("first")? })
+    assert !plan.attentions(undecided, date("2027-02-01")?).contains(.Overdue { task: task("second")?, due: date("2027-02-01")? })
+    let empty = maat.plan.Plan.empty()
+    assert empty.attentions(decisions()?, date("2027-03-01")?) == [.DecisionWithoutWork(question()?)]
+    let hollow = load("plan\nepic e \"E\" { based-on extension-scope }\n")?
+    assert hollow.attentions(decisions()?, date("2027-03-01")?) == [.EpicWithoutTasks(maat.plan.EpicId.parse("e")?)]
+}
+
+test "a task can be started when its predecessors are done and its basis is decided" {
+    let plan = load(text())?
+    assert plan.ready(decisions()?) == [task("notify")?]
+    let based = load("plan\ntask a \"A\" { based-on extension-scope }\n")?
+    assert based.ready(decisions()?) == [task("a")?]
+    assert based.ready(maat.spec.model(maat.spec.undecided())?).is_empty()
+}

@@ -72,13 +72,28 @@ export const assessed: (typeof questions)["extension-scope"]["options"]["reject"
 
 RDRA の DSL のファイルは、要素の種類ごとの一覧を公開します。一覧の名前は `actors` や `usecases` です。識別子の型の名前は `ActorId` や `UsecaseId` です。全ての要素の識別子の型は `ElementId` です。
 
+計画の DSL のファイルは、次の名前を公開します。
+
+- `themes`、`epics`、`milestones`、`tasks`
+- `ThemeId`、`EpicId`、`MilestoneId`、`TaskId`
+- `TaskStatus`
+
+`TaskStatus` は、`"not-started"` `"in-progress"` `"done"` `"cancelled"` のいずれかです。各タスクの `status` は、そのタスクの状態のリテラル型です。
+
+```ts
+import type { tasks, TaskStatus } from "./plan.maat";
+
+export const state: (typeof tasks)["extend-api"]["status"] = "in-progress" satisfies TaskStatus;
+```
+
 ## `.maat` の中の検査
 
-content mapper は、次の3つを `.maat` の型エラーにします。
+content mapper は、次の4つを `.maat` の型エラーにします。
 
 - content mapper は、`needs-review` の決定の `cause changed` が示す要求、問い、前提、根拠、選択肢を、同じファイルの定義への参照として出力します。content mapper は、選択肢を決定の問いの中で探します。定義がない対象は、型エラーになります。エディターは、この参照を定義ジャンプ、参照の検索、改名の対象にします。
 - content mapper は、`assess` の基準の識別子を、同じ問いの基準への参照として出力します。問いにない基準は、型エラーになります。エディターは、この参照も定義ジャンプ、参照の検索、改名の対象にします。
 - content mapper は、DSL が拒否する重複を、2つ目の記述の位置の型エラー TS2344 にします。対象は、識別子、決定、参照、関連、属性、値、操作、評価の重複です。content mapper は、重複した2つ目の定義を、公開する一覧に含めません。
+- content mapper は、計画の DSL の `theme`、`epic`、`milestone`、`after` を、同じファイルの定義への参照として出力します。定義がない識別子は、型エラーになります。エディターは、この参照も定義ジャンプ、参照の検索、改名の対象にします。
 
 ## VS Code での設定
 
@@ -94,6 +109,8 @@ content mapper は、次の3つを `.maat` の型エラーにします。
 - content mapper は、実行時に読める値を出力しません
 - エディターは、`.maat` の中のキーワードを補完しません
 - content mapper は、中心の DSL から手法のファイルの要素への参照を検査しません。改名もこの参照に反映されません
+- content mapper は、計画の DSL から別のファイルの問い、要求、要素への参照を検査しません。改名もこの参照に反映されません
+- content mapper は、先行関係の循環、開始日と期限の前後、エピックとタスクの問いの重複を検出しません
 - content mapper は、RDRA の DSL の定義のない参照をエラーにしません
 - content mapper は、種類の合わない要素への参照のような DSL の意味の誤りを検出しません。重複だけは型エラーになります
 - content mapper は、`cause removed` の対象と `cause changed element` の対象を検査しません。改名もこの対象に反映されません

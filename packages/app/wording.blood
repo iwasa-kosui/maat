@@ -1,10 +1,17 @@
 namespace maat.app
 
-pub fn describe_model(model: maat.history.Sources, inconsistencies: Vec<maat.rdra.Inconsistency>) -> str {
+pub fn describe_model(
+    model: maat.history.Sources,
+    inconsistencies: Vec<maat.rdra.Inconsistency>,
+    attentions: Vec<maat.plan.Attention>,
+    today: maat.plan.Date,
+) -> str {
     let out = "## 中心の DSL\n"
     out.push(model.decisions().as_str())
     out.push("\n## RDRA の DSL\n")
     out.push(model.rdra().as_str())
+    out.push("\n## 計画の DSL\n")
+    out.push(model.plan().as_str())
     out.push("\n## 不整合\n")
     if inconsistencies.is_empty() { out.push("なし\n") }
     for found in inconsistencies {
@@ -12,7 +19,37 @@ pub fn describe_model(model: maat.history.Sources, inconsistencies: Vec<maat.rdr
         out.push(inconsistency_text(found))
         out.push("\n")
     }
+    out.push("\n## 注意が必要なタスクと決定\n")
+    if attentions.is_empty() { out.push("なし\n") }
+    for found in attentions {
+        out.push("- ")
+        out.push(attention_text(found))
+        out.push("\n")
+    }
+    out.push("\n## 今日の日付\n${today.as_str()}\n")
     out
+}
+
+priv fn attention_text(found: maat.plan.Attention) -> str {
+    match found {
+        .BasisNeedsReview { task, question } =>
+            "タスク ${task.as_str()} が基づく問い ${question.as_str()} の決定は見直しが必要です",
+        .BasisConsidering { task, question } => "タスク ${task.as_str()} が基づく問い ${question.as_str()} は検討中です",
+        .BasisWithdrawn { task, question } =>
+            "タスク ${task.as_str()} が基づく問い ${question.as_str()} の決定は取り下げられています",
+        .WaitingOnPredecessor { task, predecessor } =>
+            "タスク ${task.as_str()} は、先行タスク ${predecessor.as_str()} が未完了のまま進行中です",
+        .Overdue { task, due } => "タスク ${task.as_str()} は期限 ${due.as_str()} を超過しています",
+        .DueAfterMilestone { task, milestone } =>
+            "タスク ${task.as_str()} の期限はマイルストーン ${milestone.as_str()} の目標日より後です",
+        .StartsBeforePredecessorDue { task, predecessor } =>
+            "タスク ${task.as_str()} は、先行タスク ${predecessor.as_str()} の期限より前に開始する予定です",
+        .EpicNeedsReview { epic, question } =>
+            "エピック ${epic.as_str()} が基づく問い ${question.as_str()} の決定は見直しが必要です",
+        .EpicWithoutTasks(epic) => "エピック ${epic.as_str()} が基づく決定は決定済みですが、タスクがありません",
+        .DecisionWithoutWork(question) =>
+            "問い ${question.as_str()} は決定済みですが、どのエピックとタスクも基づいていません",
+    }
 }
 
 priv fn inconsistency_text(found: maat.rdra.Inconsistency) -> str {
@@ -22,7 +59,7 @@ priv fn inconsistency_text(found: maat.rdra.Inconsistency) -> str {
         .InformationWithoutUsecase(element) => "情報 ${element.as_str()} を参照するユースケースがありません",
         .TransitionWithoutUsecase { from, to } => "状態遷移 ${from.as_str()} から ${to.as_str()} に契機のユースケースがありません",
         .TransitionOutsideStateModel { from, to } => "状態遷移 ${from.as_str()} から ${to.as_str()} に状態モデルに属さない状態があります",
-        .UndefinedInCore(element) => "要求か選択肢が参照する ${element.as_str()} は定義されていません",
+        .UndefinedInCore(element) => "要求、選択肢、エピック、タスクのいずれかが参照する ${element.as_str()} は定義されていません",
     }
 }
 
@@ -85,6 +122,7 @@ priv fn refusal_text(refusal: maat.workspace.ApplyRefusal) -> str {
     let reason = match refusal.fault {
         .Decisions(violation) => decision_violation_text(violation),
         .Elements(violation) => element_violation_text(violation),
+        .Plan(violation) => plan_violation_text(violation),
     }
     "operations の ${refusal.operation.to_u64()} 番目（1始まり）の操作が拒否されました。理由: $reason"
 }
@@ -149,6 +187,49 @@ priv fn family_text(family: maat.rdra.Family) -> str {
     }.clone()
 }
 
+priv fn plan_subject_text(subject: maat.plan.PlanSubject) -> str {
+    match subject {
+        .Theme(id) => "テーマ ${id.as_str()}",
+        .Epic(id) => "エピック ${id.as_str()}",
+        .Milestone(id) => "マイルストーン ${id.as_str()}",
+        .Task(id) => "タスク ${id.as_str()}",
+        .Question(id) => "問い ${id.as_str()}",
+        .Requirement(id) => "要求 ${id.as_str()}",
+        .Element(id) => "要素 ${id.as_str()}",
+    }
+}
+
+priv fn progress_word(status: maat.plan.TaskStatus) -> str {
+    match status {
+        .NotStarted => "not-started",
+        .InProgress => "in-progress",
+        .Done => "done",
+        .Cancelled => "cancelled",
+    }.clone()
+}
+
+priv fn plan_violation_text(violation: maat.plan.PlanViolation) -> str {
+    match violation {
+        .Duplicate(subject) => "${plan_subject_text(subject)} が重複しています",
+        .Unknown(subject) => "${plan_subject_text(subject)} は存在しません",
+        .InUse { subject, by } => "${plan_subject_text(subject)} は ${plan_subject_text(by)} が参照しているため削除できません",
+        .Cycle(cycle) => {
+            let ids = [id.as_str().to_owned() for id in cycle]
+            let path = std.text.join(ids, " → ")
+            "先行タスクが循環しています: $path"
+        },
+        .StartsAfterDue { task, start, due } =>
+            "タスク ${task.as_str()} の開始日 ${start.as_str()} が期限 ${due.as_str()} より後です",
+        .RedundantBasis { task, question } =>
+            "タスク ${task.as_str()} の問い ${question.as_str()} はエピックに指定済みです。タスクの based_on を外してください",
+        .Refused { task, from, to } => {
+            let before = progress_word(from)
+            let after = progress_word(to)
+            "タスク ${task.as_str()} は $before から $after に変えられません"
+        },
+    }
+}
+
 priv fn view_refusal_text(refusal: maat.workspace.ViewRefusal) -> str {
     match refusal {
         .UnknownQuestion(question) => "問い ${question.as_str()} は存在しません",
@@ -157,5 +238,6 @@ priv fn view_refusal_text(refusal: maat.workspace.ViewRefusal) -> str {
             "要素 ${element.as_str()} の種類は ${kind_text(found)} です。${kind_text(expected)} を指定してください",
         .NoOrigin => "起点の要素を1件以上指定してください",
         .NoDistance => "最大の距離は1以上を指定してください",
+        .UnknownPlanItem(subject) => "${plan_subject_text(subject)} は存在しません",
     }
 }

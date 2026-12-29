@@ -1,0 +1,267 @@
+namespace maat.plan
+
+@derive(std.Eq, std.Show)
+pub enum Attention {
+    BasisNeedsReview { task: TaskId, question: maat.core.QuestionId },
+    BasisConsidering { task: TaskId, question: maat.core.QuestionId },
+    BasisWithdrawn { task: TaskId, question: maat.core.QuestionId },
+    WaitingOnPredecessor { task: TaskId, predecessor: TaskId },
+    Overdue { task: TaskId, due: Date },
+    DueAfterMilestone { task: TaskId, milestone: MilestoneId },
+    StartsBeforePredecessorDue { task: TaskId, predecessor: TaskId },
+    EpicNeedsReview { epic: EpicId, question: maat.core.QuestionId },
+    EpicWithoutTasks(EpicId),
+    DecisionWithoutWork(maat.core.QuestionId),
+}
+
+@derive(Copy, std.Eq, std.Show)
+pub enum Standing {
+    NoTasks,
+    NotStarted,
+    InProgress,
+    Done,
+    AllCancelled,
+}
+
+@derive(std.Eq, std.Show)
+pub enum Boundary {
+    Unset,
+    Tentative(Date),
+    Firm(Date),
+}
+
+@derive(std.Eq, std.Show)
+pub struct Outlook {
+    pub standing: Standing
+    pub start: Boundary
+    pub due: Boundary
+    pub tally: Tally
+}
+
+pub fn Plan.basis(plan: Plan, content: TaskContent) -> Vec<maat.core.QuestionId> {
+    let basis: Vec<maat.core.QuestionId> = []
+    if content.epic is .Some(id) && plan.epic(id) is .Some(epic) {
+        for question in epic.based_on { basis.push(question.clone()) }
+    }
+    if content.based_on is .Some(question) && !basis.contains(question) { basis.push(question.clone()) }
+    basis
+}
+
+pub fn Plan.milestone_of(plan: Plan, content: TaskContent) -> Option<MilestoneId> {
+    if content.milestone is .Some(id) { return .Some(id.clone()) }
+    if content.epic is .Some(id) && plan.epic(id) is .Some(epic) { return epic.milestone.clone() }
+    .None
+}
+
+pub fn Plan.tasks_of_epic(plan: Plan, epic: EpicId) -> Vec<Task> {
+    let found: Vec<Task> = []
+    for task in plan.tasks() {
+        if task.content().epic == .Some(epic.clone()) { found.push(task.clone()) }
+    }
+    found
+}
+
+pub fn Plan.tasks_of_question(plan: Plan, question: maat.core.QuestionId) -> Vec<Task> {
+    let found: Vec<Task> = []
+    for task in plan.tasks() {
+        if plan.basis(task.content().to_owned()).contains(question) { found.push(task.clone()) }
+    }
+    found
+}
+
+pub fn Plan.tasks_of_milestone(plan: Plan, milestone: MilestoneId) -> Vec<Task> {
+    let found: Vec<Task> = []
+    for task in plan.tasks() {
+        if plan.milestone_of(task.content().to_owned()) == .Some(milestone.clone()) { found.push(task.clone()) }
+    }
+    found
+}
+
+@derive(std.Eq, std.Show)
+pub struct MilestoneTally {
+    pub milestone: MilestoneId
+    pub tally: Tally
+}
+
+pub fn Plan.milestone_tallies(plan: Plan) -> Vec<MilestoneTally> {
+    [
+        MilestoneTally { milestone: m.id.clone(), tally: tally_of(plan.tasks_of_milestone(m.id)) }
+        for m in plan.milestones()
+    ]
+}
+
+pub fn Plan.epic_outlook(plan: Plan, epic: EpicId) -> Outlook { outlook_of(plan.tasks_of_epic(epic)) }
+
+pub fn Plan.theme_outlook(plan: Plan, theme: ThemeId) -> Outlook {
+    let tasks: Vec<Task> = []
+    let standings: Vec<Standing> = []
+    for epic in plan.epics() {
+        if epic.theme != .Some(theme.clone()) { continue }
+        let owned = plan.tasks_of_epic(epic.id)
+        standings.push(standing_of(owned))
+        for task in owned { tasks.push(task.clone()) }
+    }
+    let outlook = outlook_of(tasks)
+    let unplanned = standings.contains(.NoTasks)
+    Outlook {
+        standing: combined(standings),
+        start: if unplanned { tentative(outlook.start) } else { outlook.start.clone() },
+        due: if unplanned { tentative(outlook.due) } else { outlook.due.clone() },
+        tally: outlook.tally,
+    }
+}
+
+pub fn Plan.ready(plan: Plan, decisions: maat.core.DecisionModel) -> Vec<TaskId> {
+    let found: Vec<TaskId> = []
+    for task in plan.tasks() {
+        if task.status() != .NotStarted { continue }
+        let content = task.content().to_owned()
+        if !content.after.all({ p => is_done(plan, p) }) { continue }
+        if !plan.basis(content).all({ q => status_of(decisions, q) == .Some(.Decided) }) { continue }
+        found.push(content.id.clone())
+    }
+    found
+}
+
+pub fn Plan.attentions(plan: Plan, decisions: maat.core.DecisionModel, today: Date) -> Vec<Attention> {
+    let found: Vec<Attention> = []
+    for task in plan.tasks() { task_attentions(plan, decisions, task, today, mut found) }
+    for epic in plan.epics() {
+        for question in epic.based_on {
+            if status_of(decisions, question) == .Some(.NeedsReview) {
+                found.push(.EpicNeedsReview { epic: epic.id.clone(), question: question.clone() })
+            }
+        }
+        let settled = !epic.based_on.is_empty() && epic.based_on.all({ q => status_of(decisions, q) == .Some(.Decided) })
+        if settled && plan.tasks_of_epic(epic.id).is_empty() { found.push(.EpicWithoutTasks(epic.id.clone())) }
+    }
+    for entry in decisions.entries() {
+        if entry.decision().status() != .Decided { continue }
+        let question = entry.question().id()
+        let planned = plan.epics().any({ e => e.based_on.contains(question) })
+            || plan.tasks().any({ t => t.content().based_on == .Some(question.to_owned()) })
+        if !planned { found.push(.DecisionWithoutWork(question.to_owned())) }
+    }
+    found
+}
+
+priv fn task_attentions(
+    plan: Plan,
+    decisions: maat.core.DecisionModel,
+    task: Task,
+    today: Date,
+    mut found: Vec<Attention>,
+) {
+    let status = task.status()
+    if status == .Cancelled { return }
+    let content = task.content().to_owned()
+    let id = content.id.clone()
+    let open = status != .Done
+    for question in plan.basis(content) {
+        let .Some(decision) = status_of(decisions, question) else { continue }
+        match decision {
+            .NeedsReview => found.push(.BasisNeedsReview { task: id.clone(), question: question.clone() }),
+            .Considering => {
+                if open { found.push(.BasisConsidering { task: id.clone(), question: question.clone() }) }
+            },
+            .Withdrawn => {
+                if open { found.push(.BasisWithdrawn { task: id.clone(), question: question.clone() }) }
+            },
+            .Decided => {},
+        }
+    }
+    if !open { return }
+    for predecessor in content.after {
+        if is_done(plan, predecessor) { continue }
+        if status == .InProgress {
+            found.push(.WaitingOnPredecessor { task: id.clone(), predecessor: predecessor.clone() })
+        } else if content.start is .Some(start) && plan.task(predecessor) is .Some(before) {
+            if before.content().due is .Some(due) && start < due {
+                found.push(.StartsBeforePredecessorDue { task: id.clone(), predecessor: predecessor.clone() })
+            }
+        }
+    }
+    let .Some(due) = content.due else { return }
+    if due < today { found.push(.Overdue { task: id.clone(), due: due.clone() }) }
+    if plan.milestone_of(content) is .Some(milestone) && plan.milestone(milestone) is .Some(target) {
+        if target.due is .Some(date) && due > date {
+            found.push(.DueAfterMilestone { task: id.clone(), milestone: milestone.clone() })
+        }
+    }
+}
+
+priv fn status_of(decisions: maat.core.DecisionModel, question: maat.core.QuestionId) -> Option<maat.core.DecisionStatus> {
+    let .Some(decision) = decisions.decision(question) else { return .None }
+    .Some(decision.status())
+}
+
+priv fn is_done(plan: Plan, id: TaskId) -> bool {
+    let .Some(task) = plan.task(id) else { return false }
+    task.status() == .Done
+}
+
+priv fn tally_of(tasks: Vec<Task>) -> Tally {
+    let tally = Tally.empty()
+    for task in tasks { tally = Tally.counting(tally, task.status()) }
+    tally
+}
+
+priv fn standing_of(tasks: Vec<Task>) -> Standing {
+    if tasks.is_empty() { return .NoTasks }
+    let live = [t.status() for t in tasks if t.status() != .Cancelled]
+    if live.is_empty() { return .AllCancelled }
+    if live.all({ s => s == .Done }) { return .Done }
+    if live.all({ s => s == .NotStarted }) { return .NotStarted }
+    .InProgress
+}
+
+// タスクのないエピックがあるテーマは、他のエピックが全て完了していても完了にしない
+priv fn combined(standings: Vec<Standing>) -> Standing {
+    let live = [s for s in standings if s != .AllCancelled]
+    if live.is_empty() {
+        return if standings.is_empty() { .NoTasks } else { .AllCancelled }
+    }
+    if live.all({ s => s == .NoTasks }) { return .NoTasks }
+    if live.all({ s => s == .Done }) { return .Done }
+    if live.all({ s => s == .NotStarted || s == .NoTasks }) { return .NotStarted }
+    .InProgress
+}
+
+priv fn outlook_of(tasks: Vec<Task>) -> Outlook {
+    let starts: Vec<Option<Date>> = []
+    let dues: Vec<Option<Date>> = []
+    for task in tasks {
+        if task.status() == .Cancelled { continue }
+        starts.push(task.content().start.clone())
+        dues.push(task.content().due.clone())
+    }
+    Outlook {
+        standing: standing_of(tasks),
+        start: boundary(starts, false),
+        due: boundary(dues, true),
+        tally: tally_of(tasks),
+    }
+}
+
+priv fn boundary(dates: Vec<Option<Date>>, latest: bool) -> Boundary {
+    let chosen: Option<Date> = .None
+    let missing = false
+    for date in dates {
+        let .Some(found) = date else {
+            missing = true
+            continue
+        }
+        let better = true
+        if chosen is .Some(current) { better = if latest { found > current } else { found < current } }
+        if better { chosen = .Some(found.clone()) }
+    }
+    let .Some(date) = chosen else { return .Unset }
+    if missing { .Tentative(date.clone()) } else { .Firm(date.clone()) }
+}
+
+priv fn tentative(boundary: Boundary) -> Boundary {
+    match boundary {
+        .Firm(date) => .Tentative(date.clone()),
+        _ => boundary.clone(),
+    }
+}

@@ -4,6 +4,7 @@ namespace maat.workspace
 pub enum SourceFile {
     Decisions,
     Rdra,
+    Plan,
 }
 
 @derive(std.Eq, std.Show)
@@ -11,6 +12,7 @@ pub enum FaultReason {
     Syntax(maat.dsl.lexer.SyntaxError),
     Decisions(maat.core.Violation),
     Elements(maat.rdra.Violation),
+    Plan(maat.plan.PlanViolation),
 }
 
 @derive(std.Eq, std.Show)
@@ -25,11 +27,17 @@ pub struct Manuscript {
     priv workspace: Workspace
     priv decision_notes: Vec<maat.dsl.Note<maat.dsl.Anchor>>
     priv rdra_notes: Vec<maat.dsl.Note<maat.rdra.dsl.Anchor>>
+    priv plan_notes: Vec<maat.dsl.Note<maat.plan.dsl.Anchor>>
 }
 
 priv struct DecisionPage {
     model: maat.core.DecisionModel
     notes: Vec<maat.dsl.Note<maat.dsl.Anchor>>
+}
+
+priv struct PlanPage {
+    model: maat.plan.Plan
+    notes: Vec<maat.dsl.Note<maat.plan.dsl.Anchor>>
 }
 
 priv struct ElementPage {
@@ -40,10 +48,12 @@ priv struct ElementPage {
 pub fn Manuscript.read(sources: maat.history.Sources) -> Manuscript fails { SourceFault } {
     let decisions = decision_page(sources.decisions())?
     let elements = element_page(sources.rdra())?
+    let plan = plan_page(sources.plan(), decisions.model)?
     Manuscript {
-        workspace: Workspace.new(decisions.model.clone(), elements.model.clone()),
+        workspace: Workspace.new(decisions.model.clone(), elements.model.clone(), plan.model.clone()),
         decision_notes: decisions.notes.clone(),
         rdra_notes: elements.notes.clone(),
+        plan_notes: plan.notes.clone(),
     }
 }
 
@@ -58,7 +68,12 @@ pub fn Manuscript.with_workspace(move manuscript: Manuscript, move workspace: Wo
 pub fn Manuscript.write(manuscript: Manuscript) -> maat.history.Sources {
     let decisions = maat.dsl.Document.new(manuscript.workspace.decisions.clone(), manuscript.decision_notes.clone())
     let elements = maat.dsl.Document.new(manuscript.workspace.elements.clone(), manuscript.rdra_notes.clone())
-    maat.history.Sources.new(maat.dsl.printer.render(decisions), maat.dsl.printer.render_rdra(elements))
+    let plan = maat.dsl.Document.new(manuscript.workspace.plan.clone(), manuscript.plan_notes.clone())
+    maat.history.Sources.new(
+        maat.dsl.printer.render(decisions),
+        maat.dsl.printer.render_rdra(elements),
+        maat.dsl.printer.render_plan(plan),
+    )
 }
 
 priv fn decision_page(source: maat.dsl.lexer.Source) -> DecisionPage fails { SourceFault } {
@@ -81,4 +96,19 @@ priv fn element_page(source: maat.dsl.lexer.Source) -> ElementPage fails { Sourc
         rejection => fail SourceFault { file: .Rdra, span: rejection.span, reason: .Elements(rejection.violation.clone()) },
     }
     ElementPage { model: document.model().to_owned(), notes: document.notes().to_owned() }
+}
+
+priv fn plan_page(source: maat.dsl.lexer.Source, decisions: maat.core.DecisionModel) -> PlanPage fails { SourceFault } {
+    // 計画を持たない以前のディレクトリと記録は、空の計画として読む
+    if source.as_str().trim().is_empty() { return PlanPage { model: maat.plan.Plan.empty(), notes: [] } }
+    let tree = maat.dsl.parser.parse_plan(source) catch {
+        error => fail SourceFault { file: .Plan, span: error.span, reason: .Syntax(error.clone()) },
+    }
+    let document = maat.dsl.assembler.assemble_plan(tree) catch {
+        rejection => fail SourceFault { file: .Plan, span: rejection.span, reason: .Plan(rejection.violation.clone()) },
+    }
+    maat.dsl.assembler.require_known_references(tree, document.model(), decisions) catch {
+        rejection => fail SourceFault { file: .Plan, span: rejection.span, reason: .Plan(rejection.violation.clone()) },
+    }
+    PlanPage { model: document.model().to_owned(), notes: document.notes().to_owned() }
 }

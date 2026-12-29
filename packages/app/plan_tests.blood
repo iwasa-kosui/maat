@@ -1,0 +1,105 @@
+namespace maat.app.spec
+
+priv fn task_id(raw: str) -> maat.plan.TaskId fails { maat.plan.InvalidPlanId } { maat.plan.TaskId.parse(raw)? }
+
+priv fn date(raw: str) -> maat.plan.Date fails { maat.plan.InvalidDate } { maat.plan.Date.parse(raw)? }
+
+priv fn planned() -> maat.workspace.ChangeSet fails {
+    maat.core.InvalidId,
+    maat.core.BlankText,
+    maat.plan.InvalidPlanId,
+    maat.plan.InvalidDate,
+    maat.workspace.ChangeSetRefusal,
+} {
+    let content = maat.plan.TaskContent {
+        id: task_id("extend-api")?,
+        name: label("延長の処理を追加する")?,
+        based_on: .Some(question_id()?),
+        due: .Some(date("2027-01-10")?),
+    }
+    change([.AddTask(content)])?
+}
+
+priv fn task_of(snapshot: maat.app.Snapshot) -> maat.plan.Task fails { maat.plan.InvalidPlanId, NotFound } {
+    let .Some(task) = snapshot.workspace().plan().task(task_id("extend-api")?) else { fail NotFound {} }
+    task
+}
+
+test "a person changes the state of a task, and can undo it" {
+    provide { Probe.Memory } {
+        let _ = maat.app.apply_change_set(at_version(0), setup()?)?
+        let _ = maat.app.apply_change_set(at_version(1), planned()?)?
+        let started = maat.app.change_task_progress(at_version(2), task_id("extend-api")?, .InProgress)?
+        assert task_of(started)?.progress() == .InProgress
+        assert started.transitions().is_empty()
+        let record = Probe.records()[2].clone()
+        assert record.task_transitions().len() == 1
+        assert record.task_transitions()[0].from() == .NotStarted
+        assert record.task_transitions()[0].to() == .InProgress
+        let .ChangeSet { reason, .. } = record.action() else { assert false; return }
+        assert reason.as_str().contains("延長の処理を追加する")
+        let back = maat.app.undo(at_version(3), at_version(3))?
+        assert task_of(back)?.progress() == .NotStarted
+        assert Probe.records()[3].task_transitions()[0].to() == .NotStarted
+    }
+}
+
+test "a transition that is not allowed changes nothing" {
+    provide { Probe.Memory } {
+        let _ = maat.app.apply_change_set(at_version(0), setup()?)?
+        let _ = maat.app.apply_change_set(at_version(1), planned()?)?
+        let error = refusal(try maat.app.change_task_progress(at_version(2), task_id("extend-api")?, .NotStarted))?
+        let .Rejected(refused) = error else { assert false; return }
+        assert refused.fault == .Plan(.Refused { task: task_id("extend-api")?, from: .NotStarted, to: .NotStarted })
+        let unknown = refusal(try maat.app.change_task_progress(at_version(2), task_id("none")?, .InProgress))?
+        assert unknown is .Rejected(_)
+        assert Probe.records().len() == 2
+    }
+}
+
+test "a person changes the assignee and the dates of a task" {
+    provide { Probe.Memory } {
+        let _ = maat.app.apply_change_set(at_version(0), setup()?)?
+        let _ = maat.app.apply_change_set(at_version(1), planned()?)?
+        let owner = maat.plan.Assignee.parse("開発担当")?
+        let next = maat.app.reschedule_task(
+            at_version(2),
+            task_id("extend-api")?,
+            .Some(owner.clone()),
+            .Some(date("2027-01-12")?),
+            .Some(date("2027-02-05")?),
+        )?
+        let content = task_of(next)?.content().to_owned()
+        assert content.assignee == .Some(owner)
+        assert content.due == .Some(date("2027-02-05")?)
+        assert content.based_on == .Some(question_id()?)
+        let reversed = try maat.app.reschedule_task(
+            at_version(3),
+            task_id("extend-api")?,
+            .None,
+            .Some(date("2027-03-01")?),
+            .Some(date("2027-02-01")?),
+        )
+        assert reversed.is_err()
+        let back = maat.app.undo(at_version(3), at_version(3))?
+        assert task_of(back)?.content().due == .Some(date("2027-01-10")?)
+    }
+}
+
+test "the agent is given the plan, the tasks that need attention and today" {
+    provide { Probe.Memory, maat.app.AgentDesk.Live, Stage.Memory } {
+        let _ = maat.app.apply_change_set(at_version(0), setup()?)?
+        let _ = maat.app.apply_change_set(at_version(1), planned()?)?
+        Stage.script([calling(called("read_model", .Read)), answering("確認しました。")])
+        let _ = maat.app.converse(prose("状況は")?)?
+        let requests = Stage.requests()
+        assert requests[0].today == date("2027-01-20")?
+        assert requests[0].model.plan().as_str().contains("task extend-api")
+        assert requests[0].attentions.contains(.Overdue { task: task_id("extend-api")?, due: date("2027-01-10")? })
+        assert requests[0].attentions.contains(.BasisConsidering { task: task_id("extend-api")?, question: question_id()? })
+        let read = result_of(requests[1], 0)
+        assert read.contains("## 計画の DSL")
+        assert read.contains("期限 2027-01-10 を超過")
+        assert read.contains("2027-01-20")
+    }
+}

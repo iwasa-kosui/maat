@@ -7,6 +7,7 @@ const editor = "ok/editor.ts";
 const positions = "test/fixtures/positions/model.maat";
 const causes = "test/fixtures/causes/model.maat";
 const documented = "test/fixtures/doc/model.maat";
+const plan = "model/plan.maat";
 
 /** `file:line:start-end` with 0-based UTF-16 positions, relative to the example root. */
 function places(locations) {
@@ -34,6 +35,7 @@ test("language server", { timeout: 60000 }, async (t) => {
   server.open(positions, "maat");
   server.open(causes, "maat");
   server.open(documented, "maat");
+  server.open(plan, "maat");
 
   await t.test("definition from TypeScript", async () => {
     const found = await server.at("textDocument/definition", editor, positionOf(editor, "type Extend", '"extend-online'));
@@ -91,6 +93,18 @@ test("language server", { timeout: 60000 }, async (t) => {
       for (const list of [places(references), edits(renamed)]) assert.ok(list.includes(used), `${used} is not in ${list}`);
     });
   }
+
+  await t.test("a predecessor in the plan follows its definition", async () => {
+    const definition = positionOf(plan, 'task define-limit "', "define-limit", 0);
+    const use = positionOf(plan, "after define-limit", "define-limit", 0);
+    const found = await server.at("textDocument/definition", plan, positionOf(plan, "after define-limit", "define-limit"));
+    assert.deepEqual(places(found), [`${plan}:${definition.line}:${definition.character}-${definition.character + 12}`]);
+
+    const position = positionOf(plan, 'task define-limit "', "define-limit");
+    const renamed = await server.at("textDocument/rename", plan, position, { newName: "set-limit" });
+    const used = `${plan}:${use.line}:${use.character}-${use.character + 12}`;
+    assert.ok(edits(renamed).includes(used), `${used} is not in ${edits(renamed)}`);
+  });
 
   await t.test("an assessed criterion follows its definition", async () => {
     const definition = 'criterion fairness "';

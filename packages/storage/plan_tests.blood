@@ -1,0 +1,204 @@
+namespace maat.storage.spec
+
+priv fn theme_id() -> maat.plan.ThemeId fails { maat.plan.InvalidPlanId } { maat.plan.ThemeId.parse("self-service")? }
+
+priv fn task_id() -> maat.plan.TaskId fails { maat.plan.InvalidPlanId } { maat.plan.TaskId.parse("extend-api")? }
+
+priv fn planned() -> maat.workspace.ChangeSet fails {
+    maat.core.InvalidId,
+    maat.core.BlankText,
+    maat.plan.InvalidPlanId,
+    maat.workspace.ChangeSetRefusal,
+} {
+    let requirement = maat.core.RequirementId.parse("extend")?
+    let theme = maat.plan.Theme { id: theme_id()?, name: label("来館せずに使える")?, achieves: [requirement] }
+    let content = maat.plan.TaskContent { id: task_id()?, name: label("延長の処理")?, based_on: .Some(question_id()?) }
+    change([.AddTheme(theme), .AddTask(content)])?
+}
+
+priv fn seed_plan(root: str) needs { std.sys.Fs, std.sys.Clock } fails {
+    maat.app.AppError,
+    maat.app.StoreError,
+    maat.core.InvalidId,
+    maat.core.BlankText,
+    maat.core.Violation,
+    maat.plan.InvalidPlanId,
+    maat.plan.InvalidDate,
+    maat.workspace.ChangeSetRefusal,
+} {
+    seed(root)?
+    provide { maat.storage.Directory(root), maat.storage.SystemTime } {
+        let _ = maat.app.apply_change_set(at_version(2), planned()?)?
+        let _ = maat.app.change_task_progress(at_version(3), task_id()?, .Done(maat.plan.Date.parse("2027-01-08")?))?
+    }
+}
+
+priv fn progress_of(snapshot: maat.app.Snapshot) -> maat.plan.Progress fails { maat.plan.InvalidPlanId, NotFound } {
+    let .Some(task) = snapshot.workspace().plan().task(task_id()?) else { fail NotFound {} }
+    task.progress()
+}
+
+test "a reopened directory restores the plan and the history of task states" {
+    provide { std.sys.Host } {
+        let dir = std.r#test.TempDir.with_prefix("maat-storage")?
+        defer dir.close()?
+        let root = dir.path()
+        seed_plan(root)?
+        let snapshot = reopen(root)?
+        assert snapshot.version() == at_version(4)
+        assert progress_of(snapshot)? == .Done(maat.plan.Date.parse("2027-01-08")?)
+        let records = history(root)?.records().to_owned()
+        assert records[3].task_transitions().len() == 1
+        assert records[3].task_transitions()[0].task() == task_id()?
+        assert records[3].task_transitions()[0].from() == .NotStarted
+        assert records[3].after().plan().as_str() == text_of("$root/plan.maat")?
+        assert text_of("$root/plan.maat")?.contains("done 2027-01-08")
+    }
+}
+
+priv fn two_file_line(decisions: str, rdra: str) -> str {
+    let empty = maat.history.Digest.of(maat.dsl.lexer.Source.from_str("")).to_u64()
+    let core = std.json.encode(decisions.clone())
+    let elements = std.json.encode(rdra.clone())
+    "{\"format\":1,\"sequence\":1,\"at\":1,\"action\":\"human-decision\",\"reason\":\"\",\"utterance\":\"\",\"target\":0,\"before_decisions\":$empty,\"before_rdra\":$empty,\"decisions\":$core,\"rdra\":$elements,\"transitions\":[]}"
+}
+
+test "a directory and a history written before plans open with an empty plan" {
+    provide { std.sys.Host } {
+        let dir = std.r#test.TempDir.with_prefix("maat-storage")?
+        defer dir.close()?
+        let root = dir.path()
+        let rdra: str = "method rdra\n\nactor member \"会員\"\n"
+        put("$root/rdra.maat", rdra)?
+        put("$root/history.jsonl", "${two_file_line("", rdra)}\n")?
+        put("$root/applied", "1\n")?
+        let snapshot = reopen(root)?
+        assert snapshot.version() == at_version(1)
+        assert snapshot.workspace().plan() == maat.plan.Plan.empty()
+        assert !std.sys.Fs.exists("$root/plan.maat")?
+        assert history(root)?.records()[0].after().plan().as_str() == ""
+    }
+}
+
+test "an interrupted replacement recorded before plans is completed without a plan file" {
+    provide { std.sys.Host } {
+        let dir = std.r#test.TempDir.with_prefix("maat-storage")?
+        defer dir.close()?
+        let root = dir.path()
+        let rdra: str = "method rdra\n\nactor member \"会員\"\n"
+        put("$root/history.jsonl", "${two_file_line("", rdra)}\n")?
+        assert reopen(root)?.version() == at_version(1)
+        assert text_of("$root/rdra.maat")? == rdra
+        assert !std.sys.Fs.exists("$root/plan.maat")?
+    }
+}
+
+test "a stop before the plan is replaced is completed on the next start" {
+    provide { std.sys.Host } {
+        let dir = std.r#test.TempDir.with_prefix("maat-storage")?
+        defer dir.close()?
+        let root = dir.path()
+        seed(root)?
+        provide { FailRename("plan.maat") } {
+            provide { maat.storage.Directory(root), maat.storage.SystemTime } {
+                let outcome = try maat.app.apply_change_set(at_version(2), planned()?)
+                let .Some(error) = outcome.err() else { assert false; return }
+                let .CommittedButNotWritten { .. } = error else { assert false; return }
+            }
+        }
+        assert !text_of("$root/plan.maat")?.contains("extend-api")
+        assert reopen(root)?.version() == at_version(3)
+        assert text_of("$root/plan.maat")? == history(root)?.records()[2].after().plan().as_str()
+        assert text_of("$root/plan.maat")?.contains("extend-api")
+    }
+}
+
+test "a manual edit of the plan is appended with the change of task states" {
+    provide { std.sys.Host } {
+        let dir = std.r#test.TempDir.with_prefix("maat-storage")?
+        defer dir.close()?
+        let root = dir.path()
+        seed_plan(root)?
+        let path = "$root/plan.maat"
+        let edited: str = "# 手元のメモ\n${text_of(path)?.replace(" done 2027-01-08", " in-progress")}"
+        put(path, edited)?
+        let snapshot = reopen(root)?
+        assert snapshot.version() == at_version(5)
+        assert snapshot.transitions().is_empty()
+        assert text_of(path)? == edited
+        let last = history(root)?.records()[4].clone()
+        assert last.action() == .ManualEdit
+        assert last.task_transitions().len() == 1
+        assert last.task_transitions()[0].to() == .InProgress
+    }
+}
+
+test "a plan that refers to a missing question keeps the directory closed" {
+    provide { std.sys.Host } {
+        let dir = std.r#test.TempDir.with_prefix("maat-storage")?
+        defer dir.close()?
+        let root = dir.path()
+        seed(root)?
+        let broken: str = "plan\ntask a \"A\" {\n  based-on missing\n}\n"
+        put("$root/plan.maat", broken)?
+        let error = open_error(root)?
+        let .Unreadable(fault) = error else { assert false; return }
+        assert fault.file == .Plan
+        assert fault.span.line.to_u64() == 3
+        assert text_of("$root/plan.maat")? == broken
+    }
+}
+
+test "a plan changed outside is not overwritten" {
+    provide { std.sys.Host } {
+        let dir = std.r#test.TempDir.with_prefix("maat-storage")?
+        defer dir.close()?
+        let root = dir.path()
+        put("$root/plan.maat", "# 編集中\n")?
+        provide { maat.storage.Directory(root) } {
+            let next = maat.history.Sources.new(
+                maat.dsl.lexer.Source.from_str("# 次\n"),
+                maat.dsl.lexer.Source.from_str(""),
+                maat.dsl.lexer.Source.from_str("plan\n"),
+            )
+            let outcome = try maat.app.ModelStore.replace(maat.history.Sources.empty(), next)
+            assert outcome.err() == .Some(.Diverged)
+        }
+        assert text_of("$root/plan.maat")? == "# 編集中\n"
+        assert !std.sys.Fs.exists("$root/decisions.maat")?
+    }
+}
+
+test "shown plan views are read back from the turn log" {
+    let views: Vec<maat.workspace.ViewRequest> = [
+        .Roadmap(.All),
+        .Roadmap(.Theme(theme_id()?)),
+        .Roadmap(.Milestone(maat.plan.MilestoneId.parse("spring")?)),
+        .TaskList(.All),
+        .TaskList(.Epic(maat.plan.EpicId.parse("extension")?)),
+        .TaskList(.Question(question_id()?)),
+    ]
+    provide { std.sys.Host } {
+        let dir = std.r#test.TempDir.with_prefix("maat-storage")?
+        defer dir.close()?
+        provide { maat.storage.TurnLog(dir.path()) } {
+            maat.app.TurnStore.keep(maat.app.TurnRecord.new(
+                maat.app.MessageId.from_str("m1"),
+                maat.app.MessageId.from_str("m2"),
+                [],
+                views.clone(),
+                .None,
+            ))?
+            assert maat.app.TurnStore.turns()?[0].views() == views
+        }
+    }
+}
+
+test "the system clock tells a calendar date of the local zone" {
+    provide { std.sys.Host } {
+        provide { maat.storage.SystemTime } {
+            let today = maat.app.Timekeeper.today()?
+            assert maat.plan.Date.parse(today.as_str())? == today
+        }
+    }
+}

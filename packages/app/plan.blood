@@ -1,0 +1,57 @@
+namespace maat.app
+
+// エージェントの変更と同じ方法で取り消せるように、人の操作も変更セットとして記録する
+pub fn change_task_progress(
+    expected: maat.history.Sequence,
+    task: maat.plan.TaskId,
+    move to: maat.plan.Progress,
+) -> Snapshot needs { ModelStore, HistoryStore, Timekeeper } fails { AppError } {
+    claim()?
+    defer HistoryStore.release()
+    let session = synchronize_at(expected)?
+    let content = task_content(session.manuscript.workspace(), task)?
+    let change = person_change(.TransitionTask { task: task.clone(), to }, "タスク「${content.name.as_str()}」の状態を変更")?
+    commit_change(move session, change)?
+}
+
+pub fn reschedule_task(
+    expected: maat.history.Sequence,
+    task: maat.plan.TaskId,
+    move assignee: Option<maat.plan.Assignee>,
+    move start: Option<maat.plan.Date>,
+    move due: Option<maat.plan.Date>,
+) -> Snapshot needs { ModelStore, HistoryStore, Timekeeper } fails { AppError } {
+    claim()?
+    defer HistoryStore.release()
+    let session = synchronize_at(expected)?
+    let content = task_content(session.manuscript.workspace(), task)?
+    let reason = "タスク「${content.name.as_str()}」の担当者と日付を変更"
+    let scheduled = maat.plan.TaskContent.scheduled(content.clone(), move assignee, move start, move due)
+    let change = person_change(.ReplaceTask(scheduled), reason)?
+    commit_change(move session, change)?
+}
+
+priv fn task_content(
+    workspace: maat.workspace.Workspace,
+    task: maat.plan.TaskId,
+) -> maat.plan.TaskContent fails { AppError } {
+    let .Some(found) = workspace.plan().task(task) else {
+        fail AppError.Rejected(maat.workspace.ApplyRefusal {
+            operation: maat.workspace.OperationNumber.from_u64(1),
+            fault: .Plan(.Unknown(.Task(task.clone()))),
+        })
+    }
+    found.content().to_owned()
+}
+
+priv fn person_change(move operation: maat.workspace.Operation, reason: str) -> maat.workspace.ChangeSet fails { AppError } {
+    try {
+        let why = maat.core.Prose.parse(reason)?
+        let said = maat.core.Prose.parse("画面の操作")?
+        maat.workspace.ChangeSet.new([operation], move why, move said)?
+    } catch {
+        maat.core.BlankText { .. } => fail AppError.Store(.OutOfOrder),
+        maat.workspace.ChangeSetRefusal.Empty => fail AppError.Store(.OutOfOrder),
+        maat.workspace.ChangeSetRefusal.TooManyOperations { .. } => fail AppError.Store(.OutOfOrder),
+    }
+}

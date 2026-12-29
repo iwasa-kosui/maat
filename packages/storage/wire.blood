@@ -21,6 +21,22 @@ priv struct WireTransition {
 }
 
 @derive(std.Json)
+priv struct WireProgress {
+    status: str
+    on: Option<str>
+    reason: Option<str>
+}
+
+@derive(std.Json)
+priv struct WireTaskTransition {
+    at: u64
+    task: str
+    from: WireProgress
+    to: WireProgress
+}
+
+// 計画の項目は、計画を持たない以前の記録を読めるように省略を許す
+@derive(std.Json)
 priv struct WireRecord {
     format: u64
     sequence: u64
@@ -34,6 +50,9 @@ priv struct WireRecord {
     decisions: str
     rdra: str
     transitions: Vec<WireTransition>
+    before_plan: Option<u64>
+    plan: Option<str>
+    task_transitions: Option<Vec<WireTaskTransition>>
 }
 
 @derive(std.Json)
@@ -88,6 +107,15 @@ priv fn encode_record(record: maat.history.Record) -> str {
             withdrawal,
         })
     }
+    let task_transitions: Vec<WireTaskTransition> = [
+        WireTaskTransition {
+            at: change.at().to_millis(),
+            task: change.task().as_str().to_owned(),
+            from: wire_progress(change.from()),
+            to: wire_progress(change.to()),
+        }
+        for change in record.task_transitions()
+    ]
     std.json.encode(WireRecord {
         format: FORMAT,
         sequence: record.sequence().to_u64(),
@@ -101,7 +129,48 @@ priv fn encode_record(record: maat.history.Record) -> str {
         decisions: record.after().decisions().as_str().to_owned(),
         rdra: record.after().rdra().as_str().to_owned(),
         transitions,
+        before_plan: .Some(record.before().plan().to_u64()),
+        plan: .Some(record.after().plan().as_str().to_owned()),
+        task_transitions: .Some(task_transitions),
     })
+}
+
+priv fn wire_progress(progress: maat.plan.Progress) -> WireProgress {
+    let (status, on, reason): (str, Option<str>, Option<str>) = match progress {
+        .NotStarted => ("not-started", .None, .None),
+        .InProgress => ("in-progress", .None, .None),
+        .Done(date) => ("done", .Some(date.as_str().to_owned()), .None),
+        .Cancelled(why) => ("cancelled", .None, .Some(why.as_str().to_owned())),
+    }
+    WireProgress { status, on, reason }
+}
+
+priv fn decode_progress(wire: WireProgress) -> maat.plan.Progress fails { Unreadable } {
+    if wire.status == "not-started" {
+        .NotStarted
+    } else if wire.status == "in-progress" {
+        .InProgress
+    } else if wire.status == "done" {
+        let .Some(raw) = wire.on else { fail Unreadable {} }
+        .Done(maat.plan.Date.parse(raw) catch { _invalid => fail Unreadable {} })
+    } else if wire.status == "cancelled" {
+        let .Some(why) = wire.reason else { fail Unreadable {} }
+        .Cancelled(prose(why)?)
+    } else {
+        fail Unreadable {}
+    }
+}
+
+priv fn decode_task_transition(wire: WireTaskTransition) -> maat.plan.TaskRecord fails { Unreadable } {
+    let task = maat.plan.TaskId.parse(wire.task) catch {
+        _invalid => fail Unreadable {},
+    }
+    maat.plan.TaskRecord.restore(
+        maat.core.Timestamp.from_millis(wire.at),
+        move task,
+        decode_progress(wire.from)?,
+        decode_progress(wire.to)?,
+    )
 }
 
 priv fn wire_resolution(resolution: maat.core.Resolution) -> WireResolution {
@@ -129,6 +198,14 @@ priv fn decode_record(line: str) -> maat.history.Record fails { Unreadable } {
     }
     let transitions: Vec<maat.core.HistoryRecord> = []
     for transition in wire.transitions { transitions.push(decode_transition(transition)?) }
+    let task_transitions: Vec<maat.plan.TaskRecord> = []
+    if wire.task_transitions is .Some(items) {
+        for item in items { task_transitions.push(decode_task_transition(item)?) }
+    }
+    let empty = maat.history.Digest.of(maat.dsl.lexer.Source.from_str(""))
+    let before_plan = if wire.before_plan is .Some(value) { maat.history.Digest.from_u64(value) } else { empty }
+    let plan = ""
+    if wire.plan is .Some(text) { plan.push(text) }
     maat.history.Record.restore(
         maat.history.Sequence.from_u64(wire.sequence),
         maat.core.Timestamp.from_millis(wire.at),
@@ -136,12 +213,15 @@ priv fn decode_record(line: str) -> maat.history.Record fails { Unreadable } {
         maat.history.Digests.new(
             maat.history.Digest.from_u64(wire.before_decisions),
             maat.history.Digest.from_u64(wire.before_rdra),
+            before_plan,
         ),
         maat.history.Sources.new(
             maat.dsl.lexer.Source.from_str(wire.decisions),
             maat.dsl.lexer.Source.from_str(wire.rdra),
+            maat.dsl.lexer.Source.from_str(plan),
         ),
         move transitions,
+        move task_transitions,
     )
 }
 
