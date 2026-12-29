@@ -6,11 +6,12 @@ pub struct StreamState {
     priv separate: bool
     priv finished: bool
     priv fatal: bool
+    priv limited: bool
     priv failure: Option<maat.app.HostedFailure>
 }
 
 pub fn StreamState.start() -> StreamState {
-    StreamState { streamed: false, spoken: false, separate: false, finished: false, fatal: false, failure: .None }
+    StreamState { streamed: false, spoken: false, separate: false, finished: false, fatal: false, limited: false, failure: .None }
 }
 
 pub fn StreamState.must_stop(state: StreamState) -> bool { state.fatal }
@@ -36,9 +37,8 @@ pub fn StreamState.read(move state: StreamState, line: str) -> Advance {
     } else if kind == "assistant" {
         if !nested(root) { next = answered(move next, root, mut fragments) }
     } else if kind == "rate_limit_event" {
-        if root.get("rate_limit_info") is .Some(info) && text_of(info, "status") == "rejected" {
-            next = failed(move next, .UsageLimit)
-        }
+        // この通知の後も別の枠で応答が続くことがあるので、失敗かどうかは最後の結果で判断する
+        if root.get("rate_limit_info") is .Some(info) && text_of(info, "status") == "rejected" { next.limited = true }
     } else if kind == "result" {
         next = resulted(move next, root)
     }
@@ -48,6 +48,7 @@ pub fn StreamState.read(move state: StreamState, line: str) -> Advance {
 pub fn StreamState.conclusion(state: StreamState, exit: str, diagnostics: str) -> Option<maat.app.HostedFailure> {
     if state.failure is .Some(found) { return .Some(found.clone()) }
     if state.finished { return .None }
+    if state.limited { return .Some(.UsageLimit) }
     if known_failure(diagnostics) is .Some(found) { return .Some(found.clone()) }
     let detail = shortened(diagnostics.trim())
     .Some(.Exited(if detail.is_empty() { exit.clone() } else { "$exit: $detail" }))
@@ -152,10 +153,14 @@ priv fn resulted(move state: StreamState, root: std.json.DocNode) -> StreamState
     let erroneous = false
     if root.get("is_error") is .Some(flag) { erroneous = flag.as_bool() == .Some(true) }
     let subtype = text_of(root, "subtype")
-    if !erroneous && subtype == "success" { return next }
+    if !erroneous && subtype == "success" {
+        if !next.fatal { next.failure = .None }
+        return next
+    }
     let detail = text_of(root, "result")
     if detail.is_empty() { detail = subtype.clone() }
-    let failure: maat.app.HostedFailure = known_failure(detail) ?? .Upstream(shortened(detail))
+    let unknown: maat.app.HostedFailure = if next.limited { .UsageLimit } else { .Upstream(shortened(detail)) }
+    let failure: maat.app.HostedFailure = known_failure(detail) ?? unknown
     failed(move next, move failure)
 }
 

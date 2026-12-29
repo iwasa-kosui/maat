@@ -27,7 +27,10 @@ claude mcp add --transport http maat http://127.0.0.1:4700/mcp
 
 maat は、次の3つのツールを Claude Code に公開します。
 
-- `read_model`: モデルの版と DSL と不整合の一覧を返します。結果が長い場合は、要求と問いと要素の一覧を返します。`ids` を指定すると、指定した部分の DSL を返します。
+- `read_model`: モデルの版と DSL と不整合の一覧を返します。結果が長い場合は、要求と問いと要素と不整合の一覧を返します。
+  - `ids` は、指定した部分の DSL を返します。
+  - `kind` は、一覧の種類を絞り込みます。
+  - `offset` は、切り詰められた一覧の続きを返します。
 - `propose_changes`: 変更セットを適用します。Claude は、読み込んだ版を `version` に指定します。版が現在の版と違う場合、maat は変更を適用せずに最新の版と内容を返します。
 - `show_view`: maat の画面に表示する図や一覧を切り替えます。
 
@@ -62,7 +65,16 @@ maat は、次の要求を拒否します。
 次の環境変数は任意です。
 
 - `MAAT_CLAUDE_MODEL`: maat が `claude` の `--model` に渡すモデル名です。
-- `MAAT_CLAUDE_API_KEY`: 値が `pass` の場合にだけ、maat は `ANTHROPIC_API_KEY` を `claude` に渡します。
+- `MAAT_CLAUDE_API_KEY`: 値が `pass` の場合にだけ、maat は API キーと接続先の環境変数をまとめて `claude` に渡します。
+
+`pass` で渡す変数は次のとおりです。
+
+- `ANTHROPIC_API_KEY`、`ANTHROPIC_BASE_URL`、`ANTHROPIC_AUTH_TOKEN`、`ANTHROPIC_CUSTOM_HEADERS`
+- `ANTHROPIC_MODEL` などのモデル名を指定する変数
+- `CLAUDE_CODE_USE_BEDROCK`、`CLAUDE_CODE_USE_VERTEX`、`CLAUDE_CODE_USE_FOUNDRY`
+- 有効にした提供元の認証情報とリージョンの変数
+
+`pass` の指定がない場合、maat はこれらの変数を渡しません。接続先か認証トークンの変数が環境にある場合、画面は変数の名前と対処を対話欄に表示します。`pass` で接続先を変えた場合、画面は送信先として変数の名前を表示します。
 
 画面は、入力欄の下に対話の相手の名称と送信先を表示します。Claude Code の応答中は、送信のボタンが中止のボタンに変わります。LiteLLM の応答は、利用者が中止できません。
 
@@ -109,7 +121,7 @@ Claude Code 2.1.358 を使って、次の動作を確認しました。
 
 - 1回の応答でのツールの呼び出しは、8回までです。
 - 1回の応答で拒否された変更の作り直しは、3回までです。
-- 1回の応答で版の不一致による作り直しは、3回までです。
+- 1回の応答で版の不一致による作り直しは、3回までです。maat は、同じ版による不一致を1回と数えます。
 - ツールの結果は、20,000文字までです。
 - maat が対応する MCP の版は、`2025-11-25` と `2025-06-18` です。
 - maat は、サーバーからの通知を送りません。`GET /mcp` は 405 を返します。

@@ -57,7 +57,10 @@ test "tools other than maat stop the response" {
 test "failures are told apart" {
     let login = replay(["{\"type\":\"result\",\"subtype\":\"success\",\"is_error\":true,\"result\":\"Invalid API key · Please run /login\"}"])
     assert login.state.conclusion("", "") == .Some(.NotLoggedIn)
-    let denied = replay(["{\"type\":\"assistant\",\"error\":\"authentication_failed\",\"message\":{\"content\":[]}}", succeeded()])
+    let denied = replay([
+        "{\"type\":\"assistant\",\"error\":\"authentication_failed\",\"message\":{\"content\":[]}}",
+        "{\"type\":\"result\",\"subtype\":\"success\",\"is_error\":true,\"result\":\"failed\"}",
+    ])
     assert denied.state.conclusion("", "") == .Some(.NotLoggedIn)
     let limited = replay(["{\"type\":\"rate_limit_event\",\"rate_limit_info\":{\"status\":\"rejected\"}}"])
     assert limited.state.conclusion("", "") == .Some(.UsageLimit)
@@ -112,4 +115,60 @@ test "the partner follows MAAT_AGENT, then LiteLLM, then claude" {
     assert choose(.Some("claude"), .None, .None) is .Disabled(_)
     assert choose(.Some("other"), .Some("m"), claude) is .Disabled(_)
     assert choose(.None, .None, .None) is .Disabled(_)
+}
+
+priv fn rejected_notice() -> str { "{\"type\":\"rate_limit_event\",\"rate_limit_info\":{\"status\":\"rejected\"}}" }
+
+test "a successful result cancels failures that did not stop the response" {
+    let limited = replay([rejected_notice(), delta("続行"), succeeded()])
+    assert limited.state.conclusion("", "") == .None
+    let retried = replay(["{\"type\":\"assistant\",\"error\":\"rate_limit\",\"message\":{\"content\":[]}}", delta("続行"), succeeded()])
+    assert retried.state.conclusion("", "") == .None
+}
+
+test "the connection variables travel together with the API key" {
+    let variables: Vec<(str, str)> = [
+        ("ANTHROPIC_API_KEY", "k"),
+        ("ANTHROPIC_BASE_URL", "http://gateway"),
+        ("ANTHROPIC_AUTH_TOKEN", "t"),
+        ("CLAUDE_CODE_USE_BEDROCK", "1"),
+        ("CLAUDE_CODE_USE_VERTEX", "1"),
+        ("CLAUDE_CODE_USE_FOUNDRY", "1"),
+        ("AWS_REGION", "r"),
+        ("ANTHROPIC_VERTEX_PROJECT_ID", "p"),
+        ("ANTHROPIC_FOUNDRY_RESOURCE", "f"),
+    ]
+    let passed = passed_environment(variables, true)
+    for i in 0..variables.len() {
+        assert passed.contains("${variables[i].0}=${variables[i].1}")
+    }
+    let kept = std.text.join(passed_environment(variables, false), "\n")
+    for i in 0..variables.len() {
+        assert !kept.contains(variables[i].0)
+    }
+}
+
+test "a success does not cancel a failure that stopped the response, and a rejected limit explains a failed result" {
+    let foreign = replay(["{\"type\":\"system\",\"subtype\":\"init\",\"tools\":[\"Bash\"]}", succeeded()])
+    assert foreign.state.conclusion("", "") == .Some(.ForeignTool("Bash"))
+    let failed = replay([rejected_notice(), "{\"type\":\"result\",\"subtype\":\"error_during_execution\",\"is_error\":true,\"result\":\"x\"}"])
+    assert failed.state.conclusion("", "") == .Some(.UsageLimit)
+}
+
+test "the connection is reported by variable name only" {
+    let variables: Vec<(str, str)> = [("ANTHROPIC_BASE_URL", "http://user:pw@gateway"), ("CLAUDE_CODE_USE_BEDROCK", "0"), ("AWS_REGION", "r")]
+    assert connection_of(variables, false) == Connection { via: .None, ignored: ["ANTHROPIC_BASE_URL"] }
+    assert connection_of(variables, true) == Connection { via: .Some("ANTHROPIC_BASE_URL"), ignored: [] }
+    assert !std.text.join(passed_environment(variables, true), "\n").contains("AWS_REGION")
+    let token: Vec<(str, str)> = [("ANTHROPIC_AUTH_TOKEN", "t")]
+    assert connection_of(token, true) == Connection { via: .None, ignored: [] }
+    assert connection_of(token, false).ignored == ["ANTHROPIC_AUTH_TOKEN"]
+
+    let elsewhere: maat.app.Partner = .ClaudeCode { model: .None, via: .Some("ANTHROPIC_BASE_URL"), ignored: [] }
+    assert !elsewhere.destination().contains("Anthropic ")
+    assert elsewhere.destination().contains("ANTHROPIC_BASE_URL で指定した接続先")
+    let held: maat.app.Partner = .ClaudeCode { model: .None, via: .None, ignored: ["ANTHROPIC_BASE_URL"] }
+    assert held.destination().contains("Anthropic に送信されます")
+    assert held.notice().contains("ANTHROPIC_BASE_URL")
+    assert held.notice().contains("MAAT_CLAUDE_API_KEY=pass")
 }

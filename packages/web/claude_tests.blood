@@ -45,7 +45,7 @@ async function main() {
   const call = (name, args) => rpc("tools/call", { name, arguments: args });
   const element = (suffix) => ({ op: "add_element", element: { id: "staff-" + suffix, kind: "actor", name: "職員" + suffix } });
 
-  if (scenario === "foreign") { init(names.concat(["Bash"])); return hang(); }
+  if (scenario === "foreign") { hang(); init(names.concat(["Bash"])); return; }
   init(names);
   if (scenario === "talk" || scenario === "propose") {
     event({ type: "message_start" });
@@ -146,7 +146,7 @@ priv fn outcome(settings: maat.claude.Settings, scenario: str, stop_after_ms: u6
 {
     let events: Vec<maat.app.HostedEvent> = []
     let began = std.sys.Clock.now()
-    provide { maat.claude.Companion(.ClaudeCode { model: .None }, .Some(settings.clone())) } {
+    provide { maat.claude.Companion(.ClaudeCode { model: .None, via: .None, ignored: [] }, .Some(settings.clone())) } {
         maat.app.HostedAgent.respond(
             asked(scenario),
             { event => events.push(event.clone()) },
@@ -182,16 +182,16 @@ test "the claude adapter tells failures apart and leaves no process behind" {
         assert saved(root, "input.txt").contains("SCENARIO:talk")
         assert !std.sys.Fs.exists(saved(root, "config-path"))?
 
-        assert outcome(quick, "foreign", 0) == [maat.app.HostedEvent.Failed(.ForeignTool("Bash"))]
+        assert outcome(quick, "foreign", 0) == [maat.app.HostedEvent.Revoked, .Failed(.ForeignTool("Bash"))]
         assert !alive(root, "pid")
         assert !alive(root, "helper-pid")
 
-        assert outcome(quick, "hang", 400) == [maat.app.HostedEvent.Failed(.Cancelled)]
+        assert outcome(quick, "hang", 400) == [maat.app.HostedEvent.Revoked, .Failed(.Cancelled)]
         assert !alive(root, "pid")
         assert !alive(root, "helper-pid")
 
         let impatient = fake_settings(program, 1, maat.claude.Limits { silence_ms: 1500 })
-        assert outcome(impatient, "hang", 0) == [maat.app.HostedEvent.Failed(.Silent)]
+        assert outcome(impatient, "hang", 0) == [maat.app.HostedEvent.Revoked, .Failed(.Silent)]
         assert !alive(root, "pid")
         assert !alive(root, "helper-pid")
         assert !std.sys.Fs.exists(saved(root, "config-path"))?
@@ -238,6 +238,7 @@ priv fn hosted_client(port: u16, root: str, handle: http.ServerHandle) needs { s
         let partner = get(port, "/api/agent")?
         assert partner.body.contains("\"partner\":\"claude\"")
         assert partner.body.contains("Anthropic")
+        assert partner.body.contains("\"notice\":\"\"")
 
         let events = std.sys.Net.connect(std.sys.SocketAddr.localhost(port), .None)?
         defer std.sys.Net.close_quiet(move events)
@@ -322,7 +323,7 @@ test "a dialogue with claude applies changes through /mcp within one turn" {
                     let port = handle.port()
                     let claude = fake_settings(program, port, maat.claude.Limits {})
                     provide {
-                        maat.claude.Companion(.ClaudeCode { model: .None }, .Some(claude)),
+                        maat.claude.Companion(.ClaudeCode { model: .None, via: .None, ignored: [] }, .Some(claude)),
                         maat.app.HostedTurns.Live,
                         MaatExchange(site_of(true))
                     } {
@@ -344,5 +345,65 @@ test "a dialogue with claude applies changes through /mcp within one turn" {
                 assert turns.len() == 6
             }
         }
+    }
+}
+
+priv const DEAF_CLAUDE: str = r##"#!/usr/bin/env node
+"use strict";
+setTimeout(() => process.exit(0), 8000);
+"##
+
+priv fn install_script(path: str, script: str) needs { std.sys.Fs } fails { std.sys.IoError } {
+    let file = std.sys.Fs.open_mode_os(std.path.OsPath.from_str(path), .CreateNew, 0o755)?
+    defer std.sys.Fs.close_quiet(move file)
+    std.sys.Fs.write_all(file, std.bytes.of_str(script))?
+}
+
+priv fn elapsed_ms(began: u64) -> u64 needs { std.sys.Clock } { (std.sys.Clock.now() - began) / 1_000_000 }
+
+test "a foreign tool kills claude without waiting for it to exit" {
+    provide { std.sys.Host } {
+        let temp = std.r#test.TempDir.with_prefix("maat-claude-foreign")?
+        let root = temp.path()
+        defer std.r#test.TempDir.close_quiet(move temp)
+        let program = "$root/claude"
+        install_fake(program)?
+        let began = std.sys.Clock.now()
+        let events = outcome(fake_settings(program, 1, maat.claude.Limits {}), "foreign", 0)
+        assert events.contains(.Failed(.ForeignTool("Bash")))
+        assert elapsed_ms(began) < 3000
+        assert !alive(root, "pid")
+    }
+}
+
+priv fn unread(settings: maat.claude.Settings, stop_after_ms: u64) -> Vec<maat.app.HostedEvent>
+    needs { std.sys.Process, std.sys.Fs, std.sys.Random, std.sys.Clock }
+{
+    let events: Vec<maat.app.HostedEvent> = []
+    let began = std.sys.Clock.now()
+    let request = maat.app.HostedRequest { history: [], briefing: std.text.repeat("あ", 100_000), token: maat.app.TurnToken.from_str("secret-token") }
+    provide { maat.claude.Companion(.ClaudeCode { model: .None, via: .None, ignored: [] }, .Some(settings.clone())) } {
+        maat.app.HostedAgent.respond(
+            request,
+            { event => events.push(event.clone()) },
+            { => stop_after_ms != 0 && std.sys.Clock.now() - began > stop_after_ms * 1_000_000 },
+        )
+    }
+    events
+}
+
+test "cancelling and the silence limit work while claude does not read its input" {
+    provide { std.sys.Host } {
+        let temp = std.r#test.TempDir.with_prefix("maat-claude-deaf")?
+        let root = temp.path()
+        defer std.r#test.TempDir.close_quiet(move temp)
+        let program = "$root/claude"
+        install_script(program, DEAF_CLAUDE)?
+        let began = std.sys.Clock.now()
+        let cancelled = unread(fake_settings(program, 1, maat.claude.Limits {}), 400)
+        assert cancelled.contains(.Failed(.Cancelled))
+        assert elapsed_ms(began) < 4000
+        let impatient = unread(fake_settings(program, 1, maat.claude.Limits { silence_ms: 1000 }), 0)
+        assert impatient.contains(.Failed(.Silent))
     }
 }

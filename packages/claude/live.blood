@@ -96,6 +96,7 @@ priv fn feed(move output: Output, chunk: [u8], limit: u64, emit: maat.app.Hosted
         let advanced = next.state.read(line)
         next.state = advanced.state
         for fragment in advanced.fragments { emit(.Text(fragment.clone())) }
+        if next.state.must_stop() { break }
     }
     next
 }
@@ -108,10 +109,7 @@ priv fn converse(
     emit: maat.app.HostedEvent -> (),
     cancelled: () -> bool,
 ) needs { std.sys.Process, std.sys.Clock } fails { Halt } {
-    // 入力を読まずに終了した場合も、出力にある理由を読む
-    child.write_all(std.bytes.of_str(input)) ?? ()
-    child.close_stdin()
-    let listened = try listen(settings, mut child, emit, cancelled)
+    let listened = try listen(settings, mut child, std.bytes.of_str(input), emit, cancelled)
     match move listened {
         .Ok(output) => {
             let diagnostics = diagnostics_of(mut child)
@@ -123,22 +121,52 @@ priv fn converse(
             if conclusion is .Some(failure) { fail halt(failure.clone()) }
         },
         .Err(stopped) => {
+            // 終了させるまでの間にツールが実行されないように、先にトークンを無効にする
+            emit(.Revoked)
             child.abort()
             fail stopped
         },
     }
 }
 
-priv fn listen(settings: Settings, mut child: std.sys.IoChild, emit: maat.app.HostedEvent -> (), cancelled: () -> bool) -> Output
-    needs { std.sys.Clock }
+// claude が入力を読まなくても中止と時間切れが効くように、書き込みと読み取りを交互に進める
+priv fn listen(
+    settings: Settings,
+    mut child: std.sys.IoChild,
+    input: Vec<u8>,
+    emit: maat.app.HostedEvent -> (),
+    cancelled: () -> bool,
+) -> Output
+    needs { std.sys.Process, std.sys.Clock }
     fails { Halt }
 {
     let output = Output { state: StreamState.start(), pending: std.bytes.Bytes.new(), received: 0 }
     let heard = std.sys.Clock.now()
+    let sent: u64 = 0
+    let writing = true
     loop {
         if cancelled() { fail halt(.Cancelled) }
+        let wait = settings.limits.tick_ms * 1_000_000
+        if writing {
+            let wrote = try child.write_some(input.view_of()[sent..input.len()])
+            match move wrote {
+                .Ok(count) => {
+                    sent += count
+                    if count > 0 {
+                        heard = std.sys.Clock.now()
+                        wait = 0
+                    }
+                },
+                // 入力を読まずに終了した場合も、出力にある理由を読む
+                .Err(error) => if error.kind != .WouldBlock { sent = input.len() },
+            }
+            if sent >= input.len() {
+                child.close_stdin()
+                writing = false
+            }
+        }
         let chunk = std.bytes.Bytes.new()
-        let got = try child.read_stdout_within(mut chunk, settings.limits.tick_ms * 1_000_000)
+        let got = try child.read_stdout_within(mut chunk, wait)
         match move got {
             .Ok(count) => {
                 if count == 0 { break }
@@ -158,7 +186,8 @@ priv fn listen(settings: Settings, mut child: std.sys.IoChild, emit: maat.app.Ho
                 if (move waited).ok() is .Some(status) && status.is_some() { break }
             },
         }
-        if output.state.must_stop() || output.state.finished() { break }
+        if output.state.must_stop() { fail halt(output.state.conclusion("", "") ?? .ToolsUnavailable) }
+        if output.state.finished() { break }
     }
     output
 }

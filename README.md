@@ -35,7 +35,7 @@ maat は http://127.0.0.1:4700 で待ち受けます。
 
 - `MAAT_AGENT`: 対話の相手です。値は `claude` か `litellm` です。
 - `MAAT_CLAUDE_MODEL`: maat が Claude Code に指定するモデル名です。指定は任意です。
-- `MAAT_CLAUDE_API_KEY`: 値が `pass` の場合にだけ、maat は `ANTHROPIC_API_KEY` を `claude` に渡します。
+- `MAAT_CLAUDE_API_KEY`: 値が `pass` の場合にだけ、maat は API キーと接続先の環境変数をまとめて `claude` に渡します。
 - `MAAT_LITELLM_MODEL`: maat が LiteLLM との対話に使うモデル名です。
 - `MAAT_LITELLM_URL`: LiteLLM の URL です。既定値は `http://127.0.0.1:4000` です。maat は `https://` を受け付けません。
 - `MAAT_LITELLM_API_KEY`: maat が LiteLLM に送る API キーです。指定は任意です。
