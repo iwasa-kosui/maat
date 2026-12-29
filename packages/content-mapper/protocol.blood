@@ -1,0 +1,209 @@
+namespace maat.mapper
+
+pub const PARSE_ERROR: i64 = -32700
+pub const INVALID_REQUEST: i64 = -32600
+pub const METHOD_NOT_FOUND: i64 = -32601
+pub const INVALID_PARAMS: i64 = -32602
+
+@derive(Copy, std.Eq, std.Show)
+pub struct Session { pub encoding: Option<Encoding> }
+
+pub fn Session.new() -> Session { Session { encoding: .None } }
+
+pub struct Reply {
+    pub session: Session
+    pub body: Option<str>
+}
+
+priv struct Refusal {
+    code: i64
+    message: str
+}
+
+priv enum Call {
+    Initialize { utf8: bool, utf16: bool },
+    OpenProject,
+    CloseProject,
+    Transform(str),
+}
+
+priv struct Answer {
+    session: Session
+    result: str
+}
+
+@derive(std.Json)
+priv struct SuccessBody {
+    jsonrpc: str
+    @std.Json(raw)
+    id: str
+    @std.Json(raw)
+    result: str
+}
+
+@derive(std.Json)
+priv struct ErrorDetail {
+    code: i64
+    message: str
+}
+
+@derive(std.Json)
+priv struct FailureBody {
+    jsonrpc: str
+    @std.Json(raw)
+    id: str
+    error: ErrorDetail
+}
+
+@derive(std.Json)
+priv struct InitializeResult {
+    @std.Json(rename: "positionEncoding")
+    position_encoding: str
+    @std.Json(rename: "diagnosticSource")
+    diagnostic_source: str
+}
+
+@derive(std.Json)
+priv struct DiagnosticBody {
+    @std.Json(rename: "messageText")
+    message_text: str
+    start: u64
+    length: u64
+    code: u64
+}
+
+@derive(std.Json)
+priv struct TransformResult {
+    text: str
+    extension: str
+    mappings: Vec<Vec<u64>>
+    @std.Json(omit_empty)
+    diagnostics: Vec<DiagnosticBody>
+}
+
+pub fn failure(id: str, code: i64, message: str) -> str {
+    std.json.encode(FailureBody { jsonrpc: "2.0", id: id.clone(), error: ErrorDetail { code, message: message.clone() } })
+}
+
+pub fn handle(session: Session, body: [u8]) -> Reply {
+    let .Some(doc) = (try std.json.Doc.parse_bytes(body)).ok() else {
+        return Reply { session, body: .Some(failure("null", PARSE_ERROR, "the message is not valid JSON")) }
+    }
+    let root = doc.root()
+    let .Some(method) = member_str(root, "method") else {
+        return Reply { session, body: .Some(failure("null", INVALID_REQUEST, "the message has no method")) }
+    }
+    let .Some(id_node) = root.get("id") else { return Reply { session, body: .None } }
+    if !(id_node.kind() is .Str | .Number) {
+        return Reply { session, body: .Some(failure("null", INVALID_REQUEST, "the id must be a string or a number")) }
+    }
+    let .Some(id) = (try std.bytes.to_str(id_node.raw_bytes())).ok() else {
+        return Reply { session, body: .Some(failure("null", INVALID_REQUEST, "the id is not UTF-8")) }
+    }
+    match move try answer(session, method, root) {
+        .Ok(answer) => {
+            let success = SuccessBody { jsonrpc: "2.0", id: id.clone(), result: answer.result.clone() }
+            Reply { session: answer.session, body: .Some(std.json.encode(success)) }
+        },
+        .Err(refusal) => Reply { session, body: .Some(failure(id, refusal.code, refusal.message)) },
+    }
+}
+
+priv fn answer(session: Session, method: str, root: std.json.DocNode) -> Answer fails { Refusal } {
+    dispatch(session, decode_call(method, root)?)?
+}
+
+priv fn member_str(node: std.json.DocNode, key: str) -> Option<str> {
+    let .Some(found) = node.get(key) else { return .None }
+    found.as_str()
+}
+
+priv fn decode_call(method: str, root: std.json.DocNode) -> Call fails { Refusal } {
+    if method == "initialize" {
+        let given = params(root)?
+        let utf8 = false
+        let utf16 = false
+        if given.get("positionEncodings") is .Some(list) {
+            for index in 0..list.len() {
+                let .Some(item) = list.at(index) else { continue }
+                let .Some(name) = item.as_str() else { continue }
+                if name == "utf-8" { utf8 = true }
+                if name == "utf-16" { utf16 = true }
+            }
+        }
+        return .Initialize { utf8, utf16 }
+    }
+    if method == "openProject" { return .OpenProject }
+    if method == "closeProject" { return .CloseProject }
+    if method == "transform" {
+        let given = params(root)?
+        let .Some(content) = member_str(given, "content") else {
+            fail Refusal { code: INVALID_PARAMS, message: "params.content must be a string" }
+        }
+        return .Transform(content.clone())
+    }
+    fail Refusal { code: METHOD_NOT_FOUND, message: "unknown method: $method" }
+}
+
+priv fn dispatch(session: Session, call: Call) -> Answer fails { Refusal } {
+    match call {
+        .Initialize { utf8, utf16 } => initialize(utf8, utf16)?,
+        .OpenProject => Answer { session, result: "{}" },
+        .CloseProject => Answer { session, result: "null" },
+        .Transform(content) => Answer { session, result: transformed(session, content)? },
+    }
+}
+
+priv fn params(root: std.json.DocNode) -> std.json.DocNode from { root } fails { Refusal } {
+    let .Some(found) = root.get("params") else { fail Refusal { code: INVALID_PARAMS, message: "params is missing" } }
+    found
+}
+
+priv fn initialize(utf8: bool, utf16: bool) -> Answer fails { Refusal } {
+    if !utf8 && !utf16 {
+        fail Refusal { code: INVALID_PARAMS, message: "positionEncodings offers neither utf-8 nor utf-16" }
+    }
+    let encoding: Encoding = if utf8 { .Utf8 } else { .Utf16 }
+    let name = if utf8 { "utf-8" } else { "utf-16" }
+    Answer {
+        session: Session { encoding: .Some(encoding) },
+        result: std.json.encode(InitializeResult { position_encoding: name, diagnostic_source: "maat" }),
+    }
+}
+
+priv fn transformed(session: Session, content: str) -> str fails { Refusal } {
+    let .Some(encoding) = session.encoding else { fail Refusal { code: INVALID_REQUEST, message: "initialize has not been called" } }
+    let result = transform(content)
+    let virtual_table = offsets(result.output.text, encoding)
+    let original_table = offsets(content, encoding)
+    let mappings: Vec<Vec<u64>> = []
+    for segment in result.output.segments {
+        let virtual_start = virtual_table[segment.virtual_start]
+        let original_start = original_table[segment.original_start]
+        let mapping: Vec<u64> = [
+            virtual_start,
+            virtual_table[segment.virtual_start + segment.virtual_length] - virtual_start,
+            original_start,
+            original_table[segment.original_start + segment.original_length] - original_start,
+            segment.kind,
+            segment.features,
+        ]
+        mappings.push(move mapping)
+    }
+    let diagnostics: Vec<DiagnosticBody> = []
+    for problem in result.problems {
+        let start = original_table[problem.start]
+        diagnostics.push(DiagnosticBody {
+            message_text: problem.message.clone(),
+            start,
+            length: original_table[problem.start + problem.length] - start,
+            code: problem.code,
+        })
+    }
+    std.json.encode(TransformResult {
+        text: result.output.text.clone(),
+        extension: ".ts",
+        mappings,
+        diagnostics,
+    })
+}
