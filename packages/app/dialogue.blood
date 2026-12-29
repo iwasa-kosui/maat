@@ -9,18 +9,34 @@ priv struct Answer {
     failure: Option<str>
 }
 
-// needs に保存のポートを持たせないことで、エージェントの経路から決定の操作を呼べなくする
+// 受け付けた発言を応答より先に保存し、応答を待つ間も対話に表示する
+pub fn hear(
+    utterance: maat.core.Prose,
+) -> Message needs { ConversationStore, TurnStore, Identifiers, Timekeeper } fails { AppError } {
+    // 適用の後で読めないと分かると記録を残せないので、先に読めることを確かめる
+    let _ = TurnStore.turns() catch {
+        error => fail AppError.Store(error.clone()),
+    }
+    say(.Person, utterance)?
+}
+
 pub fn converse(
     utterance: maat.core.Prose,
 ) -> TurnResult
     needs { Agent, AgentDesk, ConversationStore, TurnStore, ReplyFeed, Backoff, Identifiers, Timekeeper }
     fails { AppError }
 {
-    // 適用の後で読めないと分かると記録を残せないので、先に読めることを確かめる
-    let _ = TurnStore.turns() catch {
-        error => fail AppError.Store(error.clone()),
-    }
-    let prompt = say(.Person, utterance)?
+    respond(hear(utterance)?)?
+}
+
+// needs に保存のポートを持たせないことで、エージェントの経路から決定の操作を呼べなくする
+pub fn respond(
+    prompt: Message,
+) -> TurnResult
+    needs { Agent, AgentDesk, ConversationStore, TurnStore, ReplyFeed, Backoff, Identifiers, Timekeeper }
+    fails { AppError }
+{
+    let utterance = prompt.text().to_owned()
     let history = conversation()?
     let turn = begun()
     while !turn.closed {
@@ -177,7 +193,7 @@ priv fn handle(
             let found = try patient_sight()
             match move found {
                 .Ok(sight) => {
-                    let text = model_body(sight.0, query, sight.1)
+                    let text = model_body(sight.0, query, sight.1, tool_room())
                     (turn, text)
                 },
                 .Err(error) => (broken(move turn, error_text(error)), ""),
@@ -209,6 +225,11 @@ priv fn propose(
     let applied = try patient_apply(turn.seen, change)
     match move applied {
         .Ok(snapshot) => {
+            // 版が進まないのは、内容が変わらず記録しなかった場合だけである
+            if snapshot.version() == turn.seen {
+                let text = "モデルの内容は変わらないため、変更を記録していません。版は ${snapshot.version().to_u64()} のままです。"
+                return (keeping(move turn), text)
+            }
             ReplyFeed.publish(.Applied(snapshot.version()))
             (applying(move turn, snapshot.version()), "変更を適用しました。版は ${snapshot.version().to_u64()} です。")
         },

@@ -238,3 +238,62 @@ test "progress leaves cancelled tasks out and lists the unfinished work of a que
     assert [t.content().id.clone() for t in plan.successors(task("define-limit")?)] == [task("extend-api")?]
     assert plan.successors(task("notify")?).is_empty()
 }
+
+test "a date of the plan lies between 1970 and 2199" {
+    for raw in ["1970-01-01", "2199-12-31"] {
+        assert (try maat.plan.Date.parse(raw)).is_ok()
+    }
+    for raw in ["1969-12-31", "2200-01-01", "0001-01-01", "9999-12-31"] {
+        assert (try maat.plan.Date.parse(raw)).is_err()
+    }
+    for source in [
+        "plan\nmilestone m \"M\" due 1969-12-31\n",
+        "plan\ntask t \"T\" {\n  due 2200-01-01\n}\n",
+        "plan\ntask t \"T\" done 1969-12-31\n",
+    ] {
+        let outcome = try maat.dsl.parser.parse_plan(maat.dsl.lexer.Source.from_str(source))
+        let .Some(error) = outcome.err() else { assert false; continue }
+        assert error.expected == .DateInRange
+        assert error.span.length.to_u64() == 10
+    }
+}
+
+test "a repeat points at its second appearance, not at a later reference" {
+    for (source, line) in [
+        ("plan\ntheme t \"T\"\ntheme t \"U\"\nepic e \"E\" { theme t }\n", 3u64),
+        ("plan\nepic e \"E\"\nepic e \"F\"\ntask a \"A\" { epic e }\n", 3),
+        ("plan\nmilestone m \"M\"\nmilestone m \"N\"\ntask a \"A\" { milestone m }\n", 3),
+        ("plan\ntask a \"A\"\ntask a \"B\"\ntask b \"C\" { after a }\n", 3),
+        ("plan\ntheme t \"T\" { achieves r,\n r }\ntheme u \"U\" { achieves r }\n", 3),
+        ("plan\nepic e \"E\" { based-on q,\n q }\nepic f \"F\" { based-on q }\n", 3),
+        ("plan\nepic e \"E\" { touches x,\n x }\nepic f \"F\" { touches x }\n", 3),
+        ("plan\ntask b \"B\"\ntask a \"A\" { after b,\n b }\ntask c \"C\" { after b }\n", 4),
+        ("plan\ntask a \"A\" { touches x,\n x }\ntask c \"C\" { touches x }\n", 3),
+        ("plan\nepic e \"E\"\nepic e \"F\"\nepic e \"G\"\n", 3),
+    ] {
+        let found = rejected(source)?
+        assert found.violation is .Duplicate(_)
+        assert found.span.line.to_u64() == line
+        let tree = maat.dsl.parser.parse_plan(maat.dsl.lexer.Source.from_str(source))?
+        assert maat.dsl.assembler.plan_repeats(tree)[0] == found.span
+    }
+}
+
+test "a cancelled predecessor is not waited for" {
+    let source = "plan\ntask first \"1\" cancelled \"不要\" { due 2027-02-10 }\ntask second \"2\" in-progress { after first }\ntask third \"3\" {\n  start 2027-02-01\n  after first\n}\n"
+    let plan = load(source)?
+    let found = plan.attentions(decisions()?, date("2027-01-01")?)
+    assert !found.contains(.WaitingOnPredecessor { task: task("second")?, predecessor: task("first")? })
+    assert !found.contains(.StartsBeforePredecessorDue { task: task("third")?, predecessor: task("first")? })
+    assert plan.ready(decisions()?) == [task("third")?]
+}
+
+test "a decision whose tasks are all cancelled has no work" {
+    let epic = maat.plan.EpicId.parse("e")?
+    let hollow = load("plan\nepic e \"E\" { based-on extension-scope }\ntask a \"A\" cancelled \"不要\" { epic e }\n")?
+    assert hollow.attentions(decisions()?, date("2027-03-01")?) == [.EpicWithoutTasks(epic)]
+    let dropped = load("plan\ntask a \"A\" cancelled \"不要\" { based-on extension-scope }\n")?
+    assert dropped.attentions(decisions()?, date("2027-03-01")?) == [.DecisionWithoutWork(question()?)]
+    let kept = load("plan\nepic e \"E\" { based-on extension-scope }\ntask a \"A\" cancelled \"不要\" { epic e }\ntask b \"B\" done 2027-01-08 { epic e }\n")?
+    assert kept.attentions(decisions()?, date("2027-03-01")?).is_empty()
+}

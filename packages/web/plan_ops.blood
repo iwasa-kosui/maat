@@ -9,12 +9,7 @@ priv enum PlanTarget {
 
 priv enum PlanOp {
     Move { task: maat.plan.TaskId, to: PlanTarget },
-    Schedule {
-        task: maat.plan.TaskId,
-        assignee: Option<maat.plan.Assignee>,
-        start: Option<maat.plan.Date>,
-        due: Option<maat.plan.Date>,
-    },
+    Schedule { task: maat.plan.TaskId, revision: maat.plan.ScheduleRevision },
 }
 
 @derive(std.Json)
@@ -26,12 +21,18 @@ priv struct WireTaskStatus {
 }
 
 @derive(std.Json)
+priv struct WireRevision {
+    seen: str
+    next: str
+}
+
+@derive(std.Json)
 priv struct WireTaskSchedule {
     version: u64
     task: str
-    assignee: str
-    start: str
-    due: str
+    assignee: Option<WireRevision>
+    start: Option<WireRevision>
+    due: Option<WireRevision>
 }
 
 priv fn attempt_plan(expected: maat.history.Sequence, op: PlanOp) -> maat.app.Snapshot
@@ -53,8 +54,7 @@ priv fn attempt_plan(expected: maat.history.Sequence, op: PlanOp) -> maat.app.Sn
             }
             maat.app.change_task_progress(expected, task, progress)?
         },
-        .Schedule { task, assignee, start, due } =>
-            maat.app.reschedule_task(expected, task, assignee.clone(), start.clone(), due.clone())?,
+        .Schedule { task, revision } => maat.app.reschedule_task(task, revision)?,
     }
 }
 
@@ -78,8 +78,21 @@ priv fn assignee_of(raw: str) -> Option<maat.plan.Assignee> fails { Refusal } {
 
 priv fn date_of(raw: str, label: str) -> Option<maat.plan.Date> fails { Refusal } {
     if raw.is_empty() { return .None }
-    let parsed = maat.plan.Date.parse(raw) catch { _invalid => fail bad_input("${label}の日付が正しくありません") }
+    let parsed = maat.plan.Date.parse(raw) catch {
+        maat.plan.InvalidDate.Unreal => fail bad_input("${label}の日付が正しくありません"),
+        maat.plan.InvalidDate.OutOfRange => fail bad_input("${label}は1970年から2199年までの日付を指定してください"),
+    }
     .Some(parsed)
+}
+
+priv fn date_revision(wire: Option<WireRevision>, label: str) -> Option<maat.plan.Revision<Option<maat.plan.Date>>> fails { Refusal } {
+    let .Some(found) = wire else { return .None }
+    .Some(maat.plan.Revision { seen: date_of(found.seen, label)?, next: date_of(found.next, label)? })
+}
+
+priv fn assignee_revision(wire: Option<WireRevision>) -> Option<maat.plan.Revision<Option<maat.plan.Assignee>>> fails { Refusal } {
+    let .Some(found) = wire else { return .None }
+    .Some(maat.plan.Revision { seen: assignee_of(found.seen)?, next: assignee_of(found.next)? })
 }
 
 priv fn plan_command(route: u32, body: str) -> Command fails { Refusal } {
@@ -91,8 +104,10 @@ priv fn plan_command(route: u32, body: str) -> Command fails { Refusal } {
     }
     let wire = decode<WireTaskSchedule>(body)?
     let task = task_id_of(wire.task)?
-    let assignee = assignee_of(wire.assignee)?
-    let start = date_of(wire.start, "開始日")?
-    let due = date_of(wire.due, "期限")?
-    Command { expected: maat.history.Sequence.from_u64(wire.version), op: .Plan(.Schedule { task, assignee, start, due }) }
+    let revision = maat.plan.ScheduleRevision {
+        assignee: assignee_revision(wire.assignee)?,
+        start: date_revision(wire.start, "開始日")?,
+        due: date_revision(wire.due, "期限")?,
+    }
+    Command { expected: maat.history.Sequence.from_u64(wire.version), op: .Plan(.Schedule { task, revision }) }
 }

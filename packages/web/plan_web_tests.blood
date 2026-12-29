@@ -45,8 +45,10 @@ priv fn move_task(port: u16, version: u64, task: str, status: str, reason: str) 
     post(port, "/api/task/status", "{\"version\":$version,\"task\":\"$task\",\"status\":\"$status\",\"reason\":\"$reason\"}")?
 }
 
-priv fn schedule_task(port: u16, version: u64, assignee: str, start: str, due: str) -> Answer needs { std.sys.Net } fails { std.sys.IoError } {
-    post(port, "/api/task/schedule", "{\"version\":$version,\"task\":\"extend-api\",\"assignee\":\"$assignee\",\"start\":\"$start\",\"due\":\"$due\"}")?
+priv fn edit_field(name: str, seen: str, next: str) -> str { ",\"$name\":{\"seen\":\"$seen\",\"next\":\"$next\"}" }
+
+priv fn schedule_task(port: u16, fields: str) -> Answer needs { std.sys.Net } fails { std.sys.IoError } {
+    post(port, "/api/task/schedule", "{\"version\":1,\"task\":\"extend-api\"$fields}")?
 }
 
 priv fn check_plan_read(port: u16) needs { std.sys.Net } fails { std.sys.IoError } {
@@ -112,11 +114,14 @@ priv fn check_refused_changes(port: u16) needs { std.sys.Net } fails { std.sys.I
     assert unknown.status == 422
     assert unknown.body.contains("タスク none は存在しません")
 
-    let invalid = schedule_task(port, 1, "", "2027-02-30", "")?
+    let invalid = schedule_task(port, edit_field("start", "2025-01-01", "2027-02-30"))?
     assert invalid.status == 422
     assert invalid.body.contains("開始日の日付が正しくありません")
-    assert schedule_task(port, 1, "", "", "tomorrow")?.body.contains("期限の日付が正しくありません")
-    let reversed = schedule_task(port, 1, "", "2027-03-01", "2027-02-01")?
+    assert schedule_task(port, edit_field("due", "2025-02-01", "tomorrow"))?.body.contains("期限の日付が正しくありません")
+    let early = schedule_task(port, edit_field("due", "2025-02-01", "1969-12-31"))?
+    assert early.status == 422
+    assert early.body.contains("期限は1970年から2199年までの日付を指定してください")
+    let reversed = schedule_task(port, "${edit_field("start", "2025-01-01", "2027-03-01")}${edit_field("due", "2025-02-01", "2027-02-01")}")?
     assert reversed.status == 422
     assert reversed.body.contains("開始日 2027-03-01 が期限 2027-02-01 より後です")
     assert get(port, "/api/plan")?.body.contains("\"version\":1")
@@ -136,10 +141,17 @@ priv fn check_plan_changes(port: u16) needs { std.sys.Net } fails { std.sys.IoEr
     assert post(port, "/api/undo", "{\"version\":3,\"target\":3}")?.status == 200
     assert get(port, "/api/plan")?.body.contains("\"from\":\"cancelled\",\"to\":\"in-progress\"")
 
-    assert schedule_task(port, 4, "  開発担当  ", "2027-01-12", "2027-02-05")?.status == 200
+    let edits = "${edit_field("assignee", "", "  開発担当  ")}${edit_field("start", "2025-01-01", "2027-01-12")}${edit_field("due", "2025-02-01", "2027-02-05")}"
+    assert schedule_task(port, edits)?.body == "{\"version\":5}"
     let scheduled = get(port, "/api/plan")?
     assert scheduled.body.contains("\"assignee\":\"開発担当\",\"start\":\"2027-01-12\",\"due\":\"2027-02-05\"")
-    assert schedule_task(port, 5, "", "", "")?.status == 200
+    let clash = schedule_task(port, edit_field("assignee", "", "別の担当"))?
+    assert clash.status == 409
+    assert clash.body.contains("\"code\":\"schedule-clash\"")
+    assert clash.body.contains("担当者が「開発担当」")
+    assert schedule_task(port, "")?.body == "{\"version\":5}"
+    let cleared = "${edit_field("assignee", "開発担当", "")}${edit_field("start", "2027-01-12", "")}${edit_field("due", "2027-02-05", "")}"
+    assert schedule_task(port, cleared)?.status == 200
     assert get(port, "/api/plan")?.body.contains("\"assignee\":\"\",\"start\":\"\",\"due\":\"\"")
     let done = move_task(port, 6, "extend-api", "done", "")?
     assert done.status == 200

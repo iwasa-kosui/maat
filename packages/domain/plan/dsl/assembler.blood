@@ -15,7 +15,7 @@ pub fn assemble_plan(
     let tasks: Vec<maat.plan.Task> = []
     for block in tree.tasks {
         let task = maat.plan.Task.restore(content_of(block), block.progress.clone()) catch {
-            violation => fail PlanRejection { span: plan_span(tree, violation), violation: violation.clone() },
+            violation => fail PlanRejection { span: task_span(block, violation), violation: violation.clone() },
         }
         tasks.push(task)
     }
@@ -112,9 +112,60 @@ priv fn content_of(block: maat.plan.dsl.TaskBlock) -> maat.plan.TaskContent {
     content
 }
 
+// 1件のタスクの中の違反は、そのタスクの記述を示す
+priv fn task_span(block: maat.plan.dsl.TaskBlock, violation: maat.plan.PlanViolation) -> maat.dsl.lexer.Span {
+    let found: Option<maat.dsl.lexer.Span> = .None
+    match violation {
+        .Duplicate(.Task(id)) => found = second(block.after, id),
+        .Duplicate(.Element(id)) => found = second(block.touches, id),
+        .StartsAfterDue { .. } => {
+            if block.due is .Some(date) { found = .Some(date.span) }
+        },
+        _ => {},
+    }
+    found ?? block.id.span
+}
+
+// 1件のタスクの違反を除く重複は、定義かブロックの中の一覧の2回目を示す
+priv fn repeat_of(tree: maat.plan.dsl.Tree, subject: maat.plan.PlanSubject) -> maat.dsl.lexer.Span {
+    let found: Option<maat.dsl.lexer.Span> = .None
+    match subject {
+        .Theme(id) => found = second([block.id.clone() for block in tree.themes], id),
+        .Epic(id) => found = second([block.id.clone() for block in tree.epics], id),
+        .Milestone(id) => found = second([block.id.clone() for block in tree.milestones], id),
+        .Task(id) => found = second([block.id.clone() for block in tree.tasks], id),
+        .Requirement(id) => {
+            for block in tree.themes {
+                if found.is_none() { found = second(block.achieves, id) }
+            }
+        },
+        .Question(id) => {
+            for block in tree.epics {
+                if found.is_none() { found = second(block.based_on, id) }
+            }
+        },
+        .Element(id) => {
+            for block in tree.epics {
+                if found.is_none() { found = second(block.touches, id) }
+            }
+        },
+    }
+    found ?? origin()
+}
+
+priv fn second<T: std.Eq + std.Clone>(written: Vec<maat.dsl.tree.Name<T>>, wanted: T) -> Option<maat.dsl.lexer.Span> {
+    let seen = false
+    for name in written {
+        if name.value != wanted { continue }
+        if seen { return .Some(name.span) }
+        seen = true
+    }
+    .None
+}
+
 priv fn plan_span(tree: maat.plan.dsl.Tree, violation: maat.plan.PlanViolation) -> maat.dsl.lexer.Span {
     match violation {
-        .Duplicate(subject) => last_of(mentions(tree, subject)),
+        .Duplicate(subject) => repeat_of(tree, subject),
         .Unknown(subject) => first_of(mentions(tree, subject)),
         .InUse { subject, .. } => first_of(mentions(tree, subject)),
         .Cycle(cycle) => {
@@ -127,14 +178,7 @@ priv fn plan_span(tree: maat.plan.dsl.Tree, violation: maat.plan.PlanViolation) 
             }
             first_of(spans)
         },
-        .StartsAfterDue { task, .. } => {
-            let spans: Vec<maat.dsl.lexer.Span> = []
-            for block in tree.tasks {
-                if block.id.value != task { continue }
-                if block.due is .Some(date) { spans.push(date.span) }
-            }
-            first_of(spans)
-        },
+        .StartsAfterDue { task, .. } => first_of(mentions(tree, .Task(task.clone()))),
         .RedundantBasis { task, .. } => {
             let spans: Vec<maat.dsl.lexer.Span> = []
             for block in tree.tasks {
@@ -222,11 +266,6 @@ priv fn mentions(tree: maat.plan.dsl.Tree, subject: maat.plan.PlanSubject) -> Ve
 
 priv fn first_of(spans: Vec<maat.dsl.lexer.Span>) -> maat.dsl.lexer.Span {
     spans.get_cloned(0) ?? origin()
-}
-
-priv fn last_of(spans: Vec<maat.dsl.lexer.Span>) -> maat.dsl.lexer.Span {
-    if spans.is_empty() { return origin() }
-    spans[spans.len() - 1]
 }
 
 priv fn origin() -> maat.dsl.lexer.Span {
