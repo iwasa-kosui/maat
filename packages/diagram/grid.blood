@@ -1,0 +1,331 @@
+namespace maat.diagram
+
+const NOBODY: u64 = 18446744073709551615
+const SWEEPS: u64 = 8
+
+@derive(Copy, std.Eq)
+priv struct Cell {
+    col: u64
+    row: u64
+}
+
+priv struct Grid {
+    cells: Vec<Cell>
+    cols: u64
+    rows: u64
+    first: Vec<u64>
+    count: Vec<u64>
+    used: Vec<bool>
+}
+
+priv fn occupied(grid: Grid, col: u64, row: u64) -> bool { grid.used[row * grid.cols + col] }
+
+priv struct Seats {
+    cols: Vec<u64>
+    rows: Vec<u64>
+    links: Vec<Link>
+    incident: Vec<Vec<u64>>
+    host: Vec<u64>
+    spine: Vec<bool>
+}
+
+// A node that only trades back and forth with one other node sits under it instead of taking a column.
+priv fn guests(links: Vec<Link>, bands: Vec<u64>, dots: Vec<bool>) -> Vec<u64> {
+    let count = bands.len()
+    let near: Vec<Vec<u64>> = []
+    let host: Vec<u64> = []
+    let hosting: Vec<bool> = []
+    for _ in 0..count {
+        near.push([])
+        host.push(NOBODY)
+        hosting.push(false)
+    }
+    let ways: Set<u64> = Set.new()
+    for link in links {
+        if link.from == link.to { continue }
+        let _ = ways.insert(link.from * count + link.to)
+        if !near[link.from].contains(link.to) { near[link.from].push(link.to) }
+        if !near[link.to].contains(link.from) { near[link.to].push(link.from) }
+    }
+    for i in 0..count {
+        let v = count - 1 - i
+        if near[v].len() != 1 || hosting[v] || dots[v] { continue }
+        let u = near[v][0]
+        if host[u] != NOBODY || hosting[u] || dots[u] || bands[u] != bands[v] { continue }
+        let there = u * count + v
+        let back = v * count + u
+        if !ways.contains(there) || !ways.contains(back) { continue }
+        host[v] = u
+        hosting[u] = true
+    }
+    host
+}
+
+priv fn compress(mut cols: Vec<u64>) -> u64 {
+    let span: u64 = 0
+    for col in cols {
+        span = std.num.max(span, col + 1)
+    }
+    let used = Vec.filled(span, false)
+    for col in cols {
+        used[col] = true
+    }
+    let renamed: Vec<u64> = []
+    let next: u64 = 0
+    for flag in used {
+        renamed.push(next)
+        if flag { next += 1 }
+    }
+    for i in 0..cols.len() {
+        cols[i] = renamed[cols[i]]
+    }
+    next
+}
+
+// The longest chain stays on one row, so the main story reads as a straight line.
+priv fn longest_chain(cols: Vec<u64>, width: u64, links: Vec<Link>, host: Vec<u64>) -> Vec<bool> {
+    let count = cols.len()
+    let preds: Vec<Vec<u64>> = []
+    let depth: Vec<u64> = []
+    let spine: Vec<bool> = []
+    for _ in 0..count {
+        preds.push([])
+        depth.push(1)
+        spine.push(false)
+    }
+    for link in links {
+        if link.from != link.to && host[link.from] == NOBODY && host[link.to] == NOBODY {
+            preds[link.to].push(link.from)
+        }
+    }
+    for col in 0..width {
+        for v in 0..count {
+            if cols[v] != col { continue }
+            for p in preds[v] {
+                depth[v] = std.num.max(depth[v], depth[p] + 1)
+            }
+        }
+    }
+    if count == 0 { return spine }
+    let at: u64 = 0
+    for v in 0..count {
+        if depth[v] > depth[at] { at = v }
+    }
+    loop {
+        spine[at] = true
+        let next = NOBODY
+        for p in preds[at] {
+            if depth[p] + 1 == depth[at] && p < next { next = p }
+        }
+        if next == NOBODY { break }
+        at = next
+    }
+    spine
+}
+
+priv fn holder(seats: Seats, col: u64, row: u64) -> u64 {
+    for v in 0..seats.cols.len() {
+        if seats.cols[v] == col && seats.rows[v] == row { return v }
+    }
+    NOBODY
+}
+
+priv fn seat_cost(seats: Seats, v: u64, first: u64) -> i64 {
+    let row = seats.rows[v]
+    let col = seats.cols[v]
+    let cost = (row - first).to_i64()
+    if seats.host[v] != NOBODY && row < seats.rows[seats.host[v]] { cost += 6 }
+    for e in seats.incident[v] {
+        let a = seats.links[e].from
+        let b = seats.links[e].to
+        let weight: i64 = if seats.host[a] == b || seats.host[b] == a { 40 } else { 10 }
+        cost += weight * dist(seats.rows[a].to_i64(), seats.rows[b].to_i64())
+        let low = std.num.min(seats.cols[a], seats.cols[b])
+        let high = std.num.max(seats.cols[a], seats.cols[b])
+        if seats.rows[a] == seats.rows[b] {
+            for other in 0..seats.cols.len() {
+                if seats.rows[other] == seats.rows[a] && seats.cols[other] > low && seats.cols[other] < high { cost += 14 }
+            }
+        }
+        if low == high { continue }
+        let near = if seats.cols[a] == low { a } else { b }
+        let far = if near == a { b } else { a }
+        for link in seats.links {
+            if link.from == link.to { continue }
+            let x = if seats.cols[link.from] <= seats.cols[link.to] { link.from } else { link.to }
+            let y = if x == link.from { link.to } else { link.from }
+            if seats.cols[x] != low || seats.cols[y] != high { continue }
+            let left = seats.rows[near].to_i64() - seats.rows[x].to_i64()
+            let right = seats.rows[far].to_i64() - seats.rows[y].to_i64()
+            if left * right < 0 { cost += 4 }
+        }
+    }
+    for link in seats.links {
+        let a = link.from
+        let b = link.to
+        if seats.rows[a] != row || seats.rows[b] != row { continue }
+        if std.num.min(seats.cols[a], seats.cols[b]) < col && std.num.max(seats.cols[a], seats.cols[b]) > col { cost += 14 }
+    }
+    cost
+}
+
+priv fn settle_rows(mut seats: Seats, bands: Vec<u64>, first: Vec<u64>, height: Vec<u64>) {
+    for _ in 0..SWEEPS {
+        let moved = false
+        for v in 0..bands.len() {
+            if seats.spine[v] { continue }
+            let band = bands[v]
+            for step in 0..height[band] {
+                let row = first[band] + step
+                let from = seats.rows[v]
+                if row == from { continue }
+                let other = holder(seats, seats.cols[v], row)
+                if other != NOBODY && seats.spine[other] { continue }
+                let before = seat_cost(seats, v, first[band])
+                    + if other == NOBODY { 0 } else { seat_cost(seats, other, first[band]) }
+                seats.rows[v] = row
+                if other != NOBODY { seats.rows[other] = from }
+                let after = seat_cost(seats, v, first[band])
+                    + if other == NOBODY { 0 } else { seat_cost(seats, other, first[band]) }
+                if after < before {
+                    moved = true
+                } else {
+                    seats.rows[v] = from
+                    if other != NOBODY { seats.rows[other] = row }
+                }
+            }
+        }
+        if !moved { break }
+    }
+}
+
+@derive(Copy, std.Eq, std.Ord)
+priv struct SeatKey {
+    wish: i64
+    node: u64
+}
+
+priv fn free_row(seats: Seats, col: u64, wish: i64, first: u64, height: u64) -> u64 {
+    let best = first
+    let nearest = std.i64.MAX
+    for step in 0..height {
+        let row = first + step
+        if holder(seats, col, row) != NOBODY { continue }
+        let far = dist(row.to_i64(), wish) * 2 + if row.to_i64() < wish { 1 } else { 0 }
+        if far < nearest {
+            nearest = far
+            best = row
+        }
+    }
+    best
+}
+
+// Groups whose columns never interleave can share rows and still be framed apart.
+priv fn separable(cols: Vec<u64>, bands: Vec<u64>, band_count: u64, loose: u64) -> bool {
+    for b in loose..band_count {
+        let low = std.u64.MAX
+        let high: u64 = 0
+        for v in 0..cols.len() {
+            if bands[v] != b { continue }
+            low = std.num.min(low, cols[v])
+            high = std.num.max(high, cols[v])
+        }
+        for v in 0..cols.len() {
+            if bands[v] != b && cols[v] >= low && cols[v] <= high { return false }
+        }
+    }
+    true
+}
+
+// `links` are the edges as given and `dag` the same edges with cycles broken.
+priv fn place_cells(assigned: Vec<u64>, total_bands: u64, loose: u64, links: Vec<Link>, dag: Vec<Link>, dots: Vec<bool>, keep_empty: bool) -> Grid {
+    let count = assigned.len()
+    let cols = layer_of(count, dag)
+    let host = guests(links, assigned, dots)
+    for v in 0..count {
+        if host[v] != NOBODY { cols[v] = cols[host[v]] }
+    }
+    let width = compress(mut cols)
+    let merged = !keep_empty && total_bands > 1 && separable(cols, assigned, total_bands, loose)
+    let band_count: u64 = if merged { 1 } else { total_bands }
+    let bands: Vec<u64> = []
+    for band in assigned {
+        bands.push(if merged { 0 } else { band })
+    }
+    let spine = longest_chain(cols, width, dag, host)
+
+    let height: Vec<u64> = []
+    let first: Vec<u64> = []
+    for _ in 0..band_count {
+        height.push(if keep_empty { 1 } else { 0 })
+        first.push(0)
+    }
+    let filled: Vec<u64> = []
+    for _ in 0..band_count * width {
+        filled.push(0)
+    }
+    for v in 0..count {
+        let slot = bands[v] * width + cols[v]
+        filled[slot] += 1
+        height[bands[v]] = std.num.max(height[bands[v]], filled[slot])
+    }
+    let total: u64 = 0
+    for b in 0..band_count {
+        first[b] = total
+        total += height[b]
+    }
+
+    let incident: Vec<Vec<u64>> = []
+    let rows: Vec<u64> = []
+    for _ in 0..count {
+        incident.push([])
+        rows.push(NOBODY)
+    }
+    for e in 0..links.len() {
+        if links[e].from == links[e].to { continue }
+        incident[links[e].from].push(e)
+        incident[links[e].to].push(e)
+    }
+    let seats = Seats { cols: cols.clone(), rows, links: links.clone(), incident, host: host.clone(), spine: spine.clone() }
+    for v in 0..count {
+        if spine[v] { seats.rows[v] = first[bands[v]] }
+    }
+    for col in 0..width {
+        let keys: Vec<SeatKey> = []
+        for v in 0..count {
+            if cols[v] != col || spine[v] || host[v] != NOBODY { continue }
+            let sum: i64 = 0
+            let n: i64 = 0
+            for e in seats.incident[v] {
+                let other = if links[e].from == v { links[e].to } else { links[e].from }
+                if seats.rows[other] == NOBODY || cols[other] >= col { continue }
+                sum += seats.rows[other].to_i64()
+                n += 1
+            }
+            let wish = if n == 0 { first[bands[v]].to_i64() } else { sum / n }
+            keys.push(SeatKey { wish, node: v })
+        }
+        keys.sort_by { a, b => a.cmp(b) }
+        for key in keys {
+            let v = key.node
+            seats.rows[v] = free_row(seats, col, key.wish, first[bands[v]], height[bands[v]])
+        }
+        for v in 0..count {
+            if cols[v] != col || host[v] == NOBODY { continue }
+            let wish = seats.rows[host[v]].to_i64() + 1
+            seats.rows[v] = free_row(seats, col, wish, first[bands[v]], height[bands[v]])
+        }
+    }
+    settle_rows(mut seats, bands, first, height)
+
+    let used: Vec<bool> = []
+    for _ in 0..width * total {
+        used.push(false)
+    }
+    let cells: Vec<Cell> = []
+    for v in 0..count {
+        cells.push(Cell { col: cols[v], row: seats.rows[v] })
+        used[seats.rows[v] * width + cols[v]] = true
+    }
+    Grid { cells, cols: width, rows: total, first, count: height, used }
+}
