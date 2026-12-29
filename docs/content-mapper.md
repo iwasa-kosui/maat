@@ -62,7 +62,7 @@ export const status: (typeof decisions)["extension-scope"]["status"] = "decided"
 - `RequirementId`、`QuestionId`、`DecisionId`
 - `CriterionId`、`OptionId`、`AssumptionId`、`EvidenceId`
 
-選択肢の型は、評価がある基準の識別子を `assessed` に持ちます。content mapper は、評価の文章を公開しません。
+選択肢の型は、評価がある基準の識別子を `assessed` に持ちます。content mapper は、識別子を問いの基準の順に並べます。content mapper は、評価の文章を公開しません。
 
 ```ts
 import type { questions } from "./library.maat";
@@ -74,11 +74,17 @@ RDRA の DSL のファイルは、要素の種類ごとの一覧を公開しま�
 
 ## `.maat` の中の検査
 
-content mapper は、次の3つを `.maat` の型エラーにします。
+content mapper は、次の2つを `.maat` の型エラーにします。
 
-- content mapper は、`needs-review` の決定の `cause changed` が示す要求、問い、前提、根拠、選択肢を、同じファイルの定義への参照として出力します。content mapper は、選択肢を決定の問いの中で探します。定義がない対象は、型エラーになります。エディターは、この参照を定義ジャンプ、参照の検索、改名の対象にします。
-- content mapper は、`assess` の基準の識別子を、同じ問いの基準への参照として出力します。問いにない基準は、型エラーになります。エディターは、この参照も定義ジャンプ、参照の検索、改名の対象にします。
+- content mapper は、`assess` の基準の識別子を、同じ問いの基準への参照として出力します。問いにない基準は、型エラーになります。エディターは、この参照を定義ジャンプ、参照の検索、改名の対象にします。
 - content mapper は、DSL が拒否する重複を、2つ目の記述の位置の型エラー TS2344 にします。対象は、識別子、決定、参照、関連、属性、値、操作、評価の重複です。content mapper は、重複した2つ目の定義を、公開する一覧に含めません。
+
+## 見直しが必要な決定
+
+maat は、`cause changed` の対象や以前の採用案を削除したファイルも読み込めます。そのため、content mapper はこれらの削除を型エラーにしません。
+
+- `cause changed` の対象は、要求、問い、前提、根拠、選択肢です。同じファイルに定義がある対象は、定義への参照になります。content mapper は、選択肢を決定の問いの中で探します。エディターは、この参照を定義ジャンプ、参照の検索、改名の対象にします。定義がない対象は、文字列になります。
+- `needs-review` の決定の採用案は、問いの選択肢にない場合、文字列になります。`decided` の決定では、問いの選択肢にない採用案は型エラーになります。
 
 ## VS Code での設定
 

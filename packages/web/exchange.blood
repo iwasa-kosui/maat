@@ -37,6 +37,7 @@ priv struct WireView {
     entries: Vec<WireEntry>
     message: str
     further: u64
+    omitted: u64
 }
 
 @derive(std.Json)
@@ -58,6 +59,8 @@ priv fn add_post(mut b: http.RouterBuilder, path: str, route: u32) fails { http.
 priv layer MaatExchange(site: Site): http.Exchange
     needs { ChatDesk, http.SseHub, maat.app.HostedAgent, maat.app.HostedTurns, maat.app.AgentDesk, maat.app.ReplyFeed, maat.app.Backoff, maat.app.ModelStore, maat.app.HistoryStore, maat.app.ConversationStore, maat.app.TurnStore, maat.app.Timekeeper, std.sys.Clock }
 {
+    let cache: std.sync.Shared<std.sync.Mutex<Map<u64, Described>>> = std.sync.Shared.new_mutex<Map<u64, Described>>(Map.new())
+
     fn routes(mut b: http.RouterBuilder) fails { http.RouteConflict } {
         add_get(mut b, "/", ROUTE_PAGE)?
         add_get(mut b, "/assets/{name}", ROUTE_ASSET)?
@@ -85,7 +88,7 @@ priv layer MaatExchange(site: Site): http.Exchange
     }
 
     fn handle(meta: http.RequestMeta, mut req: http.Request, _body: http.CompletedBody) -> http.Outcome {
-        let answered = try route(site, meta, req)
+        let answered = try route(site, cache, meta, req)
         match move answered {
             .Ok(outcome) => outcome,
             .Err(found) => .Reply(refusal_reply(found)),
@@ -100,7 +103,12 @@ priv layer MaatExchange(site: Site): http.Exchange
     }
 }
 
-priv fn route(site: Site, meta: http.RequestMeta, req: http.Request) -> http.Outcome
+priv fn route(
+    site: Site,
+    cache: std.sync.Shared<std.sync.Mutex<Map<u64, Described>>>,
+    meta: http.RequestMeta,
+    req: http.Request,
+) -> http.Outcome
     needs { ChatDesk, http.SseHub, maat.app.HostedAgent, maat.app.HostedTurns, maat.app.AgentDesk, maat.app.ReplyFeed, maat.app.Backoff, maat.app.ModelStore, maat.app.HistoryStore, maat.app.ConversationStore, maat.app.TurnStore, maat.app.Timekeeper, std.sys.Clock }
     fails { Refusal }
 {
@@ -129,15 +137,18 @@ priv fn route(site: Site, meta: http.RequestMeta, req: http.Request) -> http.Out
                 selected = value.to_owned()
             }
         }
-        let state = try workspace_state(site.project, selected, site.configured, site.hint)
+        let state = try workspace_state(cache, site.project, selected, site.configured, site.hint)
         match move state {
-            .Ok(found) => .Reply(json_reply(200, std.json.encode(found))),
+            .Ok(found) => {
+                let .Some(shown) = found else { fail refusal(404, "question-not-found", "指定された問いが見つかりません") }
+                .Reply(json_reply(200, std.json.encode(shown)))
+            },
             .Err(error) => fail app_refusal(error),
         }
     } else if id == ROUTE_VIEW {
         let query = std.bytes.to_str(req.query()) catch { _malformed => fail bad_view() }
-        let request = view_of_query(query)?
-        .Reply(json_reply(200, std.json.encode(rendered_view(request)?)))
+        let asked = view_of_query(query)?
+        .Reply(json_reply(200, std.json.encode(rendered_view(asked)?)))
     } else if id == ROUTE_CANCEL {
         .Reply(cancel_reply()?)
     } else if id == ROUTE_MESSAGE {
@@ -156,7 +167,7 @@ priv fn body_text(req: http.Request) -> str fails { Refusal } {
     std.bytes.to_str(req.body_bytes()) catch { _malformed => fail refusal(400, "malformed", "要求の形式が正しくありません") }
 }
 
-priv fn submit(site: Site, body: str) -> http.Outcome needs { ChatDesk } fails { Refusal } {
+priv fn submit(site: Site, body: str) -> http.Outcome needs { ChatDesk, maat.app.HostedTurns } fails { Refusal } {
     let wire = decode<WireSay>(body)?
     let text = prose(wire.text, "メッセージ")?
     let length: u64 = 0
@@ -166,10 +177,11 @@ priv fn submit(site: Site, body: str) -> http.Outcome needs { ChatDesk } fails {
     if !ChatDesk.submit(text.as_str().to_owned()) {
         fail refusal(409, "busy", "応答を生成中です。完了してから送信してください")
     }
+    maat.app.HostedTurns.rearm()
     .Reply(json_reply(202, "{}"))
 }
 
-priv fn rendered_view(request: maat.workspace.ViewRequest) -> WireView
+priv fn rendered_view(asked: ViewQuery) -> WireView
     needs { maat.app.ModelStore, maat.app.HistoryStore, maat.app.Timekeeper, std.sys.Clock }
     fails { Refusal }
 {
@@ -184,6 +196,8 @@ priv fn rendered_view(request: maat.workspace.ViewRequest) -> WireView
         .Err(error) => fail app_refusal(error),
     }
     let workspace = snapshot.workspace().to_owned()
+    let request = asked.request.clone()
+    let omitted = asked.omitted
     let title = view_title(request, workspace)
     let prefix = maat.diagram.IdPrefix.new("view") catch { _invalid => fail bad_view() }
     let further: u64 = 0
@@ -195,7 +209,7 @@ priv fn rendered_view(request: maat.workspace.ViewRequest) -> WireView
     let drawn = try maat.views.render(workspace, history, request, prefix)
     match move drawn {
         .Ok(rendered) => match move rendered {
-            .Drawing(svg) => WireView { title, kind: "drawing", svg: svg.text().to_owned(), entries: [], message: "", further },
+            .Drawing(svg) => WireView { title, kind: "drawing", svg: svg.text().to_owned(), entries: [], message: "", further, omitted },
             .Listing(entries) => WireView {
                 title,
                 kind: "listing",
@@ -203,9 +217,10 @@ priv fn rendered_view(request: maat.workspace.ViewRequest) -> WireView
                 entries: [wire_entry(e) for e in entries],
                 message: "",
                 further: 0,
+                omitted: 0,
             },
         },
-        .Err(error) => WireView { title, kind: "empty", svg: "", entries: [], message: error.message(), further: 0 },
+        .Err(error) => WireView { title, kind: "empty", svg: "", entries: [], message: error.message(), further: 0, omitted },
     }
 }
 

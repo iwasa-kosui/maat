@@ -1,6 +1,7 @@
 namespace maat.web
 
 priv const CHAT_JS: str = r##"import { h, icon, render } from "./dom.js";
+import { markdown } from "./markdown.js";
 
 const ICONS = { "問い": "question", "根拠": "evidence", "前提": "assumption", "情報": "information", "条件": "condition", "ユースケース": "usecase", "画面": "screen", "アクター": "actor", "状態": "state", "状態モデル": "state", "選択肢": "question" };
 
@@ -11,7 +12,8 @@ function changeCard(change, ui, actions) {
     h("header", {},
       h("h3", {}, change.summary),
       change.undone && h("span", { class: "sr" }, "取り消し済み"),
-      change.undoable && h("button", { type: "button", class: "button quiet", "data-key": "undo:" + change.version, disabled: ui.working, onclick: () => actions.undo(change.version) }, icon("undo"), "取り消す")),
+      change.undoable && h("button", { type: "button", class: "button quiet", "data-key": "undo:" + change.version, onclick: () => actions.undo(change.version) }, icon("undo"), "取り消す")),
+    change.origin && h("p", { class: "origin" }, change.origin),
     h("p", { class: "reason" }, change.reason),
     change.items.length > 4
       ? h("details", {}, h("summary", { "data-key": "items:" + change.version }, "内容の一覧"), items)
@@ -20,30 +22,73 @@ function changeCard(change, ui, actions) {
 
 const typing = () => h("div", { class: "typing", role: "status", "aria-label": "応答を生成中" }, h("i"), h("i"), h("i"));
 
+export function renderStart(container, fresh, state) {
+  const configured = state.agent.configured;
+  render(container, [fresh, configured], () => fresh
+    ? [h("h1", {}, "最初に何を決定しますか"), configured && h("p", {}, "サービスの提供について入力すると、問いと選択肢を図で表示します。")]
+    : []);
+}
+
+const signatures = new WeakMap();
+const written = new WeakMap();
+
+// 変わった項目だけを置き換える。開いた一覧と文字の選択を保つため
+function sync(container, items) {
+  const wanted = new Set(items.map(([key]) => key));
+  const active = container.contains(document.activeElement) ? document.activeElement.getAttribute("data-key") : null;
+  for (const node of [...container.children]) if (!wanted.has(node.dataset.item)) node.remove();
+  const found = new Map([...container.children].map((node) => [node.dataset.item, node]));
+  items.forEach(([key, data, build], index) => {
+    const signature = JSON.stringify(data);
+    let node = found.get(key);
+    if (!node || signatures.get(node) !== signature) {
+      const next = build();
+      next.dataset.item = key;
+      signatures.set(next, signature);
+      if (node?.querySelector("details")?.open) next.querySelector("details")?.setAttribute("open", "");
+      node?.replaceWith(next);
+      node = next;
+    }
+    if (container.children[index] !== node) container.insertBefore(node, container.children[index] || null);
+  });
+  if (active && !container.contains(document.activeElement)) {
+    container.querySelector(`[data-key="${CSS.escape(active)}"]`)?.focus({ preventScroll: true });
+  }
+}
+
 export function renderLog(container, state, ui, actions) {
   const busy = state.agent.busy || ui.sending;
   const pinned = container.scrollHeight - container.scrollTop - container.clientHeight < 40;
-  const changed = render(container, [state.conversation, state.agent.unrecorded, busy, ui.draft, ui.working], () => {
-    const out = [];
-    for (const entry of state.conversation) {
-      if (entry.speaker === "person") {
-        out.push(h("p", { class: "said-person" }, entry.text));
-        continue;
-      }
-      out.push(h("p", { class: entry.failure ? "said-agent failed" : "said-agent" }, entry.text));
-      for (const change of entry.changes) out.push(changeCard(change, ui, actions));
-      for (const view of entry.views) {
-        out.push(h("button", { type: "button", class: "shown", "data-key": "shown:" + entry.id + view.query, onclick: () => actions.showView(view.query) }, view.title));
-      }
-    }
-    for (const change of state.agent.unrecorded) out.push(changeCard(change, ui, actions));
-    if (busy) {
-      if (ui.draft) out.push(h("p", { class: "said-agent" }, ui.draft));
-      out.push(typing());
-    }
-    return out;
-  });
-  if (changed && pinned) container.scrollTop = container.scrollHeight;
+  const height = container.scrollHeight;
+  const items = [];
+  const orphans = [...state.agent.unrecorded];
+  const change = (found) => items.push(["change:" + found.version, found, () => changeCard(found, ui, actions)]);
+  for (const entry of state.conversation) {
+    while (orphans.length && orphans[0].at < entry.at) change(orphans.shift());
+    const person = entry.speaker === "person";
+    const kind = person ? "said-person" : entry.failure ? "said-agent failed" : "said-agent";
+    const said = () => person ? h("p", { class: kind }, entry.text) : h("div", { class: kind }, markdown(entry.text));
+    items.push(["said:" + entry.id, [kind, entry.text], said]);
+    if (person) continue;
+    entry.changes.forEach(change);
+    entry.views.forEach((view, at) => {
+      const key = "shown:" + entry.id + ":" + at;
+      items.push([key, view, () => h("button", { type: "button", class: "shown", "data-key": key, onclick: () => actions.showView(view.query) }, view.title)]);
+    });
+  }
+  orphans.forEach(change);
+  if (busy) {
+    if (ui.stream.text) items.push(["draft", null, () => h("div", { class: "said-agent" })]);
+    items.push(["typing", null, typing]);
+  }
+  sync(container, items);
+  const draft = container.querySelector('[data-item="draft"]');
+  if (draft && written.get(draft) !== ui.stream.text) {
+    written.set(draft, ui.stream.text);
+    draft.replaceChildren(...markdown(ui.stream.text));
+  }
+  for (const button of container.querySelectorAll('[data-key^="undo:"]')) button.disabled = ui.working;
+  if (pinned && container.scrollHeight !== height) container.scrollTop = container.scrollHeight;
 }
 
 function textarea(label, key, value, onInput) {
@@ -71,7 +116,7 @@ function considering(question, ui, actions) {
   if (!question.options.length) {
     return h("section", { class: "choose", "aria-label": "決定" },
       h("h2", {}, "選択肢がありません"),
-      h("p", {}, "対話で選択肢を追加すると、ここで決定できます。"),
+      h("p", {}, "対話で選択肢を追加すると、決定できるようになります。"),
       withdrawal(question, ui, actions));
   }
   const picked = question.options.find((option) => option.id === ui.pick);

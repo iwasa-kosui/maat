@@ -1,10 +1,11 @@
 namespace maat.web
 
-priv const MAIN_JS: str = r##"import { getState, getView, post } from "./api.js";
+priv const MAIN_JS: str = r##"import { getAgent, getState, getView, post } from "./api.js";
 import { icon } from "./dom.js";
 import { renderNav } from "./nav.js";
 import { fit, highlight, renderHead, renderReview, renderStage } from "./center.js";
-import { renderCard, renderLog } from "./chat.js";
+import { renderCard, renderLog, renderStart } from "./chat.js";
+import { setSolo, startLayout } from "./layout.js";
 
 const $ = (id) => document.getElementById(id);
 let state = null;
@@ -12,6 +13,12 @@ let content = { kind: "loading" };
 let loads = 0;
 let views = 0;
 let poll = 0;
+let tick = 0;
+let repliedAt = 0;
+let told = "";
+let alerted = { source: null, at: 0 };
+
+const silent = (reply = 0) => ({ reply, seq: 0, text: "", held: new Map() });
 
 const ui = {
   questionId: "",
@@ -22,11 +29,13 @@ const ui = {
   withdrawing: false,
   withdrawReason: "",
   openGroups: new Set(),
-  draft: "",
+  stream: silent(),
   sending: false,
   working: false,
   halted: false,
   navOpen: false,
+  agent: null,
+  cancelling: false,
 };
 
 function resetForm() {
@@ -38,17 +47,64 @@ function resetForm() {
 }
 
 // 再起動が必要な状態では、案内を消さずに操作を止める
-function fail(error) {
+function fail(error, source = "operation") {
   if (ui.halted) return;
   if (error?.code === "restart") ui.halted = ui.working = true;
   const alert = $("alert");
   alert.textContent = error ? error.message : "";
   alert.hidden = !error;
+  alerted = { source: error ? source : null, at: ++tick };
   if (ui.halted) paint();
+}
+
+// 失敗は応答ごとに1回だけ示し、応答の完了より後に出た操作の失敗は上書きしない
+function report(agent) {
+  if (!agent.failure) return;
+  const notice = agent.reply + ":" + agent.failure;
+  if (notice === told || (alerted.source === "operation" && alerted.at > repliedAt)) return;
+  told = notice;
+  fail(new Error(agent.failure), "reply");
+}
+
+function follow(reply) {
+  if (reply > ui.stream.reply) ui.stream = silent(reply);
+  return reply === ui.stream.reply;
+}
+
+function join() {
+  const stream = ui.stream;
+  while (stream.held.has(stream.seq + 1)) {
+    stream.text += stream.held.get(stream.seq + 1);
+    stream.held.delete(++stream.seq);
+  }
+}
+
+function receive({ reply, seq, fragment }) {
+  if (!follow(reply) || seq <= ui.stream.seq) return;
+  ui.stream.held.set(seq, fragment);
+  join();
+}
+
+// 取得の間に届いた断片は、取得した内容より後の分だけを続ける
+function adopt(agent) {
+  if (!follow(agent.reply)) return;
+  if (!agent.busy) {
+    ui.stream = silent(agent.reply);
+    return;
+  }
+  if (agent.fragments <= ui.stream.seq) return;
+  ui.stream.seq = agent.fragments;
+  ui.stream.text = agent.draft;
+  for (const seq of ui.stream.held.keys()) if (seq <= agent.fragments) ui.stream.held.delete(seq);
+  join();
 }
 
 function paint() {
   if (!state) return;
+  const solo = !state.questions.length && ui.view.kind === "question";
+  const fresh = solo && !state.conversation.length && !state.agent.unrecorded.length && !state.agent.busy && !ui.sending;
+  setSolo(fresh ? "fresh" : solo ? "talk" : "");
+  renderStart($("start"), fresh, state);
   renderNav($("nav"), state, ui, actions);
   renderHead($("title"), $("tabs"), state, ui, actions);
   renderReview($("review"), state, ui, actions);
@@ -64,9 +120,40 @@ function paintComposer() {
   const busy = state.agent.busy || ui.sending;
   $("message").disabled = !configured || ui.halted;
   $("message").placeholder = state.questions.length ? "質問や条件を入力" : "決定したいことを入力";
-  $("send").disabled = !configured || busy || ui.halted;
+  paintSend(configured, busy);
   $("hint").hidden = configured;
   $("hint").textContent = state.agent.hint;
+  $("partner").hidden = !configured || !ui.agent;
+  $("partner").textContent = ui.agent ? ui.agent.label + " · " + ui.agent.destination : "";
+}
+
+// 中止に対応する相手の応答中は、送信のボタンを中止のボタンにする
+function paintSend(configured, busy) {
+  const button = $("send");
+  const stops = state.agent.busy && ui.agent?.partner === "claude";
+  const mode = stops ? "stop" : "up";
+  if (!state.agent.busy) ui.cancelling = false;
+  if (button.dataset.mode !== mode) {
+    button.dataset.mode = mode;
+    button.replaceChildren(icon(mode));
+    button.setAttribute("aria-label", stops ? "中止" : "送信");
+    button.title = stops ? "中止" : "";
+  }
+  button.disabled = ui.halted || (stops ? ui.cancelling : !configured || busy);
+}
+
+async function cancel(event) {
+  if ($("send").dataset.mode !== "stop") return;
+  event.preventDefault();
+  ui.cancelling = true;
+  paint();
+  try {
+    await post("/api/agent/cancel", {});
+  } catch (error) {
+    ui.cancelling = false;
+    fail(error);
+  }
+  await load();
 }
 
 function currentQuery() {
@@ -77,7 +164,8 @@ function currentQuery() {
   if (tab === "impact") {
     if (!question.origins.length) return null;
     const limit = ui.view.limit ? "&limit=" + ui.view.limit : "";
-    return "view=impact" + limit + question.origins.map((id) => "&origin=" + id).join("");
+    const omitted = question.omitted ? "&omitted=" + question.omitted : "";
+    return "view=impact" + limit + omitted + question.origins.map((id) => "&origin=" + id).join("");
   }
   const kind = { tree: "decision-tree", compare: "option-comparison", history: "decision-history" }[tab];
   return `view=${kind}&id=${question.id}`;
@@ -102,33 +190,63 @@ async function loadView() {
   paint();
 }
 
+function schedule() {
+  clearTimeout(poll);
+  // 完了の通知は未送信の上限を超えると失われるため、応答中は定期的にも取得する
+  if (state?.agent.busy || ui.sending) poll = setTimeout(load, 5000);
+}
+
 async function load() {
   const ticket = ++loads;
+  const asked = ui.questionId;
   let next;
   try {
-    next = await getState(ui.questionId);
+    next = await getState(asked);
   } catch (error) {
-    fail(error);
+    if (ticket !== loads) return;
+    if (error.code === "question-not-found") return forget(asked, error);
+    fail(error, "load");
+    schedule();
     return;
   }
   if (ticket !== loads) return;
+  if (alerted.source === "load") fail(null);
   const previous = state?.question?.id;
   state = next;
-  ui.draft = state.agent.draft;
+  adopt(state.agent);
   if (!state.agent.busy) ui.sending = false;
   if (state.question?.id !== previous) {
     resetForm();
     ui.questionId = state.question?.id || "";
     if (ui.view.kind === "question") ui.view.tab = state.question?.status === "needs-review" ? "history" : "tree";
-  } else if (state.question?.status !== "considering") {
-    resetForm();
   }
-  if (state.agent.failure) fail(new Error(state.agent.failure));
-  // 完了の通知は未送信の上限を超えると失われるため、応答中は定期的にも取得する
-  clearTimeout(poll);
-  if (state.agent.busy) poll = setTimeout(load, 5000);
+  report(state.agent);
+  schedule();
   paint();
   await loadView();
+}
+
+async function forget(asked, error) {
+  fail(error);
+  const shown = state?.question?.id;
+  ui.questionId = shown && asked !== shown ? shown : "";
+  await load();
+  return "missing";
+}
+
+async function visit(id, view) {
+  const before = { view: ui.view, content };
+  ui.questionId = id;
+  ui.view = view;
+  content = { kind: "loading" };
+  if ((await load()) !== "missing") return true;
+  if (id !== state.question?.id) {
+    ui.view = before.view;
+    content = before.content;
+    paint();
+    await loadView();
+  }
+  return false;
 }
 
 function show(view) {
@@ -139,14 +257,14 @@ function show(view) {
   loadView();
 }
 
-async function operate(path, body) {
+async function operate(path, body, settles = true) {
   if (ui.working) return;
   ui.working = true;
   fail(null);
   paint();
   try {
     await post(path, { version: state.version, ...body });
-    resetForm();
+    if (settles) resetForm();
   } catch (error) {
     fail(error);
   }
@@ -158,14 +276,10 @@ const actions = {
   async selectQuestion(id) {
     fail(null);
     ui.navOpen = false;
-    ui.questionId = id;
-    ui.view = { kind: "question", tab: ui.view.tab };
     const chosen = state.questions.find((question) => question.id === id);
-    ui.view.tab = chosen?.status === "needs-review" ? "history" : "tree";
-    resetForm();
-    content = { kind: "loading" };
-    await load();
-    $("content").scrollIntoView({ block: "nearest" });
+    if (await visit(id, { kind: "question", tab: chosen?.status === "needs-review" ? "history" : "tree" })) {
+      $("content").scrollIntoView({ block: "nearest" });
+    }
   },
   toggleNav() {
     ui.navOpen = !ui.navOpen;
@@ -181,10 +295,8 @@ const actions = {
       show({ kind: "custom", query, title: "" });
       return;
     }
-    ui.questionId = params.get("id");
-    ui.view = { kind: "question", tab: "history" };
-    content = { kind: "loading" };
-    await load();
+    fail(null);
+    if (!(await visit(params.get("id"), { kind: "question", tab: "history" }))) return;
     ui.view.tab = "history";
     await loadView();
   },
@@ -218,7 +330,7 @@ const actions = {
   withdraw: () => operate("/api/withdraw", { question: state.question.id, reason: ui.withdrawReason }),
   reaffirm: () => operate("/api/reaffirm", { question: state.question.id }),
   reopen: () => operate("/api/reopen", { question: state.question.id }),
-  undo: (target) => operate("/api/undo", { target }),
+  undo: (target) => operate("/api/undo", { target }, false),
 };
 
 async function send(event) {
@@ -228,7 +340,6 @@ async function send(event) {
   if (!text.trim() || ui.sending || state.agent.busy) return;
   fail(null);
   ui.sending = true;
-  ui.draft = "";
   paint();
   try {
     await post("/api/messages", { text });
@@ -241,17 +352,33 @@ async function send(event) {
   $("log").scrollTop = $("log").scrollHeight;
 }
 
+// 再起動で対話の相手が変わることがあるので、接続のたびに取得する
+async function loadAgent() {
+  try {
+    ui.agent = await getAgent();
+  } catch {
+    return;
+  }
+  paint();
+}
+
 // 切断中の通知は届かないため、接続のたびに保存済みの内容を取得し直す
 function listen() {
   const source = new EventSource("/api/events");
-  source.addEventListener("open", load);
+  // 再起動したサーバーは応答の番号を数え直すので、接続のたびに忘れる
+  source.addEventListener("open", () => {
+    ui.stream = silent();
+    loadAgent();
+    load();
+  });
   source.addEventListener("text", (event) => {
-    ui.draft += JSON.parse(event.data).fragment;
+    receive(JSON.parse(event.data));
     if (state) renderLog($("log"), state, ui, actions);
   });
   source.addEventListener("applied", load);
   source.addEventListener("shown", (event) => actions.showView(JSON.parse(event.data).query));
   source.addEventListener("done", async () => {
+    repliedAt = ++tick;
     ui.sending = false;
     await load();
     const last = state?.conversation.at(-1);
@@ -259,10 +386,15 @@ function listen() {
   });
 }
 
+$("send").dataset.mode = "up";
 $("send").append(icon("up"));
+$("send").addEventListener("click", cancel);
+$("swap").append(icon("swap"));
+startLayout();
 $("composer").addEventListener("submit", send);
 $("message").addEventListener("keydown", (event) => {
-  if (event.key !== "Enter" || event.shiftKey || event.isComposing) return;
+  // Safari は変換を確定する Enter を isComposing ではなく keyCode 229 で通知する
+  if (event.key !== "Enter" || event.shiftKey || event.isComposing || event.keyCode === 229) return;
   event.preventDefault();
   $("composer").requestSubmit();
 });

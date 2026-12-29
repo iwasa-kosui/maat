@@ -8,6 +8,8 @@ priv struct ChatStatus {
     busy: bool
     draft: str
     failure: str
+    reply: u64
+    fragments: u64
     unrecorded: Vec<u64>
 }
 
@@ -22,7 +24,7 @@ priv shareable service ChatDesk {
     fn take() -> Option<str>;
     fn closed() -> bool;
     fn close();
-    fn append(fragment: str);
+    fn append(fragment: str) -> WireFragment;
     fn applied(version: u64);
     fn settle(failure: str);
     fn status() -> ChatStatus;
@@ -32,7 +34,7 @@ priv layer LiveChatDesk: ChatDesk {
     let state: std.sync.Shared<std.sync.Mutex<ChatState>> = std.sync.Shared.new_mutex<ChatState>(ChatState {
         pending: .None,
         closed: false,
-        status: ChatStatus { busy: false, draft: "", failure: "", unrecorded: [] },
+        status: ChatStatus { busy: false, draft: "", failure: "", reply: 0, fragments: 0, unrecorded: [] },
     })
 
     fn submit(text: str) -> bool {
@@ -47,8 +49,8 @@ priv layer LiveChatDesk: ChatDesk {
     fn close() {
         std.sync.Shared.with_mutex(state, { mut s => s.closed = true })
     }
-    fn append(fragment: str) {
-        std.sync.Shared.with_mutex(state, { mut s => s.status.draft.push(fragment) })
+    fn append(fragment: str) -> WireFragment {
+        std.sync.Shared.with_mutex(state, { mut s => extend(mut s, fragment) })
     }
     fn applied(version: u64) {
         std.sync.Shared.with_mutex(state, { mut s => s.status.unrecorded.push(version) })
@@ -61,6 +63,8 @@ priv layer LiveChatDesk: ChatDesk {
             busy: s.status.busy,
             draft: s.status.draft.clone(),
             failure: s.status.failure.clone(),
+            reply: s.status.reply,
+            fragments: s.status.fragments,
             unrecorded: s.status.unrecorded.clone(),
         } })
     }
@@ -69,19 +73,26 @@ priv layer LiveChatDesk: ChatDesk {
 priv fn accept(mut state: ChatState, text: str) -> bool {
     if state.status.busy { return false }
     state.pending = .Some(text.clone())
-    state.status = ChatStatus { busy: true, draft: "", failure: "", unrecorded: [] }
+    state.status = ChatStatus { busy: true, draft: "", failure: "", reply: state.status.reply + 1, fragments: 0, unrecorded: [] }
     true
 }
 
-// 応答が失敗で終わると適用済みの変更は対話の記録に残らないので、画面に出すために持ち続ける
+priv fn extend(mut state: ChatState, fragment: str) -> WireFragment {
+    state.status.draft.push(fragment)
+    state.status.fragments += 1
+    WireFragment { fragment: fragment.clone(), reply: state.status.reply, seq: state.status.fragments }
+}
+
 priv fn conclude(mut state: ChatState, failure: str) {
-    let unrecorded: Vec<u64> = []
-    if !failure.is_empty() { unrecorded = state.status.unrecorded.clone() }
-    state.status = ChatStatus { busy: false, draft: "", failure: failure.clone(), unrecorded }
+    state.status = ChatStatus { busy: false, draft: "", failure: failure.clone(), reply: state.status.reply, fragments: 0, unrecorded: [] }
 }
 
 @derive(std.Json)
-priv struct WireFragment { fragment: str }
+priv struct WireFragment {
+    fragment: str
+    reply: u64
+    seq: u64
+}
 
 @derive(Copy, std.Json)
 priv struct WireVersion { version: u64 }
@@ -93,10 +104,7 @@ priv fn announce(event: str, move data: str) needs { http.SseHub } {
 priv layer HubFeed: maat.app.ReplyFeed needs { ChatDesk, http.SseHub } {
     fn publish(progress: maat.app.Progress) {
         match progress {
-            .Text(fragment) => {
-                ChatDesk.append(fragment)
-                announce("text", std.json.encode(WireFragment { fragment: fragment.clone() }))
-            },
+            .Text(fragment) => announce("text", std.json.encode(ChatDesk.append(fragment))),
             .Applied(version) => {
                 ChatDesk.applied(version.to_u64())
                 announce("applied", std.json.encode(WireVersion { version: version.to_u64() }))
