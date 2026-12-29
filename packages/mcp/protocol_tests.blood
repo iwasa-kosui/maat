@@ -1,0 +1,118 @@
+namespace maat.mcp
+
+priv fn sent(body: str) -> Step { receive(.None, std.bytes.of_str(body).view_of()) }
+
+priv fn replied(step: Step) -> McpResponse {
+    match step {
+        .Reply(response) => response.clone(),
+        .CallTool { .. } => McpResponse { status: 0, body: "tool call" },
+    }
+}
+
+priv fn request(method: str, params: str) -> McpResponse {
+    replied(sent("{\"jsonrpc\":\"2.0\",\"id\":1,\"method\":\"$method\",\"params\":$params}"))
+}
+
+test "initialize answers the requested version when supported and the latest otherwise" {
+    for version in protocol_versions() {
+        let answer = request("initialize", "{\"protocolVersion\":\"$version\"}")
+        assert answer.status == 200
+        assert answer.body.contains("\"protocolVersion\":\"$version\"")
+        assert answer.body.contains("\"capabilities\":{\"tools\":{}}")
+    }
+    for version in ["2024-11-05", "2026-07-28", "1.0.0"] {
+        assert request("initialize", "{\"protocolVersion\":\"$version\"}").body.contains("\"protocolVersion\":\"2025-11-25\"")
+    }
+    let answer = request("initialize", "{\"protocolVersion\":\"2025-11-25\"}")
+    assert answer.body.contains(std.json.encode(maat.app.instructions()))
+}
+
+test "notifications and responses are accepted without a body" {
+    for body in [
+        "{\"jsonrpc\":\"2.0\",\"method\":\"notifications/initialized\"}",
+        "{\"jsonrpc\":\"2.0\",\"method\":\"notifications/cancelled\",\"params\":{}}",
+        "{\"jsonrpc\":\"2.0\",\"id\":1,\"result\":{}}",
+    ] {
+        assert replied(sent(body)) == McpResponse { status: 202, body: "" }
+    }
+    assert request("ping", "{}").body == "{\"jsonrpc\":\"2.0\",\"id\":1,\"result\":{}}"
+    assert replied(sent("{\"jsonrpc\":\"2.0\",\"id\":\"a-1\",\"method\":\"ping\"}")).body.contains("\"id\":\"a-1\"")
+}
+
+test "the tool list carries the shared schemas, the version and the annotations" {
+    let listed = request("tools/list", "{}").body
+    let parsed = try std.json.Doc.parse(listed)
+    assert parsed.is_ok()
+    for name in ["propose_changes", "show_view", "read_model"] {
+        assert listed.contains("\"name\":\"$name\"")
+    }
+    assert listed.contains("\"required\":[\"version\",\"reason\",\"operations\"]")
+    assert listed.contains("\"properties\":{\"version\":{\"type\":\"integer\"")
+    assert listed.contains("\"properties\":{\"ids\":{\"type\":\"array\"")
+    assert listed.contains("\"readOnlyHint\":true")
+    assert listed.contains("\"destructiveHint\":true")
+    assert listed.contains("add_assessment")
+    assert !listed.contains("decide")
+}
+
+test "tools that would decide are refused" {
+    for name in ["decide", "withdraw", "reaffirm", "reopen", "undo", "Read_Model"] {
+        let answer = request("tools/call", "{\"name\":\"$name\",\"arguments\":{}}")
+        assert answer.status == 200
+        assert answer.body.contains("\"code\":-32602")
+        assert answer.body.contains("決定の操作は人が画面で行います")
+    }
+}
+
+test "a proposal keeps the version and the operations" {
+    let body = "{\"jsonrpc\":\"2.0\",\"id\":7,\"method\":\"tools/call\",\"params\":{\"name\":\"propose_changes\",\"arguments\":{\"version\":3,\"reason\":\"理由\",\"operations\":[{\"op\":\"remove_element\",\"id\":\"member\"}]}}}"
+    let .CallTool { id, invocation } = sent(body) else { assert false; return }
+    assert id == "7"
+    assert invocation.version == .Some(maat.history.Sequence.from_u64(3))
+    assert invocation.request is .Propose { .. }
+}
+
+test "broken input is answered with an error" {
+    for body in ["", "{", "nope", "\u{0}"] {
+        let answer = replied(sent(body))
+        assert answer.status == 400
+        assert answer.body.contains("\"code\":-32700")
+    }
+    let deep = "${std.text.repeat("[", 100000)}${std.text.repeat("]", 100000)}"
+    assert replied(sent(deep)).status == 400
+    for body in ["[]", "null", "1", "\"a\"", "{}", "{\"jsonrpc\":\"1.0\",\"id\":1,\"method\":\"ping\"}", "{\"jsonrpc\":\"2.0\",\"id\":[1],\"method\":\"ping\"}"] {
+        let answer = replied(sent(body))
+        assert answer.status == 400
+        assert answer.body.contains("\"code\":-32600")
+    }
+    assert request("resources/list", "{}").body.contains("\"code\":-32601")
+    assert request("tools/call", "{}").body.contains("\"code\":-32602")
+    assert request("tools/call", "{\"name\":\"read_model\",\"arguments\":[]}").body.contains("\"code\":-32602")
+    assert request("initialize", "{}").body.contains("\"code\":-32602")
+}
+
+// 新しい版のクライアントは、版の定義にないエラーの 400 を受けて initialize に切り替える
+test "an unsupported protocol version header is a plain bad request" {
+    let body = std.bytes.of_str("{\"jsonrpc\":\"2.0\",\"id\":1,\"method\":\"server/discover\"}")
+    let answer = replied(receive(.Some("2026-07-28"), body.view_of()))
+    assert answer.status == 400
+    assert answer.body.contains("\"code\":-32600")
+    let listed = std.bytes.of_str("{\"jsonrpc\":\"2.0\",\"id\":1,\"method\":\"tools/list\"}")
+    assert replied(receive(.Some("2025-06-18"), listed.view_of())).status == 200
+}
+
+test "plan operations and plan views are offered and decoded" {
+    let listed = request("tools/list", "{}").body
+    for name in ["add_theme", "add_epic", "add_milestone", "add_task", "transition_task", "roadmap", "task-list", "theme", "milestone"] {
+        assert listed.contains(name)
+    }
+    let proposed = sent("{\"jsonrpc\":\"2.0\",\"id\":1,\"method\":\"tools/call\",\"params\":{\"name\":\"propose_changes\",\"arguments\":{\"version\":1,\"reason\":\"r\",\"operations\":[{\"op\":\"add_task\",\"task\":{\"id\":\"t\",\"name\":\"n\"}},{\"op\":\"transition_task\",\"id\":\"t\",\"to\":{\"status\":\"in-progress\"}}]}}}")
+    let .CallTool { invocation, .. } = proposed else { assert false; return }
+    let .Propose { operations, .. } = invocation.request else { assert false; return }
+    assert operations.len() == 2
+    assert operations[0] is .AddTask(_)
+    assert operations[1] is .TransitionTask { .. }
+    let shown = sent("{\"jsonrpc\":\"2.0\",\"id\":1,\"method\":\"tools/call\",\"params\":{\"name\":\"show_view\",\"arguments\":{\"view\":\"roadmap\"}}}")
+    let .CallTool { invocation, .. } = shown else { assert false; return }
+    assert invocation.request == .Show(.Roadmap(.All))
+}

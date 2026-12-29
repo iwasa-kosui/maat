@@ -1,0 +1,383 @@
+namespace maat.app
+
+@derive(std.Eq, std.Show)
+pub struct TurnToken { priv value: str }
+
+pub fn TurnToken.from_str(value: str) -> TurnToken { TurnToken { value: value.clone() } }
+
+pub fn TurnToken.as_str(token: TurnToken) -> view str { token.value }
+
+pub struct ToolInvocation {
+    pub request: ToolRequest
+    pub version: Option<maat.history.Sequence>
+}
+
+@derive(std.Eq, std.Show)
+pub struct ToolOutcome {
+    pub text: str
+    pub failed: bool
+}
+
+@derive(std.Eq, std.Show)
+pub enum Partner {
+    ClaudeCode { model: Option<str>, via: Option<str>, ignored: Vec<str> },
+    LiteLlm { model: str, endpoint: str },
+    Disabled,
+}
+
+pub fn Partner.label(partner: Partner) -> str {
+    match partner {
+        .ClaudeCode { model, .. } => {
+            if model is .Some(name) { "Claude Code（$name）" } else { "Claude Code" }
+        },
+        .LiteLlm { model, .. } => "LiteLLM（$model）",
+        .Disabled => "対話は無効です",
+    }
+}
+
+pub fn Partner.destination(partner: Partner) -> str {
+    match partner {
+        .ClaudeCode { via, .. } => {
+            if via is .Some(name) { return "発言とモデルの内容は、このマシンの claude を経由して $name で指定した接続先に送信されます。" }
+            "発言とモデルの内容は、このマシンの claude を経由して Anthropic に送信されます。"
+        },
+        .LiteLlm { endpoint, .. } => "発言とモデルの内容は、$endpoint の LiteLLM を経由してモデルの提供元に送信されます。",
+        .Disabled => "内容は送信されません。",
+    }
+}
+
+pub fn Partner.notice(partner: Partner) -> str {
+    if partner is .ClaudeCode { ignored, .. } && !ignored.is_empty() {
+        return "環境変数 ${std.text.join(ignored, " と ")} は claude に渡していません。指定した接続先を使うには、MAAT_CLAUDE_API_KEY=pass を指定して maat を再起動してください。"
+    }
+    ""
+}
+
+pub struct HostedRequest {
+    pub history: Vec<Message>
+    pub briefing: str
+    pub token: TurnToken
+}
+
+@derive(std.Eq, std.Show)
+pub enum HostedFailure {
+    NotInstalled,
+    NotLoggedIn,
+    UsageLimit,
+    Exited(str),
+    Upstream(str),
+    Silent,
+    Cancelled,
+    ForeignTool(str),
+    ToolsUnavailable,
+    TooLarge,
+    Unprepared(str),
+}
+
+pub fn HostedFailure.message(failure: HostedFailure) -> str {
+    match failure {
+        .NotInstalled => "claude を起動できません。Claude Code をインストールして、claude に PATH を通してから、maat を再起動してください",
+        .NotLoggedIn => "Claude Code にログインしていません。ターミナルで claude を起動して /login を実行してから、もう一度送信してください",
+        .UsageLimit => "Claude の利用量の上限に達しました。上限が解除されてから、もう一度送信してください",
+        .Exited(detail) => "claude が途中で終了しました（$detail）。もう一度送信してください",
+        .Upstream(detail) => "Claude Code がエラーを返しました（$detail）",
+        .Silent => "claude から応答がないため、時間切れで中止しました。もう一度送信してください",
+        .Cancelled => "利用者の操作で応答を中止しました",
+        .ForeignTool(name) => "maat 以外のツール $name が有効になっているため、中止しました。Claude Code の管理設定を確認してください",
+        .ToolsUnavailable => "claude が maat のツールに接続できませんでした。もう一度送信してください",
+        .TooLarge => "claude の出力が大きさの上限を超えたため、中止しました",
+        .Unprepared(detail) => "claude を起動する準備に失敗しました（$detail）",
+    }
+}
+
+@derive(std.Eq, std.Show)
+pub enum HostedEvent {
+    Text(str),
+    Revoked,
+    Finished,
+    Failed(HostedFailure),
+}
+
+pub service HostedAgent {
+    fn partner() -> Partner;
+    fn respond(request: HostedRequest, emit: HostedEvent -> (), cancelled: () -> bool);
+}
+
+pub layer HostedAgent.None(partner: Partner): HostedAgent {
+    fn partner() -> Partner { partner.clone() }
+    fn respond(request: HostedRequest, emit: HostedEvent -> (), cancelled: () -> bool) {
+        emit(.Failed(.NotInstalled))
+    }
+}
+
+priv struct Hosting {
+    token: TurnToken
+    turn: Turn
+    utterance: maat.core.Prose
+}
+
+priv struct Hosted {
+    active: Option<Hosting>
+    cancelled: bool
+}
+
+pub struct HostedSummary { priv turn: Turn }
+
+pub service HostedTurns {
+    fn open(token: TurnToken, utterance: maat.core.Prose);
+    fn accepts(token: TurnToken) -> bool;
+    fn call(token: TurnToken, invocation: ToolInvocation) -> Option<ToolOutcome>;
+    fn close(token: TurnToken) -> HostedSummary;
+    fn cancel();
+    fn revoke();
+    fn rearm();
+    fn cancelled() -> bool;
+}
+
+pub layer HostedTurns.Live: HostedTurns needs { AgentDesk, ReplyFeed, Backoff, Timekeeper } {
+    let state: std.sync.Shared<std.sync.Mutex<Hosted>> = std.sync.Shared.new_mutex<Hosted>(Hosted { active: .None, cancelled: false })
+    // 中止の確認がツールの実行を待たないように、状態のロックと分ける
+    let stop: std.sync.Shared<std.sync.Mutex<bool>> = std.sync.Shared.new_mutex<bool>(false)
+    let revoked: std.sync.Shared<std.sync.Mutex<bool>> = std.sync.Shared.new_mutex<bool>(false)
+
+    fn open(token: TurnToken, utterance: maat.core.Prose) {
+        std.sync.Shared.with_mutex(revoked, { mut flag => flag = false })
+        std.sync.Shared.with_mutex(state, { mut s =>
+            s.active = .Some(Hosting { token: token.clone(), turn: begun(), utterance: utterance.clone() })
+        })
+    }
+    fn accepts(token: TurnToken) -> bool {
+        if std.sync.Shared.with_mutex(revoked, { mut flag => flag }) { return false }
+        std.sync.Shared.with_mutex(state, { mut s => holds(s, token) })
+    }
+    fn call(token: TurnToken, invocation: ToolInvocation) -> Option<ToolOutcome> {
+        if std.sync.Shared.with_mutex(revoked, { mut flag => flag }) { return .None }
+        std.sync.Shared.with_mutex(state, { mut s => called(mut s, token, invocation) })
+    }
+    fn close(token: TurnToken) -> HostedSummary {
+        std.sync.Shared.with_mutex(state, { mut s => closing(mut s, token) })
+    }
+    fn cancel() {
+        std.sync.Shared.with_mutex(stop, { mut flag => flag = true })
+    }
+    fn revoke() {
+        std.sync.Shared.with_mutex(revoked, { mut flag => flag = true })
+    }
+    // 応答の準備中に受けた中止を失わないように、解除は発言を受け付けた時に行う
+    fn rearm() {
+        std.sync.Shared.with_mutex(stop, { mut flag => flag = false })
+    }
+    fn cancelled() -> bool {
+        std.sync.Shared.with_mutex(stop, { mut flag => flag })
+    }
+}
+
+priv fn holds(hosted: Hosted, token: TurnToken) -> bool {
+    if hosted.active is .Some(hosting) { return hosting.token == token }
+    false
+}
+
+priv fn called(mut hosted: Hosted, token: TurnToken, invocation: ToolInvocation) -> Option<ToolOutcome> needs { AgentDesk, ReplyFeed, Backoff, Timekeeper } {
+    let taken = std.mem.take(mut hosted.active)
+    let .Some(found) = move taken else { return .None }
+    let hosting = move found
+    if hosting.token != token {
+        hosted.active = .Some(hosting)
+        return .None
+    }
+    let (turn, outcome) = within_budget(hosting.turn.clone(), invocation, hosting.utterance)
+    hosting.turn = turn
+    hosted.active = .Some(hosting)
+    .Some(outcome)
+}
+
+priv fn closing(mut hosted: Hosted, token: TurnToken) -> HostedSummary {
+    let taken = std.mem.take(mut hosted.active)
+    let .Some(found) = move taken else { return HostedSummary { turn: begun() } }
+    let hosting = move found
+    if hosting.token != token {
+        hosted.active = .Some(hosting)
+        return HostedSummary { turn: begun() }
+    }
+    HostedSummary { turn: hosting.turn.clone() }
+}
+
+priv fn within_budget(
+    move turn: Turn,
+    invocation: ToolInvocation,
+    utterance: maat.core.Prose,
+) -> (Turn, ToolOutcome) needs { AgentDesk, ReplyFeed, Backoff, Timekeeper } {
+    if turn.closed { return (turn, refused("ツールの利用は終了しました。ツールを呼ばずに、応答を終えてください。")) }
+    let next = move turn
+    let spent = try next.budget.spend_round()
+    match spent {
+        .Ok(budget) => next.budget = budget,
+        .Err(_) => return (halted(move next), refused("ツールの呼び出しが上限に達しました。ツールを呼ばずに、応答を終えてください。")),
+    }
+    run_tool(move next, invocation, .Some(utterance.clone()))
+}
+
+priv fn refused(text: str) -> ToolOutcome { ToolOutcome { text: text.clone(), failed: true } }
+
+pub fn session_call(invocation: ToolInvocation) -> ToolOutcome needs { AgentDesk, ReplyFeed, Backoff, Timekeeper } {
+    let (_, outcome) = run_tool(begun(), invocation, .None)
+    outcome.clone()
+}
+
+priv fn run_tool(
+    move turn: Turn,
+    invocation: ToolInvocation,
+    utterance: Option<maat.core.Prose>,
+) -> (Turn, ToolOutcome) needs { AgentDesk, ReplyFeed, Backoff, Timekeeper } {
+    match invocation.request {
+        .Read => read_tool(move turn, ReadQuery.all()),
+        .ReadPart(query) => read_tool(move turn, query),
+        .Propose { reason, operations } => {
+            let .Some(version) = invocation.version else {
+                return (turn, refused("version に、読み込んだモデルの版を指定してください。版は read_model の結果にあります。"))
+            }
+            propose_tool(move turn, version, reason, operations, utterance ?? reason.clone())
+        },
+        .Show(_) => {
+            let before = turn.views.len()
+            let (next, text) = handle(move turn, invocation.request, utterance ?? placeholder())
+            let failed = next.views.len() == before
+            finished(move next, text, failed)
+        },
+        .Unreadable { .. } | .Unoffered => {
+            let (next, text) = handle(move turn, invocation.request, utterance ?? placeholder())
+            finished(move next, text, true)
+        },
+    }
+}
+
+// 提案でない呼び出しは発言を使わないが、引数は値を要求する
+priv fn placeholder() -> maat.core.Prose {
+    loop {
+        let parsed = try maat.core.Prose.parse("-")
+        if move parsed is .Ok(text) { break text }
+        continue()
+    }
+}
+
+priv fn finished(move turn: Turn, text: str, failed: bool) -> (Turn, ToolOutcome) {
+    let shown = text.clone()
+    if shown.is_empty() {
+        shown = "処理できませんでした"
+        if turn.failure is .Some(reason) { shown = reason.clone() }
+    }
+    (turn, ToolOutcome { text: bounded(shown), failed })
+}
+
+priv fn read_tool(move turn: Turn, query: ReadQuery) -> (Turn, ToolOutcome) needs { AgentDesk, ReplyFeed, Backoff, Timekeeper } {
+    let found = try patient_sight()
+    match move found {
+        .Ok(sight) => {
+            let next = observing(move turn, sight.0.version())
+            (next, ToolOutcome { text: model_report(sight.0, query, sight.1), failed: false })
+        },
+        .Err(error) => {
+            let reason = error_text(error)
+            (broken(move turn, reason), refused(reason))
+        },
+    }
+}
+
+priv fn propose_tool(
+    move turn: Turn,
+    version: maat.history.Sequence,
+    reason: maat.core.Prose,
+    operations: Vec<maat.workspace.Operation>,
+    utterance: maat.core.Prose,
+) -> (Turn, ToolOutcome) needs { AgentDesk, ReplyFeed, Backoff, Timekeeper } {
+    let found = try patient_sight()
+    let (before, today) = match move found {
+        .Ok(sight) => sight,
+        .Err(error) => {
+            let cause = error_text(error)
+            return (broken(move turn, cause), refused(cause))
+        },
+    }
+    if before.version() != version {
+        let next = move turn
+        // 同じ版から作られた提案は、何件あっても作り直しは1回と数える
+        if !next.stale.contains(version) {
+            next = outdated(observing(move next, before.version()), "モデルが同時に更新され続けたため、変更を適用できません")
+            next = noting_stale(move next, version)
+        }
+        let report = model_report(before, ReadQuery.all(), today)
+        return (next, refused("版が一致しないため、この変更は適用していません。次の最新のモデルをもとに作り直してください。\n\n$report"))
+    }
+    let applied = turn.applied.len()
+    let (next, text) = handle(observing(move turn, version), .Propose { reason: reason.clone(), operations: operations.clone() }, utterance)
+    if next.applied.len() == applied { return finished(move next, text, true) }
+    let after = try patient_look()
+    let report = match move after {
+        .Ok(snapshot) => applied_report(before, snapshot, operations, today),
+        .Err(error) => "適用した内容を読み直せません。${error_text(error)}",
+    }
+    let lead = text.clone()
+    // 適用の後で保存に失敗した場合は、結果の文章の代わりに理由を返す
+    if lead.is_empty() && next.failure is .Some(cause) { lead = cause.clone() }
+    finished(move next, "$lead\n$report", false)
+}
+
+priv fn patient_sight() -> (Snapshot, maat.plan.Date) needs { AgentDesk, Backoff, Timekeeper } fails { AppError } {
+    let snapshot = patient_look()?
+    (snapshot, current_day()?)
+}
+
+pub fn converse_hosted(
+    utterance: maat.core.Prose,
+) -> TurnResult
+    needs { HostedAgent, HostedTurns, AgentDesk, ConversationStore, TurnStore, ReplyFeed, Backoff, Identifiers, Timekeeper }
+    fails { AppError }
+{
+    let _ = TurnStore.turns() catch {
+        error => fail AppError.Store(error.clone()),
+    }
+    let prompt = say(.Person, utterance)?
+    let history = conversation()?
+    let (snapshot, today) = patient_sight()?
+    let seed = Identifiers.next_message_id() catch {
+        error => fail AppError.Store(error.clone()),
+    }
+    let token = TurnToken.from_str(seed.as_str().to_owned())
+    let request = HostedRequest { history, briefing: model_report(snapshot, ReadQuery.all(), today), token: token.clone() }
+    let text = ""
+    let ended = false
+    let failure: Option<HostedFailure> = .None
+    HostedTurns.open(token, utterance)
+    HostedAgent.respond(
+        request,
+        { event =>
+            match event {
+                .Text(fragment) => {
+                    if !fragment.is_empty() {
+                        ReplyFeed.publish(.Text(fragment.clone()))
+                        text.push(fragment)
+                    }
+                },
+                .Finished => ended = true,
+                .Revoked => HostedTurns.revoke(),
+                .Failed(cause) => failure = .Some(cause.clone()),
+            }
+        },
+        { => HostedTurns.cancelled() },
+    )
+    let summary = HostedTurns.close(token)
+    let turn = spoken(summary.turn.clone(), text)
+    if failure is .Some(cause) {
+        turn = broken(move turn, cause.message())
+    } else if !ended {
+        turn = broken(move turn, HostedFailure.message(.Exited("完了の通知がありません")))
+    }
+    concluded(move turn, prompt, utterance)
+}
+
+priv fn spoken(move turn: Turn, words: str) -> Turn {
+    if words.is_empty() { return turn }
+    let next = move turn
+    next.text = if next.text.is_empty() { words.clone() } else { joined(words, next.text) }
+    next
+}

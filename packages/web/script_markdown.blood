@@ -1,0 +1,142 @@
+namespace maat.web
+
+// 応答の文章は信頼できないので、要素と文字列だけで組み立て、HTML の解釈を通さない
+priv const MARKDOWN_JS: str = r##"import { h } from "./dom.js";
+
+const ITEM = /^(\s*)([-*+]|\d{1,9}[.)])\s+(.*)$/;
+const RULE = /^\s*\|?\s*:?-+:?\s*(\|\s*:?-+:?\s*)*\|?\s*$/;
+const FENCE = /^\s*```/;
+
+function inline(text) {
+  const found = [];
+  const pattern = /`([^`\n]+)`|\*\*(?=\S)([\s\S]*?\S)\*\*/g;
+  let at = 0;
+  for (const match of text.matchAll(pattern)) {
+    found.push(text.slice(at, match.index));
+    found.push(match[1] !== undefined ? h("code", {}, match[1]) : h("strong", {}, inline(match[2])));
+    at = match.index + match[0].length;
+  }
+  found.push(text.slice(at));
+  return found.filter((part) => part !== "");
+}
+
+function cells(line) {
+  const text = line.trim().replace(/^\|/, "").replace(/\|$/, "");
+  const found = [""];
+  let code = false;
+  for (let i = 0; i < text.length; i++) {
+    if (text[i] === "\\" && text[i + 1] === "|") {
+      found[found.length - 1] += "|";
+      i++;
+    } else if (text[i] === "|" && !code) {
+      found.push("");
+    } else {
+      if (text[i] === "`") code = !code;
+      found[found.length - 1] += text[i];
+    }
+  }
+  return found.map((cell) => cell.trim());
+}
+
+function tableAt(lines, start) {
+  const head = cells(lines[start]);
+  const rows = [];
+  let i = start + 2;
+  while (i < lines.length && lines[i].includes("|")) rows.push(cells(lines[i++]));
+  const node = h("div", { class: "table", tabindex: "0", role: "group", "aria-label": "表" },
+    h("table", {},
+      h("thead", {}, h("tr", {}, head.map((cell) => h("th", { scope: "col" }, inline(cell))))),
+      h("tbody", {}, rows.map((row) => h("tr", {}, head.map((_, column) => h("td", {}, inline(row[column] || ""))))))));
+  return [node, i];
+}
+
+// 開始の行の字下げを各行から除き、終わりの記号がない場合は末尾までをコードにする
+function codeAt(lines, start, margin) {
+  const indent = new RegExp("^[ \\t]{0," + margin + "}");
+  const kept = [];
+  let i = start + 1;
+  while (i < lines.length && !FENCE.test(lines[i])) kept.push(lines[i++].replace(indent, ""));
+  return [h("pre", { tabindex: "0" }, h("code", {}, kept.join("\n"))), i + 1];
+}
+
+function listAt(lines, start) {
+  const [, indent, mark] = ITEM.exec(lines[start]);
+  const ordered = /\d/.test(mark);
+  const first = ordered ? parseInt(mark, 10) : 1;
+  const list = h(ordered ? "ol" : "ul", { start: first === 1 ? null : String(first) });
+  const continues = (found) => found && (found[1].length > indent.length || (found[1].length === indent.length && /\d/.test(found[2]) === ordered));
+  let item = null;
+  let i = start;
+  const inside = (line) => line.search(/\S/) > indent.length;
+  const fence = (from, margin) => {
+    const [code, next] = codeAt(lines, from, margin);
+    item.append(code);
+    i = next;
+  };
+  while (i < lines.length) {
+    const line = lines[i];
+    const found = ITEM.exec(line);
+    if (found) {
+      if (!continues(found)) break;
+      if (found[1].length > indent.length && item) {
+        const [nested, next] = listAt(lines, i);
+        item.append(nested);
+        i = next;
+        continue;
+      }
+      const opens = FENCE.test(found[3]);
+      item = h("li", {}, opens ? [] : inline(found[3]));
+      list.append(item);
+      if (opens) {
+        fence(i, line.length - found[3].length);
+        continue;
+      }
+    } else if (item && FENCE.test(line) && inside(line)) {
+      fence(i, line.search(/\S/));
+      continue;
+    } else if (item && line.trim() && inside(line)) {
+      item.append(" ", ...inline(line.trim()));
+    } else if (line.trim() || !(continues(ITEM.exec(lines[i + 1] || "")) || (item && inside(lines[i + 1] || "")))) {
+      break;
+    }
+    i++;
+  }
+  return [list, i];
+}
+
+export function markdown(text) {
+  const lines = text.split("\n");
+  const blocks = [];
+  let paragraph = [];
+  const flush = () => {
+    if (paragraph.length) blocks.push(h("p", {}, inline(paragraph.join("\n"))));
+    paragraph = [];
+  };
+  let i = 0;
+  while (i < lines.length) {
+    const line = lines[i];
+    if (FENCE.test(line)) {
+      flush();
+      const [code, next] = codeAt(lines, i, line.search(/\S/));
+      blocks.push(code);
+      i = next;
+    } else if (line.includes("|") && lines[i + 1]?.includes("|") && RULE.test(lines[i + 1])) {
+      flush();
+      const [table, next] = tableAt(lines, i);
+      blocks.push(table);
+      i = next;
+    } else if (ITEM.test(line)) {
+      flush();
+      const [list, next] = listAt(lines, i);
+      blocks.push(list);
+      i = next;
+    } else {
+      if (line.trim()) paragraph.push(line);
+      else flush();
+      i++;
+    }
+  }
+  flush();
+  return blocks;
+}
+"##

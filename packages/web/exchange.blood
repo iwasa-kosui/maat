@@ -14,6 +14,9 @@ priv const ROUTE_UNDO: u32 = 11
 priv const ROUTE_TASK_STATUS: u32 = 12
 priv const ROUTE_TASK_SCHEDULE: u32 = 13
 priv const ROUTE_PLAN: u32 = 14
+priv const ROUTE_CANCEL: u32 = 15
+priv const ROUTE_AGENT: u32 = 16
+priv const ROUTE_MCP: u32 = 17
 
 priv const MAX_BODY_BYTES: u64 = 65_536
 
@@ -57,7 +60,7 @@ priv fn add_post(mut b: http.RouterBuilder, path: str, route: u32) fails { http.
 }
 
 priv layer MaatExchange(site: Site): http.Exchange
-    needs { ChatDesk, http.SseHub, maat.app.ModelStore, maat.app.HistoryStore, maat.app.ConversationStore, maat.app.TurnStore, maat.app.Timekeeper, std.sys.Clock }
+    needs { ChatDesk, http.SseHub, maat.app.HostedAgent, maat.app.HostedTurns, maat.app.AgentDesk, maat.app.ReplyFeed, maat.app.Backoff, maat.app.ModelStore, maat.app.HistoryStore, maat.app.ConversationStore, maat.app.TurnStore, maat.app.Timekeeper, std.sys.Clock }
 {
     let cache: std.sync.Shared<std.sync.Mutex<Map<u64, Described>>> = std.sync.Shared.new_mutex<Map<u64, Described>>(Map.new())
 
@@ -76,10 +79,14 @@ priv layer MaatExchange(site: Site): http.Exchange
         add_get(mut b, "/api/plan", ROUTE_PLAN)?
         add_post(mut b, "/api/task/status", ROUTE_TASK_STATUS)?
         add_post(mut b, "/api/task/schedule", ROUTE_TASK_SCHEDULE)?
+        add_post(mut b, "/api/agent/cancel", ROUTE_CANCEL)?
+        add_get(mut b, "/api/agent", ROUTE_AGENT)?
+        add_post(mut b, "/mcp", ROUTE_MCP)?
     }
 
-    fn check_head(_meta: http.RequestMeta, req: http.Request) -> http.ExchangeHeadVerdict {
-        let checked = try require_bounded_body(req.header("content-length"), req.header("transfer-encoding"))
+    fn check_head(meta: http.RequestMeta, req: http.Request) -> http.ExchangeHeadVerdict {
+        let limit = if meta.route_id == ROUTE_MCP { maat.mcp.MAX_BODY_BYTES } else { MAX_BODY_BYTES }
+        let checked = try require_bounded_body(req.header("content-length"), req.header("transfer-encoding"), limit)
         match move checked {
             .Ok(_) => .Proceed,
             .Err(found) => .Reply(refusal_reply(found)),
@@ -108,12 +115,14 @@ priv fn route(
     meta: http.RequestMeta,
     req: http.Request,
 ) -> http.Outcome
-    needs { ChatDesk, maat.app.ModelStore, maat.app.HistoryStore, maat.app.ConversationStore, maat.app.TurnStore, maat.app.Timekeeper, std.sys.Clock }
+    needs { ChatDesk, http.SseHub, maat.app.HostedAgent, maat.app.HostedTurns, maat.app.AgentDesk, maat.app.ReplyFeed, maat.app.Backoff, maat.app.ModelStore, maat.app.HistoryStore, maat.app.ConversationStore, maat.app.TurnStore, maat.app.Timekeeper, std.sys.Clock }
     fails { Refusal }
 {
     let host = require_local_host(req.header("host"))?
     if meta.match_status == 404 { fail refusal(404, "not-found", "該当する内容がありません") }
     if meta.match_status == 405 { fail refusal(405, "method", "この方法では要求できません") }
+    if meta.route_id == ROUTE_MCP { return .Reply(mcp_reply(host, req)?) }
+    if meta.route_id == ROUTE_AGENT { return .Reply(partner_reply(site)) }
     if meta.route_id >= ROUTE_MESSAGE && meta.route_id != ROUTE_PLAN {
         require_same_origin(host, req.header("origin"))?
         require_json(req.header("content-type"))?
@@ -152,6 +161,8 @@ priv fn route(
         }
     } else if id == ROUTE_PLAN {
         .Reply(plan_reply()?)
+    } else if id == ROUTE_CANCEL {
+        .Reply(cancel_reply()?)
     } else if id == ROUTE_MESSAGE {
         submit(site, body_text(req)?)?
     } else {
@@ -168,7 +179,7 @@ priv fn body_text(req: http.Request) -> str fails { Refusal } {
     std.bytes.to_str(req.body_bytes()) catch { _malformed => fail refusal(400, "malformed", "要求の形式が正しくありません") }
 }
 
-priv fn submit(site: Site, body: str) -> http.Outcome needs { ChatDesk } fails { Refusal } {
+priv fn submit(site: Site, body: str) -> http.Outcome needs { ChatDesk, maat.app.HostedTurns } fails { Refusal } {
     let wire = decode<WireSay>(body)?
     let text = prose(wire.text, "メッセージ")?
     let length: u64 = 0
@@ -178,6 +189,7 @@ priv fn submit(site: Site, body: str) -> http.Outcome needs { ChatDesk } fails {
     if !ChatDesk.submit(text.as_str().to_owned()) {
         fail refusal(409, "busy", "応答を生成中です。完了してから送信してください")
     }
+    maat.app.HostedTurns.rearm()
     .Reply(json_reply(202, "{}"))
 }
 

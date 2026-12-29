@@ -1,6 +1,6 @@
 namespace maat.web
 
-priv const MAIN_JS: str = r##"import { getPlan, getState, getView, post } from "./api.js";
+priv const MAIN_JS: str = r##"import { getAgent, getPlan, getState, getView, post } from "./api.js";
 import { icon } from "./dom.js";
 import { renderNav } from "./nav.js";
 import { fit, highlight, renderHead, renderReview, renderStage } from "./center.js";
@@ -42,6 +42,8 @@ const ui = {
   cancelReason: "",
   drafts: new Map(),
   allNotices: false,
+  agent: null,
+  stopping: false,
 };
 
 function resetForm() {
@@ -132,9 +134,41 @@ function paintComposer() {
   const busy = state.agent.busy || ui.sending;
   $("message").disabled = !configured || ui.halted;
   $("message").placeholder = state.questions.length ? "質問や条件を入力" : "決定したいことを入力";
-  $("send").disabled = !configured || busy || ui.halted;
-  $("hint").hidden = configured;
-  $("hint").textContent = state.agent.hint;
+  paintSend(configured, busy);
+  const notice = ui.agent?.notice || "";
+  $("hint").hidden = configured && !notice;
+  $("hint").textContent = configured ? notice : state.agent.hint;
+  $("partner").hidden = !configured || !ui.agent;
+  $("partner").textContent = ui.agent ? ui.agent.label + " · " + ui.agent.destination : "";
+}
+
+// 中止に対応する相手の応答中は、送信のボタンを中止のボタンにする
+function paintSend(configured, busy) {
+  const button = $("send");
+  const stops = state.agent.busy && ui.agent?.partner === "claude";
+  const mode = stops ? "stop" : "up";
+  if (!state.agent.busy) ui.stopping = false;
+  if (button.dataset.mode !== mode) {
+    button.dataset.mode = mode;
+    button.replaceChildren(icon(mode));
+    button.setAttribute("aria-label", stops ? "中止" : "送信");
+    button.title = stops ? "中止" : "";
+  }
+  button.disabled = ui.halted || (stops ? ui.stopping : !configured || busy);
+}
+
+async function cancel(event) {
+  if ($("send").dataset.mode !== "stop") return;
+  event.preventDefault();
+  ui.stopping = true;
+  paint();
+  try {
+    await post("/api/agent/cancel", {});
+  } catch (error) {
+    ui.stopping = false;
+    fail(error);
+  }
+  await load();
 }
 
 function currentQuery() {
@@ -362,12 +396,23 @@ async function send(event) {
   $("log").scrollTop = $("log").scrollHeight;
 }
 
+// 再起動で対話の相手が変わることがあるので、接続のたびに取得する
+async function loadAgent() {
+  try {
+    ui.agent = await getAgent();
+  } catch {
+    return;
+  }
+  paint();
+}
+
 // 切断中の通知は届かないため、接続のたびに保存済みの内容を取得し直す
 function listen() {
   const source = new EventSource("/api/events");
   // 再起動したサーバーは応答の番号を数え直すので、接続のたびに忘れる
   source.addEventListener("open", () => {
     ui.stream = silent();
+    loadAgent();
     load();
   });
   source.addEventListener("text", (event) => {
@@ -385,7 +430,9 @@ function listen() {
   });
 }
 
+$("send").dataset.mode = "up";
 $("send").append(icon("up"));
+$("send").addEventListener("click", cancel);
 $("swap").append(icon("swap"));
 startLayout();
 startPlan(ui, actions);
