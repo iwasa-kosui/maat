@@ -1,0 +1,133 @@
+namespace maat.views
+
+priv const QUOTE_CHARS: u64 = 18
+
+priv fn decision_tree(workspace: maat.workspace.Workspace, id: maat.core.QuestionId, prefix: maat.diagram.IdPrefix) -> Rendered fails { ViewError } {
+    let matter = matter_of(workspace, id)?
+    let total = matter.question.alternatives().len()
+    if total == 0 { fail .Nothing(.Alternatives) }
+    let shown = shown_alternatives(matter, maat.diagram.MAX_CHOICES)
+    let choices: Vec<maat.diagram.Choice> = []
+    let adopted: Option<maat.diagram.NodeId> = .None
+    for alternative in shown {
+        let choice_id = node_id("option:${alternative.id().as_str()}")?
+        if is_adopted(matter, alternative.id()) { adopted = .Some(choice_id.clone()) }
+        choices.push(maat.diagram.Choice {
+            id: choice_id,
+            label: label(alternative.label().as_str().to_owned())?,
+            note: .None,
+            grounds: grounds_of(workspace, matter, alternative)?,
+            omitted: false,
+        })
+    }
+    if total > shown.len() {
+        choices.push(maat.diagram.Choice {
+            id: node_id("omitted:options")?,
+            label: label("ほか${total - shown.len()}件の選択肢を省略")?,
+            note: .None,
+            grounds: [],
+            omitted: true,
+        })
+    }
+    let title = matter.question.title().as_str().to_owned()
+    let cautions = premise_cautions(matter)
+    let tree = maat.diagram.Decision {
+        id: node_id("question:${id.as_str()}")?,
+        status: standing_of(matter.decision.status()),
+        title: label(title)?,
+        requirement: label(matter.requirement)?,
+        note: note_label(cautions.note)?,
+        alert: note_label(cautions.alert)?,
+        choices,
+        adopted,
+    }
+    let options = render_options("決定の木: $title", prefix)?
+    let svg = tree.render(options) catch {
+        cause => fail .Unrenderable(cause.clone()),
+    }
+    .Drawing(svg)
+}
+
+priv struct Cautions {
+    note: str
+    alert: str
+}
+
+priv fn premise_cautions(matter: Matter) -> Cautions {
+    let found = doubts(matter)
+    let alarms: Vec<str> = []
+    let remarks: Vec<str> = []
+    if !found.falsified.is_empty() {
+        let text = "誤りと判明した前提${found.falsified.len()}件「${clipped(found.falsified[0], QUOTE_CHARS)}」"
+        if matter.decision.status() == .NeedsReview { alarms.push(text) } else { remarks.push(text) }
+    }
+    if !found.unverified.is_empty() {
+        remarks.push("未確認の前提${found.unverified.len()}件「${clipped(found.unverified[0], QUOTE_CHARS)}」")
+    }
+    if matter.adopted is .Some(chosen) && !matter.question.alternatives().any({ a => a.id() == chosen }) {
+        alarms.push("採用案は削除されています")
+    }
+    Cautions { note: std.text.join(remarks, " "), alert: std.text.join(alarms, " ") }
+}
+
+priv fn standing_of(status: maat.core.DecisionStatus) -> maat.diagram.Standing {
+    match status {
+        .Considering => .Considering,
+        .Decided => .Decided,
+        .NeedsReview => .NeedsReview,
+        .Withdrawn => .Withdrawn,
+    }
+}
+
+priv fn grounds_of(
+    workspace: maat.workspace.Workspace,
+    matter: Matter,
+    alternative: maat.core.Alternative,
+) -> Vec<maat.diagram.Ground> fails { ViewError } {
+    let evidence = supporting(matter, alternative.id())
+    let affects = alternative.affects()
+    let evidence_room = evidence.len()
+    let affects_room = affects.len()
+    if evidence_room + affects_room > maat.diagram.MAX_GROUNDS {
+        let room = maat.diagram.MAX_GROUNDS - 1
+        let spare = if affects_room < room { room - affects_room } else { 0 }
+        evidence_room = std.num.min(evidence_room, std.num.max(spare, room / 2))
+        affects_room = std.num.min(affects_room, room - evidence_room)
+    }
+    let grounds: Vec<maat.diagram.Ground> = []
+    for index in 0..evidence_room {
+        grounds.push(maat.diagram.Ground {
+            id: node_id("evidence:${evidence[index].id().as_str()}")?,
+            kind: .Rationale,
+            label: label(evidence[index].summary().as_str().to_owned())?,
+            note: .Some(label("根拠")?),
+        })
+    }
+    for index in 0..affects_room {
+        let element = affects[index].clone()
+        let kind: maat.diagram.GroundKind = .Missing
+        let name: str = element.as_str().to_owned()
+        let note: str = "定義のない参照"
+        if workspace.elements().resolve(element) is .Some(found) {
+            kind = .Impact(glyph(found.kind()))
+            name = found.name().as_str().to_owned()
+            note = kind_word(found.kind()).to_owned()
+        }
+        grounds.push(maat.diagram.Ground {
+            id: node_id(element.as_str().to_owned())?,
+            kind,
+            label: label(name)?,
+            note: .Some(label(note)?),
+        })
+    }
+    let omitted = evidence.len() + affects.len() - evidence_room - affects_room
+    if omitted > 0 {
+        grounds.push(maat.diagram.Ground {
+            id: node_id("omitted:grounds")?,
+            kind: .Omitted,
+            label: label("ほか${omitted}件を省略")?,
+            note: .None,
+        })
+    }
+    grounds
+}

@@ -1,0 +1,271 @@
+namespace maat.views
+
+priv fn core_text() -> str {
+    """
+    requirement extend-online "会員は、来館せずに貸出を延長したい" {
+      from member
+    }
+
+    requirement fair-access "会員は、予約した本を予定どおりに借りたい" {
+      from member
+    }
+
+    question extension-scope "予約が入っている本の延長を認めるか" {
+      requirement extend-online
+      criterion fairness "予約者の待ち時間"
+      criterion effort "会員の来館の手間"
+      option reject "認めない" { affects can-extend }
+      option allow-once "1回だけ認める" { affects can-extend, loan }
+      option allow-any "何回でも認める" { affects can-extend }
+      assumption few-reserved "予約が入る本は少ない" unverified
+      evidence reservation-count "予約件数の集計では、予約が入る本は全体の8%" { supports reject, allow-once }
+      evidence inquiries "待ち時間についての問い合わせが月に12件ある" { supports reject }
+    }
+
+    question overdue-block "延滞した会員の貸出を止めるか" {
+      requirement fair-access
+      criterion fairness "予約者の待ち時間"
+      option keep "貸出を止めない" { affects lend }
+      option block "貸出を止める" { affects lend, can-borrow }
+      assumption few-overdue "延滞は月に数件" falsified
+      evidence interview "窓口の職員への聞き取り" { supports keep }
+    }
+
+    decision overdue-block needs-review {
+      adopt keep
+      reason "延滞は月に数件で、督促の連絡で返却されるため"
+      accept "予約者の待ち時間が延びる場合がある"
+      cause changed assumption few-overdue
+    }
+    """
+}
+
+priv fn rdra_text() -> str {
+    """
+    method rdra
+
+    actor-group people "利用者" {
+      actor member
+      actor staff
+    }
+
+    actor member "会員"
+    actor staff "受付担当"
+
+    external-group partners "連携先" {
+      external mail
+      external catalog
+    }
+
+    external mail "メール配信サービス"
+    external catalog "総合目録"
+
+    business lending "貸出業務" {
+      buc extend-flow
+    }
+
+    buc extend-flow "貸出を延長する流れ" {
+      activity apply
+      activity check-reservation
+      activity update-due
+      activity notify-reserver
+      activity receive
+      scene counter
+    }
+
+    activity apply "延長を申し込む" {
+      actor member
+      usecase extend-loan
+      screen loan-status
+      next check-reservation
+    }
+
+    activity check-reservation "予約の有無を確認する" {
+      actor staff
+      usecase extend-loan
+      next update-due "予約なし"
+      next notify-reserver "予約あり"
+    }
+
+    activity update-due "返却期限を更新する" {
+      next receive
+    }
+
+    activity notify-reserver "予約者に連絡する" {
+      actor staff
+      usecase notify-hold
+      next receive
+    }
+
+    activity receive "結果を受け取る" {
+      actor member
+    }
+
+    scene counter "窓口" {
+      actor member
+      usecase extend-loan
+    }
+
+    usecase extend-loan "貸出を延長する" {
+      screen loan-status
+      event due-notice
+      information loan read, update
+      condition can-extend
+      timer daily
+    }
+
+    usecase reserve "予約を受け付ける" {
+      screen reserve-form
+      information loan read
+      information reservation create
+    }
+
+    usecase lend "本を貸し出す" {
+      screen return-desk
+      information loan create
+    }
+
+    usecase give-back "返却を受け付ける" {
+      screen return-desk
+      information loan update
+    }
+
+    usecase detect-overdue "延滞を検出する" {
+      information loan read, update
+      timer daily
+    }
+
+    usecase notify-hold "取り置きを連絡する" {
+      event hold-notice
+    }
+
+    screen loan-status "貸出状況照会画面" { actor member }
+    screen reserve-form "予約受付画面" { actor member }
+    screen return-desk "返却窓口画面" { actor staff }
+
+    event due-notice "返却期限を通知する" {
+      external mail
+      actor member
+    }
+
+    event hold-notice "取り置きを通知する" { external mail }
+
+    timer daily "毎日の締め処理"
+
+    context circulation "流通" {
+      information loan
+      information reservation
+      information book
+      state-model loan-state
+      condition can-extend
+      variation loan-kind
+    }
+
+    information loan "貸出" {
+      attribute "返却期限"
+      attribute "延長回数"
+      information book
+      state-model loan-state
+      variation loan-kind
+    }
+
+    information reservation "予約" {
+      attribute "予約日"
+      information book
+    }
+
+    information book "蔵書" {
+      attribute "書名"
+      attribute "所蔵館"
+    }
+
+    information card "利用者カード" {
+      attribute "会員番号"
+    }
+
+    state-model loan-state "貸出の状態" {
+      state lent
+      state overdue
+      state returned
+    }
+
+    state lent "貸出中" initial {
+      to returned by give-back
+      to overdue by detect-overdue
+    }
+
+    state overdue "延滞中" {
+      to returned by give-back
+    }
+
+    state returned "返却済み" final
+
+    condition can-extend "延長可否" {
+      uses loan-kind
+      uses loan-state
+      uses extension-limit
+    }
+
+    variation loan-kind "貸出区分" {
+      "通常"
+      "短期"
+    }
+    """
+}
+
+priv fn workspace_of(core: str, rdra: str) -> maat.workspace.Workspace fails { maat.workspace.SourceFault } {
+    let sources = maat.history.Sources.new(maat.dsl.lexer.Source.from_str(core), maat.dsl.lexer.Source.from_str(rdra))
+    let manuscript = maat.workspace.Manuscript.read(sources)?
+    manuscript.workspace().to_owned()
+}
+
+priv fn undecided() -> maat.workspace.Workspace fails { maat.workspace.SourceFault } { workspace_of(core_text(), rdra_text())? }
+
+priv struct Settled {
+    workspace: maat.workspace.Workspace
+    history: Vec<maat.core.HistoryRecord>
+}
+
+priv fn settled() -> Settled fails { maat.workspace.SourceFault, maat.core.InvalidId, maat.core.BlankText, maat.core.Violation } {
+    let resolution = maat.core.Resolution.new(
+        maat.core.OptionId.parse("allow-once")?,
+        maat.core.Prose.parse("会員の来館の手間を減らすため")?,
+        maat.core.Prose.parse("予約者の待ち時間が延びる場合がある")?,
+    )
+    let (workspace, record) = undecided()?.decide(
+        maat.core.QuestionId.parse("extension-scope")?,
+        resolution,
+        maat.core.Timestamp.from_millis(1766016000000),
+    )?
+    Settled { workspace, history: [record] }
+}
+
+priv fn question(raw: str) -> maat.core.QuestionId fails { maat.core.InvalidId } { maat.core.QuestionId.parse(raw)? }
+
+priv fn ref(raw: str) -> maat.core.ElementRef fails { maat.core.InvalidId } { maat.core.ElementRef.parse(raw)? }
+
+priv struct Sample {
+    name: str
+    request: maat.workspace.ViewRequest
+}
+
+priv fn samples() -> Vec<Sample> fails { maat.core.InvalidId } {
+    let scope = question("extension-scope")?
+    [
+        Sample { name: "decision-tree", request: .DecisionTree(scope.clone()) },
+        Sample { name: "decision-tree-review", request: .DecisionTree(question("overdue-block")?) },
+        Sample { name: "comparison", request: .OptionComparison(scope.clone()) },
+        Sample { name: "impact", request: .Impact { origins: [ref("can-extend")?], limit: maat.rdra.Distance.from_u64(2) } },
+        Sample { name: "history", request: .DecisionHistory(scope.clone()) },
+        Sample { name: "history-review", request: .DecisionHistory(question("overdue-block")?) },
+        Sample { name: "inconsistencies", request: .Inconsistencies },
+        Sample { name: "flow", request: .BusinessFlow(ref("extend-flow")?) },
+        Sample { name: "composite", request: .UsecaseComposite(ref("extend-loan")?) },
+        Sample { name: "information", request: .InformationModel(.None) },
+        Sample { name: "information-context", request: .InformationModel(.Some(ref("circulation")?)) },
+        Sample { name: "state", request: .StateModelDiagram(ref("loan-state")?) },
+        Sample { name: "context", request: .SystemContext },
+    ]
+}
+
+priv fn prefix() -> maat.diagram.IdPrefix fails { maat.diagram.DiagramError } { maat.diagram.IdPrefix.new("v1")? }
