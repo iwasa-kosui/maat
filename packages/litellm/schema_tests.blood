@@ -11,6 +11,10 @@ priv fn sample(tag: OperationTag) -> str {
     let evidence = r#""question_id":"scope","evidence":{"id":"count","summary":"集計","supports":[]}"#
     let whole_element = r#""element":{"id":"loan","kind":"information","name":"貸出","description":null,"attributes":["返却期限"],"values":[],"state_mark":null}"#
     let assessment = r#""question_id":"scope","option_id":"reject","assessment":{"criterion_id":"fairness","statement":"待ち時間は延びない"}"#
+    let theme = r#""theme":{"id":"self-service","name":"来館不要","aim":"狙い","achieves":["extend"]}"#
+    let epic = r#""epic":{"id":"extension","name":"延長","aim":"狙い","theme":"self-service","based_on":["scope"],"milestone":"spring","touches":["loan"]}"#
+    let milestone = r#""milestone":{"id":"spring","name":"春の公開","due":"2027-03-31"}"#
+    let task = r#""task":{"id":"api","name":"処理の追加","description":null,"epic":"extension","based_on":null,"milestone":null,"assignee":"開発担当","start":"2027-01-12","due":"2027-02-05","after":["limit"],"touches":["loan"]}"#
     let body: str = match tag {
         .AddElement => element,
         .ReplaceElement => whole_element,
@@ -39,6 +43,19 @@ priv fn sample(tag: OperationTag) -> str {
         .AddEvidence => evidence.clone(),
         .ReplaceEvidence => evidence.clone(),
         .RemoveEvidence => r#""question_id":"scope","id":"count""#,
+        .AddTheme => theme.clone(),
+        .ReplaceTheme => theme.clone(),
+        .RemoveTheme => r#""id":"self-service""#,
+        .AddEpic => epic.clone(),
+        .ReplaceEpic => epic.clone(),
+        .RemoveEpic => r#""id":"extension""#,
+        .AddMilestone => milestone.clone(),
+        .ReplaceMilestone => milestone.clone(),
+        .RemoveMilestone => r#""id":"spring""#,
+        .AddTask => task.clone(),
+        .ReplaceTask => task.clone(),
+        .RemoveTask => r#""id":"api""#,
+        .TransitionTask => r#""id":"api","to":{"status":"done","done_on":"2027-01-08"}"#,
     }
     "{\"op\":\"${tag_name(tag)}\",$body}"
 }
@@ -46,7 +63,7 @@ priv fn sample(tag: OperationTag) -> str {
 test "every operation is offered in the schema and decoded back to the same operation" {
     let schema = tools_json(maat.app.ToolKind.all())
     let _ = std.json.format_pretty(schema)?
-    assert tags().len() == 27
+    assert tags().len() == 40
     for tag in tags() {
         let arguments = "{\"reason\":\"整理\",\"operations\":[${sample(tag)}]}"
         for member in members(tag) { assert sample(tag).contains("\"${member.name}\":") }
@@ -149,6 +166,49 @@ test "the schema offers assessments on options and questions" {
     assert operation_schema(.AddAlternative).contains("\"assessments\":")
     assert operation_schema(.AddQuestion).contains("\"assessments\":")
     assert operation_schema(.ReplaceAlternative).contains("\"required\":[\"id\",\"label\",\"affects\",\"assessments\"]")
+}
+
+test "a replacement of a plan item requires every field" {
+    let cases: Vec<(str, str)> = [
+        (r#""op":"replace_theme","theme":{"id":"t","name":"n"}"#, "aim, achieves"),
+        (r#""op":"replace_epic","epic":{"id":"e","name":"n"}"#, "aim, theme, based_on, milestone, touches"),
+        (r#""op":"replace_milestone","milestone":{"id":"m","name":"n"}"#, "due"),
+        (r#""op":"replace_task","task":{"id":"t","name":"n"}"#, "description, epic, based_on, milestone, assignee, start, due, after, touches"),
+    ]
+    for case in cases {
+        let decoded = request_of("propose_changes", "{\"reason\":\"r\",\"operations\":[{${case.0}}]}")
+        let .Unreadable { detail, .. } = decoded else {
+            dbg(decoded)
+            assert false
+            return
+        }
+        assert detail.contains(case.1)
+    }
+    assert operation_schema(.ReplaceTask).contains(r#""assignee":{"type":["string","null"]"#)
+    assert !operation_schema(.ReplaceTask).contains("\"status\"")
+    assert operation_schema(.AddTask).contains(r#""required":["id","name"]"#)
+}
+
+test "dates and states of plan operations are checked" {
+    let cases: Vec<str> = [
+        r#"{"reason":"r","operations":[{"op":"add_task","task":{"id":"t","name":"n","due":"2027-02-30"}}]}"#,
+        r#"{"reason":"r","operations":[{"op":"transition_task","id":"t","to":{"status":"done"}}]}"#,
+        r#"{"reason":"r","operations":[{"op":"transition_task","id":"t","to":{"status":"cancelled"}}]}"#,
+        r#"{"reason":"r","operations":[{"op":"transition_task","id":"t","to":{"status":"paused"}}]}"#,
+    ]
+    for arguments in cases {
+        assert request_of("propose_changes", arguments) is .Unreadable { .. }
+    }
+}
+
+test "roadmap and task list views take one optional target" {
+    assert request_of("show_view", r#"{"view":"roadmap"}"#) == .Show(.Roadmap(.All))
+    assert request_of("show_view", r#"{"view":"roadmap","theme_id":"a"}"#) ==
+        .Show(.Roadmap(.Theme(maat.plan.ThemeId.parse("a")?)))
+    assert request_of("show_view", r#"{"view":"task-list","question_id":"scope"}"#) ==
+        .Show(.TaskList(.Question(maat.core.QuestionId.parse("scope")?)))
+    assert request_of("show_view", r#"{"view":"roadmap","theme_id":"a","milestone_id":"b"}"#) is .Unreadable { .. }
+    assert request_of("show_view", r#"{"view":"task-list","epic_id":"a","question_id":"b"}"#) is .Unreadable { .. }
 }
 
 test "read_model takes a kind and a position" {

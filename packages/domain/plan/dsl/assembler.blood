@@ -1,0 +1,278 @@
+namespace maat.dsl.assembler
+
+@derive(std.Eq, std.Show)
+pub struct PlanRejection {
+    pub span: maat.dsl.lexer.Span
+    pub violation: maat.plan.PlanViolation
+}
+
+pub fn assemble_plan(
+    tree: maat.plan.dsl.Tree,
+) -> maat.dsl.Document<maat.plan.Plan, maat.plan.dsl.Anchor> fails { PlanRejection } {
+    let themes: Vec<maat.plan.Theme> = [theme_of(block) for block in tree.themes]
+    let epics: Vec<maat.plan.Epic> = [epic_of(block) for block in tree.epics]
+    let milestones: Vec<maat.plan.Milestone> = [milestone_of(block) for block in tree.milestones]
+    let tasks: Vec<maat.plan.Task> = []
+    for block in tree.tasks {
+        let task = maat.plan.Task.restore(content_of(block), block.progress.clone()) catch {
+            violation => fail PlanRejection { span: task_span(block, violation), violation: violation.clone() },
+        }
+        tasks.push(task)
+    }
+    let plan = maat.plan.Plan.restore(move themes, move epics, move milestones, move tasks) catch {
+        violation => fail PlanRejection { span: plan_span(tree, violation), violation: violation.clone() },
+    }
+    maat.dsl.Document.new(move plan, tree.notes.clone())
+}
+
+pub fn require_known_references(
+    tree: maat.plan.dsl.Tree,
+    plan: maat.plan.Plan,
+    decisions: maat.core.DecisionModel,
+) fails { PlanRejection } {
+    plan.require_known(decisions) catch {
+        violation => fail PlanRejection { span: plan_span(tree, violation), violation: violation.clone() },
+    }
+}
+
+// assemble_plan は最初の違反で止まるので、重複の全件はここで集める
+pub fn plan_repeats(tree: maat.plan.dsl.Tree) -> Vec<maat.dsl.lexer.Span> {
+    let found: Vec<maat.dsl.lexer.Span> = []
+    let themes: Vec<maat.plan.ThemeId> = []
+    for block in tree.themes {
+        note(mut themes, block.id.value, block.id.span, mut found)
+        repeated_names(block.achieves, mut found)
+    }
+    let epics: Vec<maat.plan.EpicId> = []
+    for block in tree.epics {
+        note(mut epics, block.id.value, block.id.span, mut found)
+        repeated_names(block.based_on, mut found)
+        repeated_names(block.touches, mut found)
+    }
+    let milestones: Vec<maat.plan.MilestoneId> = []
+    for block in tree.milestones { note(mut milestones, block.id.value, block.id.span, mut found) }
+    let tasks: Vec<maat.plan.TaskId> = []
+    for block in tree.tasks {
+        note(mut tasks, block.id.value, block.id.span, mut found)
+        repeated_names(block.after, mut found)
+        repeated_names(block.touches, mut found)
+    }
+    found
+}
+
+priv fn theme_of(block: maat.plan.dsl.ThemeBlock) -> maat.plan.Theme {
+    let aim: Option<maat.core.Prose> = .None
+    if block.aim is .Some(text) { aim = .Some(text.value.clone()) }
+    maat.plan.Theme {
+        id: block.id.value.clone(),
+        name: block.name.value.clone(),
+        aim,
+        achieves: [r.value.clone() for r in block.achieves],
+    }
+}
+
+priv fn epic_of(block: maat.plan.dsl.EpicBlock) -> maat.plan.Epic {
+    let aim: Option<maat.core.Prose> = .None
+    if block.aim is .Some(text) { aim = .Some(text.value.clone()) }
+    let theme: Option<maat.plan.ThemeId> = .None
+    if block.theme is .Some(name) { theme = .Some(name.value.clone()) }
+    let milestone: Option<maat.plan.MilestoneId> = .None
+    if block.milestone is .Some(name) { milestone = .Some(name.value.clone()) }
+    maat.plan.Epic {
+        id: block.id.value.clone(),
+        name: block.name.value.clone(),
+        aim,
+        theme,
+        based_on: [q.value.clone() for q in block.based_on],
+        milestone,
+        touches: [e.value.clone() for e in block.touches],
+    }
+}
+
+priv fn milestone_of(block: maat.plan.dsl.MilestoneLine) -> maat.plan.Milestone {
+    let due: Option<maat.plan.Date> = .None
+    if block.due is .Some(date) { due = .Some(date.value.clone()) }
+    maat.plan.Milestone { id: block.id.value.clone(), name: block.name.value.clone(), due }
+}
+
+priv fn content_of(block: maat.plan.dsl.TaskBlock) -> maat.plan.TaskContent {
+    let content = maat.plan.TaskContent {
+        id: block.id.value.clone(),
+        name: block.name.value.clone(),
+        after: [t.value.clone() for t in block.after],
+        touches: [e.value.clone() for e in block.touches],
+    }
+    if block.description is .Some(text) { content.description = .Some(text.value.clone()) }
+    if block.epic is .Some(name) { content.epic = .Some(name.value.clone()) }
+    if block.based_on is .Some(name) { content.based_on = .Some(name.value.clone()) }
+    if block.milestone is .Some(name) { content.milestone = .Some(name.value.clone()) }
+    if block.assignee is .Some(text) { content.assignee = .Some(text.value.clone()) }
+    if block.start is .Some(date) { content.start = .Some(date.value.clone()) }
+    if block.due is .Some(date) { content.due = .Some(date.value.clone()) }
+    content
+}
+
+// 1件のタスクの中の違反は、そのタスクの記述を示す
+priv fn task_span(block: maat.plan.dsl.TaskBlock, violation: maat.plan.PlanViolation) -> maat.dsl.lexer.Span {
+    let found: Option<maat.dsl.lexer.Span> = .None
+    match violation {
+        .Duplicate(.Task(id)) => found = second(block.after, id),
+        .Duplicate(.Element(id)) => found = second(block.touches, id),
+        .StartsAfterDue { .. } => {
+            if block.due is .Some(date) { found = .Some(date.span) }
+        },
+        _ => {},
+    }
+    found ?? block.id.span
+}
+
+// 1件のタスクの違反を除く重複は、定義かブロックの中の一覧の2回目を示す
+priv fn repeat_of(tree: maat.plan.dsl.Tree, subject: maat.plan.PlanSubject) -> maat.dsl.lexer.Span {
+    let found: Option<maat.dsl.lexer.Span> = .None
+    match subject {
+        .Theme(id) => found = second([block.id.clone() for block in tree.themes], id),
+        .Epic(id) => found = second([block.id.clone() for block in tree.epics], id),
+        .Milestone(id) => found = second([block.id.clone() for block in tree.milestones], id),
+        .Task(id) => found = second([block.id.clone() for block in tree.tasks], id),
+        .Requirement(id) => {
+            for block in tree.themes {
+                if found.is_none() { found = second(block.achieves, id) }
+            }
+        },
+        .Question(id) => {
+            for block in tree.epics {
+                if found.is_none() { found = second(block.based_on, id) }
+            }
+        },
+        .Element(id) => {
+            for block in tree.epics {
+                if found.is_none() { found = second(block.touches, id) }
+            }
+        },
+    }
+    found ?? origin()
+}
+
+priv fn second<T: std.Eq + std.Clone>(written: Vec<maat.dsl.tree.Name<T>>, wanted: T) -> Option<maat.dsl.lexer.Span> {
+    let seen = false
+    for name in written {
+        if name.value != wanted { continue }
+        if seen { return .Some(name.span) }
+        seen = true
+    }
+    .None
+}
+
+priv fn plan_span(tree: maat.plan.dsl.Tree, violation: maat.plan.PlanViolation) -> maat.dsl.lexer.Span {
+    match violation {
+        .Duplicate(subject) => repeat_of(tree, subject),
+        .Unknown(subject) => first_of(mentions(tree, subject)),
+        .InUse { subject, .. } => first_of(mentions(tree, subject)),
+        .Cycle(cycle) => {
+            let spans: Vec<maat.dsl.lexer.Span> = []
+            for block in tree.tasks {
+                if block.id.value != cycle[0] { continue }
+                for name in block.after {
+                    if name.value == cycle[1] { spans.push(name.span) }
+                }
+            }
+            first_of(spans)
+        },
+        .StartsAfterDue { task, .. } => first_of(mentions(tree, .Task(task.clone()))),
+        .RedundantBasis { task, .. } => {
+            let spans: Vec<maat.dsl.lexer.Span> = []
+            for block in tree.tasks {
+                if block.id.value != task { continue }
+                if block.based_on is .Some(name) { spans.push(name.span) }
+            }
+            first_of(spans)
+        },
+        .Refused { task, .. } => first_of(mentions(tree, .Task(task.clone()))),
+    }
+}
+
+priv fn mentions(tree: maat.plan.dsl.Tree, subject: maat.plan.PlanSubject) -> Vec<maat.dsl.lexer.Span> {
+    let spans: Vec<maat.dsl.lexer.Span> = []
+    match subject {
+        .Theme(id) => {
+            for block in tree.themes {
+                if block.id.value == id { spans.push(block.id.span) }
+            }
+            for block in tree.epics {
+                if block.theme is .Some(name) && name.value == id { spans.push(name.span) }
+            }
+        },
+        .Epic(id) => {
+            for block in tree.epics {
+                if block.id.value == id { spans.push(block.id.span) }
+            }
+            for block in tree.tasks {
+                if block.epic is .Some(name) && name.value == id { spans.push(name.span) }
+            }
+        },
+        .Milestone(id) => {
+            for block in tree.milestones {
+                if block.id.value == id { spans.push(block.id.span) }
+            }
+            for block in tree.epics {
+                if block.milestone is .Some(name) && name.value == id { spans.push(name.span) }
+            }
+            for block in tree.tasks {
+                if block.milestone is .Some(name) && name.value == id { spans.push(name.span) }
+            }
+        },
+        .Task(id) => {
+            for block in tree.tasks {
+                if block.id.value == id { spans.push(block.id.span) }
+            }
+            for block in tree.tasks {
+                for name in block.after {
+                    if name.value == id { spans.push(name.span) }
+                }
+            }
+        },
+        .Question(id) => {
+            for block in tree.epics {
+                for name in block.based_on {
+                    if name.value == id { spans.push(name.span) }
+                }
+            }
+            for block in tree.tasks {
+                if block.based_on is .Some(name) && name.value == id { spans.push(name.span) }
+            }
+        },
+        .Requirement(id) => {
+            for block in tree.themes {
+                for name in block.achieves {
+                    if name.value == id { spans.push(name.span) }
+                }
+            }
+        },
+        .Element(id) => {
+            for block in tree.epics {
+                for name in block.touches {
+                    if name.value == id { spans.push(name.span) }
+                }
+            }
+            for block in tree.tasks {
+                for name in block.touches {
+                    if name.value == id { spans.push(name.span) }
+                }
+            }
+        },
+    }
+    spans
+}
+
+priv fn first_of(spans: Vec<maat.dsl.lexer.Span>) -> maat.dsl.lexer.Span {
+    spans.get_cloned(0) ?? origin()
+}
+
+priv fn origin() -> maat.dsl.lexer.Span {
+    maat.dsl.lexer.Span {
+        line: maat.dsl.lexer.LineNumber.from_u64(1),
+        column: maat.dsl.lexer.ColumnNumber.from_u64(1),
+        offset: maat.dsl.lexer.ByteOffset.from_u64(0),
+        length: maat.dsl.lexer.ByteLength.from_u64(0),
+    }
+}

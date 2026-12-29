@@ -1,0 +1,584 @@
+namespace maat.views
+
+priv const AUTO_TASKS: u64 = 15
+priv const AUTO_DAYS: i64 = 92
+// 今日の前後をこの日数に収めれば、図の期間の上限を超えない
+priv const HALF_PERIOD: i64 = 3652
+
+@derive(Copy, std.Eq, std.Show)
+pub struct Omitted {
+    pub epics: u64
+    pub tasks: u64
+    pub milestones: u64
+    pub dependencies: u64
+}
+
+pub struct Roadmap {
+    pub svg: maat.diagram.Svg
+    pub detail: maat.diagram.TimelineDetail
+    pub omitted: Omitted
+    pub hidden_tasks_without_epic: u64
+}
+
+/// `detail` が `.None` の場合は、期間とタスクの件数から詳細度を選ぶ
+pub fn roadmap(
+    workspace: maat.workspace.Workspace,
+    scope: maat.workspace.RoadmapScope,
+    detail: Option<maat.diagram.TimelineDetail>,
+    today: maat.plan.Date,
+    prefix: maat.diagram.IdPrefix,
+) -> Roadmap fails { ViewError } {
+    let request: maat.workspace.ViewRequest = .Roadmap(scope.clone())
+    request.check(workspace) catch {
+        refusal => fail .Refused(refusal.clone()),
+    }
+    let plan = workspace.plan()
+    let content = scoped(plan, scope)
+    if content.epics.is_empty() && content.tasks.is_empty() && content.milestones.is_empty() { fail .Nothing(.Plan) }
+    let chosen = detail ?? default_detail(content)?
+    let attentions = plan.attentions(workspace.decisions(), today)
+    let drawn = drawn_items(plan, content, chosen, attentions)?
+    let loose: u64 = 0
+    if chosen == .Epics {
+        for task in content.tasks {
+            if task.content().epic.is_none() { loose += 1 }
+        }
+    }
+    let omitted = trim(mut drawn, day_of(today)?)
+    let dependencies: Vec<maat.diagram.Dependency> = []
+    let dropped = link(plan, drawn, chosen, mut dependencies)?
+    omitted.dependencies = dropped
+    let timeline = maat.diagram.Timeline {
+        today: day_of(today)?,
+        detail: chosen,
+        themes: themes_of(plan, drawn.epics)?,
+        epics: epic_bars(drawn.epics)?,
+        tasks: task_bars(drawn.tasks)?,
+        milestones: milestone_marks(drawn.milestones)?,
+        dependencies: move dependencies,
+    }
+    let options = render_options(roadmap_title(plan, scope), prefix)?
+    let svg = timeline.render(options) catch {
+        cause => fail .Unrenderable(cause.clone()),
+    }
+    Roadmap { svg, detail: chosen, omitted, hidden_tasks_without_epic: loose }
+}
+
+priv fn roadmap_title(plan: maat.plan.Plan, scope: maat.workspace.RoadmapScope) -> str {
+    let name: str = ""
+    match scope {
+        .All => {},
+        .Theme(id) => {
+            if plan.theme(id) is .Some(theme) { name = theme.name.as_str().to_owned() }
+        },
+        .Milestone(id) => {
+            if plan.milestone(id) is .Some(milestone) { name = milestone.name.as_str().to_owned() }
+        },
+    }
+    if name.is_empty() { "ロードマップ" } else { "ロードマップ: $name" }
+}
+
+priv struct Scoped {
+    epics: Vec<maat.plan.Epic>
+    tasks: Vec<maat.plan.Task>
+    milestones: Vec<maat.plan.Milestone>
+}
+
+priv fn scoped(plan: maat.plan.Plan, scope: maat.workspace.RoadmapScope) -> Scoped {
+    let content = Scoped { epics: [], tasks: [], milestones: [] }
+    match scope {
+        .All => {
+            for epic in plan.epics() { content.epics.push(epic.clone()) }
+            for task in plan.tasks() { content.tasks.push(task.clone()) }
+            for milestone in plan.milestones() { content.milestones.push(milestone.clone()) }
+        },
+        .Theme(id) => {
+            let owned: Vec<maat.plan.EpicId> = []
+            for epic in plan.epics() {
+                if epic.theme != .Some(id.clone()) { continue }
+                owned.push(epic.id.clone())
+                content.epics.push(epic.clone())
+            }
+            for task in plan.tasks() {
+                if task.content().epic is .Some(epic) && owned.contains(epic) { content.tasks.push(task.clone()) }
+            }
+            let reached: Vec<maat.plan.MilestoneId> = []
+            for epic in content.epics {
+                if epic.milestone is .Some(found) { reached.push(found.clone()) }
+            }
+            for task in content.tasks {
+                if plan.milestone_of(task.content().to_owned()) is .Some(found) { reached.push(found.clone()) }
+            }
+            for milestone in plan.milestones() {
+                if reached.contains(milestone.id) { content.milestones.push(milestone.clone()) }
+            }
+        },
+        .Milestone(id) => {
+            content.tasks = plan.tasks_of_milestone(id)
+            for epic in plan.epics() {
+                let holds = content.tasks.any({ t => t.content().epic == .Some(epic.id.clone()) })
+                if holds || epic.milestone == .Some(id.clone()) { content.epics.push(epic.clone()) }
+            }
+            if plan.milestone(id) is .Some(found) { content.milestones.push(found.clone()) }
+        },
+    }
+    content
+}
+
+priv fn default_detail(content: Scoped) -> maat.diagram.TimelineDetail fails { ViewError } {
+    if content.epics.is_empty() || content.tasks.len() <= AUTO_TASKS { return .Tasks }
+    let days: Vec<i64> = []
+    for task in content.tasks {
+        if task.content().start is .Some(date) { days.push(day_of(date)?.to_i64()) }
+        if task.content().due is .Some(date) { days.push(day_of(date)?.to_i64()) }
+    }
+    for milestone in content.milestones {
+        if milestone.due is .Some(date) { days.push(day_of(date)?.to_i64()) }
+    }
+    if days.is_empty() { return .Epics }
+    days.sort()
+    if days[days.len() - 1] - days[0] <= AUTO_DAYS { .Tasks } else { .Epics }
+}
+
+priv fn day_of(date: maat.plan.Date) -> maat.diagram.Day fails { ViewError } {
+    let civil = std.time.parse_date(date.as_str()) catch {
+        _bad => fail .Unrenderable(.InvalidDay { value: -1 }),
+    }
+    maat.diagram.Day.new(std.time.days_from_civil(civil)) catch {
+        cause => fail .Unrenderable(cause.clone()),
+    }
+}
+
+priv fn optional_day(date: Option<maat.plan.Date>) -> Option<maat.diagram.Day> fails { ViewError } {
+    let .Some(found) = date else { return .None }
+    .Some(day_of(found)?)
+}
+
+// 図には期間が未定であることを示す手段が欠けた端しかないので、暫定の端は日付を渡さない
+priv fn firm_day(boundary: maat.plan.Boundary) -> Option<maat.diagram.Day> fails { ViewError } {
+    match boundary {
+        .Firm(date) => .Some(day_of(date)?),
+        .Tentative(_) | .Unset => .None,
+    }
+}
+
+priv fn known_day(boundary: maat.plan.Boundary) -> i64 fails { ViewError } {
+    match boundary {
+        .Firm(date) => day_of(date)?.to_i64(),
+        .Tentative(date) => day_of(date)?.to_i64(),
+        .Unset => std.i64.MAX,
+    }
+}
+
+priv struct EpicItem {
+    epic: maat.plan.Epic
+    outlook: maat.plan.Outlook
+    start: Option<maat.diagram.Day>
+    end: Option<maat.diagram.Day>
+    order: i64
+    flagged: bool
+}
+
+priv struct TaskItem {
+    task: maat.plan.Task
+    start: Option<maat.diagram.Day>
+    due: Option<maat.diagram.Day>
+    flagged: bool
+}
+
+priv struct MilestoneItem {
+    milestone: maat.plan.Milestone
+    date: Option<maat.diagram.Day>
+}
+
+priv struct Drawn {
+    epics: Vec<EpicItem>
+    tasks: Vec<TaskItem>
+    milestones: Vec<MilestoneItem>
+}
+
+priv fn drawn_items(
+    plan: maat.plan.Plan,
+    content: Scoped,
+    detail: maat.diagram.TimelineDetail,
+    attentions: Vec<maat.plan.Attention>,
+) -> Drawn fails { ViewError } {
+    let flagged_tasks: Vec<maat.plan.TaskId> = []
+    let flagged_epics: Vec<maat.plan.EpicId> = []
+    for attention in attentions {
+        match attention_target(attention) {
+            .Task(id) => flagged_tasks.push(id.clone()),
+            .Epic(id) => flagged_epics.push(id.clone()),
+            .Question(_) => {},
+        }
+    }
+    // タスクを描かない図では、タスクの注意をエピックに出さないと見落とされる
+    if detail == .Epics {
+        for task in content.tasks {
+            if task.content().epic is .Some(id) && flagged_tasks.contains(task.content().id) { flagged_epics.push(id.clone()) }
+        }
+    }
+    let drawn = Drawn { epics: [], tasks: [], milestones: [] }
+    for epic in content.epics {
+        let outlook = plan.epic_outlook(epic.id)
+        drawn.epics.push(EpicItem {
+            epic: epic.clone(),
+            start: firm_day(outlook.start)?,
+            end: firm_day(outlook.due)?,
+            order: known_day(outlook.start)?,
+            flagged: flagged_epics.contains(epic.id),
+            outlook: move outlook,
+        })
+    }
+    if detail == .Tasks {
+        for task in content.tasks {
+            drawn.tasks.push(TaskItem {
+                task: task.clone(),
+                start: optional_day(task.content().start.clone())?,
+                due: optional_day(task.content().due.clone())?,
+                flagged: flagged_tasks.contains(task.content().id),
+            })
+        }
+    }
+    for milestone in content.milestones {
+        drawn.milestones.push(MilestoneItem { milestone: milestone.clone(), date: optional_day(milestone.due)? })
+    }
+    drawn
+}
+
+// 並べた順に省くので、終わったものは古い順、残りは先の日付の順になる
+@derive(Copy, std.Eq, std.Ord)
+priv struct Age {
+    open: u64
+    key: i64
+    index: u64
+}
+
+priv fn age(closed: bool, first: Option<maat.diagram.Day>, second: Option<maat.diagram.Day>, index: u64) -> Age {
+    let day: i64 = -1
+    if second is .Some(found) { day = found.to_i64() }
+    if first is .Some(found) { day = found.to_i64() }
+    if closed { return Age { open: 0, key: day, index } }
+    Age { open: 1, key: if day < 0 { std.i64.MIN } else { -day }, index }
+}
+
+priv fn oldest(move ages: Vec<Age>, count: u64) -> Vec<u64> {
+    ages.sort()
+    [ages[i].index for i in 0..std.num.min(count, ages.len())]
+}
+
+priv fn excess(count: u64, limit: u64) -> u64 { if count > limit { count - limit } else { 0 } }
+
+priv fn epic_ages(epics: Vec<EpicItem>) -> Vec<Age> {
+    let ages: Vec<Age> = []
+    for i in 0..epics.len() {
+        let standing = epics[i].outlook.standing
+        ages.push(age(standing == .Done || standing == .AllCancelled, epics[i].end, epics[i].start, i))
+    }
+    ages
+}
+
+priv fn drop_epics(mut drawn: Drawn, indexes: Vec<u64>) {
+    let kept: Vec<EpicItem> = []
+    let epics = std.mem.take(mut drawn.epics)
+    let at: u64 = 0
+    for item in move epics {
+        if !indexes.contains(at) { kept.push(move item) }
+        at += 1
+    }
+    drawn.epics = move kept
+}
+
+priv fn theme_count(epics: Vec<EpicItem>) -> u64 {
+    let seen: Vec<maat.plan.ThemeId> = []
+    for item in epics {
+        if item.epic.theme is .Some(id) && !seen.contains(id) { seen.push(id.clone()) }
+    }
+    seen.len()
+}
+
+priv fn outside(day: Option<maat.diagram.Day>, today: maat.diagram.Day) -> bool {
+    let .Some(found) = day else { return false }
+    let gap = found.to_i64() - today.to_i64()
+    gap > HALF_PERIOD || gap < -HALF_PERIOD
+}
+
+priv fn too_long(drawn: Drawn, today: maat.diagram.Day) -> bool {
+    let days: Vec<i64> = [today.to_i64()]
+    for item in drawn.epics {
+        if item.start is .Some(day) { days.push(day.to_i64()) }
+        if item.end is .Some(day) { days.push(day.to_i64()) }
+    }
+    for item in drawn.tasks {
+        if item.start is .Some(day) { days.push(day.to_i64()) }
+        if item.due is .Some(day) { days.push(day.to_i64()) }
+    }
+    for item in drawn.milestones {
+        if item.date is .Some(day) { days.push(day.to_i64()) }
+    }
+    days.sort()
+    days[days.len() - 1] - days[0] > maat.diagram.MAX_PERIOD_DAYS.to_i64()
+}
+
+priv fn trim(mut drawn: Drawn, today: maat.diagram.Day) -> Omitted {
+    let before = Omitted {
+        epics: drawn.epics.len(),
+        tasks: drawn.tasks.len(),
+        milestones: drawn.milestones.len(),
+        dependencies: 0,
+    }
+    if too_long(drawn, today) {
+        drawn.epics.retain { e => !outside(e.start, today) && !outside(e.end, today) }
+        drawn.tasks.retain { t => !outside(t.start, today) && !outside(t.due, today) }
+        drawn.milestones.retain { m => !outside(m.date, today) }
+    }
+    let surplus = excess(drawn.epics.len(), maat.diagram.MAX_EPICS)
+    if surplus > 0 {
+        let gone = oldest(epic_ages(drawn.epics), surplus)
+        drop_epics(mut drawn, gone)
+    }
+    while theme_count(drawn.epics) > maat.diagram.MAX_THEMES {
+        let gone = oldest(epic_ages(drawn.epics), 1)
+        drop_epics(mut drawn, gone)
+    }
+    let kept: Vec<maat.plan.EpicId> = [e.epic.id.clone() for e in drawn.epics]
+    drawn.tasks.retain { t => shown_under(t, kept) }
+    let crowd = excess(drawn.tasks.len(), maat.diagram.MAX_TASKS)
+    if crowd > 0 {
+        let ages: Vec<Age> = []
+        for i in 0..drawn.tasks.len() {
+            let status = drawn.tasks[i].task.status()
+            ages.push(age(status == .Done || status == .Cancelled, drawn.tasks[i].due, drawn.tasks[i].start, i))
+        }
+        let gone = oldest(move ages, crowd)
+        let tasks = std.mem.take(mut drawn.tasks)
+        let at: u64 = 0
+        for item in move tasks {
+            if !gone.contains(at) { drawn.tasks.push(move item) }
+            at += 1
+        }
+    }
+    let flags = excess(drawn.milestones.len(), maat.diagram.MAX_MILESTONES)
+    if flags > 0 {
+        let ages: Vec<Age> = []
+        for i in 0..drawn.milestones.len() {
+            let passed = drawn.milestones[i].date is .Some(day) && day < today
+            ages.push(age(passed, drawn.milestones[i].date, .None, i))
+        }
+        let gone = oldest(move ages, flags)
+        let marks = std.mem.take(mut drawn.milestones)
+        let at: u64 = 0
+        for item in move marks {
+            if !gone.contains(at) { drawn.milestones.push(move item) }
+            at += 1
+        }
+    }
+    Omitted {
+        epics: before.epics - drawn.epics.len(),
+        tasks: before.tasks - drawn.tasks.len(),
+        milestones: before.milestones - drawn.milestones.len(),
+        dependencies: 0,
+    }
+}
+
+priv fn shown_under(item: TaskItem, epics: Vec<maat.plan.EpicId>) -> bool {
+    let .Some(id) = item.task.content().epic else { return true }
+    epics.contains(id)
+}
+
+@derive(std.Eq, std.Show)
+priv struct Precedence {
+    before: maat.plan.EpicId
+    after: maat.plan.EpicId
+}
+
+priv fn epic_precedences(plan: maat.plan.Plan) -> Vec<Precedence> {
+    let found: Vec<Precedence> = []
+    for task in plan.tasks() {
+        let .Some(later) = task.content().epic else { continue }
+        for predecessor in task.content().after {
+            let .Some(source) = plan.task(predecessor) else { continue }
+            let .Some(earlier) = source.content().epic else { continue }
+            if earlier == later { continue }
+            let pair = Precedence { before: earlier.clone(), after: later.clone() }
+            if !found.contains(pair) { found.push(move pair) }
+        }
+    }
+    found
+}
+
+priv fn leads_to(links: Vec<Precedence>, from: maat.plan.EpicId, to: maat.plan.EpicId) -> bool {
+    let reached: Vec<maat.plan.EpicId> = [from.clone()]
+    let at: u64 = 0
+    while at < reached.len() {
+        for link in links {
+            if link.before == reached[at] && !reached.contains(link.after) { reached.push(link.after.clone()) }
+        }
+        at += 1
+    }
+    reached.contains(to)
+}
+
+priv struct Arrow {
+    from: str
+    to: str
+    age: Age
+}
+
+// 戻り値は、図の上限を超えて省いた線の本数
+priv fn link(
+    plan: maat.plan.Plan,
+    drawn: Drawn,
+    detail: maat.diagram.TimelineDetail,
+    mut out: Vec<maat.diagram.Dependency>,
+) -> u64 fails { ViewError } {
+    let arrows: Vec<Arrow> = []
+    if detail == .Epics {
+        let all = epic_precedences(plan)
+        let shown: Vec<maat.plan.EpicId> = [e.epic.id.clone() for e in drawn.epics]
+        let ages = epic_ages(drawn.epics)
+        for pair in all {
+            if leads_to(all, pair.after, pair.before) || !shown.contains(pair.before) { continue }
+            for i in 0..shown.len() {
+                if shown[i] != pair.after { continue }
+                arrows.push(Arrow { from: "epic:${pair.before.as_str()}", to: "epic:${pair.after.as_str()}", age: ages[i] })
+            }
+        }
+    } else {
+        let shown: Vec<maat.plan.TaskId> = [t.task.content().id.clone() for t in drawn.tasks]
+        for i in 0..drawn.tasks.len() {
+            let status = drawn.tasks[i].task.status()
+            let rank = age(status == .Done || status == .Cancelled, drawn.tasks[i].due, drawn.tasks[i].start, i)
+            for predecessor in drawn.tasks[i].task.content().after {
+                if !shown.contains(predecessor) { continue }
+                arrows.push(Arrow { from: "task:${predecessor.as_str()}", to: "task:${shown[i].as_str()}", age: rank })
+            }
+        }
+    }
+    let surplus = excess(arrows.len(), maat.diagram.MAX_DEPENDENCIES)
+    let order: Vec<Age> = [Age { open: arrows[i].age.open, key: arrows[i].age.key, index: i } for i in 0..arrows.len()]
+    let gone = oldest(move order, surplus)
+    for i in 0..arrows.len() {
+        if gone.contains(i) { continue }
+        let id = maat.diagram.EdgeId.new("after:$i") catch {
+            cause => fail .Unrenderable(cause.clone()),
+        }
+        out.push(maat.diagram.Dependency { id, from: node_id(arrows[i].from)?, to: node_id(arrows[i].to)? })
+    }
+    surplus
+}
+
+@derive(Copy, std.Eq, std.Ord)
+priv struct Place {
+    first: i64
+    second: i64
+    index: u64
+}
+
+priv fn themes_of(plan: maat.plan.Plan, epics: Vec<EpicItem>) -> Vec<maat.diagram.Theme> fails { ViewError } {
+    let themes = plan.themes()
+    let order: Vec<Place> = []
+    for i in 0..themes.len() {
+        if !epics.any({ e => e.epic.theme == .Some(themes[i].id.clone()) }) { continue }
+        order.push(Place { first: known_day(plan.theme_outlook(themes[i].id).start)?, second: 0, index: i })
+    }
+    order.sort()
+    let out: Vec<maat.diagram.Theme> = []
+    for place in order {
+        let theme = themes[place.index].clone()
+        out.push(maat.diagram.Theme { id: group_id("theme:${theme.id.as_str()}")?, label: label(theme.name.as_str().to_owned())? })
+    }
+    out
+}
+
+priv fn progress_of(status: maat.plan.TaskStatus) -> maat.diagram.Progress {
+    match status {
+        .NotStarted => .NotStarted,
+        .InProgress => .InProgress,
+        .Done => .Done,
+        .Cancelled => .Cancelled,
+    }
+}
+
+priv fn progress_of_standing(standing: maat.plan.Standing) -> maat.diagram.Progress {
+    match standing {
+        .NoTasks | .NotStarted => .NotStarted,
+        .InProgress => .InProgress,
+        .Done => .Done,
+        .AllCancelled => .Cancelled,
+    }
+}
+
+priv fn progress_count(tally: maat.plan.Tally) -> Option<str> {
+    let completion = tally.completion()
+    let total = completion.total.to_u64()
+    if total == 0 { return .None }
+    .Some("${completion.done.to_u64()}/$total")
+}
+
+priv fn epic_bars(items: Vec<EpicItem>) -> Vec<maat.diagram.Epic> fails { ViewError } {
+    let order: Vec<Place> = [Place { first: items[i].order, second: 0, index: i } for i in 0..items.len()]
+    order.sort()
+    let out: Vec<maat.diagram.Epic> = []
+    for place in order {
+        let epic = items[place.index].epic.clone()
+        let theme: Option<maat.diagram.GroupId> = .None
+        if epic.theme is .Some(id) { theme = .Some(group_id("theme:${id.as_str()}")?) }
+        let count: Option<maat.diagram.Label> = .None
+        if progress_count(items[place.index].outlook.tally) is .Some(text) { count = .Some(label(text)?) }
+        out.push(maat.diagram.Epic {
+            id: node_id("epic:${epic.id.as_str()}")?,
+            label: label(epic.name.as_str().to_owned())?,
+            theme,
+            start: items[place.index].start,
+            end: items[place.index].end,
+            status: progress_of_standing(items[place.index].outlook.standing),
+            attention: items[place.index].flagged,
+            count,
+        })
+    }
+    out
+}
+
+priv fn task_bars(items: Vec<TaskItem>) -> Vec<maat.diagram.Task> fails { ViewError } {
+    let order: Vec<Place> = []
+    for i in 0..items.len() {
+        let due: i64 = std.i64.MAX
+        if items[i].due is .Some(day) { due = day.to_i64() }
+        let start = due
+        if items[i].start is .Some(day) { start = day.to_i64() }
+        order.push(Place { first: start, second: due, index: i })
+    }
+    order.sort()
+    let out: Vec<maat.diagram.Task> = []
+    for place in order {
+        let content = items[place.index].task.content().to_owned()
+        let epic: Option<maat.diagram.NodeId> = .None
+        if content.epic is .Some(id) { epic = .Some(node_id("epic:${id.as_str()}")?) }
+        let note: Option<maat.diagram.Label> = .None
+        if content.assignee is .Some(assignee) { note = .Some(label("担当は${assignee.as_str()}")?) }
+        out.push(maat.diagram.Task {
+            id: node_id("task:${content.id.as_str()}")?,
+            label: label(content.name.as_str().to_owned())?,
+            note,
+            epic,
+            start: items[place.index].start,
+            due: items[place.index].due,
+            status: progress_of(items[place.index].task.status()),
+            attention: items[place.index].flagged,
+        })
+    }
+    out
+}
+
+priv fn milestone_marks(items: Vec<MilestoneItem>) -> Vec<maat.diagram.Milestone> fails { ViewError } {
+    let out: Vec<maat.diagram.Milestone> = []
+    for item in items {
+        out.push(maat.diagram.Milestone {
+            id: node_id("milestone:${item.milestone.id.as_str()}")?,
+            label: label(item.milestone.name.as_str().to_owned())?,
+            date: item.date,
+        })
+    }
+    out
+}

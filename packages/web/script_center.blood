@@ -1,6 +1,7 @@
 namespace maat.web
 
 priv const CENTER_JS: str = r##"import { h, render } from "./dom.js";
+import { unfinishedWork } from "./plan.js";
 
 const TABS = [["tree", "決定の木"], ["compare", "比較"], ["impact", "影響範囲"], ["history", "履歴"]];
 
@@ -8,8 +9,10 @@ export function renderHead(title, tabs, state, ui, actions) {
   const question = state.question;
   const onQuestion = ui.view.kind === "question";
   const heading = onQuestion ? question?.title || state.project : ui.view.title || "";
+  const from = ui.view.from;
   render(title, heading, () => [document.createTextNode(heading)]);
-  render(tabs, [onQuestion, question?.id, ui.view.tab], () => {
+  render(tabs, [onQuestion, question?.id, ui.view.tab, from], () => {
+    if (from) return [h("button", { type: "button", class: "back", "data-key": "back", onclick: actions.back }, "計画に戻る")];
     if (!question) return [];
     if (!onQuestion) return [h("button", { type: "button", class: "back", "data-key": "back", onclick: actions.backToQuestion }, "問いに戻る")];
     return TABS.map(([tab, label]) =>
@@ -17,10 +20,11 @@ export function renderHead(title, tabs, state, ui, actions) {
   });
 }
 
-export function renderReview(container, state, ui, actions) {
+export function renderReview(container, state, plan, ui, actions) {
   const question = ui.view.kind === "question" ? state.question : null;
   const review = question?.status === "needs-review" ? question : null;
-  render(container, [review, ui.working], () => {
+  const affected = review && plan?.work.find((work) => work.question === review.id);
+  render(container, [review, ui.working, affected, affected && plan.tasks], () => {
     if (!review) return [];
     const previous = review.resolution;
     return [h("section", { class: "panel", "aria-label": "決定の見直し" },
@@ -29,6 +33,7 @@ export function renderReview(container, state, ui, actions) {
         h("dt", {}, "以前の採用案"), h("dd", { class: "strong" }, previous.label),
         h("dt", {}, "理由"), h("dd", {}, previous.reason),
         h("dt", {}, "受け入れた代償"), h("dd", {}, previous.accepted)),
+      unfinishedWork(review, plan, actions),
       h("div", { class: "actions" },
         review.can.reopen && h("button", { type: "button", class: "button primary", "data-key": "reopen", disabled: ui.working, onclick: actions.reopen }, "再検討する"),
         review.can.reaffirm && h("button", { type: "button", class: "button", "data-key": "reaffirm", disabled: ui.working, onclick: actions.reaffirm }, "この決定を維持する")))];
@@ -50,26 +55,31 @@ function message(text) {
   return h("div", { class: "empty" }, text);
 }
 
-function drawing(source, state, actions) {
+export function drawing(source, choose) {
   const parsed = new DOMParser().parseFromString(source, "image/svg+xml");
   const svg = document.importNode(parsed.documentElement, true);
   svg.setAttribute("role", "group");
-  const names = new Map(state.elements.map((element) => [element.id, element.name]));
   for (const node of svg.querySelectorAll(".mt-node")) {
     const id = node.getAttribute("data-id");
-    if (!names.has(id)) continue;
+    const action = choose(id);
+    if (!action) continue;
     node.setAttribute("tabindex", "0");
     node.setAttribute("role", "button");
     node.setAttribute("data-key", "node:" + id);
-    node.setAttribute("aria-label", node.getAttribute("aria-label") + "。影響範囲を表示");
-    node.addEventListener("click", () => actions.showImpact(id));
+    node.setAttribute("aria-label", node.getAttribute("aria-label") + action.suffix);
+    node.addEventListener("click", action.run);
     node.addEventListener("keydown", (event) => {
       if (event.key !== "Enter" && event.key !== " ") return;
       event.preventDefault();
-      actions.showImpact(id);
+      action.run();
     });
   }
   return svg;
+}
+
+export function framed(title, svg) {
+  const canvas = h("div", { class: "canvas", role: "region", "aria-label": title, onscroll: () => shade(canvas.parentElement) }, svg);
+  return h("div", { class: "frame" }, canvas);
 }
 
 function shade(frame) {
@@ -89,7 +99,7 @@ export function fit(container) {
   const [, , width, height] = svg.getAttribute("viewBox").split(" ").map(Number);
   const room = svg.parentElement.clientWidth;
   // 縮めすぎると文字が読めないため、下限を超える分は枠の中でスクロールする
-  const scale = Math.min(1, Math.max(room / width, 0.82));
+  const scale = Math.min(1, Math.max(room / width, 0.85));
   svg.setAttribute("width", String(Math.floor(width * scale)));
   svg.setAttribute("height", String(Math.floor(height * scale)));
   const frame = svg.parentElement;
@@ -104,11 +114,12 @@ export function renderStage(container, content, state, actions) {
   const changed = render(container, [content, state.elements], () => {
     const omitted = content.omitted && h("p", { class: "omitted" }, `起点の上限を超えた${content.omitted}件は、影響範囲に含めていません`);
     if (content.kind === "drawing") {
-      const canvas = h("div", { class: "canvas", role: "region", "aria-label": content.title, onscroll: () => shade(canvas.parentElement) }, drawing(content.svg, state, actions));
+      const names = new Set(state.elements.map((element) => element.id));
+      const svg = drawing(content.svg, (id) => names.has(id) ? { suffix: "。影響範囲を表示", run: () => actions.showImpact(id) } : null);
       return [
         content.further && h("button", { type: "button", class: "button further", "data-key": "further", onclick: () => actions.expandImpact(content.further) }, "さらに先を表示"),
         omitted,
-        h("div", { class: "frame" }, canvas),
+        framed(content.title, svg),
       ];
     }
     if (content.kind === "listing") return [listing(content.entries)];

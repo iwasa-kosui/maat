@@ -1,0 +1,225 @@
+namespace maat.views
+
+@derive(std.Eq, std.Show)
+pub struct ThemeName {
+    pub id: maat.plan.ThemeId
+    pub name: maat.core.DisplayName
+}
+
+@derive(std.Eq, std.Show)
+pub struct EpicName {
+    pub id: maat.plan.EpicId
+    pub name: maat.core.DisplayName
+}
+
+@derive(std.Eq, std.Show)
+pub struct TaskName {
+    pub id: maat.plan.TaskId
+    pub name: maat.core.DisplayName
+}
+
+@derive(std.Eq, std.Show)
+pub struct TaskAttention {
+    pub attention: maat.plan.Attention
+    pub message: str
+}
+
+@derive(std.Eq, std.Show)
+pub struct TaskRow {
+    pub id: maat.plan.TaskId
+    pub name: maat.core.DisplayName
+    pub progress: maat.plan.Progress
+    pub assignee: Option<maat.plan.Assignee>
+    pub start: Option<maat.plan.Date>
+    pub due: Option<maat.plan.Date>
+    pub epic: Option<EpicName>
+    pub theme: Option<ThemeName>
+    pub waiting_on: Vec<TaskName>
+    pub ready: bool
+    pub attentions: Vec<TaskAttention>
+}
+
+@derive(std.Eq, std.Show)
+pub enum AttentionTarget {
+    Task(maat.plan.TaskId),
+    Epic(maat.plan.EpicId),
+    Question(maat.core.QuestionId),
+}
+
+@derive(std.Eq, std.Show)
+pub struct Notice {
+    pub target: AttentionTarget
+    pub name: str
+    pub attention: maat.plan.Attention
+    pub message: str
+}
+
+// 画面の行の期間と同じ書き方にそろえる
+pub fn day_label(date: maat.plan.Date, today: maat.plan.Date) -> str {
+    let parts = date.as_str().to_owned().split("-")
+    let month = std.num.parse_u64(parts[1]) ?? 0
+    let day = std.num.parse_u64(parts[2]) ?? 0
+    if today.as_str().starts_with("${parts[0]}-") { return "${month}月${day}日" }
+    "${parts[0]}年${month}月${day}日"
+}
+
+pub fn task_list(
+    workspace: maat.workspace.Workspace,
+    scope: maat.workspace.TaskScope,
+    today: maat.plan.Date,
+) -> Vec<TaskRow> fails { ViewError } {
+    let request: maat.workspace.ViewRequest = .TaskList(scope.clone())
+    request.check(workspace) catch {
+        refusal => fail .Refused(refusal.clone()),
+    }
+    let plan = workspace.plan()
+    let tasks: Vec<maat.plan.Task> = []
+    match scope {
+        .All => {
+            for task in plan.tasks() { tasks.push(task.clone()) }
+        },
+        .Epic(id) => tasks = plan.tasks_of_epic(id),
+        .Question(question) => tasks = plan.tasks_of_question(question),
+    }
+    let ready = plan.ready(workspace.decisions())
+    let attentions = plan.attentions(workspace.decisions(), today)
+    let rows: Vec<TaskRow> = [task_row(workspace, task, ready, attentions, today) for task in tasks]
+    let order: Vec<Urgency> = []
+    for i in 0..rows.len() {
+        let due: str = "9999-99-99"
+        if rows[i].due is .Some(date) { due = date.as_str().to_owned() }
+        order.push(Urgency { rank: urgency(rows[i]), due, index: i })
+    }
+    order.sort()
+    [rows[place.index].clone() for place in order]
+}
+
+pub fn plan_attentions(workspace: maat.workspace.Workspace, today: maat.plan.Date) -> Vec<Notice> {
+    let found = workspace.plan().attentions(workspace.decisions(), today)
+    [notice(workspace, attention, today) for attention in found]
+}
+
+@derive(std.Eq, std.Ord)
+priv struct Urgency {
+    rank: u64
+    due: str
+    index: u64
+}
+
+priv fn urgency(row: TaskRow) -> u64 {
+    if !row.attentions.is_empty() { return 0 }
+    match row.progress.status() {
+        .InProgress => 1,
+        .NotStarted => if row.ready { 2 } else { 3 },
+        .Done => 4,
+        .Cancelled => 5,
+    }
+}
+
+priv fn task_row(
+    workspace: maat.workspace.Workspace,
+    task: maat.plan.Task,
+    ready: Vec<maat.plan.TaskId>,
+    attentions: Vec<maat.plan.Attention>,
+    today: maat.plan.Date,
+) -> TaskRow {
+    let plan = workspace.plan()
+    let content = task.content().to_owned()
+    let epic: Option<EpicName> = .None
+    let theme: Option<ThemeName> = .None
+    if content.epic is .Some(id) && plan.epic(id) is .Some(owner) {
+        epic = .Some(EpicName { id: owner.id.clone(), name: owner.name.clone() })
+        if owner.theme is .Some(parent) && plan.theme(parent) is .Some(above) {
+            theme = .Some(ThemeName { id: above.id.clone(), name: above.name.clone() })
+        }
+    }
+    let waiting: Vec<TaskName> = []
+    for id in plan.pending_predecessors(content) {
+        if plan.task(id) is .Some(before) {
+            waiting.push(TaskName { id: id.clone(), name: before.content().name.clone() })
+        }
+    }
+    let own: Vec<TaskAttention> = []
+    for attention in attentions {
+        if attention_target(attention) == .Task(content.id.clone()) {
+            own.push(TaskAttention { attention: attention.clone(), message: attention_message(workspace, attention, today) })
+        }
+    }
+    TaskRow {
+        id: content.id.clone(),
+        name: content.name.clone(),
+        progress: task.progress(),
+        assignee: content.assignee.clone(),
+        start: content.start.clone(),
+        due: content.due.clone(),
+        epic,
+        theme,
+        waiting_on: move waiting,
+        ready: ready.contains(content.id),
+        attentions: move own,
+    }
+}
+
+priv fn notice(workspace: maat.workspace.Workspace, attention: maat.plan.Attention, today: maat.plan.Date) -> Notice {
+    let target = attention_target(attention)
+    let plan = workspace.plan()
+    let name: str = ""
+    match target {
+        .Task(id) => name = task_name(plan, id),
+        .Epic(id) => {
+            if plan.epic(id) is .Some(epic) { name = epic.name.as_str().to_owned() }
+        },
+        .Question(id) => name = question_title(workspace, id),
+    }
+    Notice { target: move target, name, attention: attention.clone(), message: attention_message(workspace, attention, today) }
+}
+
+priv fn attention_target(attention: maat.plan.Attention) -> AttentionTarget {
+    match attention {
+        .BasisNeedsReview { task, .. } => .Task(task.clone()),
+        .BasisConsidering { task, .. } => .Task(task.clone()),
+        .BasisWithdrawn { task, .. } => .Task(task.clone()),
+        .WaitingOnPredecessor { task, .. } => .Task(task.clone()),
+        .Overdue { task, .. } => .Task(task.clone()),
+        .DueAfterMilestone { task, .. } => .Task(task.clone()),
+        .StartsBeforePredecessorDue { task, .. } => .Task(task.clone()),
+        .EpicNeedsReview { epic, .. } => .Epic(epic.clone()),
+        .EpicWithoutTasks(epic) => .Epic(epic.clone()),
+        .DecisionWithoutWork(question) => .Question(question.clone()),
+    }
+}
+
+priv fn attention_message(workspace: maat.workspace.Workspace, attention: maat.plan.Attention, today: maat.plan.Date) -> str {
+    let plan = workspace.plan()
+    match attention {
+        .BasisNeedsReview { question, .. } => "決定「${question_title(workspace, question)}」が見直し中です",
+        .BasisConsidering { question, .. } => "検討中の問い「${question_title(workspace, question)}」に基づいています",
+        .BasisWithdrawn { question, .. } => "問い「${question_title(workspace, question)}」は取り下げられています",
+        .WaitingOnPredecessor { predecessor, .. } => "先行タスク「${task_name(plan, predecessor)}」が完了していません",
+        .Overdue { due, .. } => "期限の${day_label(due, today)}を過ぎています",
+        .DueAfterMilestone { milestone, .. } => late_message(plan, milestone, today),
+        .StartsBeforePredecessorDue { predecessor, .. } => "先行タスク「${task_name(plan, predecessor)}」の期限より前に開始する予定です",
+        .EpicNeedsReview { question, .. } => "決定「${question_title(workspace, question)}」が見直し中です",
+        .EpicWithoutTasks(_) => "決定を実行するタスクがありません",
+        .DecisionWithoutWork(_) => "決定を実行するエピックとタスクがありません",
+    }
+}
+
+priv fn late_message(plan: maat.plan.Plan, id: maat.plan.MilestoneId, today: maat.plan.Date) -> str {
+    if plan.milestone(id) is .Some(target) && target.due is .Some(date) {
+        return "期限がマイルストーン「${target.name.as_str()}」の${day_label(date, today)}より後です"
+    }
+    "期限がマイルストーンより後です"
+}
+
+priv fn task_name(plan: maat.plan.Plan, id: maat.plan.TaskId) -> str {
+    if plan.task(id) is .Some(task) { return task.content().name.as_str().to_owned() }
+    id.as_str().to_owned()
+}
+
+priv fn question_title(workspace: maat.workspace.Workspace, id: maat.core.QuestionId) -> str {
+    for entry in workspace.decisions().entries() {
+        if entry.question().id() == id { return entry.question().title().as_str().to_owned() }
+    }
+    id.as_str().to_owned()
+}

@@ -56,7 +56,7 @@ maat は、次の場合に対話を無効にします。
 
 maat は、起動時に指定されたディレクトリへ次のファイルを保存します。
 
-- `decisions.maat` と `rdra.maat`: モデルの正本です。利用者はこの2つを git に含めます。
+- `decisions.maat` と `rdra.maat` と `plan.maat`: モデルと計画の正本です。利用者はこの3つを git に含めます。
 - `history.jsonl`: 変更履歴の正本です。
 - `conversation.jsonl` と `turns.jsonl`: 対話の記録です。
 - `applied` と `.maat.lock`: maat が手元の状態の管理に使います。

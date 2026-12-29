@@ -9,18 +9,34 @@ priv struct Answer {
     failure: Option<str>
 }
 
-// needs に保存のポートを持たせないことで、エージェントの経路から決定の操作を呼べなくする
+// 受け付けた発言を応答より先に保存し、応答を待つ間も対話に表示する
+pub fn hear(
+    utterance: maat.core.Prose,
+) -> Message needs { ConversationStore, TurnStore, Identifiers, Timekeeper } fails { AppError } {
+    // 適用の後で読めないと分かると記録を残せないので、先に読めることを確かめる
+    let _ = TurnStore.turns() catch {
+        error => fail AppError.Store(error.clone()),
+    }
+    say(.Person, utterance)?
+}
+
 pub fn converse(
     utterance: maat.core.Prose,
 ) -> TurnResult
     needs { Agent, AgentDesk, ConversationStore, TurnStore, ReplyFeed, Backoff, Identifiers, Timekeeper }
     fails { AppError }
 {
-    // 適用の後で読めないと分かると記録を残せないので、先に読めることを確かめる
-    let _ = TurnStore.turns() catch {
-        error => fail AppError.Store(error.clone()),
-    }
-    let prompt = say(.Person, utterance)?
+    respond(hear(utterance)?)?
+}
+
+// needs に保存のポートを持たせないことで、エージェントの経路から決定の操作を呼べなくする
+pub fn respond(
+    prompt: Message,
+) -> TurnResult
+    needs { Agent, AgentDesk, ConversationStore, TurnStore, ReplyFeed, Backoff, Identifiers, Timekeeper }
+    fails { AppError }
+{
+    let utterance = prompt.text().to_owned()
     let history = conversation()?
     let turn = begun()
     while !turn.closed {
@@ -62,7 +78,7 @@ priv fn advance(
     move turn: Turn,
     history: Vec<Message>,
     utterance: maat.core.Prose,
-) -> Turn needs { Agent, AgentDesk, ReplyFeed, Backoff } {
+) -> Turn needs { Agent, AgentDesk, ReplyFeed, Backoff, Timekeeper } {
     let asked = try ask(history, turn)
     let answer = match move asked {
         .Ok(answer) => answer,
@@ -89,13 +105,16 @@ priv fn advance(
     exchanging(move next, ToolRound { text: answer.text.clone(), exchanges })
 }
 
-priv fn ask(history: Vec<Message>, turn: Turn) -> Answer needs { Agent, AgentDesk, ReplyFeed, Backoff } fails { AppError } {
+priv fn ask(history: Vec<Message>, turn: Turn) -> Answer needs { Agent, AgentDesk, ReplyFeed, Backoff, Timekeeper } fails { AppError } {
     let snapshot = patient_look()?
+    let today = current_day()?
     let request = AgentRequest {
         history: history.clone(),
         rounds: turn.rounds.clone(),
         model: sources_of(snapshot),
-        inconsistencies: inconsistencies_of(snapshot),
+        inconsistencies: snapshot.workspace().inconsistencies(),
+        attentions: attentions_of(snapshot, today),
+        today: today.clone(),
         tools: ToolKind.all(),
     }
     let text = ""
@@ -159,25 +178,22 @@ priv fn handle(
     move turn: Turn,
     request: ToolRequest,
     utterance: maat.core.Prose,
-) -> (Turn, str) needs { AgentDesk, ReplyFeed, Backoff } {
+) -> (Turn, str) needs { AgentDesk, ReplyFeed, Backoff, Timekeeper } {
     match request {
         .Propose { reason, operations } => propose(move turn, reason, operations, utterance),
         .Show(view) => show(move turn, view),
         .Read => {
-            let found = try patient_look()
+            let found = try read_model()
             match move found {
-                .Ok(snapshot) => {
-                    let text = describe_model(sources_of(snapshot), inconsistencies_of(snapshot))
-                    (turn, text)
-                },
+                .Ok(text) => (turn, text.clone()),
                 .Err(error) => (broken(move turn, error_text(error)), ""),
             }
         },
         .ReadPart(query) => {
-            let found = try patient_look()
+            let found = try patient_sight()
             match move found {
-                .Ok(snapshot) => {
-                    let text = model_body(snapshot, query)
+                .Ok(sight) => {
+                    let text = model_body(sight.0, query, sight.1, tool_room())
                     (turn, text)
                 },
                 .Err(error) => (broken(move turn, error_text(error)), ""),
@@ -199,7 +215,7 @@ priv fn propose(
     reason: maat.core.Prose,
     operations: Vec<maat.workspace.Operation>,
     utterance: maat.core.Prose,
-) -> (Turn, str) needs { AgentDesk, ReplyFeed, Backoff } {
+) -> (Turn, str) needs { AgentDesk, ReplyFeed, Backoff, Timekeeper } {
     let built = try maat.workspace.ChangeSet.new(operations.clone(), reason.clone(), utterance.clone())
     let change = match move built {
         .Ok(change) => change,
@@ -209,6 +225,11 @@ priv fn propose(
     let applied = try patient_apply(turn.seen, change)
     match move applied {
         .Ok(snapshot) => {
+            // 版が進まないのは、内容が変わらず記録しなかった場合だけである
+            if snapshot.version() == turn.seen {
+                let text = "モデルの内容は変わらないため、変更を記録していません。版は ${snapshot.version().to_u64()} のままです。"
+                return (keeping(move turn), text)
+            }
             ReplyFeed.publish(.Applied(snapshot.version()))
             (applying(move turn, snapshot.version()), "変更を適用しました。版は ${snapshot.version().to_u64()} です。")
         },
@@ -227,11 +248,10 @@ priv fn propose(
     }
 }
 
-priv fn refreshed(move turn: Turn, reason: str) -> (Turn, str) needs { AgentDesk, ReplyFeed, Backoff } {
-    let found = try patient_look()
+priv fn refreshed(move turn: Turn, reason: str) -> (Turn, str) needs { AgentDesk, ReplyFeed, Backoff, Timekeeper } {
+    let found = try read_model()
     match move found {
-        .Ok(snapshot) => {
-            let model = describe_model(sources_of(snapshot), inconsistencies_of(snapshot))
+        .Ok(model) => {
             let text = "モデルが更新されたため、この変更は適用していません。同じ変更を送り直さず、次の最新のモデルをもとに作り直してください。\n\n$model"
             (outdated(move turn, reason), text)
         },
@@ -286,13 +306,29 @@ priv fn patient_apply(
     }
 }
 
+priv fn read_model() -> str needs { AgentDesk, Backoff, Timekeeper } fails { AppError } {
+    let snapshot = patient_look()?
+    let today = current_day()?
+    describe_model(sources_of(snapshot), snapshot.workspace().inconsistencies(), attentions_of(snapshot, today), today)
+}
+
+priv fn current_day() -> maat.plan.Date needs { Timekeeper } fails { AppError } {
+    Timekeeper.today() catch {
+        error => fail AppError.Store(error.clone()),
+    }
+}
+
+priv fn attentions_of(snapshot: Snapshot, today: maat.plan.Date) -> Vec<maat.plan.Attention> {
+    snapshot.workspace().plan().attentions(snapshot.workspace().decisions(), today)
+}
+
 priv fn sources_of(snapshot: Snapshot) -> maat.history.Sources {
     let decisions = maat.dsl.Document.new(snapshot.workspace().decisions().to_owned(), [])
     let elements = maat.dsl.Document.new(snapshot.workspace().elements().to_owned(), [])
-    maat.history.Sources.new(maat.dsl.printer.render(decisions), maat.dsl.printer.render_rdra(elements))
-}
-
-priv fn inconsistencies_of(snapshot: Snapshot) -> Vec<maat.rdra.Inconsistency> {
-    let refs = snapshot.workspace().decisions().element_refs()
-    snapshot.workspace().elements().inconsistencies(refs)
+    let plan = maat.dsl.Document.new(snapshot.workspace().plan().to_owned(), [])
+    maat.history.Sources.new(
+        maat.dsl.printer.render(decisions),
+        maat.dsl.printer.render_rdra(elements),
+        maat.dsl.printer.render_plan(plan),
+    )
 }

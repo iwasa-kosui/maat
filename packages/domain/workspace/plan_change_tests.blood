@@ -1,0 +1,99 @@
+namespace maat.spec.plan_change
+
+priv fn prose(raw: str) -> maat.core.Prose fails { maat.core.BlankText } { maat.core.Prose.parse(raw)? }
+
+priv fn label(raw: str) -> maat.core.DisplayName fails { maat.core.BlankText } { maat.core.DisplayName.parse(raw)? }
+
+priv fn at() -> maat.core.Timestamp { maat.core.Timestamp.from_millis(9) }
+
+priv fn requirement() -> maat.core.RequirementId fails { maat.core.InvalidId } { maat.core.RequirementId.parse("extend-online")? }
+
+priv fn theme_id() -> maat.plan.ThemeId fails { maat.plan.InvalidPlanId } { maat.plan.ThemeId.parse("self-service")? }
+
+priv fn task_id() -> maat.plan.TaskId fails { maat.plan.InvalidPlanId } { maat.plan.TaskId.parse("extend-api")? }
+
+priv fn sources(plan: str) -> maat.history.Sources {
+    maat.history.Sources.new(
+        maat.dsl.lexer.Source.from_str(maat.spec.example()),
+        maat.dsl.lexer.Source.from_str(""),
+        maat.dsl.lexer.Source.from_str(plan),
+    )
+}
+
+priv fn decided() -> maat.workspace.Workspace fails { maat.workspace.SourceFault } {
+    let manuscript = maat.workspace.Manuscript.read(sources(""))?
+    manuscript.workspace().to_owned()
+}
+
+priv fn change(operations: Vec<maat.workspace.Operation>) -> maat.workspace.ChangeSet fails {
+    maat.core.BlankText,
+    maat.workspace.ChangeSetRefusal,
+} {
+    maat.workspace.ChangeSet.new(operations.clone(), prose("理由")?, prose("発言")?)?
+}
+
+priv fn planned() -> Vec<maat.workspace.Operation> fails {
+    maat.core.InvalidId,
+    maat.core.BlankText,
+    maat.plan.InvalidPlanId,
+} {
+    let content = maat.plan.TaskContent {
+        id: task_id()?,
+        name: label("延長の処理を追加する")?,
+        based_on: .Some(maat.spec.question_id()?),
+    }
+    [
+        .AddTheme(maat.plan.Theme { id: theme_id()?, name: label("来館せずに使える")?, achieves: [requirement()?] }),
+        .AddTask(content),
+    ]
+}
+
+test "plan operations are applied without reviewing any decision" {
+    let before = decided()?
+    let operations = planned()?
+    operations.push(.TransitionTask { task: task_id()?, to: .InProgress })
+    let (after, records) = before.apply(change(operations)?, at())?
+    assert records.is_empty()
+    assert after.decisions() == before.decisions()
+    assert maat.plan.Plan.transitions(before.plan(), after.plan(), at()).len() == 1
+}
+
+test "a requirement or a question the plan refers to must exist" {
+    let (after, _) = decided()?.apply(change(planned()?)?, at())?
+    let removal = change([.RemoveRequirement(requirement()?)])?
+    let removed = try after.apply(removal, at())
+    let .Some(refusal) = removed.err() else { assert false; return }
+    assert refusal.fault == .Plan(.InUse { subject: .Requirement(requirement()?), by: .Theme(theme_id()?) })
+    let ghost = maat.plan.TaskContent {
+        id: maat.plan.TaskId.parse("ghost")?,
+        name: label("x")?,
+        based_on: .Some(maat.core.QuestionId.parse("missing")?),
+    }
+    let added = try decided()?.apply(change([.AddTask(ghost)])?, at())
+    let .Some(unknown) = added.err() else { assert false; return }
+    assert unknown.fault == .Plan(.Unknown(.Question(maat.core.QuestionId.parse("missing")?)))
+}
+
+test "a manual plan that refers to a missing question is reported at its line" {
+    let outcome = try maat.workspace.Manuscript.read(sources("plan\nepic e \"E\" {\n  based-on missing\n}\n"))
+    let .Some(fault) = outcome.err() else { assert false; return }
+    assert fault.file == .Plan
+    assert fault.span.line.to_u64() == 3
+}
+
+test "elements that only the plan refers to become inconsistencies" {
+    let text = "plan\nepic e \"E\" {\n  touches ghost\n}\n"
+    let manuscript = maat.workspace.Manuscript.read(sources(text))?
+    let workspace = manuscript.workspace().to_owned()
+    assert workspace.element_refs().contains(maat.core.ElementRef.parse("ghost")?)
+    assert workspace.inconsistencies().contains(.UndefinedInCore(maat.core.ElementRef.parse("ghost")?))
+}
+
+test "roadmap and task list requests name existing items" {
+    let (workspace, _) = decided()?.apply(change(planned()?)?, at())?
+    assert (try maat.workspace.ViewRequest.Roadmap(.All).check(workspace)).is_ok()
+    assert (try maat.workspace.ViewRequest.Roadmap(.Theme(theme_id()?)).check(workspace)).is_ok()
+    assert (try maat.workspace.ViewRequest.TaskList(.Question(maat.spec.question_id()?)).check(workspace)).is_ok()
+    let missing = try maat.workspace.ViewRequest.TaskList(.Epic(maat.plan.EpicId.parse("no")?)).check(workspace)
+    assert missing.err() == .Some(.UnknownPlanItem(.Epic(maat.plan.EpicId.parse("no")?)))
+}

@@ -1,0 +1,113 @@
+namespace maat.web
+
+priv enum PlanTarget {
+    NotStarted,
+    InProgress,
+    Done,
+    Cancelled(maat.core.Prose),
+}
+
+priv enum PlanOp {
+    Move { task: maat.plan.TaskId, to: PlanTarget },
+    Schedule { task: maat.plan.TaskId, revision: maat.plan.ScheduleRevision },
+}
+
+@derive(std.Json)
+priv struct WireTaskStatus {
+    version: u64
+    task: str
+    status: str
+    reason: Option<str>
+}
+
+@derive(std.Json)
+priv struct WireRevision {
+    seen: str
+    next: str
+}
+
+@derive(std.Json)
+priv struct WireTaskSchedule {
+    version: u64
+    task: str
+    assignee: Option<WireRevision>
+    start: Option<WireRevision>
+    due: Option<WireRevision>
+}
+
+priv fn attempt_plan(expected: maat.history.Sequence, op: PlanOp) -> maat.app.Snapshot
+    needs { maat.app.ModelStore, maat.app.HistoryStore, maat.app.Timekeeper }
+    fails { maat.app.AppError }
+{
+    match op {
+        .Move { task, to } => {
+            let progress: maat.plan.Progress = match to {
+                .NotStarted => .NotStarted,
+                .InProgress => .InProgress,
+                .Done => {
+                    let today = maat.app.Timekeeper.today() catch {
+                        error => fail maat.app.AppError.Store(error.clone()),
+                    }
+                    .Done(today)
+                },
+                .Cancelled(reason) => .Cancelled(reason.clone()),
+            }
+            maat.app.change_task_progress(expected, task, progress)?
+        },
+        .Schedule { task, revision } => maat.app.reschedule_task(task, revision)?,
+    }
+}
+
+priv fn task_id_of(raw: str) -> maat.plan.TaskId fails { Refusal } {
+    maat.plan.TaskId.parse(raw) catch { _invalid => fail bad_input("タスクの指定が正しくありません") }
+}
+
+priv fn target_of(status: str, reason: Option<str>) -> PlanTarget fails { Refusal } {
+    if status == "not-started" { return .NotStarted }
+    if status == "in-progress" { return .InProgress }
+    if status == "done" { return .Done }
+    if status != "cancelled" { fail bad_input("状態の指定が正しくありません") }
+    .Cancelled(prose(reason ?? "", "中止の理由")?)
+}
+
+priv fn assignee_of(raw: str) -> Option<maat.plan.Assignee> fails { Refusal } {
+    if raw.trim().is_empty() { return .None }
+    let parsed = maat.plan.Assignee.parse(raw.trim()) catch { _blank => fail bad_input("担当者の指定が正しくありません") }
+    .Some(parsed)
+}
+
+priv fn date_of(raw: str, label: str) -> Option<maat.plan.Date> fails { Refusal } {
+    if raw.is_empty() { return .None }
+    let parsed = maat.plan.Date.parse(raw) catch {
+        maat.plan.InvalidDate.Unreal => fail bad_input("${label}の日付が正しくありません"),
+        maat.plan.InvalidDate.OutOfRange => fail bad_input("${label}は1970年から2199年までの日付を指定してください"),
+    }
+    .Some(parsed)
+}
+
+priv fn date_revision(wire: Option<WireRevision>, label: str) -> Option<maat.plan.Revision<Option<maat.plan.Date>>> fails { Refusal } {
+    let .Some(found) = wire else { return .None }
+    .Some(maat.plan.Revision { seen: date_of(found.seen, label)?, next: date_of(found.next, label)? })
+}
+
+priv fn assignee_revision(wire: Option<WireRevision>) -> Option<maat.plan.Revision<Option<maat.plan.Assignee>>> fails { Refusal } {
+    let .Some(found) = wire else { return .None }
+    .Some(maat.plan.Revision { seen: assignee_of(found.seen)?, next: assignee_of(found.next)? })
+}
+
+priv fn plan_command(route: u32, body: str) -> Command fails { Refusal } {
+    if route == ROUTE_TASK_STATUS {
+        let wire = decode<WireTaskStatus>(body)?
+        let task = task_id_of(wire.task)?
+        let to = target_of(wire.status, wire.reason)?
+        return Command { expected: maat.history.Sequence.from_u64(wire.version), op: .Plan(.Move { task, to }) }
+    }
+    let wire = decode<WireTaskSchedule>(body)?
+    let task = task_id_of(wire.task)?
+    let revision = maat.plan.ScheduleRevision {
+        assignee: assignee_revision(wire.assignee)?,
+        start: date_revision(wire.start, "開始日")?,
+        due: date_revision(wire.due, "期限")?,
+    }
+    Command { expected: maat.history.Sequence.from_u64(wire.version), op: .Plan(.Schedule { task, revision }) }
+}

@@ -41,3 +41,111 @@ test "a revoked token cannot run a tool" {
         assert Probe.records().is_empty()
     }
 }
+
+priv fn session_read(query: maat.app.ReadQuery) -> maat.app.ToolInvocation { maat.app.ToolInvocation { request: .ReadPart(query.clone()), version: .None } }
+
+test "a tool caller reads and changes the plan with the attentions and today" {
+    provide { Probe.Memory, maat.app.AgentDesk.Live, Stage.Memory, maat.app.HostedTurns.Live } {
+        let _ = maat.app.apply_change_set(at_version(0), setup()?)?
+        let token = maat.app.TurnToken.from_str("t")
+        maat.app.HostedTurns.open(token, prose("整理して")?)
+        let content = maat.plan.TaskContent {
+            id: task_id("extend-api")?,
+            name: label("延長の処理を追加する")?,
+            based_on: .Some(question_id()?),
+            due: .Some(date("2027-01-10")?),
+        }
+        let added = maat.app.ToolInvocation {
+            request: .Propose { reason: prose("追加する")?, operations: [.AddTask(content)] },
+            version: .Some(at_version(1)),
+        }
+        let .Some(applied) = maat.app.HostedTurns.call(token, added) else { assert false; return }
+        assert applied.text.contains("適用した変更: タスクの追加 1件")
+        assert applied.text.contains("タスク extend-api は期限 2027-01-10 を超過しています")
+
+        let .Some(read) = maat.app.HostedTurns.call(token, maat.app.ToolInvocation { request: .Read, version: .None }) else { assert false; return }
+        for expected in ["## 計画の DSL", "task extend-api", "## 注意が必要なタスクと決定", "## 今日の日付\n2027-01-20"] {
+            assert read.text.contains(expected)
+        }
+        let .Some(part) = maat.app.HostedTurns.call(token, session_read(maat.app.ReadQuery { ids: ["extend-api"], kind: .None, offset: 0 })) else { assert false; return }
+        assert part.text.contains("task extend-api")
+        assert !part.text.contains("question scope")
+
+        for batch in 0..5 {
+            let many: Vec<maat.workspace.Operation> = []
+            for i in 0..100 {
+                many.push(.AddTask(maat.plan.TaskContent {
+                    id: task_id("work-$batch-$i")?,
+                    name: label(std.text.repeat("作", 40))?,
+                }))
+            }
+            let _ = maat.app.apply_change_set(at_version(2 + batch), change(many)?)?
+        }
+        let .Some(listed) = maat.app.HostedTurns.call(token, maat.app.ToolInvocation { request: .Read, version: .None }) else { assert false; return }
+        let length: u64 = 0
+        for _ in listed.text.chars() { length += 1 }
+        assert length <= 20_000
+        for expected in ["モデルの一覧です", "今日の日付: 2027-01-20", "## 注意が必要なタスクと決定", "## タスク", "offset に"] {
+            assert listed.text.contains(expected)
+        }
+        assert !listed.text.contains("work-4-99")
+        let .Some(last) = maat.app.HostedTurns.call(token, session_read(maat.app.ReadQuery { ids: [], kind: .Some("task"), offset: 500 })) else { assert false; return }
+        assert last.text.contains("- work-4-99 not-started")
+    }
+}
+
+priv shareable service Heard {
+    fn briefing() -> str;
+}
+
+priv layer Listening: maat.app.HostedAgent, Heard {
+    let got: std.sync.Shared<std.sync.Mutex<str>> = std.sync.Shared.new_mutex<str>("")
+
+    fn partner() -> maat.app.Partner { .Disabled }
+    fn respond(request: maat.app.HostedRequest, emit: maat.app.HostedEvent -> (), cancelled: () -> bool) {
+        std.sync.Shared.with_mutex(got, { mut text => text = request.briefing.clone() })
+        emit(.Text("はい。"))
+        emit(.Finished)
+    }
+    fn briefing() -> str {
+        std.sync.Shared.with_mutex(got, { mut text => text.clone() })
+    }
+}
+
+priv fn many_tasks(batch: u64, name_length: u64) -> maat.workspace.ChangeSet fails {
+    maat.core.BlankText,
+    maat.plan.InvalidPlanId,
+    maat.workspace.ChangeSetRefusal,
+} {
+    let many: Vec<maat.workspace.Operation> = []
+    for i in 0..100 {
+        many.push(.AddTask(maat.plan.TaskContent {
+            id: task_id("work-$batch-$i")?,
+            name: label(std.text.repeat("作", name_length))?,
+        }))
+    }
+    change(many)?
+}
+
+priv fn length_of(text: str) -> u64 {
+    let length: u64 = 0
+    for _ in text.chars() { length += 1 }
+    length
+}
+
+test "the first input of claude holds the whole model beyond the limit of a tool result" {
+    provide { Probe.Memory, maat.app.AgentDesk.Live, Stage.Memory, maat.app.HostedTurns.Live, Listening } {
+        let _ = maat.app.apply_change_set(at_version(0), setup()?)?
+        for batch in 0..4 { let _ = maat.app.apply_change_set(at_version(1 + batch), many_tasks(batch, 40)?)? }
+        let _ = maat.app.converse_hosted(prose("状況は")?)?
+        let whole = Heard.briefing()
+        assert length_of(whole) > 20_000
+        assert whole.contains("## 計画の DSL") && whole.contains("task work-3-99")
+
+        let _ = maat.app.apply_change_set(at_version(5), many_tasks(4, 1000)?)?
+        let _ = maat.app.converse_hosted(prose("状況は")?)?
+        let listed = Heard.briefing()
+        assert listed.contains("モデルの一覧です")
+        assert length_of(listed) > 20_000 && length_of(listed) <= 120_000
+    }
+}

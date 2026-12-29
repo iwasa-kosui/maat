@@ -134,7 +134,7 @@ pub service HostedTurns {
     fn cancelled() -> bool;
 }
 
-pub layer HostedTurns.Live: HostedTurns needs { AgentDesk, ReplyFeed, Backoff } {
+pub layer HostedTurns.Live: HostedTurns needs { AgentDesk, ReplyFeed, Backoff, Timekeeper } {
     let state: std.sync.Shared<std.sync.Mutex<Hosted>> = std.sync.Shared.new_mutex<Hosted>(Hosted { active: .None, cancelled: false })
     // 中止の確認がツールの実行を待たないように、状態のロックと分ける
     let stop: std.sync.Shared<std.sync.Mutex<bool>> = std.sync.Shared.new_mutex<bool>(false)
@@ -177,7 +177,7 @@ priv fn holds(hosted: Hosted, token: TurnToken) -> bool {
     false
 }
 
-priv fn called(mut hosted: Hosted, token: TurnToken, invocation: ToolInvocation) -> Option<ToolOutcome> needs { AgentDesk, ReplyFeed, Backoff } {
+priv fn called(mut hosted: Hosted, token: TurnToken, invocation: ToolInvocation) -> Option<ToolOutcome> needs { AgentDesk, ReplyFeed, Backoff, Timekeeper } {
     let taken = std.mem.take(mut hosted.active)
     let .Some(found) = move taken else { return .None }
     let hosting = move found
@@ -206,7 +206,7 @@ priv fn within_budget(
     move turn: Turn,
     invocation: ToolInvocation,
     utterance: maat.core.Prose,
-) -> (Turn, ToolOutcome) needs { AgentDesk, ReplyFeed, Backoff } {
+) -> (Turn, ToolOutcome) needs { AgentDesk, ReplyFeed, Backoff, Timekeeper } {
     if turn.closed { return (turn, refused("ツールの利用は終了しました。ツールを呼ばずに、応答を終えてください。")) }
     let next = move turn
     let spent = try next.budget.spend_round()
@@ -219,7 +219,7 @@ priv fn within_budget(
 
 priv fn refused(text: str) -> ToolOutcome { ToolOutcome { text: text.clone(), failed: true } }
 
-pub fn session_call(invocation: ToolInvocation) -> ToolOutcome needs { AgentDesk, ReplyFeed, Backoff } {
+pub fn session_call(invocation: ToolInvocation) -> ToolOutcome needs { AgentDesk, ReplyFeed, Backoff, Timekeeper } {
     let (_, outcome) = run_tool(begun(), invocation, .None)
     outcome.clone()
 }
@@ -228,7 +228,7 @@ priv fn run_tool(
     move turn: Turn,
     invocation: ToolInvocation,
     utterance: Option<maat.core.Prose>,
-) -> (Turn, ToolOutcome) needs { AgentDesk, ReplyFeed, Backoff } {
+) -> (Turn, ToolOutcome) needs { AgentDesk, ReplyFeed, Backoff, Timekeeper } {
     match invocation.request {
         .Read => read_tool(move turn, ReadQuery.all()),
         .ReadPart(query) => read_tool(move turn, query),
@@ -269,12 +269,12 @@ priv fn finished(move turn: Turn, text: str, failed: bool) -> (Turn, ToolOutcome
     (turn, ToolOutcome { text: bounded(shown), failed })
 }
 
-priv fn read_tool(move turn: Turn, query: ReadQuery) -> (Turn, ToolOutcome) needs { AgentDesk, ReplyFeed, Backoff } {
-    let found = try patient_look()
+priv fn read_tool(move turn: Turn, query: ReadQuery) -> (Turn, ToolOutcome) needs { AgentDesk, ReplyFeed, Backoff, Timekeeper } {
+    let found = try patient_sight()
     match move found {
-        .Ok(snapshot) => {
-            let next = observing(move turn, snapshot.version())
-            (next, ToolOutcome { text: model_report(snapshot, query), failed: false })
+        .Ok(sight) => {
+            let next = observing(move turn, sight.0.version())
+            (next, ToolOutcome { text: model_report(sight.0, query, sight.1), failed: false })
         },
         .Err(error) => {
             let reason = error_text(error)
@@ -289,10 +289,10 @@ priv fn propose_tool(
     reason: maat.core.Prose,
     operations: Vec<maat.workspace.Operation>,
     utterance: maat.core.Prose,
-) -> (Turn, ToolOutcome) needs { AgentDesk, ReplyFeed, Backoff } {
-    let found = try patient_look()
-    let before = match move found {
-        .Ok(snapshot) => snapshot,
+) -> (Turn, ToolOutcome) needs { AgentDesk, ReplyFeed, Backoff, Timekeeper } {
+    let found = try patient_sight()
+    let (before, today) = match move found {
+        .Ok(sight) => sight,
         .Err(error) => {
             let cause = error_text(error)
             return (broken(move turn, cause), refused(cause))
@@ -305,15 +305,19 @@ priv fn propose_tool(
             next = outdated(observing(move next, before.version()), "モデルが同時に更新され続けたため、変更を適用できません")
             next = noting_stale(move next, version)
         }
-        let report = model_report(before, ReadQuery.all())
+        let report = model_report(before, ReadQuery.all(), today)
         return (next, refused("版が一致しないため、この変更は適用していません。次の最新のモデルをもとに作り直してください。\n\n$report"))
     }
     let applied = turn.applied.len()
+    let unchanged = turn.unchanged
     let (next, text) = handle(observing(move turn, version), .Propose { reason: reason.clone(), operations: operations.clone() }, utterance)
-    if next.applied.len() == applied { return finished(move next, text, true) }
+    if next.applied.len() == applied {
+        let failed = next.unchanged == unchanged
+        return finished(move next, text, failed)
+    }
     let after = try patient_look()
     let report = match move after {
-        .Ok(snapshot) => applied_report(before, snapshot, operations),
+        .Ok(snapshot) => applied_report(before, snapshot, operations, today),
         .Err(error) => "適用した内容を読み直せません。${error_text(error)}",
     }
     let lead = text.clone()
@@ -322,23 +326,34 @@ priv fn propose_tool(
     finished(move next, "$lead\n$report", false)
 }
 
+priv fn patient_sight() -> (Snapshot, maat.plan.Date) needs { AgentDesk, Backoff, Timekeeper } fails { AppError } {
+    let snapshot = patient_look()?
+    (snapshot, current_day()?)
+}
+
 pub fn converse_hosted(
     utterance: maat.core.Prose,
 ) -> TurnResult
     needs { HostedAgent, HostedTurns, AgentDesk, ConversationStore, TurnStore, ReplyFeed, Backoff, Identifiers, Timekeeper }
     fails { AppError }
 {
-    let _ = TurnStore.turns() catch {
-        error => fail AppError.Store(error.clone()),
-    }
-    let prompt = say(.Person, utterance)?
+    respond_hosted(hear(utterance)?)?
+}
+
+pub fn respond_hosted(
+    prompt: Message,
+) -> TurnResult
+    needs { HostedAgent, HostedTurns, AgentDesk, ConversationStore, TurnStore, ReplyFeed, Backoff, Identifiers, Timekeeper }
+    fails { AppError }
+{
+    let utterance = prompt.text().to_owned()
     let history = conversation()?
-    let snapshot = patient_look()?
+    let (snapshot, today) = patient_sight()?
     let seed = Identifiers.next_message_id() catch {
         error => fail AppError.Store(error.clone()),
     }
     let token = TurnToken.from_str(seed.as_str().to_owned())
-    let request = HostedRequest { history, briefing: model_report(snapshot, ReadQuery.all()), token: token.clone() }
+    let request = HostedRequest { history, briefing: briefing_report(snapshot, today), token: token.clone() }
     let text = ""
     let ended = false
     let failure: Option<HostedFailure> = .None

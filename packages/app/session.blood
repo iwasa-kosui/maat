@@ -86,20 +86,23 @@ priv fn absorb_edit(
     move edited: maat.history.Sources,
 ) -> Session needs { ModelStore, HistoryStore, Timekeeper } fails { AppError } {
     let manuscript = parse_sources(edited)?
-    let previous = parse_sources(trail.sources())?
+    let previous = maat.workspace.Manuscript.read_before_edit(trail.sources(), manuscript.workspace().to_owned()) catch {
+        fault => fail AppError.Unreadable(fault.clone()),
+    }
     // 確定済みで未反映の置換を先に終える。残すと次の起動でそのファイルが手作業の編集に見える
     replace_sources(actual, edited)?
     if trail.version() != maat.history.Sequence.origin() { mark_applied(trail.version())? }
     let at = Timekeeper.now()
+    let tasks = maat.plan.Plan.transitions(previous.plan(), manuscript.workspace().plan(), at)
     let (reviewed, transitions) = maat.workspace.Workspace.absorb(
-        previous.workspace().to_owned(),
+        previous,
         manuscript.workspace().to_owned(),
         at,
     )
     let unchanged = reviewed == manuscript.workspace()
     let next = manuscript.with_workspace(move reviewed)
     let after = if unchanged { edited.clone() } else { with_decisions(edited, next.write()) }
-    let record = trail.next_record(at, .ManualEdit, edited, after.clone(), transitions.clone())
+    let record = trail.next_record(at, .ManualEdit, edited, after.clone(), transitions.clone(), tasks)
     let grown = persist(move trail, edited, record) catch {
         error => fail edit_failure(error),
     }
@@ -112,9 +115,9 @@ priv fn edit_failure(error: AppError) -> AppError {
     error.clone()
 }
 
-// 見直しの判定が変えるのは決定だけなので、手で編集された手法のファイルは書き直さない
+// 見直しの判定が変えるのは決定だけなので、手で編集された手法と計画のファイルは書き直さない
 priv fn with_decisions(edited: maat.history.Sources, written: maat.history.Sources) -> maat.history.Sources {
-    maat.history.Sources.new(written.decisions().to_owned(), edited.rdra().to_owned())
+    maat.history.Sources.new(written.decisions().to_owned(), edited.rdra().to_owned(), edited.plan().to_owned())
 }
 
 priv fn persist(
@@ -155,8 +158,9 @@ priv fn commit(
     move workspace: maat.workspace.Workspace,
     move after: maat.history.Sources,
     move transitions: Vec<maat.core.HistoryRecord>,
+    move tasks: Vec<maat.plan.TaskRecord>,
 ) -> Snapshot needs { ModelStore, HistoryStore } fails { AppError } {
-    let record = session.trail.next_record(at, action, session.sources, after, transitions.clone())
+    let record = session.trail.next_record(at, action, session.sources, after, transitions.clone(), tasks)
     let _ = persist(session.trail.clone(), session.sources, record)?
     Snapshot.new(record.sequence(), workspace, transitions)
 }

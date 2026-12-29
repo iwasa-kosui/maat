@@ -1,0 +1,259 @@
+namespace maat.plan
+
+@derive(Copy, std.Eq, std.Show)
+pub enum TaskStatus {
+    NotStarted,
+    InProgress,
+    Done,
+    Cancelled,
+}
+
+@derive(std.Eq, std.Show)
+pub enum Progress {
+    NotStarted,
+    InProgress,
+    Done(Date),
+    Cancelled(maat.core.Prose),
+}
+
+pub fn Progress.status(progress: Progress) -> TaskStatus {
+    match progress {
+        .NotStarted => .NotStarted,
+        .InProgress => .InProgress,
+        .Done(_) => .Done,
+        .Cancelled(_) => .Cancelled,
+    }
+}
+
+@derive(std.Eq, std.Show)
+pub struct TaskContent {
+    pub id: TaskId
+    pub name: maat.core.DisplayName
+    pub description: Option<maat.core.Prose> = .None
+    pub epic: Option<EpicId> = .None
+    pub based_on: Option<maat.core.QuestionId> = .None
+    pub milestone: Option<MilestoneId> = .None
+    pub assignee: Option<Assignee> = .None
+    pub start: Option<Date> = .None
+    pub due: Option<Date> = .None
+    pub after: Vec<TaskId> = []
+    pub touches: Vec<maat.core.ElementRef> = []
+}
+
+// seen は利用者が編集を始めた時の値、next は利用者が入力した値
+@derive(Copy, std.Eq, std.Show)
+pub struct Revision<T> {
+    pub seen: T
+    pub next: T
+}
+
+// 利用者が編集した項目だけを持つ
+@derive(std.Eq, std.Show)
+pub struct ScheduleRevision {
+    pub assignee: Option<Revision<Option<Assignee>>> = .None
+    pub start: Option<Revision<Option<Date>>> = .None
+    pub due: Option<Revision<Option<Date>>> = .None
+}
+
+@derive(std.Eq, std.Show)
+pub enum CurrentValue {
+    Assignee(Option<Assignee>),
+    Start(Option<Date>),
+    Due(Option<Date>),
+}
+
+@derive(std.Eq, std.Show)
+pub struct ScheduleClash { pub current: Vec<CurrentValue> }
+
+pub fn TaskContent.rescheduled(
+    move content: TaskContent,
+    revision: ScheduleRevision,
+) -> TaskContent fails { ScheduleClash } {
+    let current: Vec<CurrentValue> = []
+    let assignee = content.assignee.clone()
+    if revised(content.assignee, revision.assignee) is .Some(value) {
+        assignee = value.clone()
+    } else {
+        current.push(.Assignee(content.assignee.clone()))
+    }
+    let start = content.start.clone()
+    if revised(content.start, revision.start) is .Some(value) {
+        start = value.clone()
+    } else {
+        current.push(.Start(content.start.clone()))
+    }
+    let due = content.due.clone()
+    if revised(content.due, revision.due) is .Some(value) {
+        due = value.clone()
+    } else {
+        current.push(.Due(content.due.clone()))
+    }
+    if !current.is_empty() { fail ScheduleClash { current } }
+    let next = content
+    next.assignee = assignee
+    next.start = start
+    next.due = due
+    next
+}
+
+// .None は、編集を始めた後に別の値へ変わっていて上書きできないことを表す
+priv fn revised<T: std.Eq + std.Clone>(current: T, revision: Option<Revision<T>>) -> Option<T> {
+    let .Some(edit) = revision else { return .Some(current.clone()) }
+    if edit.next == edit.seen { return .Some(current.clone()) }
+    if current != edit.seen && current != edit.next { return .None }
+    .Some(edit.next.clone())
+}
+
+@derive(std.Eq, std.Show)
+pub struct NotStarted { priv content: TaskContent }
+
+pub fn NotStarted.start(move state: NotStarted) -> InProgress { InProgress { content: state.content.clone() } }
+
+pub fn NotStarted.complete(move state: NotStarted, move on: Date) -> Done { Done { content: state.content.clone(), on } }
+
+pub fn NotStarted.cancel(move state: NotStarted, move reason: maat.core.Prose) -> Cancelled {
+    Cancelled { content: state.content.clone(), reason }
+}
+
+@derive(std.Eq, std.Show)
+pub struct InProgress { priv content: TaskContent }
+
+pub fn InProgress.suspend(move state: InProgress) -> NotStarted { NotStarted { content: state.content.clone() } }
+
+pub fn InProgress.complete(move state: InProgress, move on: Date) -> Done { Done { content: state.content.clone(), on } }
+
+pub fn InProgress.cancel(move state: InProgress, move reason: maat.core.Prose) -> Cancelled {
+    Cancelled { content: state.content.clone(), reason }
+}
+
+@derive(std.Eq, std.Show)
+pub struct Done {
+    priv content: TaskContent
+    priv on: Date
+}
+
+pub fn Done.on(state: Done) -> view Date { state.on }
+
+pub fn Done.reopen(move state: Done) -> InProgress { InProgress { content: state.content.clone() } }
+
+@derive(std.Eq, std.Show)
+pub struct Cancelled {
+    priv content: TaskContent
+    priv reason: maat.core.Prose
+}
+
+pub fn Cancelled.reason(state: Cancelled) -> view maat.core.Prose { state.reason }
+
+pub fn Cancelled.revive(move state: Cancelled) -> NotStarted { NotStarted { content: state.content.clone() } }
+
+@derive(std.Eq, std.Show)
+pub enum Task {
+    NotStarted(NotStarted),
+    InProgress(InProgress),
+    Done(Done),
+    Cancelled(Cancelled),
+}
+
+pub fn Task.new(move content: TaskContent) -> Task fails { PlanViolation } {
+    require_content(content)?
+    .NotStarted(NotStarted { content })
+}
+
+pub fn Task.restore(move content: TaskContent, move progress: Progress) -> Task fails { PlanViolation } {
+    require_content(content)?
+    with_progress(move content, move progress)
+}
+
+pub fn Task.content(task: Task) -> view TaskContent {
+    match task {
+        .NotStarted(state) => state.content,
+        .InProgress(state) => state.content,
+        .Done(state) => state.content,
+        .Cancelled(state) => state.content,
+    }
+}
+
+pub fn Task.progress(task: Task) -> Progress {
+    match task {
+        .NotStarted(_) => .NotStarted,
+        .InProgress(_) => .InProgress,
+        .Done(state) => .Done(state.on.clone()),
+        .Cancelled(state) => .Cancelled(state.reason.clone()),
+    }
+}
+
+pub fn Task.status(task: Task) -> TaskStatus { task.progress().status() }
+
+pub fn Task.revise(move task: Task, move content: TaskContent) -> Task fails { PlanViolation } {
+    require_content(content)?
+    let progress = task.progress()
+    with_progress(move content, move progress)
+}
+
+pub fn Task.advance(move task: Task, move to: Progress) -> Task fails { PlanViolation } {
+    let refused: PlanViolation = .Refused { task: task.content().id.clone(), from: task.status(), to: to.status() }
+    match task {
+        .NotStarted(state) => match to {
+            .InProgress => .InProgress(NotStarted.start(state.clone())),
+            .Done(on) => .Done(NotStarted.complete(state.clone(), on.clone())),
+            .Cancelled(reason) => .Cancelled(NotStarted.cancel(state.clone(), reason.clone())),
+            .NotStarted => fail refused,
+        },
+        .InProgress(state) => match to {
+            .NotStarted => .NotStarted(InProgress.suspend(state.clone())),
+            .Done(on) => .Done(InProgress.complete(state.clone(), on.clone())),
+            .Cancelled(reason) => .Cancelled(InProgress.cancel(state.clone(), reason.clone())),
+            .InProgress => fail refused,
+        },
+        .Done(state) => match to {
+            .InProgress => .InProgress(Done.reopen(state.clone())),
+            _ => fail refused,
+        },
+        .Cancelled(state) => match to {
+            .NotStarted => .NotStarted(Cancelled.revive(state.clone())),
+            _ => fail refused,
+        },
+    }
+}
+
+priv fn with_progress(move content: TaskContent, move progress: Progress) -> Task {
+    match progress {
+        .NotStarted => .NotStarted(NotStarted { content }),
+        .InProgress => .InProgress(InProgress { content }),
+        .Done(on) => .Done(Done { content, on: on.clone() }),
+        .Cancelled(reason) => .Cancelled(Cancelled { content, reason: reason.clone() }),
+    }
+}
+
+priv fn require_content(content: TaskContent) fails { PlanViolation } {
+    if first_repeated(content.after) is .Some(found) { fail .Duplicate(.Task(found.clone())) }
+    if first_repeated(content.touches) is .Some(found) { fail .Duplicate(.Element(found.clone())) }
+    if content.start is .Some(start) && content.due is .Some(due) && start > due {
+        fail .StartsAfterDue { task: content.id.clone(), start: start.clone(), due: due.clone() }
+    }
+}
+
+@derive(std.Eq, std.Show)
+pub struct TaskRecord {
+    priv at: maat.core.Timestamp
+    priv task: TaskId
+    priv from: Progress
+    priv to: Progress
+}
+
+pub fn TaskRecord.restore(
+    at: maat.core.Timestamp,
+    move task: TaskId,
+    move from: Progress,
+    move to: Progress,
+) -> TaskRecord {
+    TaskRecord { at, task, from, to }
+}
+
+pub fn TaskRecord.at(record: TaskRecord) -> maat.core.Timestamp { record.at }
+
+pub fn TaskRecord.task(record: TaskRecord) -> view TaskId { record.task }
+
+pub fn TaskRecord.from(record: TaskRecord) -> view Progress { record.from }
+
+pub fn TaskRecord.to(record: TaskRecord) -> view Progress { record.to }

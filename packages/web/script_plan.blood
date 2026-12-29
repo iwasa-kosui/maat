@@ -1,0 +1,436 @@
+namespace maat.web
+
+priv const PLAN_JS: str = r##"import { h, icon, render } from "./dom.js";
+import { drawing, fit, framed } from "./center.js";
+
+const STATUS = { "not-started": "未着手", "in-progress": "進行中", done: "完了", cancelled: "中止" };
+const DECISION = { considering: "検討中", decided: "決定済み", "needs-review": "見直しが必要", withdrawn: "取り下げ" };
+const MOVES = { "not-started": "未着手に戻す", "in-progress": "進行中にする", done: "完了にする", cancelled: "中止する" };
+const TIME = new Intl.DateTimeFormat("ja-JP", { dateStyle: "long", timeStyle: "short" });
+const SHOWN_NOTICES = 3;
+
+const moveLabel = (from, to) => (from === "done" && to === "in-progress" ? "進行中に戻す" : MOVES[to]);
+
+const stateMark = (status) =>
+  h("span", { class: "state " + status, role: "img", "aria-label": STATUS[status] || "タスクなし" }, icon(STATUS[status] ? status : "not-started"));
+
+const decisionMark = (status) => h("span", { class: "mark " + status, role: "img", "aria-label": DECISION[status] }, icon(status));
+
+const link = (key, label, onclick, leading) =>
+  h("button", { type: "button", class: "link", "data-key": key, onclick }, leading, h("span", {}, label));
+
+function day(plan, iso) {
+  const [year, month, date] = iso.split("-").map(Number);
+  const short = `${month}月${date}日`;
+  return year === Number(plan.today.slice(0, 4)) ? short : `${year}年${short}`;
+}
+
+function period(plan, start, due) {
+  if (!start && !due) return "日付 未定";
+  return `${start ? day(plan, start) : "未定"}〜${due ? day(plan, due) : "未定"}`;
+}
+
+function warnings(messages) {
+  if (!messages.length) return null;
+  return h("ul", { class: "warnings", "aria-label": "注意" }, messages.map((message) => h("li", {}, icon("alert", 14), h("span", {}, message))));
+}
+
+function statusControl(task, ui, actions) {
+  const open = ui.menu === task.id;
+  return h("div", { class: "state-control" },
+    h("button", {
+      type: "button", class: "state-button state " + task.status, "data-key": "status:" + task.id, "aria-expanded": String(open),
+      "aria-label": `状態: ${STATUS[task.status]}。「${task.name}」の状態を変更`, title: STATUS[task.status],
+      disabled: ui.working || !task.moves.length, onclick: () => actions.toggleMenu(task.id),
+    }, icon(task.status, 20)),
+    open && h("div", { class: "state-menu", role: "group", "aria-label": "状態の変更" }, task.moves.map((to) =>
+      h("button", { type: "button", "data-key": `move:${task.id}:${to}`, onclick: () => actions.move(task.id, to) },
+        h("span", { class: "state " + to }, icon(to)), h("span", {}, moveLabel(task.status, to))))));
+}
+
+function cancelForm(task, ui, actions) {
+  if (ui.cancelling !== task.id) return null;
+  return h("form", { class: "form inline", onsubmit: (event) => { event.preventDefault(); actions.cancelTask(task.id); } },
+    h("label", {}, "中止の理由", h("textarea", { rows: "2", required: true, "data-key": "cancel-reason", value: ui.cancelReason, oninput: (event) => { ui.cancelReason = event.target.value; } })),
+    h("div", { class: "actions" },
+      h("button", { type: "submit", class: "button primary", "data-key": "cancel-save", disabled: ui.working }, "中止する"),
+      h("button", { type: "button", class: "button", "data-key": "cancel-close", onclick: () => actions.closeCancel(task.id) }, "閉じる")));
+}
+
+function scheduleForm(task, ui, actions) {
+  const edits = ui.drafts.get(task.id) || {};
+  const field = (name, label, type) =>
+    h("label", {}, label, h("input", {
+      type, "data-key": `${name}:${task.id}`, value: name in edits ? edits[name].next : task[name],
+      min: type === "date" ? "1970-01-01" : null, max: type === "date" ? "2199-12-31" : null,
+      oninput: (event) => actions.draft(task, name, event.target.value),
+    }));
+  return h("form", { class: "schedule", "aria-label": "担当者と日付", onsubmit: (event) => { event.preventDefault(); actions.save(task); } },
+    field("assignee", "担当者", "text"),
+    field("start", "開始日", "date"),
+    field("due", "期限", "date"),
+    h("button", { type: "submit", class: "button", "data-key": "save:" + task.id, disabled: ui.working }, "保存"));
+}
+
+function taskRow(task, plan, ui, actions) {
+  const open = ui.editing === task.id;
+  return h("li", { class: "task " + task.status },
+    statusControl(task, ui, actions),
+    h("div", { class: "task-body" },
+      h("button", { type: "button", class: "task-name", "data-key": "row:" + task.id, "aria-expanded": String(open), onclick: () => actions.toggleRow(task.id) }, task.name),
+      h("div", { class: "task-meta" },
+        h("span", {}, task.assignee ? "担当 " + task.assignee : "担当 未定"),
+        h("span", {}, period(plan, task.start, task.due)),
+        task.epic ? h("span", {}, task.epic.name) : null),
+      warnings(task.attentions),
+      cancelForm(task, ui, actions),
+      open && scheduleForm(task, ui, actions),
+      open && h("button", { type: "button", class: "button quiet", "data-key": "detail:" + task.id, onclick: () => actions.openTask(task.id) }, "詳細を表示")));
+}
+
+const tasksOf = (plan, ids) => ids.map((id) => plan.tasks.find((task) => task.id === id)).filter(Boolean);
+
+function taskList(plan, ui, actions) {
+  const { epic, question, attention } = ui.view;
+  const rows = plan.tasks.filter((task) =>
+    (!epic || task.epic?.id === epic) && (!question || task.basis.some((basis) => basis.id === question)) && (!attention || task.attentions.length));
+  if (!rows.length) {
+    return h("div", { class: "empty" }, plan.tasks.length ? "該当するタスクはありません" : "タスクはまだありません。対話で追加できます。");
+  }
+  return h("ul", { class: "tasks" }, rows.map((task) => taskRow(task, plan, ui, actions)));
+}
+
+function basisList(basis, actions) {
+  if (!basis.length) return "なし";
+  return h("ul", {}, basis.map((found) =>
+    h("li", {}, link("basis:" + found.id, found.title, () => actions.selectQuestion(found.id), decisionMark(found.status)))));
+}
+
+function taskLinks(prefix, tasks, actions) {
+  if (!tasks.length) return "なし";
+  return h("ul", {}, tasks.map((task) =>
+    h("li", {}, link(`${prefix}:${task.id}`, task.name, () => actions.openTask(task.id), stateMark(task.status)))));
+}
+
+const fact = (term, ...content) => [h("dt", {}, term), h("dd", {}, ...content)];
+
+function steps(task, plan) {
+  if (!task.history.length) return h("p", { class: "muted" }, "状態の変更はありません");
+  return h("ol", { class: "steps" }, [...task.history].reverse().map((step) =>
+    h("li", {},
+      h("time", { datetime: new Date(step.at).toISOString() }, TIME.format(step.at)),
+      h("span", {}, `${STATUS[step.from]} → ${STATUS[step.to]}`),
+      step.done_on ? h("span", { class: "muted" }, "完了日 " + day(plan, step.done_on)) : null,
+      step.reason ? h("span", { class: "muted" }, "理由: " + step.reason) : null)));
+}
+
+function taskDetail(task, plan, state, ui, actions) {
+  const names = new Set(state.elements.map((element) => element.id));
+  return h("article", { class: "detail" },
+    h("div", { class: "detail-head" }, statusControl(task, ui, actions), warnings(task.attentions)),
+    cancelForm(task, ui, actions),
+    scheduleForm(task, ui, actions),
+    h("dl", { class: "facts" },
+      task.description ? fact("説明", task.description) : null,
+      task.done_on ? fact("完了日", day(plan, task.done_on)) : null,
+      task.reason ? fact("中止の理由", task.reason) : null,
+      fact("基づく決定", basisList(task.basis, actions)),
+      fact("エピック", task.epic ? link("epic:" + task.epic.id, task.epic.name, () => actions.openEpic(task.epic.id)) : "なし"),
+      task.theme ? fact("テーマ", task.theme.name) : null,
+      task.milestone ? fact("マイルストーン", task.milestone.name) : null,
+      fact("先行タスク", taskLinks("before", task.predecessors, actions)),
+      fact("後続タスク", taskLinks("after", task.successors, actions)),
+      task.touches.length ? fact("対象の要素", h("ul", {}, task.touches.map((element) =>
+        h("li", {}, names.has(element.id)
+          ? link("element:" + element.id, element.name, () => actions.showImpact(element.id), h("small", {}, element.label))
+          : element.name + "（定義なし）")))) : null),
+    h("section", {}, h("h2", {}, "履歴"), steps(task, plan)));
+}
+
+function progress(done, total) {
+  if (!total) return "タスクなし";
+  return h("span", { class: "progress" },
+    h("progress", { max: String(total), value: done, "aria-hidden": "true" }),
+    h("span", {}, `${done}/${total}件完了`));
+}
+
+function bounds(plan, start, due) {
+  if (start.state === "unset" && due.state === "unset") return "未定";
+  const text = (bound) => (bound.state === "unset" ? "未定" : day(plan, bound.date));
+  const tentative = start.state === "tentative" || due.state === "tentative";
+  return `${text(start)}〜${text(due)}${tentative ? "（日付が未定のタスクを含む）" : ""}`;
+}
+
+function epicDetail(epic, plan, ui, actions) {
+  const tasks = tasksOf(plan, epic.tasks);
+  return h("article", { class: "detail" },
+    warnings(epic.attentions),
+    h("dl", { class: "facts" },
+      epic.aim ? fact("狙い", epic.aim) : null,
+      fact("テーマ", epic.theme ? epic.theme.name : "なし"),
+      fact("基づく決定", basisList(epic.basis, actions)),
+      fact("進捗", stateMark(epic.standing), progress(epic.done, epic.total)),
+      fact("期間", bounds(plan, epic.start, epic.due)),
+      epic.milestone ? fact("マイルストーン", epic.milestone.name) : null),
+    h("section", {}, h("h2", {}, "属するタスク"),
+      tasks.length ? h("ul", { class: "tasks" }, tasks.map((task) => taskRow(task, plan, ui, actions))) : h("p", { class: "muted" }, "タスクはまだありません")));
+}
+
+function omissions(content, actions) {
+  const parts = [["エピック", content.omitted_epics, "件"], ["タスク", content.omitted_tasks, "件"], ["マイルストーン", content.omitted_milestones, "件"], ["依存関係の線", content.omitted_dependencies, "本"]]
+    .filter(([, count]) => count)
+    .map(([name, count, unit]) => `${name}${count}${unit}`);
+  return [
+    parts.length ? h("p", { class: "omitted" }, `図の上限を超えたため、${parts.join("、")}を省いています`) : null,
+    content.loose ? h("p", { class: "omitted" }, `エピックのないタスク${content.loose}件は、この図に表示していません。`,
+      h("button", { type: "button", class: "inline-link", "data-key": "loose", onclick: () => actions.showTasks() }, "タスクの一覧を表示")) : null,
+  ];
+}
+
+function roadmap(content, actions) {
+  if (content.kind === "loading") return [];
+  if (content.kind !== "drawing") return [h("div", { class: "empty" }, content.message)];
+  const svg = drawing(content.svg, (id) => {
+    const [kind, key] = id.split(":");
+    if (kind === "task") return { suffix: "。詳細を表示", run: () => actions.openTask(key) };
+    if (kind === "epic") return { suffix: "。詳細を表示", run: () => actions.openEpic(key) };
+    return null;
+  });
+  svg.classList.add("roadmap");
+  return [...omissions(content, actions), framed(content.title, svg)];
+}
+
+const missing = () => h("div", { class: "empty" }, "この項目は削除されました");
+
+function screen(content, state, plan, ui, actions) {
+  const view = ui.view;
+  if (view.screen === "roadmap") return roadmap(content, actions);
+  if (view.screen === "tasks") return taskList(plan, ui, actions);
+  if (view.screen === "task") {
+    const task = plan.tasks.find((found) => found.id === view.id);
+    return task ? taskDetail(task, plan, state, ui, actions) : missing();
+  }
+  const epic = plan.epics.find((found) => found.id === view.id);
+  return epic ? epicDetail(epic, plan, ui, actions) : missing();
+}
+
+export function renderPlanStage(container, content, state, plan, ui, actions) {
+  const signature = ui.view.screen === "roadmap"
+    ? ["plan", content, ui.view]
+    : ["plan", plan, ui.view, ui.menu, ui.cancelling, ui.editing, ui.working, state.elements];
+  const changed = render(container, signature, () => screen(content, state, plan, ui, actions));
+  if (!changed) return;
+  fit(container);
+  const canvas = container.querySelector(".canvas");
+  if (canvas && ui.view.scroll) [canvas.scrollLeft, canvas.scrollTop] = ui.view.scroll;
+}
+
+function heading(plan, view) {
+  if (view.screen === "roadmap") return "ロードマップ";
+  if (view.screen === "tasks") return "タスク";
+  const items = view.screen === "task" ? plan.tasks : plan.epics;
+  return items.find((item) => item.id === view.id)?.name || "";
+}
+
+const backLabel = (from) => (from?.screen === "roadmap" ? "ロードマップに戻る" : from?.screen === "epic" ? "エピックに戻る" : from?.screen === "task" ? "タスクの詳細に戻る" : from?.kind === "question" ? "問いに戻る" : "タスクの一覧に戻る");
+
+function scopeSelect(plan, view, actions) {
+  const options = (label, prefix, items) => items.length
+    ? h("optgroup", { label }, items.map((item) => h("option", { value: `${prefix}=${item.id}` }, item.name)))
+    : null;
+  const select = h("select", { "aria-label": "テーマかマイルストーンで絞り込み", "data-key": "scope", onchange: (event) => actions.scope(event.target.value) },
+    h("option", { value: "" }, "すべてのテーマ"),
+    options("テーマ", "theme", plan.themes),
+    options("マイルストーン", "milestone", plan.milestones));
+  select.value = view.scope || "";
+  return select;
+}
+
+function controls(plan, content, view, actions) {
+  if (view.screen === "roadmap") {
+    const shown = view.detail || content.detail;
+    return [
+      h("div", { class: "segment", role: "group", "aria-label": "詳細度" }, [["epics", "エピックまで"], ["tasks", "タスクまで"]].map(([detail, label]) =>
+        h("button", { type: "button", class: "tab", "data-key": "detail:" + detail, "aria-pressed": String(shown === detail), onclick: () => actions.detail(detail) }, label))),
+      scopeSelect(plan, view, actions),
+    ];
+  }
+  if (view.screen === "tasks") {
+    const select = h("select", { "aria-label": "エピックで絞り込み", "data-key": "epic-filter", onchange: (event) => actions.filter({ epic: event.target.value }) },
+      h("option", { value: "" }, "すべてのエピック"),
+      plan.epics.map((epic) => h("option", { value: epic.id }, epic.name)));
+    select.value = view.epic || "";
+    const question = view.question && plan.work.find((work) => work.question === view.question);
+    return [
+      question ? h("button", { type: "button", class: "chip", "data-key": "question-filter", "aria-label": "決定による絞り込みを解除", onclick: () => actions.filter({ question: "" }) },
+        h("span", {}, "決定で絞り込み中"), h("span", { "aria-hidden": "true" }, "×")) : null,
+      select,
+      h("button", { type: "button", class: "tab toggle", "data-key": "attention-filter", "aria-pressed": String(Boolean(view.attention)), onclick: () => actions.filter({ attention: !view.attention }) }, "注意があるもの"),
+    ];
+  }
+  return [h("button", { type: "button", class: "back", "data-key": "back", onclick: actions.back }, backLabel(view.from))];
+}
+
+export function renderPlanHead(title, tabs, plan, ui, actions, content) {
+  const text = heading(plan, ui.view);
+  render(title, text, () => [document.createTextNode(text)]);
+  const options = [plan.themes.map((t) => [t.id, t.name]), plan.milestones.map((m) => [m.id, m.name]), plan.epics.map((e) => [e.id, e.name])];
+  render(tabs, ["plan", ui.view, content.detail, options], () => controls(plan, content, ui.view, actions));
+}
+
+export function renderPlanNotices(container, plan, ui, actions) {
+  const shown = ["roadmap", "tasks"].includes(ui.view.screen) ? plan.notices : [];
+  render(container, ["notices", shown, ui.allNotices], () => {
+    if (!shown.length) return [];
+    const open = {
+      task: actions.openTask,
+      epic: actions.openEpic,
+      question: actions.selectQuestion,
+    };
+    const listed = ui.allNotices ? shown : shown.slice(0, SHOWN_NOTICES);
+    return [h("section", { class: "panel notices", "aria-label": "注意" },
+      h("h2", {}, h("span", {}, "注意"), h("span", { class: "count" }, String(shown.length))),
+      h("ul", {}, listed.map((notice, index) =>
+        h("li", {}, h("button", { type: "button", "data-key": "notice:" + index, onclick: () => open[notice.target](notice.id) },
+          icon("alert", 14), h("span", {}, h("b", {}, notice.name), h("span", {}, notice.message)))))),
+      shown.length > SHOWN_NOTICES && h("button", { type: "button", class: "button quiet", "data-key": "notices-more", "aria-expanded": String(ui.allNotices), onclick: actions.toggleNotices },
+        ui.allNotices ? "一部を表示" : `残り${shown.length - SHOWN_NOTICES}件を表示`))];
+  });
+}
+
+export function decisionWork(question, state, plan, actions) {
+  const work = plan?.work.find((found) => found.question === question.id);
+  if (!work) return null;
+  const epics = work.epics.map((id) => plan.epics.find((epic) => epic.id === id)).filter(Boolean);
+  const own = tasksOf(plan, work.tasks).filter((task) => !epics.some((epic) => epic.id === task.epic?.id));
+  return h("section", { class: "work", "aria-label": "この決定を実行する作業" },
+    h("h3", {}, "実行する作業"),
+    work.total && epics.length + own.length > 1 ? progress(work.done, work.total) : null,
+    h("ul", {},
+      epics.map((epic) => h("li", {},
+        link("work:" + epic.id, epic.name, () => actions.openEpic(epic.id), stateMark(epic.standing)),
+        h("span", { class: "muted" }, epic.total ? `${epic.done}/${epic.total}件` : "タスクなし"))),
+      own.map((task) => h("li", {}, link("work-task:" + task.id, task.name, () => actions.openTask(task.id), stateMark(task.status))))),
+    work.tasks.length
+      ? h("button", { type: "button", class: "button quiet", "data-key": "work-list", onclick: () => actions.showTasks({ question: question.id }) }, "タスクの一覧を表示")
+      : h("button", { type: "button", class: "button", "data-key": "organize", disabled: !state.agent.configured, onclick: () => actions.organize(question.title) }, "作業を整理する"));
+}
+
+export function unfinishedWork(question, plan, actions) {
+  const work = plan?.work.find((found) => found.question === question.id);
+  const tasks = work ? tasksOf(plan, work.unfinished) : [];
+  if (!tasks.length) return null;
+  return h("section", { class: "affected", "aria-label": "影響する未完了のタスク" },
+    h("h2", {}, "影響する未完了のタスク"),
+    h("ul", {}, tasks.map((task) => h("li", {},
+      link("affected:" + task.id, task.name, () => actions.openTask(task.id), stateMark(task.status)),
+      h("span", { class: "muted" }, `${task.assignee ? "担当 " + task.assignee : "担当 未定"}・${period(plan, task.start, task.due)}`)))));
+}
+
+export function planActions({ ui, show, paint, operate, content, latest }) {
+  const close = () => {
+    ui.menu = ui.cancelling = ui.editing = null;
+  };
+  const focus = (key) => document.querySelector(`[data-key="${CSS.escape(key)}"]`)?.focus({ preventScroll: true });
+  const open = (next) => {
+    close();
+    show({ kind: "plan", ...next });
+    content.scrollTop = 0;
+    content.focus({ preventScroll: true });
+    content.scrollIntoView({ block: "nearest" });
+  };
+  const move = async (task, status, extra) => {
+    ui.menu = null;
+    const done = await operate("/api/task/status", { task, status, ...extra }, false);
+    if (done) ui.cancelling = null;
+    paint();
+    focus(ui.cancelling === task ? "cancel-reason" : "status:" + task);
+  };
+  // 図に戻るときのために、表示していた位置を残す
+  const origin = () => {
+    const canvas = ui.view.screen === "roadmap" && document.querySelector("#stage .canvas");
+    return canvas ? { ...ui.view, scroll: [canvas.scrollLeft, canvas.scrollTop] } : ui.view;
+  };
+  return {
+    showRoadmap: () => open({ screen: "roadmap" }),
+    showTasks: (filter) => open({ screen: "tasks", ...filter }),
+    openTask: (id) => open({ screen: "task", id, from: origin() }),
+    openEpic: (id) => open({ screen: "epic", id, from: origin() }),
+    back() {
+      const from = ui.view.from;
+      close();
+      show(from || { kind: "plan", screen: "tasks" });
+      content.focus({ preventScroll: true });
+    },
+    detail: (detail) => show({ ...ui.view, detail }),
+    scope: (scope) => show({ ...ui.view, scope }),
+    filter(change) {
+      close();
+      show({ ...ui.view, ...change });
+      if (change.question === "") focus("epic-filter");
+    },
+    toggleMenu(task) {
+      ui.menu = ui.menu === task ? null : task;
+      paint();
+    },
+    closeMenu(refocus) {
+      const task = ui.menu;
+      ui.menu = null;
+      paint();
+      if (refocus) focus("status:" + task);
+    },
+    move(task, status) {
+      if (status !== "cancelled") return move(task, status);
+      ui.menu = null;
+      ui.cancelling = task;
+      ui.cancelReason = "";
+      paint();
+      focus("cancel-reason");
+    },
+    cancelTask: (task) => move(task, "cancelled", { reason: ui.cancelReason }),
+    closeCancel(task) {
+      ui.cancelling = null;
+      paint();
+      focus("status:" + task);
+    },
+    toggleRow(task) {
+      ui.editing = ui.editing === task ? null : task;
+      ui.drafts.clear();
+      paint();
+    },
+    draft(task, name, value) {
+      const edits = { ...ui.drafts.get(task.id) };
+      const seen = name in edits ? edits[name].seen : task[name];
+      if (value === seen) delete edits[name];
+      else edits[name] = { seen, next: value };
+      ui.drafts.set(task.id, edits);
+    },
+    async save(task) {
+      const edits = ui.drafts.get(task.id) || {};
+      let clashed = false;
+      const done = await operate("/api/task/schedule", { task: task.id, ...edits }, false, (error) => {
+        clashed = error.code === "schedule-clash";
+      });
+      if (done) ui.drafts.delete(task.id);
+      // 競合を知らせた後の保存は、利用者が確認した上書きとして扱う
+      const current = clashed && latest(task.id);
+      if (current) for (const name in edits) edits[name].seen = current[name];
+      paint();
+      focus("save:" + task.id);
+    },
+    toggleNotices() {
+      ui.allNotices = !ui.allNotices;
+      paint();
+    },
+  };
+}
+
+export function startPlan(ui, actions) {
+  document.addEventListener("click", (event) => {
+    if (ui.menu && event.target.isConnected && !event.target.closest(".state-control")) actions.closeMenu(false);
+  });
+  document.addEventListener("keydown", (event) => {
+    if (event.key === "Escape" && ui.menu) actions.closeMenu(true);
+  });
+}
+"##

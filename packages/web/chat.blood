@@ -14,14 +14,16 @@ priv struct ChatStatus {
 }
 
 priv struct ChatState {
-    pending: Option<str>
+    pending: Option<maat.app.Message>
     closed: bool
     status: ChatStatus
 }
 
 priv shareable service ChatDesk {
-    fn submit(text: str) -> bool;
-    fn take() -> Option<str>;
+    fn claim() -> bool;
+    fn release();
+    fn submit(prompt: maat.app.Message);
+    fn take() -> Option<maat.app.Message>;
     fn closed() -> bool;
     fn close();
     fn append(fragment: str) -> WireFragment;
@@ -37,10 +39,16 @@ priv layer LiveChatDesk: ChatDesk {
         status: ChatStatus { busy: false, draft: "", failure: "", reply: 0, fragments: 0, unrecorded: [] },
     })
 
-    fn submit(text: str) -> bool {
-        std.sync.Shared.with_mutex(state, { mut s => accept(mut s, text) })
+    fn claim() -> bool {
+        std.sync.Shared.with_mutex(state, { mut s => claimed(mut s) })
     }
-    fn take() -> Option<str> {
+    fn release() {
+        std.sync.Shared.with_mutex(state, { mut s => s.status.busy = false })
+    }
+    fn submit(prompt: maat.app.Message) {
+        std.sync.Shared.with_mutex(state, { mut s => s.pending = .Some(prompt.clone()) })
+    }
+    fn take() -> Option<maat.app.Message> {
         std.sync.Shared.with_mutex(state, { mut s => std.mem.replace(mut s.pending, .None) })
     }
     fn closed() -> bool {
@@ -70,9 +78,8 @@ priv layer LiveChatDesk: ChatDesk {
     }
 }
 
-priv fn accept(mut state: ChatState, text: str) -> bool {
+priv fn claimed(mut state: ChatState) -> bool {
     if state.status.busy { return false }
-    state.pending = .Some(text.clone())
     state.status = ChatStatus { busy: true, draft: "", failure: "", reply: state.status.reply + 1, fragments: 0, unrecorded: [] }
     true
 }
@@ -114,12 +121,12 @@ priv layer HubFeed: maat.app.ReplyFeed needs { ChatDesk, http.SseHub } {
     }
 }
 
-priv fn answer(utterance: maat.core.Prose)
+priv fn answer(prompt: maat.app.Message)
     needs { maat.app.Agent, maat.app.HostedAgent, maat.app.HostedTurns, maat.app.AgentDesk, maat.app.ConversationStore, maat.app.TurnStore, maat.app.ReplyFeed, maat.app.Backoff, maat.app.Identifiers, maat.app.Timekeeper, ChatDesk, http.SseHub }
 {
     let hosted = maat.app.HostedAgent.partner() is .ClaudeCode { .. }
     let outcome = try {
-        if hosted { maat.app.converse_hosted(utterance)? } else { maat.app.converse(utterance)? }
+        if hosted { maat.app.respond_hosted(prompt)? } else { maat.app.respond(prompt)? }
     }
     match move outcome {
         .Ok(result) => ChatDesk.settle(result_message(result)),
@@ -155,12 +162,8 @@ priv fn serve_chat()
 {
     while !ChatDesk.closed() {
         let taken = ChatDesk.take()
-        if taken is .Some(text) {
-            let parsed = try maat.core.Prose.parse(text)
-            match move parsed {
-                .Ok(utterance) => answer(utterance),
-                .Err(_) => ChatDesk.settle(""),
-            }
+        if taken is .Some(prompt) {
+            answer(prompt)
         } else {
             std.sys.Clock.sleep(std.time.millis(50))
         }
