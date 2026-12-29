@@ -1,0 +1,138 @@
+namespace maat.dsl.assembler
+
+@derive(std.Eq, std.Show)
+pub struct RdraRejection {
+    pub span: maat.dsl.lexer.Span
+    pub violation: maat.rdra.Violation
+}
+
+pub fn assemble_rdra(
+    tree: maat.rdra.dsl.Tree,
+) -> maat.dsl.Document<maat.rdra.Model, maat.rdra.dsl.Anchor> fails { RdraRejection } {
+    let model = maat.rdra.Model.empty()
+    for block in tree.blocks {
+        let built = element(block)?
+        model = maat.rdra.Model.add(move model, move built) catch {
+            violation => fail RdraRejection { span: block.id.span, violation: violation.clone() },
+        }
+    }
+    for block in tree.blocks {
+        for line in block.lines {
+            let operations = operations_of(line)?
+            let written = !operations.items().is_empty()
+            let .Some(link) = line.link(block.kind.value, move operations) else { continue }
+            let span = target_span(line, block.span)
+            if written && !(link is .Access { .. }) {
+                fail RdraRejection {
+                    span,
+                    violation: .NotAllowed { family: .Access, source: block.kind.value, target: .Information },
+                }
+            }
+            let relation = maat.rdra.Relation.new(block.id.value.clone(), link.clone())
+            model = maat.rdra.Model.relate(move model, move relation) catch {
+                violation => fail RdraRejection { span, violation: violation.clone() },
+            }
+        }
+    }
+    maat.dsl.Document.new(move model, tree.notes.clone())
+}
+
+priv fn element(block: maat.rdra.dsl.ElementBlock) -> maat.rdra.Element fails { RdraRejection } {
+    let description: Option<maat.core.Prose> = .None
+    let attributes: Vec<maat.rdra.AttributeName> = []
+    let attribute_spans: Vec<maat.dsl.lexer.Span> = []
+    let values: Vec<maat.rdra.VariationValue> = []
+    let value_spans: Vec<maat.dsl.lexer.Span> = []
+    for line in block.lines {
+        match line {
+            .Description(text) => description = .Some(text.value.clone()),
+            .Attribute(name) => {
+                attributes.push(name.value.clone())
+                attribute_spans.push(name.inner)
+            },
+            .Value(value) => {
+                values.push(value.value.clone())
+                value_spans.push(value.inner)
+            },
+            _ => {},
+        }
+    }
+    let body = maat.rdra.Body.empty(block.kind.value)
+    if block.kind.value == .State { body = .State(block.mark) }
+    if block.kind.value == .Information {
+        let built = maat.rdra.Attributes.new(attributes.clone()) catch {
+            violation => fail RdraRejection {
+                span: repeat_span(attribute_spans, attributes, violation, block.id.span),
+                violation: violation.clone(),
+            },
+        }
+        body = .Information(built)
+    }
+    if block.kind.value == .Variation {
+        let built = maat.rdra.Values.new(values.clone()) catch {
+            violation => fail RdraRejection {
+                span: value_repeat_span(value_spans, values, violation, block.id.span),
+                violation: violation.clone(),
+            },
+        }
+        body = .Variation(built)
+    }
+    maat.rdra.Element.new(block.id.value.clone(), block.name.value.clone(), move description, move body)
+}
+
+priv fn repeat_span(
+    spans: Vec<maat.dsl.lexer.Span>,
+    names: Vec<maat.rdra.AttributeName>,
+    violation: maat.rdra.Violation,
+    fallback: maat.dsl.lexer.Span,
+) -> maat.dsl.lexer.Span {
+    let span = fallback
+    if violation is .DuplicateAttribute(wanted) {
+        for index in 0..names.len() {
+            if names[index] == wanted { span = spans[index] }
+        }
+    }
+    span
+}
+
+priv fn value_repeat_span(
+    spans: Vec<maat.dsl.lexer.Span>,
+    values: Vec<maat.rdra.VariationValue>,
+    violation: maat.rdra.Violation,
+    fallback: maat.dsl.lexer.Span,
+) -> maat.dsl.lexer.Span {
+    let span = fallback
+    if violation is .DuplicateValue(wanted) {
+        for index in 0..values.len() {
+            if values[index] == wanted { span = spans[index] }
+        }
+    }
+    span
+}
+
+priv fn operations_of(line: maat.rdra.dsl.Line) -> maat.rdra.Operations fails { RdraRejection } {
+    let .Reference { operations, .. } = line else { return maat.rdra.Operations.empty() }
+    maat.rdra.Operations.new([name.value for name in operations]) catch {
+        violation => {
+            let span = operations[0].span
+            if violation is .DuplicateOperation(wanted) {
+                for name in operations {
+                    if name.value == wanted { span = name.span }
+                }
+            }
+            fail RdraRejection { span, violation: violation.clone() }
+        },
+    }
+}
+
+priv fn target_span(line: maat.rdra.dsl.Line, fallback: maat.dsl.lexer.Span) -> maat.dsl.lexer.Span {
+    match line {
+        .Description(_) => fallback,
+        .Attribute(_) => fallback,
+        .Value(_) => fallback,
+        .Reference { target, .. } => target.span,
+        .Uses(target) => target.span,
+        .Next { target, .. } => target.span,
+        .Transition { target, .. } => target.span,
+    }
+}

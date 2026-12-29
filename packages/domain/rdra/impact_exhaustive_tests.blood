@@ -1,0 +1,166 @@
+namespace maat.spec.rdra
+
+@derive(Copy)
+priv enum Way {
+    Down,
+    Up,
+    Across,
+}
+
+priv struct Hop {
+    from: maat.core.ElementRef
+    to: maat.core.ElementRef
+    way: Way
+}
+
+priv struct Shortest {
+    element: maat.core.ElementRef
+    length: u64
+}
+
+priv fn roll(mut seed: u64, bound: u64) -> u64 {
+    seed = seed * 48271 % 2147483647
+    seed % bound
+}
+
+priv fn random_model(mut seed: u64, kinds: Vec<maat.rdra.ElementKind>, size: u64, attempts: u64) -> maat.rdra.Model fails {
+    maat.core.InvalidId,
+    maat.core.BlankText,
+    maat.rdra.Violation,
+} {
+    let chosen: Vec<maat.rdra.ElementKind> = []
+    let ids: Vec<maat.core.ElementRef> = []
+    let model = maat.rdra.Model.empty()
+    for index in 0..size {
+        let kind = kinds[roll(mut seed, kinds.len())]
+        chosen.push(kind)
+        ids.push(id("x$index")?)
+        model = model.add(element("x$index", kind)?)?
+    }
+    let usecases: Vec<maat.core.ElementRef> = []
+    for index in 0..size {
+        if chosen[index] == .Usecase { usecases.push(ids[index].clone()) }
+    }
+    for _ in 0..attempts {
+        let from = roll(mut seed, size)
+        let to = roll(mut seed, size)
+        let link = maat.rdra.Link.reference(chosen[from], chosen[to], ids[to].clone(), maat.rdra.Operations.empty())
+        if chosen[from] == .State {
+            let trigger: Option<maat.core.ElementRef> = .None
+            if !usecases.is_empty() && roll(mut seed, 2) == 0 { trigger = .Some(usecases[roll(mut seed, usecases.len())].clone()) }
+            link = .Transit { state: ids[to].clone(), trigger }
+        }
+        let relation = maat.rdra.Relation.new(ids[from].clone(), link.clone())
+        let attempt = try model.clone().relate(move relation)
+        if attempt.ok() is .Some(next) { model = next.clone() }
+    }
+    model
+}
+
+priv fn hops_of(model: maat.rdra.Model) -> Vec<Hop> {
+    let hops: Vec<Hop> = []
+    for node in model.nodes() {
+        let source = node.element().id().to_owned()
+        for link in node.links() {
+            match link {
+                .Contain { child, .. } => {
+                    hops.push(Hop { from: source.clone(), to: child.clone(), way: .Down })
+                    hops.push(Hop { from: child.clone(), to: source.clone(), way: .Up })
+                },
+                .Transit { state, trigger } => {
+                    across(mut hops, source, state)
+                    if trigger is .Some(usecase) {
+                        across(mut hops, source, usecase)
+                        across(mut hops, state, usecase)
+                    }
+                },
+                _ => {
+                    for (_, target) in link_targets(link) { across(mut hops, source, target) }
+                },
+            }
+        }
+    }
+    hops
+}
+
+priv fn across(mut hops: Vec<Hop>, left: maat.core.ElementRef, right: maat.core.ElementRef) {
+    hops.push(Hop { from: left.clone(), to: right.clone(), way: .Across })
+    hops.push(Hop { from: right.clone(), to: left.clone(), way: .Across })
+}
+
+priv fn walk(hops: Vec<Hop>, mut path: Vec<maat.core.ElementRef>, climbed: bool, mut found: Vec<Shortest>) {
+    let here = path[path.len() - 1].clone()
+    for hop in hops {
+        if hop.from != here || path.contains(hop.to) { continue }
+        if climbed && hop.way is .Down { continue }
+        let length = path.len()
+        let at = (found.find_index { s => s.element == hop.to })
+        if at is .Some(index) {
+            if length < found[index].length { found[index] = Shortest { element: hop.to.clone(), length } }
+        } else {
+            found.push(Shortest { element: hop.to.clone(), length })
+        }
+        path.push(hop.to.clone())
+        walk(hops, mut path, hop.way is .Up, mut found)
+        let _ = try path.pop()
+    }
+}
+
+priv fn simple_paths(hops: Vec<Hop>, origin: maat.core.ElementRef) -> Vec<Shortest> {
+    let found: Vec<Shortest> = []
+    let path: Vec<maat.core.ElementRef> = [origin.clone()]
+    walk(hops, mut path, false, mut found)
+    found
+}
+
+test "every element on a path without repeats is reached, no farther than that path" {
+    let kinds: Vec<maat.rdra.ElementKind> = [.Context, .StateModel, .StateModel, .State, .State, .Information, .Information, .Usecase]
+    let seed: u64 = 1
+    let compared: u64 = 0
+    for _ in 0..1500 {
+        let model = random_model(mut seed, kinds, 9, 36)?
+        let hops = hops_of(model)
+        for node in model.nodes() {
+            let origin = node.element().id().to_owned()
+            let reached = model.impact([origin.clone()], maat.rdra.Distance.from_u64(99))
+            for expected in simple_paths(hops, origin) {
+                compared += 1
+                assert reached.any({ r => r.element() == expected.element && r.distance().to_u64() <= expected.length })
+            }
+        }
+    }
+    assert compared > 10000
+}
+
+test "containment alone never spreads from a child to its siblings" {
+    let kinds: Vec<maat.rdra.ElementKind> = [.Context, .StateModel, .State, .Information, .Business, .Buc, .Activity]
+    let seed: u64 = 7
+    let compared: u64 = 0
+    for _ in 0..500 {
+        let model = random_model(mut seed, kinds, 9, 60)?
+        let hops: Vec<Hop> = []
+        for hop in hops_of(model) {
+            if !(hop.way is .Across) { hops.push(Hop { from: hop.from.clone(), to: hop.to.clone(), way: if hop.way is .Up { .Up } else { .Down } }) }
+        }
+        let contained = maat.rdra.Model.empty()
+        for node in model.nodes() { contained = contained.add(node.element().to_owned())? }
+        for node in model.nodes() {
+            for link in node.links() {
+                if link is .Contain { .. } {
+                    contained = contained.relate(maat.rdra.Relation.new(node.element().id().to_owned(), link.clone()))?
+                }
+            }
+        }
+        for node in model.nodes() {
+            let origin = node.element().id().to_owned()
+            let reached = contained.impact([origin.clone()], maat.rdra.Distance.from_u64(99))
+            let expected = simple_paths(hops, origin)
+            assert reached.len() == expected.len()
+            for item in expected {
+                compared += 1
+                assert reached.any({ r => r.element() == item.element && r.distance().to_u64() == item.length })
+            }
+        }
+    }
+    assert compared > 1000
+}

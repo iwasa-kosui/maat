@@ -1,0 +1,138 @@
+namespace maat.spec.rdra
+
+priv fn pair(left: maat.rdra.ElementKind, right: maat.rdra.ElementKind) -> maat.rdra.Model fails {
+    maat.core.InvalidId,
+    maat.core.BlankText,
+    maat.rdra.Violation,
+} {
+    maat.rdra.Model.empty().add(element("x", left)?)?.add(element("y", right)?)?
+}
+
+priv fn listed(family: maat.rdra.Family, from: maat.rdra.ElementKind, to: maat.rdra.ElementKind) -> bool {
+    maat.rdra.Rule.table().any({ r => r.family == family && r.source == from && r.target == to })
+}
+
+test "relations are accepted exactly when the table lists them" {
+    let empty = maat.rdra.Operations.empty()
+    for from in maat.rdra.dsl.kinds() {
+        for to in maat.rdra.dsl.kinds() {
+            let model = pair(from, to)?
+            let reference = maat.rdra.Link.reference(from, to, id("y")?, empty.clone())
+            let allowed = listed(.Contain, from, to) || listed(.Use, from, to) || listed(.Access, from, to)
+            assert (try model.clone().relate(maat.rdra.Relation.new(id("x")?, move reference))).is_ok() == allowed
+            let next: maat.rdra.Link = .Next { activity: id("y")?, branch: .None }
+            assert (try model.clone().relate(maat.rdra.Relation.new(id("x")?, move next))).is_ok() == listed(.Next, from, to)
+            let transit: maat.rdra.Link = .Transit { state: id("y")?, trigger: .None }
+            assert (try model.clone().relate(maat.rdra.Relation.new(id("x")?, move transit))).is_ok() == listed(.Transit, from, to)
+        }
+    }
+}
+
+test "a relation needs a defined source" {
+    let link: maat.rdra.Link = .Use { expected: .Kind(.Screen), target: id("s")? }
+    assert refused_relation(maat.rdra.Model.empty(), "u", link)? == .UnknownElement(id("u")?)
+}
+
+test "the trigger of a transition must be a usecase" {
+    let model = model_of(source("state a \"a\"\nscreen s \"s\""))?
+    let link: maat.rdra.Link = .Transit { state: id("a")?, trigger: .Some(id("s")?) }
+    assert refused_relation(model, "a", link)? == .KindMismatch { target: id("s")?, expected: .Kind(.Usecase), found: .Screen }
+}
+
+test "only a condition may leave the kind of a target open" {
+    let model = model_of(source("information i \"i\""))?
+    let link: maat.rdra.Link = .Use { expected: .Measure, target: id("v")? }
+    assert refused_relation(model, "i", link)? == .NotAllowed { family: .Use, source: .Information, target: .Variation }
+}
+
+test "elements are added, replaced and removed" {
+    let model = model_of(source("usecase u \"u\" { screen s }"))?
+    let added = model.clone().add(element("s", .Screen)?)?
+    assert added.resolve(id("s")?) == .Some(element("s", .Screen)?)
+    let twice = try added.clone().add(element("s", .Screen)?)
+    assert twice.err() == .Some(.DuplicateElement(id("s")?))
+    let mismatch = try model.clone().add(element("s", .Actor)?)
+    assert mismatch.err() == .Some(.KindMismatch { target: id("s")?, expected: .Kind(.Screen), found: .Actor })
+    let renamed = maat.rdra.Element.new(id("s")?, maat.core.DisplayName.parse("画面")?, .None, .Screen)
+    let replaced = added.clone().replace(renamed.clone())?
+    assert replaced.resolve(id("s")?) == .Some(renamed)
+    assert (try added.clone().replace(element("s", .Timer)?)).is_err()
+    assert (try added.clone().replace(element("u", .Actor)?)).is_err()
+    assert (try added.clone().replace(element("nobody", .Actor)?)).err() == .Some(.UnknownElement(id("nobody")?))
+    assert (try added.clone().remove(id("nobody")?)).is_err()
+    let removed = added.remove(id("s")?)?
+    assert removed.resolve(id("s")?).is_none()
+    assert removed.inconsistencies([]).contains(.Undefined { source: id("u")?, target: id("s")? })
+}
+
+test "relations are amended and removed" {
+    let model = model_of(source("usecase u \"u\" { information i screen s }"))?
+    let read = maat.rdra.Operations.new([maat.rdra.Operation.Read])?
+    let link: maat.rdra.Link = .Access { information: id("i")?, operations: read }
+    let amended = model.clone().amend(maat.rdra.Relation.new(id("u")?, link.clone()))?
+    assert amended.nodes()[0].links()[0] == link
+    let removed = amended.unrelate(id("u")?, link.key())?
+    assert removed.nodes()[0].links().len() == 1
+    let again = try removed.clone().unrelate(id("u")?, link.key())
+    assert again.err() == .Some(.UnknownRelation { source: id("u")?, target: id("i")? })
+    assert (try removed.clone().amend(maat.rdra.Relation.new(id("u")?, link.clone()))).is_err()
+}
+
+test "changes made through operations survive the DSL" {
+    let start = model_of(source("condition c \"c\""))?
+    let link: maat.rdra.Link = .Use { expected: .Kind(.Variation), target: id("v")? }
+    let changed = start.relate(maat.rdra.Relation.new(id("c")?, move link))?
+    let printed = print(maat.dsl.Document.new(changed.clone(), Vec<maat.dsl.Note<maat.rdra.dsl.Anchor>>.new()))
+    assert model_of(printed)? == changed
+}
+
+test "removing a state model leaves transitions that still load" {
+    let model = model_of(source("state-model m \"m\" { state a state b }\nstate a \"a\" { to b }\nstate b \"b\""))?
+    let orphaned = model.remove(id("m")?)?
+    assert orphaned.inconsistencies([]).contains(.TransitionOutsideStateModel { from: id("a")?, to: id("b")? })
+    let printed = print(maat.dsl.Document.new(orphaned.clone(), Vec<maat.dsl.Note<maat.rdra.dsl.Anchor>>.new()))
+    assert model_of(printed)? == orphaned
+}
+
+test "amending a relation is checked like adding one and keeps its place" {
+    let model = model_of(source("buc a \"a\" { scene x }\nbuc b \"b\" { activity x scene y }"))?
+    let link: maat.rdra.Link = .Contain { kind: .Scene, child: id("x")? }
+    let amended = try model.clone().amend(maat.rdra.Relation.new(id("b")?, move link))
+    assert amended.err() == .Some(.SecondParent { child: id("x")?, parent: id("a")? })
+    let change: maat.rdra.Link = .Contain { kind: .Activity, child: id("y")? }
+    let other = model_of(source("buc b \"b\" { scene y activity x }"))?
+    let changed = other.amend(maat.rdra.Relation.new(id("b")?, change.clone()))?
+    assert changed.nodes()[0].links()[0] == change
+    assert changed.nodes()[0].links().len() == 2
+}
+
+test "names made only of invisible characters are refused" {
+    let codes: Vec<u32> = [0x00AD, 0x180E, 0x200B, 0x200D, 0x2060, 0xFE0F, 0xFEFF]
+    for code in codes {
+        let raw = ""
+        std.text.push_scalar(mut raw, code)
+        assert (try maat.rdra.AttributeName.parse(raw)).is_err()
+        assert (try maat.rdra.VariationValue.parse(raw)).is_err()
+        assert (try maat.rdra.BranchLabel.parse(raw)).is_err()
+    }
+}
+
+test "next relations to one activity are told apart by their branch" {
+    let model = model_of(source("activity a \"a\" { next b \"yes\" next b \"no\" next b }\nactivity b \"b\""))?
+    let yes: maat.rdra.Link = .Next { activity: id("b")?, branch: .Some(maat.rdra.BranchLabel.parse("yes")?) }
+    let no: maat.rdra.Link = .Next { activity: id("b")?, branch: .Some(maat.rdra.BranchLabel.parse("no")?) }
+    let plain: maat.rdra.Link = .Next { activity: id("b")?, branch: .None }
+    assert model.nodes()[0].links().len() == 3
+    let twice: maat.rdra.Violation = .DuplicateRelation { source: id("a")?, target: id("b")? }
+    assert refused_relation(model, "a", yes)? == twice
+    assert refused_relation(model, "a", no)? == twice
+    assert refused_relation(model, "a", plain)? == twice
+    let amended = model.clone().amend(maat.rdra.Relation.new(id("a")?, no.clone()))?
+    assert amended == model
+    let removed = model.clone().unrelate(id("a")?, no.key())?
+    assert removed.nodes()[0].links().len() == 2
+    assert removed.nodes()[0].links()[0] == yes
+    assert removed.nodes()[0].links()[1] == plain
+    let gone = try removed.clone().amend(maat.rdra.Relation.new(id("a")?, no.clone()))
+    assert gone.err() == .Some(.UnknownRelation { source: id("a")?, target: id("b")? })
+}

@@ -1,0 +1,199 @@
+namespace maat.dsl.parser
+
+pub fn parse_rdra(source: maat.dsl.lexer.Source) -> maat.rdra.dsl.Tree fails { maat.dsl.lexer.SyntaxError } {
+    let cursor = open_cursor(source)?
+    let notes: Vec<maat.dsl.Note<maat.rdra.dsl.Anchor>> = []
+    keyword(mut cursor, "method")?
+    keyword(mut cursor, "rdra")?
+    keep(mut notes, cursor, .Method, 0)
+    let blocks: Vec<maat.rdra.dsl.ElementBlock> = []
+    while !at_kind(cursor, .End) {
+        blocks.push(element_block(mut cursor, mut notes)?)
+    }
+    keep_end(mut notes, cursor, .EndOfFile)
+    maat.rdra.dsl.Tree { blocks, notes }
+}
+
+priv fn element_block(
+    mut cursor: Cursor,
+    mut notes: Vec<maat.dsl.Note<maat.rdra.dsl.Anchor>>,
+) -> maat.rdra.dsl.ElementBlock fails { maat.dsl.lexer.SyntaxError } {
+    let from = cursor.at
+    let .Some(found) = kind_at(cursor) else { fail unexpected(cursor, kind_words()) }
+    let kind: maat.dsl.tree.Name<maat.rdra.ElementKind> = maat.dsl.tree.Name { value: found, span: current_span(cursor) }
+    advance(mut cursor)
+    let id = element_ref(mut cursor)?
+    let name = display_name(mut cursor)?
+    let mark: maat.rdra.StateMark = if kind.value == .State { state_mark(mut cursor) } else { .Plain }
+    let lines: Vec<maat.rdra.dsl.Line> = []
+    let end = cursor.last
+    if at_kind(cursor, .OpenBrace) {
+        open_brace(mut cursor)?
+        keep(mut notes, cursor, .Open(id.value.clone()), from)
+        let described = false
+        while !at_kind(cursor, .CloseBrace) {
+            let at = cursor.at
+            let line = element_line(mut cursor, kind.value, described)?
+            if line is .Description(_) { described = true }
+            if line_anchor(line, id.value, kind.value) is .Some(anchor) { keep(mut notes, cursor, anchor.clone(), at) }
+            lines.push(line)
+        }
+        let close = cursor.at
+        end = close_brace(mut cursor, ["}"])?
+        keep(mut notes, cursor, .Close(id.value.clone()), close)
+    } else {
+        keep(mut notes, cursor, .Open(id.value.clone()), from)
+    }
+    maat.rdra.dsl.ElementBlock { span: joined(kind.span, end), kind, id, name, mark, lines }
+}
+
+priv fn kind_at(cursor: Cursor) -> Option<maat.rdra.ElementKind> {
+    for kind in maat.rdra.dsl.kinds() {
+        if at_word(cursor, maat.rdra.dsl.kind_word(kind).as_str()) { return .Some(kind) }
+    }
+    .None
+}
+
+priv fn kind_words() -> maat.dsl.lexer.Expectation {
+    .OneOf([maat.rdra.dsl.kind_word(kind) for kind in maat.rdra.dsl.kinds()])
+}
+
+priv fn state_mark(mut cursor: Cursor) -> maat.rdra.StateMark {
+    let initial = at_word(cursor, "initial")
+    if initial { advance(mut cursor) }
+    let ending = at_word(cursor, "final")
+    if ending { advance(mut cursor) }
+    if initial && ending {
+        .InitialAndFinal
+    } else if initial {
+        .Initial
+    } else if ending {
+        .Final
+    } else {
+        .Plain
+    }
+}
+
+priv fn element_line(
+    mut cursor: Cursor,
+    owner: maat.rdra.ElementKind,
+    described: bool,
+) -> maat.rdra.dsl.Line fails { maat.dsl.lexer.SyntaxError } {
+    if owner == .Variation && current_kind(cursor) is .Quoted(_) {
+        .Value(variation_value(mut cursor)?)
+    } else if !described && at_word(cursor, "description") {
+        advance(mut cursor)
+        .Description(prose(mut cursor)?)
+    } else if owner == .Information && at_word(cursor, "attribute") {
+        advance(mut cursor)
+        .Attribute(attribute_name(mut cursor)?)
+    } else if at_word(cursor, "uses") {
+        advance(mut cursor)
+        .Uses(element_ref(mut cursor)?)
+    } else if at_word(cursor, "next") {
+        advance(mut cursor)
+        next_line(mut cursor)?
+    } else if at_word(cursor, "to") {
+        advance(mut cursor)
+        transition_line(mut cursor)?
+    } else if kind_at(cursor) is .Some(kind) {
+        let span = current_span(cursor)
+        advance(mut cursor)
+        let target = element_ref(mut cursor)?
+        let operations: Vec<maat.dsl.tree.Name<maat.rdra.Operation>> = []
+        if kind == .Information { operations = operation_list(mut cursor)? }
+        .Reference { kind: maat.dsl.tree.Name { value: kind, span }, target, operations }
+    } else {
+        fail unexpected(cursor, line_words(owner, described))
+    }
+}
+
+priv fn line_words(owner: maat.rdra.ElementKind, described: bool) -> maat.dsl.lexer.Expectation {
+    let words: Vec<maat.dsl.lexer.Lexeme> = []
+    if !described { words.push(maat.dsl.lexer.Lexeme.from_str("description")) }
+    if owner == .Information { words.push(maat.dsl.lexer.Lexeme.from_str("attribute")) }
+    for kind in maat.rdra.dsl.kinds() { words.push(maat.rdra.dsl.kind_word(kind)) }
+    for word in ["uses", "next", "to", "}"] { words.push(maat.dsl.lexer.Lexeme.from_str(word)) }
+    .OneOf(words)
+}
+
+priv fn next_line(mut cursor: Cursor) -> maat.rdra.dsl.Line fails { maat.dsl.lexer.SyntaxError } {
+    let target = element_ref(mut cursor)?
+    let branch: Option<maat.dsl.tree.Literal<maat.rdra.BranchLabel>> = .None
+    if current_kind(cursor) is .Quoted(_) { branch = .Some(branch_label(mut cursor)?) }
+    .Next { target, branch }
+}
+
+priv fn transition_line(mut cursor: Cursor) -> maat.rdra.dsl.Line fails { maat.dsl.lexer.SyntaxError } {
+    let target = element_ref(mut cursor)?
+    let trigger: Option<maat.dsl.tree.Name<maat.core.ElementRef>> = .None
+    if at_word(cursor, "by") {
+        advance(mut cursor)
+        trigger = .Some(element_ref(mut cursor)?)
+    }
+    .Transition { target, trigger }
+}
+
+priv fn operation_list(mut cursor: Cursor) -> Vec<maat.dsl.tree.Name<maat.rdra.Operation>> fails { maat.dsl.lexer.SyntaxError } {
+    let found: Vec<maat.dsl.tree.Name<maat.rdra.Operation>> = []
+    if operation_at(cursor) is .None { return found }
+    found.push(operation(mut cursor)?)
+    while at_kind(cursor, .Comma) {
+        advance(mut cursor)
+        found.push(operation(mut cursor)?)
+    }
+    found
+}
+
+priv fn operation_at(cursor: Cursor) -> Option<maat.rdra.Operation> {
+    for candidate in maat.rdra.dsl.operations() {
+        if at_word(cursor, maat.rdra.dsl.operation_word(candidate).as_str()) { return .Some(candidate) }
+    }
+    .None
+}
+
+priv fn operation(mut cursor: Cursor) -> maat.dsl.tree.Name<maat.rdra.Operation> fails { maat.dsl.lexer.SyntaxError } {
+    let .Some(found) = operation_at(cursor) else {
+        fail unexpected(cursor, .OneOf([maat.rdra.dsl.operation_word(o) for o in maat.rdra.dsl.operations()]))
+    }
+    let span = current_span(cursor)
+    advance(mut cursor)
+    maat.dsl.tree.Name { value: found, span }
+}
+
+priv fn line_anchor(
+    line: maat.rdra.dsl.Line,
+    id: maat.core.ElementRef,
+    owner: maat.rdra.ElementKind,
+) -> Option<maat.rdra.dsl.Anchor> {
+    match line {
+        .Description(_) => .Some(.Description(id.clone())),
+        .Attribute(name) => .Some(.Attribute(id.clone(), name.value.clone())),
+        .Value(value) => .Some(.Value(id.clone(), value.value.clone())),
+        _ => {
+            let .Some(link) = line.link(owner, maat.rdra.Operations.empty()) else { return .None }
+            .Some(.Link(id.clone(), link.key()))
+        },
+    }
+}
+
+priv fn attribute_name(mut cursor: Cursor) -> maat.dsl.tree.Literal<maat.rdra.AttributeName> fails { maat.dsl.lexer.SyntaxError } {
+    let (text, span) = next_text(mut cursor)?
+    let raw = text.as_str().to_owned()
+    let parsed = (try maat.rdra.AttributeName.parse(raw)).ok()
+    literal(text, span, move parsed)?
+}
+
+priv fn variation_value(mut cursor: Cursor) -> maat.dsl.tree.Literal<maat.rdra.VariationValue> fails { maat.dsl.lexer.SyntaxError } {
+    let (text, span) = next_text(mut cursor)?
+    let raw = text.as_str().to_owned()
+    let parsed = (try maat.rdra.VariationValue.parse(raw)).ok()
+    literal(text, span, move parsed)?
+}
+
+priv fn branch_label(mut cursor: Cursor) -> maat.dsl.tree.Literal<maat.rdra.BranchLabel> fails { maat.dsl.lexer.SyntaxError } {
+    let (text, span) = next_text(mut cursor)?
+    let raw = text.as_str().to_owned()
+    let parsed = (try maat.rdra.BranchLabel.parse(raw)).ok()
+    literal(text, span, move parsed)?
+}

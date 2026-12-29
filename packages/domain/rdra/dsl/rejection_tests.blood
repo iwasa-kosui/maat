@@ -1,0 +1,117 @@
+namespace maat.spec.rdra
+
+priv fn rejection(text: str) -> maat.dsl.assembler.RdraRejection fails { maat.dsl.lexer.SyntaxError, NotFound } {
+    let tree = maat.dsl.parser.parse_rdra(maat.dsl.lexer.Source.from_str(text))?
+    let .Some(failure) = (try maat.dsl.assembler.assemble_rdra(tree)).err() else { fail NotFound {} }
+    failure.clone()
+}
+
+priv fn points_at(failure: maat.dsl.assembler.RdraRejection, text: str, name: str) -> u64 {
+    let from = failure.span.offset.to_u64()
+    let to = from + failure.span.length.to_u64()
+    assert text[from..to] == name
+    failure.span.line.to_u64()
+}
+
+priv fn syntax(text: str) -> maat.dsl.lexer.SyntaxError fails { NotFound } {
+    let .Some(failure) = (try maat.dsl.parser.parse_rdra(maat.dsl.lexer.Source.from_str(text))).err() else { fail NotFound {} }
+    failure.clone()
+}
+
+test "a disallowed relation points at its target" {
+    let text = source("actor a \"会員\" { screen 画面なし }")
+    assert syntax(text)?.expected == .Identifier
+    let wrong = source("actor a \"会員\" {\n  screen s\n}\nscreen s \"画面\"")
+    let failure = rejection(wrong)?
+    assert failure.violation == .NotAllowed { family: .Use, source: .Actor, target: .Screen }
+    assert points_at(failure, wrong, "s") == 3
+}
+
+test "lines that do not belong to a kind are refused" {
+    for (line, family, owner) in [
+        ("usecase u \"u\" { next x }", maat.rdra.Family.Next, maat.rdra.ElementKind.Usecase),
+        ("usecase u \"u\" { to x }", maat.rdra.Family.Transit, maat.rdra.ElementKind.Usecase),
+        ("usecase u \"u\" { uses x }", maat.rdra.Family.Use, maat.rdra.ElementKind.Usecase),
+        ("activity u \"u\" { information x read }", maat.rdra.Family.Access, maat.rdra.ElementKind.Activity),
+        ("activity u \"u\" { activity x }", maat.rdra.Family.Use, maat.rdra.ElementKind.Activity),
+    ] {
+        let failure = rejection(source(line))?
+        let .NotAllowed { family: found, source: from, .. } = failure.violation else { assert false; continue }
+        assert found == family && from == owner
+    }
+}
+
+test "a reference to a defined element of another kind is refused" {
+    let text = source("usecase u \"u\" { screen loan }\ninformation loan \"貸出\"")
+    let failure = rejection(text)?
+    assert failure.violation == .KindMismatch { target: id("loan")?, expected: .Kind(.Screen), found: .Information }
+    assert points_at(failure, text, "loan") == 2
+    let measured = source("condition c \"c\" { uses loan }\ninformation loan \"貸出\"")
+    assert rejection(measured)?.violation == .KindMismatch { target: id("loan")?, expected: .Measure, found: .Information }
+}
+
+test "duplicates point at the second one" {
+    let elements = source("actor 会 \"x\"")
+    assert syntax(elements)?.expected == .Identifier
+    let twice = source("actor dup \"一\"\nscreen dup \"二\"")
+    assert rejection(twice)?.violation == .DuplicateElement(id("dup")?)
+    assert points_at(rejection(twice)?, twice, "dup") == 3
+    let related = source("usecase u \"u\" {\n screen dup\n screen dup }")
+    assert rejection(related)?.violation == .DuplicateRelation { source: id("u")?, target: id("dup")? }
+    assert points_at(rejection(related)?, related, "dup") == 4
+    let attribute = source("information i \"i\" {\n attribute \"同じ\"\n attribute \"同じ\" }")
+    assert points_at(rejection(attribute)?, attribute, "同じ") == 4
+    let value = source("variation v \"v\" {\n \"同じ\"\n \"同じ\" }")
+    assert points_at(rejection(value)?, value, "同じ") == 4
+    let operation = source("usecase u \"u\" { information i read,\n read }")
+    assert points_at(rejection(operation)?, operation, "read") == 3
+}
+
+test "a second parent of the same kind is refused" {
+    let text = source("business a \"a\" { buc c }\nbusiness b \"b\" {\n buc c }")
+    let failure = rejection(text)?
+    assert failure.violation == .SecondParent { child: id("c")?, parent: id("a")? }
+    assert points_at(failure, text, "c") == 4
+}
+
+test "a transition between different state models is refused" {
+    let text = source("state-model m \"m\" { state a }\nstate-model n \"n\" { state b }\nstate a \"a\" {\n to b }\nstate b \"b\"")
+    let failure = rejection(text)?
+    assert failure.violation == .DifferentStateModels { from: id("a")?, to: id("b")? }
+    assert points_at(failure, text, "b") == 5
+    let later = source("state a \"a\" { to b }\nstate b \"b\"\nstate-model m \"m\" { state a }\nstate-model n \"n\" {\n state b }")
+    assert rejection(later)?.violation == .DifferentStateModels { from: id("a")?, to: id("b")? }
+    assert points_at(rejection(later)?, later, "b") == 6
+}
+
+test "columns count characters in Japanese sources" {
+    let failure = syntax("method rdra\nactor member \"日本語\" from")?
+    assert failure.span.line.to_u64() == 2
+    assert failure.span.column.to_u64() == 20
+    assert failure.span.offset.to_u64() == 37
+}
+
+test "the method header is required" {
+    for text in ["", "actor a \"a\"", "method iconix"] {
+        assert syntax(text)?.expected is .OneOf(_)
+    }
+}
+
+test "malformed blocks are syntax errors" {
+    for body in [
+        "widget w \"w\"",
+        "actor a",
+        "actor a \"  \"",
+        "actor a \"a\" {",
+        "actor a \"a\" { description \"x\" description \"y\" }",
+        "actor a \"a\" { attribute \"x\" }",
+        "actor a \"a\" { \"x\" }",
+        "actor a \"a\" initial",
+        "usecase u \"u\" { information i read, }",
+        "information i \"i\" { attribute \" \" }",
+        "method rdra",
+        "state a \"a\" final initial",
+    ] {
+        assert (try maat.dsl.parser.parse_rdra(maat.dsl.lexer.Source.from_str(source(body)))).is_err()
+    }
+}

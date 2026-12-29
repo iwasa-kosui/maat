@@ -1,0 +1,129 @@
+namespace maat.spec.rdra
+
+priv fn affected(model: maat.rdra.Model, origins: [str], limit: u64) -> Vec<str> fails { maat.core.InvalidId } {
+    let refs: Vec<maat.core.ElementRef> = []
+    for raw in origins { refs.push(id(raw)?) }
+    let found: Vec<str> = []
+    for reached in model.impact(refs, maat.rdra.Distance.from_u64(limit)) {
+        found.push("${reached.element().as_str()}:${reached.distance().to_u64()}")
+    }
+    found
+}
+
+priv fn route(model: maat.rdra.Model, origin: str, target: str) -> str fails { maat.core.InvalidId, NotFound } {
+    for reached in model.impact([id(origin)?], maat.rdra.Distance.from_u64(99)) {
+        if reached.element().as_str() == target {
+            let steps: Vec<str> = [step.as_str().to_owned() for step in reached.path()]
+            return std.text.join(steps, ">")
+        }
+    }
+    fail NotFound {}
+}
+
+priv fn family_tree() -> maat.rdra.Model fails { maat.dsl.lexer.SyntaxError, maat.dsl.assembler.RdraRejection } {
+    model_of(source("""
+        context c "c" { information i information other state-model m }
+        information i "i" { state-model m }
+        information other "other"
+        state-model m "m" { state a state b state z }
+        state a "a"
+        state b "b"
+        state z "z"
+        """))?
+}
+
+test "distances grow along relations in both directions" {
+    let model = model_of(source("actor who \"w\"\nactivity act \"a\" { usecase u actor who }\nusecase u \"u\" { information i }\ninformation i \"i\""))?
+    assert affected(model, ["i"], 9)? == ["u:1", "act:2", "who:3"]
+    assert affected(model, ["act"], 9)? == ["u:1", "who:1", "i:2"]
+    assert affected(model, ["i"], 2)? == ["u:1", "act:2"]
+    assert affected(model, ["i"], 0)?.is_empty()
+    assert route(model, "i", "who")? == "i>u>act>who"
+}
+
+test "a child reaches its ancestors but not its siblings" {
+    let model = family_tree()?
+    assert affected(model, ["a"], 9)? == ["m:1", "c:2", "i:2"]
+    assert affected(model, ["other"], 9)? == ["c:1"]
+}
+
+test "a parent reaches its descendants" {
+    let model = family_tree()?
+    assert affected(model, ["c"], 9)? == ["i:1", "m:1", "other:1", "a:2", "b:2", "z:2"]
+    assert affected(model, ["i"], 9)? == ["c:1", "m:1", "a:2", "b:2", "z:2"]
+}
+
+test "a parent reached both ways at the same distance still reaches its children" {
+    let base = """
+        usecase u "u" { information i }
+        state-model m "m" { state a state z }
+        state a "a" { to a by u }
+        state z "z"
+        """
+    assert affected(model_of(source("$base\ninformation i \"i\""))?, ["u"], 9)? == ["a:1", "i:1", "m:2"]
+    let both = model_of(source("$base\ninformation i \"i\" { state-model m }"))?
+    assert affected(both, ["u"], 9)? == ["a:1", "i:1", "m:2", "z:3"]
+}
+
+test "several origins reach what each of them reaches" {
+    let model = family_tree()?
+    assert affected(model, ["a", "i"], 9)? == ["c:1", "m:1", "b:2", "z:2"]
+}
+
+test "cycles terminate and the order does not depend on the input order" {
+    let model = model_of(source("information x \"x\" { information y }\ninformation y \"y\" { information z }\ninformation z \"z\" { information x information z }"))?
+    assert affected(model, ["x"], 1000000)? == ["y:1", "z:1"]
+    assert affected(model, ["y", "x"], 9)? == affected(model, ["x", "y"], 9)?
+    assert affected(model, ["y", "x"], 9)? == ["z:1"]
+}
+
+test "a transition joins both states and its usecase" {
+    let model = model_of(source("state a \"a\" { to b by u }\nstate b \"b\"\nusecase u \"u\""))?
+    assert affected(model, ["u"], 9)? == ["a:1", "b:1"]
+    assert affected(model, ["b"], 9)? == ["a:1", "u:1"]
+}
+
+test "undefined elements are not reached but a removed origin is followed" {
+    let model = model_of(source("usecase u \"u\" { screen gone }\nusecase v \"v\" { screen gone }"))?
+    assert affected(model, ["u"], 9)?.is_empty()
+    assert affected(model, ["gone"], 9)? == ["u:1", "v:1"]
+}
+
+test "a parent first reached from a child still opens when reached later" {
+    let model = model_of(source("""
+        usecase u "u" { information i }
+        information i "i" { information j }
+        information j "j" { state-model m }
+        state-model m "m" { state a state z }
+        state a "a" { to a by u }
+        state z "z"
+        """))?
+    assert affected(model, ["u"], 9)? == ["a:1", "i:1", "j:2", "m:2", "z:4"]
+    assert route(model, "u", "m")? == "u>a>m"
+    assert route(model, "u", "z")? == "u>i>j>m>z"
+}
+
+test "a parent opens through a way around it even after the shorter way went through it" {
+    let model = model_of(source("""
+        state-model m "m" { state a state z }
+        state a "a" { to a by u }
+        state z "z"
+        information i "i" { state-model m }
+        usecase u "u" { information j }
+        information j "j" { information i }
+        """))?
+    assert affected(model, ["a"], 9)? == ["m:1", "u:1", "i:2", "j:2", "z:5"]
+    assert route(model, "a", "i")? == "a>m>i"
+    assert route(model, "a", "z")? == "a>u>j>i>m>z"
+}
+
+test "going around a cycle back to a parent does not open it" {
+    let model = model_of(source("""
+        state-model m "m" { state a state z }
+        state a "a"
+        state z "z"
+        information i "i" { state-model m information j }
+        information j "j" { state-model m }
+        """))?
+    assert affected(model, ["a"], 99)? == ["m:1", "i:2", "j:2"]
+}
