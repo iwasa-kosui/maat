@@ -19,6 +19,18 @@ priv fn read_trail() -> maat.history.Trail needs { HistoryStore } fails { AppErr
     }
 }
 
+priv fn read_applied() -> Option<maat.history.Sequence> needs { HistoryStore } fails { AppError } {
+    HistoryStore.applied() catch {
+        error => fail AppError.Store(error.clone()),
+    }
+}
+
+priv fn mark_applied(sequence: maat.history.Sequence) needs { HistoryStore } fails { AppError } {
+    HistoryStore.mark_applied(sequence) catch {
+        error => fail AppError.Store(error.clone()),
+    }
+}
+
 priv fn load_sources() -> maat.history.Sources needs { ModelStore } fails { AppError } {
     ModelStore.load() catch {
         error => fail AppError.Store(error.clone()),
@@ -39,12 +51,22 @@ priv fn parse_sources(sources: maat.history.Sources) -> maat.workspace.Manuscrip
 
 priv fn synchronize() -> Session needs { ModelStore, HistoryStore, Timekeeper } fails { AppError } {
     let trail = read_trail()?
+    let applied = read_applied()?
     let actual = load_sources()?
-    match trail.reconcile(actual) {
-        .Consistent => resume(move trail, move actual)?,
+    let found = trail.reconcile(actual, applied) catch {
+        ahead => fail AppError.AppliedAhead(ahead),
+    }
+    match found {
+        .Consistent => {
+            let version = trail.version()
+            let session = resume(move trail, move actual)?
+            if version != maat.history.Sequence.origin() && applied != .Some(version) { mark_applied(version)? }
+            session
+        },
         .Interrupted(completed) => {
             let manuscript = parse_sources(completed)?
             replace_sources(actual, completed)?
+            mark_applied(trail.version())?
             Session { trail: trail.clone(), sources: completed.clone(), manuscript, absorbed: [] }
         },
         .Edited(edited) => absorb_edit(move trail, move actual, edited.clone())?,
@@ -65,6 +87,7 @@ priv fn absorb_edit(
     let previous = parse_sources(trail.sources())?
     // 確定済みで未反映の置換を先に終える。残すと次の起動でそのファイルが手作業の編集に見える
     replace_sources(actual, edited)?
+    if trail.version() != maat.history.Sequence.origin() { mark_applied(trail.version())? }
     let at = Timekeeper.now()
     let (reviewed, transitions) = maat.workspace.Workspace.absorb(
         previous.workspace().to_owned(),
@@ -93,6 +116,9 @@ priv fn persist(
         error => fail AppError.Store(error.clone()),
     }
     ModelStore.replace(current, record.after()) catch {
+        error => fail AppError.CommittedButNotWritten { version: record.sequence(), cause: error.clone() },
+    }
+    HistoryStore.mark_applied(record.sequence()) catch {
         error => fail AppError.CommittedButNotWritten { version: record.sequence(), cause: error.clone() },
     }
     let records = trail.records().to_owned()

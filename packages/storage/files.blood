@@ -1,5 +1,8 @@
 namespace maat.storage
 
+priv const PRIVATE_FILE: u32 = 384
+priv const PRIVATE_DIRECTORY: u32 = 448
+
 priv fn unavailable(error: std.sys.IoError) -> maat.app.StoreError {
     .Unavailable { path: error.path.clone(), detail: error.kind.message() }
 }
@@ -31,6 +34,22 @@ priv fn write_file(path: str, text: str) needs { std.sys.Fs } fails { maat.app.S
     }
 }
 
+// write_durable は本人専用の権限を指定できないので、権限を渡して置換する
+priv fn write_private(path: str, text: str) needs { std.sys.Fs } fails { maat.app.StoreError } {
+    try {
+        let staged = std.sys.AtomicFile.create(path, PRIVATE_FILE)?
+        staged.write_all(std.bytes.of_str(text)) catch {
+            error => {
+                std.sys.AtomicFile.abort(move staged)
+                fail error
+            },
+        }
+        staged.commit_durable(std.os.SyncMode.Stable)?
+    } catch {
+        std.sys.IoError { kind, path: failed } => fail maat.app.StoreError.Unavailable { path: failed.clone(), detail: kind.message() },
+    }
+}
+
 priv fn read_pair(root: str) -> maat.history.Sources needs { std.sys.Fs } fails { maat.app.StoreError } {
     let decisions = read_source("$root/decisions.maat")?
     let rdra = read_source("$root/rdra.maat")?
@@ -45,4 +64,16 @@ priv fn replace_pair(root: str, expected: maat.history.Sources, next: maat.histo
     if rdra && current.rdra() != expected.rdra() { fail .Diverged }
     if decisions { write_file("$root/decisions.maat", next.decisions().as_str())? }
     if rdra { write_file("$root/rdra.maat", next.rdra().as_str())? }
+}
+
+// 途中の親も含め、新しく作るディレクトリだけを本人専用にする
+priv fn create_private_directory(path: str) needs { std.sys.Fs } fails { maat.app.StoreError } {
+    if exists(path)? { return }
+    let parent = std.path.parent(path) ?? ""
+    if !parent.is_empty() { create_private_directory(parent)? }
+    std.sys.Fs.create_dir_mode(path, PRIVATE_DIRECTORY) catch {
+        error => {
+            if !(error.kind is .Exists) { fail unavailable(error) }
+        },
+    }
 }
