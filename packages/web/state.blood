@@ -1,0 +1,497 @@
+namespace maat.web
+
+@derive(std.Json)
+priv struct WireRow {
+    id: str
+    title: str
+    status: str
+}
+
+@derive(std.Json)
+priv struct WireElement {
+    id: str
+    name: str
+    kind: str
+    label: str
+}
+
+@derive(std.Json)
+priv struct WireOption {
+    id: str
+    label: str
+    affects: Vec<WireElement>
+    assessments: Vec<str>
+    evidence: Vec<str>
+    decidable: bool
+}
+
+@derive(std.Json)
+priv struct WireAssumption {
+    statement: str
+    status: str
+    word: str
+}
+
+@derive(std.Json)
+priv struct WireResolution {
+    option: str
+    label: str
+    reason: str
+    accepted: str
+}
+
+@derive(Copy, std.Json)
+priv struct WireCan {
+    decide: bool
+    withdraw: bool
+    reaffirm: bool
+    reopen: bool
+}
+
+@derive(std.Json)
+priv struct WireQuestion {
+    id: str
+    title: str
+    status: str
+    requirement: str
+    criteria: Vec<str>
+    options: Vec<WireOption>
+    assumptions: Vec<WireAssumption>
+    resolution: Option<WireResolution>
+    cause: str
+    withdrawn: str
+    origins: Vec<str>
+    omitted: u64
+    can: WireCan
+}
+
+@derive(std.Json)
+priv struct WireChange {
+    version: u64
+    at: u64
+    reason: str
+    summary: str
+    items: Vec<WireItem>
+    undoable: bool
+    undone: bool
+}
+
+@derive(std.Json)
+priv struct WireLink {
+    title: str
+    query: str
+}
+
+@derive(std.Json)
+priv struct WireMessage {
+    id: str
+    speaker: str
+    text: str
+    at: u64
+    changes: Vec<WireChange>
+    views: Vec<WireLink>
+    failure: str
+}
+
+@derive(std.Json)
+priv struct WireAgent {
+    configured: bool
+    hint: str
+    busy: bool
+    draft: str
+    failure: str
+    reply: u64
+    fragments: u64
+    unrecorded: Vec<WireChange>
+}
+
+@derive(std.Json)
+priv struct WireState {
+    project: str
+    version: u64
+    questions: Vec<WireRow>
+    question: Option<WireQuestion>
+    elements: Vec<WireElement>
+    inconsistencies: u64
+    conversation: Vec<WireMessage>
+    agent: WireAgent
+}
+
+// 可否は画面で判定せず、ドメインの遷移を試して成否を返す
+priv fn can_of(workspace: maat.workspace.Workspace, id: maat.core.QuestionId, options: Vec<WireOption>) -> WireCan {
+    let probe = probe_prose()
+    let can_withdraw = false
+    if probe is .Some(text) {
+        can_withdraw = (try workspace.clone().withdraw(id, text.clone(), maat.core.Timestamp.from_millis(0))).is_ok()
+    }
+    WireCan {
+        decide: options.any({ o => o.decidable }),
+        withdraw: can_withdraw,
+        reaffirm: (try workspace.clone().reaffirm(id, maat.core.Timestamp.from_millis(0))).is_ok(),
+        reopen: (try workspace.clone().reopen(id, maat.core.Timestamp.from_millis(0))).is_ok(),
+    }
+}
+
+priv fn probe_prose() -> Option<maat.core.Prose> {
+    let parsed = try maat.core.Prose.parse("probe")
+    match move parsed {
+        .Ok(text) => .Some(text),
+        .Err(_) => .None,
+    }
+}
+
+priv fn decidable(workspace: maat.workspace.Workspace, question: maat.core.QuestionId, option: maat.core.OptionId) -> bool {
+    let .Some(text) = probe_prose() else { return false }
+    let resolution = maat.core.Resolution.new(option.clone(), text.clone(), text.clone())
+    (try workspace.clone().decide(question, move resolution, maat.core.Timestamp.from_millis(0))).is_ok()
+}
+
+priv fn wire_element(workspace: maat.workspace.Workspace, id: maat.core.ElementRef) -> WireElement {
+    if workspace.elements().resolve(id) is .Some(element) {
+        return WireElement {
+            id: id.as_str().to_owned(),
+            name: element.name().as_str().to_owned(),
+            kind: kind_code(element.kind()),
+            label: kind_label(element.kind()),
+        }
+    }
+    WireElement { id: id.as_str().to_owned(), name: id.as_str().to_owned(), kind: "", label: "定義のない要素" }
+}
+
+priv fn target_text(workspace: maat.workspace.Workspace, question: maat.core.Question, target: maat.core.Target) -> Option<str> {
+    match target {
+        .Element(id) => {
+            if workspace.elements().resolve(id) is .Some(element) { return .Some("要素「${element.name().as_str()}」") }
+        },
+        .Question(id) => {
+            if question.id() == id { return .Some("問いの表示名") }
+        },
+        .Requirement(id) => {
+            for requirement in workspace.decisions().requirements() {
+                if requirement.id() == id { return .Some("要求「${requirement.statement().as_str()}」") }
+            }
+        },
+        .Assumption(id) => {
+            for assumption in question.assumptions() {
+                if assumption.id() == id { return .Some("前提「${assumption.statement().as_str()}」") }
+            }
+        },
+        .Evidence(id) => {
+            for evidence in question.evidence() {
+                if evidence.id() == id { return .Some("根拠「${evidence.summary().as_str()}」") }
+            }
+        },
+        .Alternative(id) => {
+            for option in question.alternatives() {
+                if option.id() == id { return .Some("選択肢「${option.label().as_str()}」") }
+            }
+        },
+    }
+    .None
+}
+
+// 削除された対象の名前は、以前の版の記録から探す
+priv fn past_target_text(trail: maat.history.Trail, question: maat.core.QuestionId, target: maat.core.Target) -> str {
+    let count = trail.records().len()
+    for back in 0..count {
+        let index = count - 1 - back
+        let .Some(workspace) = workspace_of(trail.records()[index].after()) else { continue }
+        for entry in workspace.decisions().entries() {
+            if entry.question().id() != question { continue }
+            if target_text(workspace, entry.question(), target) is .Some(text) { return text.clone() }
+        }
+    }
+    match target {
+        .Element(_) => "要素",
+        .Question(_) => "問いの表示名",
+        .Requirement(_) => "要求",
+        .Assumption(_) => "前提",
+        .Evidence(_) => "根拠",
+        .Alternative(_) => "選択肢",
+    }.clone()
+}
+
+priv fn cause_text(
+    workspace: maat.workspace.Workspace,
+    trail: maat.history.Trail,
+    question: maat.core.Question,
+    change: maat.core.Change,
+) -> str {
+    match change {
+        .Changed(target) => {
+            let name = target_text(workspace, question, target) ?? past_target_text(trail, question.id(), target)
+            if target is .Assumption(id) {
+                for assumption in question.assumptions() {
+                    if assumption.id() == id && assumption.status() == .Falsified { return "${name}が誤りと判明しました" }
+                }
+            }
+            "${name}が変更されました"
+        },
+        .Removed(target) => {
+            let name = target_text(workspace, question, target) ?? past_target_text(trail, question.id(), target)
+            "${name}が削除されました"
+        },
+    }
+}
+
+priv fn wire_resolution(question: maat.core.Question, resolution: maat.core.Resolution) -> WireResolution {
+    WireResolution {
+        option: resolution.adopted().as_str().to_owned(),
+        label: option_label(question, resolution.adopted()),
+        reason: resolution.reason().as_str().to_owned(),
+        accepted: resolution.accepted().as_str().to_owned(),
+    }
+}
+
+priv fn wire_question(workspace: maat.workspace.Workspace, trail: maat.history.Trail, entry: maat.core.Entry) -> WireQuestion {
+    let question = entry.question()
+    let id = question.id().to_owned()
+    let options: Vec<WireOption> = []
+    for option in question.alternatives() {
+        let evidence: Vec<str> = []
+        for item in question.evidence() {
+            if item.supports().contains(option.id()) { evidence.push(item.summary().as_str().to_owned()) }
+        }
+        options.push(WireOption {
+            id: option.id().as_str().to_owned(),
+            label: option.label().as_str().to_owned(),
+            affects: [wire_element(workspace, e) for e in option.affects()],
+            assessments: [a.statement().as_str().to_owned() for a in option.assessments()],
+            evidence,
+            decidable: decidable(workspace, id, option.id()),
+        })
+    }
+    let resolution: Option<WireResolution> = .None
+    let adopted: Option<maat.core.OptionId> = .None
+    let cause = ""
+    let withdrawn = ""
+    match entry.decision() {
+        .Considering(_) => {},
+        .Decided(state) => {
+            resolution = .Some(wire_resolution(question, state.resolution()))
+            adopted = .Some(state.resolution().adopted().to_owned())
+        },
+        .NeedsReview(state) => {
+            resolution = .Some(wire_resolution(question, state.previous()))
+            adopted = .Some(state.previous().adopted().to_owned())
+            cause = cause_text(workspace, trail, question, state.cause())
+        },
+        .Withdrawn(state) => withdrawn = state.reason().as_str().to_owned(),
+    }
+    let origins: Vec<str> = []
+    for option in question.alternatives() {
+        if adopted is .Some(chosen) && option.id() != chosen { continue }
+        for element in option.affects() {
+            if workspace.elements().resolve(element) is .None { continue }
+            if !origins.contains(element.as_str().to_owned()) { origins.push(element.as_str().to_owned()) }
+        }
+    }
+    let omitted = omitted_origins(origins.len())
+    origins.truncate(MAX_IMPACT_ORIGINS)
+    let can = can_of(workspace, id, options)
+    WireQuestion {
+        id: id.as_str().to_owned(),
+        title: question.title().as_str().to_owned(),
+        status: status_code(entry.decision().status()),
+        requirement: requirement_text(workspace, question.requirement()),
+        criteria: [c.label().as_str().to_owned() for c in question.criteria()],
+        options,
+        assumptions: [
+            WireAssumption {
+                statement: a.statement().as_str().to_owned(),
+                status: assumption_code(a.status()),
+                word: assumption_word(a.status()),
+            }
+            for a in question.assumptions()
+        ],
+        resolution,
+        cause,
+        withdrawn,
+        origins,
+        omitted,
+        can,
+    }
+}
+
+// 変更セットの内容は適用後に変わらないので、差分は連番ごとに1回だけ計算する
+priv struct Described {
+    reason: str
+    summary: str
+    items: Vec<WireItem>
+}
+
+priv fn describe(trail: maat.history.Trail, number: u64) -> Described {
+    let reason = ""
+    if trail.records()[number - 1].action() is .ChangeSet { reason: given, .. } { reason = given.as_str().to_owned() }
+    let before = if number == 1 { maat.history.Sources.empty() } else { trail.records()[number - 2].after().to_owned() }
+    let items: Vec<WireItem> = []
+    if workspace_of(before) is .Some(old) && workspace_of(trail.records()[number - 1].after().to_owned()) is .Some(new) {
+        items = differences(old, new)
+    }
+    Described { reason, summary: summary_of(items), items }
+}
+
+priv fn described(
+    cache: std.sync.Shared<std.sync.Mutex<Map<u64, Described>>>,
+    trail: maat.history.Trail,
+    number: u64,
+) -> Described {
+    let kept = std.sync.Shared.with_mutex(cache, { mut found => {
+        let hit: Option<Described> = .None
+        if found.lookup(number) is .Some(value) { hit = .Some(value.clone()) }
+        hit
+    } })
+    if kept is .Some(value) { return value.clone() }
+    let value = describe(trail, number)
+    std.sync.Shared.with_mutex(cache, { mut found => found.insert(number, value.clone()) })
+    value
+}
+
+priv fn wire_change(
+    cache: std.sync.Shared<std.sync.Mutex<Map<u64, Described>>>,
+    trail: maat.history.Trail,
+    version: maat.history.Sequence,
+) -> Option<WireChange> {
+    let number = version.to_u64()
+    if number == 0 || number > trail.records().len() { return .None }
+    let change = described(cache, trail, number)
+    let undoable = false
+    let undone = false
+    let checked = try trail.sources_to_undo(version)
+    match checked {
+        .Ok(_) => undoable = true,
+        .Err(refused) => undone = refused is .AlreadyUndone(_),
+    }
+    .Some(WireChange {
+        version: number,
+        at: trail.records()[number - 1].at().to_millis(),
+        reason: change.reason.clone(),
+        summary: change.summary.clone(),
+        items: change.items.clone(),
+        undoable,
+        undone,
+    })
+}
+
+// 記録に失敗した応答の変更も取り消せるように、対話に結び付いていない変更セットを履歴から集める
+priv fn unrecorded_changes(
+    cache: std.sync.Shared<std.sync.Mutex<Map<u64, Described>>>,
+    trail: maat.history.Trail,
+    messages: Vec<maat.app.Message>,
+    turns: Vec<maat.app.TurnRecord>,
+    status: ChatStatus,
+) -> Vec<WireChange> {
+    let linked: Set<u64> = Set.new()
+    for turn in turns {
+        if !messages.any({ m => m.id() == turn.reply() }) { continue }
+        for version in turn.applied() {
+            let _ = linked.insert(version.to_u64())
+        }
+    }
+    let found: Vec<WireChange> = []
+    for index in 0..trail.records().len() {
+        if !(trail.records()[index].action() is .ChangeSet { .. }) { continue }
+        let version = trail.records()[index].sequence()
+        if linked.contains(version.to_u64()) { continue }
+        // 応答中の変更は、応答を記録するまで対話に結び付かない
+        if status.busy && status.unrecorded.contains(version.to_u64()) { continue }
+        if wire_change(cache, trail, version) is .Some(change) { found.push(change.clone()) }
+    }
+    found
+}
+
+priv fn wire_message(
+    cache: std.sync.Shared<std.sync.Mutex<Map<u64, Described>>>,
+    message: maat.app.Message,
+    turns: Vec<maat.app.TurnRecord>,
+    workspace: maat.workspace.Workspace,
+    trail: maat.history.Trail,
+) -> WireMessage {
+    let changes: Vec<WireChange> = []
+    let views: Vec<WireLink> = []
+    let failure = ""
+    let speaker = if message.speaker() == .Person { "person" } else { "agent" }
+    if message.speaker() == .Agent {
+        for turn in turns {
+            if turn.reply() != message.id() { continue }
+            for version in turn.applied() {
+                if wire_change(cache, trail, version) is .Some(change) { changes.push(change.clone()) }
+            }
+            for request in turn.views() {
+                views.push(WireLink { title: view_title(request, workspace), query: view_query(request) })
+            }
+            if turn.failure() is .Some(reason) { failure = reason.as_str().to_owned() }
+        }
+    }
+    WireMessage {
+        id: message.id().as_str().to_owned(),
+        speaker: speaker.clone(),
+        text: message.text().as_str().to_owned(),
+        at: message.at().to_millis(),
+        changes,
+        views,
+        failure,
+    }
+}
+
+priv fn workspace_state(
+    cache: std.sync.Shared<std.sync.Mutex<Map<u64, Described>>>,
+    project: str,
+    selected: str,
+    configured: bool,
+    hint: str,
+) -> Option<WireState>
+    needs { ChatDesk, maat.app.ModelStore, maat.app.HistoryStore, maat.app.ConversationStore, maat.app.TurnStore, maat.app.Timekeeper, std.sys.Clock }
+    fails { maat.app.AppError }
+{
+    // 対話の状態を先に読む。後から読むと、完了した応答を保存前の内容と組み合わせる
+    let status = ChatDesk.status()
+    let snapshot = current()?
+    let trail = read_trail()?
+    let messages = maat.app.conversation()?
+    let turns = maat.app.TurnStore.turns() catch {
+        error => fail maat.app.AppError.Store(error.clone()),
+    }
+    let workspace = snapshot.workspace().to_owned()
+    let entries = workspace.decisions().entries().to_owned()
+    let rows: Vec<WireRow> = []
+    for entry in entries {
+        rows.push(WireRow {
+            id: entry.question().id().as_str().to_owned(),
+            title: entry.question().title().as_str().to_owned(),
+            status: status_code(entry.decision().status()),
+        })
+    }
+    let chosen: u64 = 0
+    let missing = !selected.is_empty()
+    for i in 0..entries.len() {
+        if entries[i].question().id().as_str() == selected {
+            chosen = i
+            missing = false
+        }
+    }
+    if missing { return .None }
+    let question: Option<WireQuestion> = .None
+    if chosen < entries.len() { question = .Some(wire_question(workspace, trail, entries[chosen])) }
+    let refs = workspace.decisions().element_refs()
+    let unrecorded = unrecorded_changes(cache, trail, messages, turns, status)
+    .Some(WireState {
+        project: project.clone(),
+        version: snapshot.version().to_u64(),
+        questions: rows,
+        question,
+        elements: [wire_element(workspace, n.element().id()) for n in workspace.elements().nodes()],
+        inconsistencies: workspace.elements().inconsistencies(refs).len(),
+        conversation: [wire_message(cache, m, turns, workspace, trail) for m in messages],
+        agent: WireAgent {
+            configured,
+            hint: hint.clone(),
+            busy: status.busy,
+            draft: status.draft.clone(),
+            failure: status.failure.clone(),
+            reply: status.reply,
+            fragments: status.fragments,
+            unrecorded,
+        },
+    })
+}

@@ -1,0 +1,290 @@
+namespace maat.views
+
+priv fn shown(
+    workspace: maat.workspace.Workspace,
+    history: Vec<Step>,
+    request: maat.workspace.ViewRequest,
+) -> str fails { maat.diagram.DiagramError, ViewError } {
+    match render(workspace, history, request, prefix()?)? {
+        .Drawing(svg) => svg.text().to_owned(),
+        .Listing(entries) => std.text.join(["${e.title}|${e.detail}|${e.tone}" for e in entries], "\n"),
+    }
+}
+
+priv fn refused(
+    workspace: maat.workspace.Workspace,
+    request: maat.workspace.ViewRequest,
+) -> ViewError fails { maat.diagram.DiagramError, NotFound } {
+    let history: Vec<Step> = []
+    let failure = (try render(workspace, history, request, prefix()?)).err()
+    let .Some(error) = move failure else { fail NotFound {} }
+    error
+}
+
+priv fn has_id(text: str, id: str) -> bool { text.contains("data-id=\"$id\"") }
+
+priv fn count_of(text: str, part: str) -> u64 { text.split(part).len() - 1 }
+
+test "every request renders after the decision" {
+    let done = settled()?
+    for sample in samples()? {
+        if sample.name == "history-review" {
+            assert refused(done.workspace, sample.request)? == .Nothing(.History)
+            continue
+        }
+        assert !shown(done.workspace, done.history, sample.request)?.is_empty()
+    }
+}
+
+test "every request renders before the decision" {
+    let open = undecided()?
+    let history: Vec<Step> = []
+    for sample in samples()? {
+        if sample.name == "history" || sample.name == "history-review" {
+            assert refused(open, sample.request)? == .Nothing(.History)
+            continue
+        }
+        assert !shown(open, history, sample.request)?.is_empty()
+    }
+}
+
+test "rendering is deterministic" {
+    let done = settled()?
+    for sample in samples()? {
+        if sample.name == "history-review" { continue }
+        let first = shown(done.workspace, done.history, sample.request)?
+        assert shown(done.workspace, done.history, sample.request)? == first
+    }
+}
+
+test "the decision tree numbers options and keeps premises on the question" {
+    let done = settled()?
+    let text = shown(done.workspace, done.history, .DecisionTree(question("extension-scope")?))?
+    assert has_id(text, "question:extension-scope")
+    assert has_id(text, "option:allow-once")
+    assert has_id(text, "evidence:reservation-count")
+    assert has_id(text, "can-extend")
+    assert has_id(text, "loan")
+    assert text.contains("決定済み")
+    assert text.contains("1回だけ認める（採用）")
+    assert !text.contains("assumption:")
+    assert text.contains("未確認の前提1件")
+    let open = undecided()?
+    let history: Vec<Step> = []
+    let before = shown(open, history, .DecisionTree(question("extension-scope")?))?
+    assert before.contains("検討中")
+    assert !before.contains("（採用）")
+    let review = shown(open, history, .DecisionTree(question("overdue-block")?))?
+    assert review.contains("見直しが必要")
+    assert review.contains("貸出を止めない（採用）")
+    assert review.contains("誤りと判明した前提1件")
+    assert review.contains("定義のない参照 can-borrow")
+    assert review.contains("class=\"mt-alert-text\"")
+    assert review.contains("class=\"mt-chip\"")
+}
+
+test "the comparison lists grounds without inventing evaluations" {
+    let done = settled()?
+    let text = shown(done.workspace, done.history, .OptionComparison(question("extension-scope")?))?
+    assert has_id(text, "option:reject")
+    assert text.contains("data-row=\"criterion:fairness\"")
+    assert text.contains("data-row=\"row:evidence\"")
+    assert text.contains("未評価")
+    assert text.contains("待ち時間は延びない")
+    assert text.contains("全案共通の前提：未確認1件")
+    assert !text.contains("row:assumptions")
+}
+
+test "impact separates the origin, the direct, the indirect and the undefined" {
+    let open = undecided()?
+    let history: Vec<Step> = []
+    let text = shown(open, history, .Impact { origins: [ref("can-extend")?], limit: maat.rdra.Distance.from_u64(2) })?
+    assert has_id(text, "can-extend")
+    assert has_id(text, "extension-limit")
+    assert text.contains("mt-node mt-em-origin")
+    assert text.contains("mt-node mt-em-direct")
+    assert text.contains("mt-node mt-em-indirect")
+    assert text.contains("mt-node mt-em-warning")
+    assert text.contains("バリエーション（定義なし）")
+    assert !text.contains("mt-node mt-em-unaffected")
+    assert !text.contains("を省略")
+    assert !has_id(text, "due-notice-mail")
+    assert !has_id(text, "lend")
+    let near = shown(open, history, .Impact { origins: [ref("hold-notice")?], limit: maat.rdra.Distance.from_u64(1) })?
+    assert has_id(near, "notify-hold")
+    assert has_id(near, "mail")
+    assert !has_id(near, "notify-reserver")
+    assert count_of(near, "class=\"mt-edge ") == 2
+}
+
+test "impact keeps one line for each reached element and only operation and trigger words" {
+    let open = undecided()?
+    let history: Vec<Step> = []
+    let text = shown(open, history, .Impact { origins: [ref("extend-loan")?], limit: maat.rdra.Distance.from_u64(3) })?
+    assert count_of(text, "class=\"mt-edge ") == count_of(text, "class=\"mt-node ") - 1
+    assert text.contains("参照・更新")
+    assert !text.contains("予約なし")
+    let triggered = shown(open, history, .Impact { origins: [ref("give-back")?], limit: maat.rdra.Distance.from_u64(1) })?
+    assert has_id(triggered, "returned")
+    assert triggered.contains("契機")
+}
+
+test "lists carry the history and the inconsistencies" {
+    let done = settled()?
+    let history = shown(done.workspace, done.history, .DecisionHistory(question("extension-scope")?))?
+    assert history.contains("「1回だけ認める」に決定済み")
+    assert history.contains("会員の来館の手間を減らすため")
+    let found = shown(done.workspace, done.history, .Inconsistencies)?
+    assert found.contains("定義のない参照: extension-limit")
+    assert found.contains("定義のない要素: can-borrow")
+    assert found.contains("利用者カード")
+}
+
+test "the history shows what each step adopted and why, without repeating the review" {
+    let done = settled()?
+    let history = shown(done.workspace, done.history, .DecisionHistory(question("extension-scope")?))?
+    assert history.contains("決定|採用案: 1回だけ認める\n理由: 会員の来館の手間を減らすため\n受け入れる代償: 予約者の待ち時間が延びる場合がある")
+    let reason = maat.core.Prose.parse("受付の窓口を減らさないため")?
+    let (withdrawn, record) = undecided()?.withdraw(question("extension-scope")?, reason, maat.core.Timestamp.from_millis(0))?
+    assert shown(withdrawn, [Step { record, action: .HumanDecision }], .DecisionHistory(question("extension-scope")?))?.contains("取り下げの理由: 受付の窓口を減らさないため")
+    let overdue = question("overdue-block")?
+    let old = maat.core.HistoryRecord.restore(maat.core.Timestamp.from_millis(0), overdue.clone(), .Decided, .NeedsReview, .None, .Unrecorded)
+    let review = shown(undecided()?, [Step { record: old, action: .ManualEdit }], .DecisionHistory(overdue))?
+    assert review.contains("記録なし")
+    assert !review.contains("現在")
+}
+
+test "the further impact is offered only while something lies beyond" {
+    let open = undecided()?
+    let origins: Vec<maat.core.ElementRef> = [ref("can-extend")?]
+    let next = maat.views.further_impact(open, origins, maat.rdra.Distance.from_u64(1))
+    assert next == .Some(maat.rdra.Distance.from_u64(2))
+    assert maat.views.further_impact(open, origins, maat.rdra.Distance.from_u64(99)) == .None
+}
+
+test "diagrams label their elements in Japanese" {
+    let open = undecided()?
+    let history: Vec<Step> = []
+    let flow = shown(open, history, .BusinessFlow(ref("extend-flow")?))?
+    for word in ["会員", "受付担当", "担当者未定", "予約なし", "アクティビティ", "開始", "終了"] { assert flow.contains(word) }
+    let composite = shown(open, history, .UsecaseComposite(ref("extend-loan")?))?
+    for word in ["参照・更新", "画面", "タイマー", "メール配信サービス"] { assert composite.contains(word) }
+    let states = shown(open, history, .StateModelDiagram(ref("loan-state")?))?
+    for word in ["返却を受け付ける", "延滞を検出する", "start:lent", "end:returned"] { assert states.contains(word) }
+    let information = shown(open, history, .InformationModel(.Some(ref("circulation")?)))?
+    assert information.contains("延長回数")
+    assert !has_id(information, "card")
+    assert has_id(shown(open, history, .InformationModel(.None))?, "card")
+    let around = shown(open, history, .SystemContext)?
+    assert has_id(around, "people")
+    assert has_id(around, "catalog")
+}
+
+test "missing targets and empty views explain why" {
+    let empty = maat.workspace.Workspace.empty()
+    assert refused(empty, .SystemContext)? == .Nothing(.Participants)
+    assert refused(empty, .Inconsistencies)? == .Nothing(.Inconsistencies)
+    assert refused(empty, .InformationModel(.None))? == .Nothing(.Information)
+    let scope = question("extension-scope")?
+    let missing = refused(empty, .DecisionTree(scope))?
+    assert missing.message() == "問い「extension-scope」がありません"
+    let none = refused(empty, .Impact { origins: [], limit: maat.rdra.Distance.from_u64(1) })?
+    assert none.message() == "影響範囲の起点を指定してください"
+    let bare = workspace_of(
+        "requirement r \"要求\" {\n}\n\nquestion q \"問い\" {\n  requirement r\n}\n",
+        "method rdra\nbuc b \"流れ\"\nusecase u \"操作\"\nstate-model s \"状態群\"\ncontext c \"範囲\"\n",
+    )?
+    assert refused(bare, .DecisionTree(question("q")?))? == .Nothing(.Alternatives)
+    assert refused(bare, .OptionComparison(question("q")?))? == .Nothing(.Alternatives)
+    assert refused(bare, .BusinessFlow(ref("b")?))? == .Nothing(.Activities)
+    assert refused(bare, .UsecaseComposite(ref("u")?))? == .Nothing(.Relations)
+    assert refused(bare, .StateModelDiagram(ref("s")?))? == .Nothing(.States)
+    assert refused(bare, .InformationModel(.Some(ref("c")?)))? == .Nothing(.Information)
+    assert refused(bare, .Impact { origins: [ref("u")?], limit: maat.rdra.Distance.from_u64(3) })? == .Nothing(.Impact)
+}
+
+priv fn repeated(part: str, times: u64) -> str {
+    let out: str = ""
+    for _ in 0..times { out.push(part) }
+    out
+}
+
+priv fn crowded() -> maat.workspace.Workspace fails { maat.workspace.SourceFault } {
+    let long = repeated("長", 700)
+    let options: str = ""
+    let supports: Vec<str> = []
+    for index in 0..12 {
+        options.push("  option o$index \"案$index$long\"\n")
+        supports.push("o$index")
+    }
+    let core: str = "requirement r \"$long\" {\n}\n\nquestion q \"$long\" {\n  requirement r\n"
+    for index in 0..45 { core.push("  criterion c$index \"基準$index\"\n") }
+    core.push(options)
+    core.push("  assumption a \"$long\" unverified\n")
+    for index in 0..20 { core.push("  evidence e$index \"$long\" { supports ${std.text.join(supports, ", ")} }\n") }
+    core.push("}\n\ndecision q decided {\n  adopt o11\n  reason \"理由\"\n  accept \"代償\"\n}\n")
+
+    let rdra: str = "method rdra\n"
+    for index in 0..200 { rdra.push("actor a$index \"担当$index\"\n") }
+    for index in 0..40 { rdra.push("actor-group g$index \"群$index\" {\n  actor a$index\n}\n") }
+    rdra.push("buc b \"$long\" {\n")
+    for index in 0..160 { rdra.push("  activity t$index\n") }
+    rdra.push("}\n")
+    for index in 0..160 {
+        rdra.push("activity t$index \"作業$index\" {\n  actor a$index\n")
+        if index + 1 < 160 { rdra.push("  next t${index + 1}\n") }
+        rdra.push("}\n")
+    }
+    rdra.push("information i \"$long\" {\n")
+    for index in 0..40 { rdra.push("  attribute \"属性$index\"\n") }
+    rdra.push("}\nusecase u \"利用\" {\n  information i read\n}\n")
+    workspace_of(core, rdra)?
+}
+
+test "views beyond the renderer limits keep the important part and say what was left out" {
+    let full = crowded()?
+    let history: Vec<Step> = []
+    let scope = question("q")?
+    let tree = shown(full, history, .DecisionTree(scope.clone()))?
+    assert has_id(tree, "option:o11")
+    assert tree.contains("ほか4件の選択肢を省略")
+    assert tree.contains("件を省略")
+    let table = shown(full, history, .OptionComparison(scope))?
+    assert has_id(table, "option:o11")
+    assert table.contains("ほか3件を省略")
+    assert table.contains("ほか8件の基準を省略")
+    let flow = shown(full, history, .BusinessFlow(ref("b")?))?
+    assert has_id(flow, "omitted:elements")
+    assert has_id(flow, "t0")
+    let around = shown(full, history, .SystemContext)?
+    assert around.contains("要素51件を省略")
+    assert around.contains("ほかのグループ")
+    let information = shown(full, history, .InformationModel(.None))?
+    assert information.contains("ほか11件を省略")
+    let reached = shown(full, history, .Impact { origins: [ref("t0")?], limit: maat.rdra.Distance.from_u64(200) })?
+    assert has_id(reached, "omitted:elements")
+}
+
+test "the history tells a reaffirmation from an undo and a manual edit" {
+    let done = settled()?
+    let id = question("extension-scope")?
+    let resolution = maat.core.Resolution.new(
+        maat.core.OptionId.parse("allow-once")?,
+        maat.core.Prose.parse("理由")?,
+        maat.core.Prose.parse("代償")?,
+    )
+    let returned = maat.core.HistoryRecord.restore(
+        maat.core.Timestamp.from_millis(1), id.clone(), .NeedsReview, .Decided, .Some(resolution.clone()), .Resolved(resolution),
+    )
+    let cases: [(maat.history.Action, str); 3] = [
+        (.HumanDecision, "決定を維持|"),
+        (.Undo(maat.history.Sequence.from_u64(1)), "変更の取り消しにより決定済みに変更|"),
+        (.ManualEdit, "手作業の編集により決定済みに変更|"),
+    ]
+    for i in 0..3 {
+        let history: Vec<Step> = [Step { record: returned.clone(), action: cases[i].0.clone() }]
+        let text = shown(done.workspace, history, .DecisionHistory(id.clone()))?
+        assert text.contains(cases[i].1)
+        assert text.contains("決定を維持|") == (i == 0)
+    }
+}

@@ -1,0 +1,531 @@
+namespace maat.web
+
+priv const LIBRARY_DECISIONS: str = """
+requirement extend-online "会員は、来館せずに貸出を延長したい" {
+  from member
+}
+
+question extension-scope "予約が入っている本の延長を認めるか" {
+  requirement extend-online
+  criterion fairness "予約者の待ち時間"
+  option reject "認めない" {
+    affects can-extend
+    assess fairness "予約者の待ち時間は延びない"
+  }
+  option allow-once "1回だけ認める" { affects can-extend, loan }
+  assumption few-reserved "予約が入る本は少ない" unverified
+  evidence reservation-count "予約件数の集計" { supports reject }
+}
+
+"""
+
+priv const LIBRARY_RDRA: str = """
+method rdra
+
+actor member "会員"
+information loan "貸出"
+condition can-extend "延長可否"
+
+"""
+
+priv const SCRIPT_KEY: str = "sk-test-web-123"
+
+priv struct Answer {
+    status: u64
+    head: str
+    body: str
+}
+
+priv fn parsed(raw: str) -> Answer {
+    let status: u64 = 0
+    if raw.len() >= 12 {
+        let code: view str = raw[9..12]
+        status = std.num.parse_u64(code.to_owned()) ?? 0
+    }
+    let at = raw.find("\r\n\r\n") catch { std.NotFound { .. } => raw.len() }
+    let head: view str = raw[0..at]
+    let body = ""
+    if at + 4 <= raw.len() {
+        let rest: view str = raw[at + 4..]
+        body.push(rest)
+    }
+    Answer { status, head: head.to_owned(), body }
+}
+
+priv fn exchange_raw(port: u16, request: str) -> Answer needs { std.sys.Net } fails { std.sys.IoError } {
+    let fd = std.sys.Net.connect(std.sys.SocketAddr.localhost(port), .None)?
+    defer std.sys.Net.close_quiet(move fd)
+    // 本文が大きすぎる要求は、送り終える前にサーバーが接続を閉じる
+    std.sys.Net.send(fd, std.bytes.of_str(request)) ?? ()
+    let got = std.bytes.Bytes.new()
+    while (std.sys.Net.recv(fd, mut got) ?? 0) != 0 {}
+    parsed(got.to_str() ?? "")
+}
+
+priv fn get(port: u16, path: str) -> Answer needs { std.sys.Net } fails { std.sys.IoError } {
+    exchange_raw(port, "GET $path HTTP/1.1\r\nHost: 127.0.0.1:$port\r\nConnection: close\r\n\r\n")?
+}
+
+priv fn post_as(port: u16, path: str, host: str, origin: str, content_type: str, body: str) -> Answer needs { std.sys.Net } fails { std.sys.IoError } {
+    let origin_line = if origin.is_empty() { "" } else { "Origin: $origin\r\n" }
+    exchange_raw(port, "POST $path HTTP/1.1\r\nHost: $host\r\n${origin_line}Content-Type: $content_type\r\nContent-Length: ${body.len()}\r\nConnection: close\r\n\r\n$body")?
+}
+
+priv fn post(port: u16, path: str, body: str) -> Answer needs { std.sys.Net } fails { std.sys.IoError } {
+    post_as(port, path, "127.0.0.1:$port", "http://127.0.0.1:$port", "application/json", body)?
+}
+
+priv fn seed(root: str, decisions: str, rdra: str) needs { std.sys.Fs } fails { std.sys.IoError } {
+    std.sys.write_text("$root/decisions.maat", decisions)?
+    std.sys.write_text("$root/rdra.maat", rdra)?
+}
+
+priv fn offline_agent() -> maat.litellm.Settings fails { maat.litellm.SettingsError } {
+    maat.litellm.Settings.parse(.None, .Some("unconfigured"), .None)?
+}
+
+priv fn site_of(configured: bool) -> Site { Site { project: "図書館サービス", configured, hint: "MAAT_LITELLM_MODEL を指定してください" } }
+
+priv fn check_security(port: u16) needs { std.sys.Net } fails { std.sys.IoError } {
+    let page = get(port, "/")?
+    assert page.status == 200
+    assert page.head.contains("Content-Security-Policy: default-src 'none'; script-src 'self'")
+    assert page.head.contains("frame-ancestors 'none'")
+    assert page.head.contains("X-Content-Type-Options: nosniff")
+    assert page.head.contains("X-Frame-Options: DENY")
+    assert page.body.contains("<script type=\"module\" src=\"/assets/main.js\">")
+    for name in ["app.css", "main.js", "api.js", "dom.js", "layout.js", "center.js", "chat.js", "nav.js"] {
+        let asset = get(port, "/assets/$name")?
+        assert asset.status == 200
+        assert !asset.body.contains("https://")
+        assert !asset.body.contains("innerHTML")
+    }
+    assert get(port, "/assets/secret")?.status == 404
+    assert get(port, "/nothing")?.status == 404
+
+    let rebound = exchange_raw(port, "GET /api/workspace HTTP/1.1\r\nHost: evil.example:$port\r\nConnection: close\r\n\r\n")?
+    assert rebound.status == 403
+    assert rebound.head.contains("Content-Security-Policy")
+    assert exchange_raw(port, "GET /api/workspace HTTP/1.1\r\nHost: localhost:$port\r\nConnection: close\r\n\r\n")?.status == 200
+
+    let host = "127.0.0.1:$port"
+    let same = "http://$host"
+    let body = "{\"version\":0,\"question\":\"a\"}"
+    assert post_as(port, "/api/reopen", host, "http://evil.example", "application/json", body)?.status == 403
+    assert post_as(port, "/api/reopen", host, "", "application/json", body)?.status == 403
+    assert post_as(port, "/api/reopen", "evil.example", "http://evil.example", "application/json", body)?.status == 403
+    assert post_as(port, "/api/messages", host, same, "text/plain", "{\"text\":\"a\"}")?.status == 415
+    assert get(port, "/api/decide")?.status == 405
+}
+
+priv fn check_broken_input(port: u16) needs { std.sys.Net } fails { std.sys.IoError } {
+    for body in ["", "{", "[]", "null", "{\"version\":-1,\"question\":\"a\"}", "{\"version\":\"1\"}", "{\"version\":99999999999999999999999,\"question\":\"a\"}"] {
+        assert post(port, "/api/reopen", body)?.status == 400
+    }
+    let deep = "{\"version\":0,\"question\":\"a\",\"x\":${std.text.repeat("[", 30000)}${std.text.repeat("]", 30000)}}"
+    let nested = post(port, "/api/reopen", deep)?.status
+    assert nested == 400 || nested == 422
+    assert post(port, "/api/reopen", "{\"version\":0,\"question\":\"Bad Id\"}")?.status == 422
+    assert post(port, "/api/withdraw", "{\"version\":0,\"question\":\"a\",\"reason\":\"  \"}")?.status == 422
+    assert post(port, "/api/messages", "{\"text\":\"\"}")?.status == 422
+    assert post(port, "/api/messages", "{\"text\":\"${std.text.repeat("あ", 4001)}\"}")?.status == 422
+    let oversized = post(port, "/api/messages", "{\"text\":\"${std.text.repeat("a", 70000)}\"}")?
+    assert oversized.status == 413
+    assert oversized.head.contains("Content-Security-Policy")
+    assert oversized.head.contains("X-Content-Type-Options: nosniff")
+    let chunked = exchange_raw(port, "POST /api/messages HTTP/1.1\r\nHost: 127.0.0.1:$port\r\nTransfer-Encoding: chunked\r\nConnection: close\r\n\r\n0\r\n\r\n")?
+    assert chunked.status == 411
+    assert chunked.head.contains("Content-Security-Policy")
+    for query in ["view=unknown", "view=decision-tree&id=Bad", "view=impact&limit=x&origin=member", "view", "x=%zz", "view=decision-tree&id=%E3"] {
+        assert get(port, "/api/view?$query")?.status == 400
+    }
+    assert exchange_raw(port, "GARBAGE\r\n\r\n")?.status == 400
+    assert get(port, "/api/workspace?question=%%%")?.status == 400
+    assert get(port, "/")?.status == 200
+}
+
+priv fn check_views(port: u16) needs { std.sys.Net } fails { std.sys.IoError } {
+    for query in [
+        "view=decision-tree&id=extension-scope",
+        "view=option-comparison&id=extension-scope",
+        "view=decision-history&id=extension-scope",
+        "view=impact&origin=can-extend&limit=999999",
+        "view=inconsistencies",
+        "view=system-context",
+        "view=information-model",
+        "view=business-flow&id=member",
+        "view=decision-tree&id=missing",
+    ] {
+        let found = get(port, "/api/view?$query")?
+        assert found.status == 200
+        assert found.body.contains("\"kind\":")
+    }
+}
+
+priv fn client_without_agent(port: u16, root: str, handle: http.ServerHandle) needs { std.sys.Net, std.sys.Fs } {
+    try {
+        check_security(port)?
+        let state = get(port, "/api/workspace")?
+        assert state.status == 200
+        assert state.body.contains("\"project\":\"図書館サービス\"")
+        assert state.body.contains("\"version\":1")
+        assert state.body.contains("\"configured\":false")
+        assert state.body.contains("MAAT_LITELLM_MODEL")
+        assert state.body.contains("\"decidable\":true")
+        assert state.body.contains("\"assessments\":[\"予約者の待ち時間は延びない\"]")
+        let near = get(port, "/api/view?view=impact&origin=member")?
+        assert near.body.contains("\"further\":0")
+        let absent = get(port, "/api/workspace?question=missing")?
+        assert absent.status == 404
+        assert absent.body.contains("指定された問いが見つかりません")
+        let wide = get(port, "/api/view?view=impact${std.text.repeat("&origin=member", 51)}")?
+        assert wide.status == 200
+        assert wide.body.contains("\"omitted\":1")
+        assert state.body.contains("\"reopen\":false")
+        check_broken_input(port)?
+        check_views(port)?
+        let unconfigured = post(port, "/api/messages", "{\"text\":\"延長を認めるか\"}")?
+        assert unconfigured.status == 503
+
+        let decide = "{\"version\":1,\"question\":\"extension-scope\",\"option\":\"allow-once\",\"reason\":\"手間を減らす\",\"accepted\":\"待ち時間が延びる\"}"
+        let decided = post(port, "/api/decide", decide)?
+        assert decided.status == 200
+        assert decided.body == "{\"version\":2}"
+        let stale = post(port, "/api/decide", decide)?
+        assert stale.status == 409
+        assert stale.body.contains("ほかの変更が先に適用されました")
+        assert post(port, "/api/withdraw", "{\"version\":2,\"question\":\"extension-scope\",\"reason\":\"不要\"}")?.status == 422
+        assert post(port, "/api/undo", "{\"version\":2,\"target\":2}")?.status == 422
+
+        // 手作業の編集で前提を変えると、決定は見直しが必要になる
+        let written = std.sys.Fs.read_text("$root/decisions.maat")?
+        std.sys.write_text("$root/decisions.maat", written.replace("unverified", "falsified"))?
+        let review = get(port, "/api/workspace")?
+        assert review.body.contains("\"status\":\"needs-review\"")
+        assert review.body.contains("前提「予約が入る本は少ない」が誤りと判明しました")
+        assert review.body.contains("\"reaffirm\":true")
+        assert post(port, "/api/reaffirm", "{\"version\":3,\"question\":\"extension-scope\"}")?.status == 200
+
+        std.sys.write_text("$root/decisions.maat", "broken {")?
+        let broken = get(port, "/api/workspace")?
+        assert broken.status == 500
+        assert broken.body.contains("decisions.maat の 1 行")
+    } catch {
+        _ => assert false,
+    }
+    handle.shutdown()
+}
+
+test "the server guards requests, serves the model and runs human operations without a language model" {
+    provide { std.sys.Host, std.tasks.PoolTasks } {
+        let temp = std.r#test.TempDir.with_prefix("maat-web")?
+        let root = temp.path()
+        defer std.r#test.TempDir.close_quiet(move temp)
+        seed(root, LIBRARY_DECISIONS, LIBRARY_RDRA)?
+        provide { maat.storage.Directory(root) } {
+            provide { maat.storage.SystemTime, maat.storage.RandomIds, maat.storage.TurnLog(root), maat.storage.ShortPause } {
+                check_data()?
+                let signals = std.sys.Signals.open([.Usr1])?
+                defer signals.close() ?? ()
+                provide {
+                    maat.litellm.LiteLlm(offline_agent()?),
+                    maat.app.AgentDesk.Live,
+                    LiveChatDesk,
+                    HubFeed,
+                    MaatExchange(site_of(false)),
+                    http.SseHub.Memory(hub_config()),
+                    http.Ticker.None,
+                    http.WorkerLane.None,
+                    http.PipeLane.None
+                } {
+                    let (server, handle) = bind(0)?
+                    defer handle.release()
+                    let port = handle.port()
+                    scope {
+                        let client = fork { client_without_agent(port, root, handle) }
+                        try { run_server(move server, signals)? } catch { ServeFailure { .. } => assert false }
+                        client.join_ok()
+                    }
+                }
+            }
+        }
+    }
+}
+
+priv fn line(data: str) -> Vec<u8> { std.bytes.of_str("data: $data\n\n") }
+
+priv fn content(text: str) -> Vec<u8> {
+    line("{\"choices\":[{\"index\":0,\"delta\":{\"content\":${std.json.encode(text)}}}]}")
+}
+
+priv fn call_piece(id: str, name: str, arguments: str) -> Vec<u8> {
+    line("{\"choices\":[{\"delta\":{\"tool_calls\":[{\"index\":0,\"id\":\"$id\",\"type\":\"function\",\"function\":{\"name\":\"$name\",\"arguments\":${std.json.encode(arguments)}}}]}}]}")
+}
+
+priv fn send_chunk(fd: std.os.Fd, piece: [u8]) needs { std.sys.Net } fails { std.sys.IoError } {
+    let digits = std.bytes.of_str("0123456789abcdef")
+    let size: Vec<u8> = []
+    let rest = piece.len()
+    while rest > 0 {
+        size.push(digits[rest % 16])
+        rest = rest / 16
+    }
+    let out = std.bytes.Bytes.new()
+    for i in 0..size.len() { out.push_byte(size[size.len() - 1 - i]) }
+    out.push_str("\r\n")
+    out.push_bytes(piece)
+    out.push_str("\r\n")
+    std.sys.Net.send(fd, out)?
+}
+
+priv fn reply_once(listener: std.os.Fd, pieces: Vec<Vec<u8>>, delay_ms: i64) needs { std.sys.Net, std.sys.Clock } fails { std.sys.IoError } {
+    let fd = std.sys.Net.accept(listener)?
+    defer std.sys.Net.close_quiet(move fd)
+    let request = std.bytes.Bytes.new()
+    while request.len() == 0 || request.byte(request.len() - 1) != '}' {
+        if std.sys.Net.recv(fd, mut request)? == 0 { break }
+    }
+    std.sys.Clock.sleep(std.time.millis(delay_ms))
+    std.sys.Net.send(fd, std.bytes.of_str("HTTP/1.1 200 OK\r\nContent-Type: text/event-stream\r\nTransfer-Encoding: chunked\r\nConnection: close\r\n\r\n"))?
+    for piece in pieces { send_chunk(fd, piece)? }
+    send_chunk(fd, std.bytes.of_str("data: [DONE]\n\n"))?
+    std.sys.Net.send(fd, std.bytes.of_str("0\r\n\r\n"))?
+}
+
+priv fn fake_llm(listener: std.os.Fd) needs { std.sys.Net, std.sys.Clock } {
+    let arguments = r##"{"reason":"案を追加する","operations":[{"op":"add_option","question_id":"extension-scope","option":{"id":"unlimited","label":"<img src=x>何回でも認める","affects":["can-extend"]}}]}"##
+    let first: Vec<Vec<u8>> = [call_piece("call_1", "propose_changes", arguments)]
+    let second: Vec<Vec<u8>> = [content("案を追加しました。"), content("鍵は $SCRIPT_KEY です。")]
+    try {
+        reply_once(listener, first, 600)?
+        reply_once(listener, second, 0)?
+    } catch {
+        std.sys.IoError { .. } => assert false,
+    }
+}
+
+priv fn read_until(fd: std.os.Fd, mut got: std.bytes.Bytes, mark: str) -> bool needs { std.sys.Net } {
+    while true {
+        let text = std.bytes.to_str(got.view_of()) ?? ""
+        if text.contains(mark) { return true }
+        if (std.sys.Net.recv(fd, mut got) ?? 0) == 0 { return false }
+    }
+    false
+}
+
+priv fn talk(port: u16, root: str) needs { std.sys.Net, std.sys.Fs } fails { std.sys.IoError } {
+    let events = std.sys.Net.connect(std.sys.SocketAddr.localhost(port), .None)?
+    defer std.sys.Net.close_quiet(move events)
+    std.sys.Net.send(events, std.bytes.of_str("GET /api/events HTTP/1.1\r\nHost: 127.0.0.1:$port\r\n\r\n"))?
+    let got = std.bytes.Bytes.new()
+    assert read_until(events, mut got, "\r\n\r\n")
+
+    assert post(port, "/api/messages", "{\"text\":\"何回でも延長できる案も検討したい\"}")?.status == 202
+    let second = post(port, "/api/messages", "{\"text\":\"割り込み\"}")?
+    assert second.status == 409
+    let during = get(port, "/api/workspace")?
+    assert during.status == 200
+    assert during.body.contains("\"busy\":true")
+
+    assert read_until(events, mut got, "event: done")
+    let stream = got.to_str() ?? ""
+    assert stream.contains("event: applied")
+    assert stream.contains("event: text")
+    assert stream.contains("\"reply\":1,\"seq\":1")
+    assert !stream.contains(SCRIPT_KEY)
+
+    let after = get(port, "/api/workspace")?
+    assert after.body.contains("\"busy\":false")
+    assert after.body.contains("\"undoable\":true")
+    assert after.body.contains("選択肢を1件追加")
+    assert after.body.contains("案を追加する")
+    assert after.body.contains("鍵は *** です。")
+    assert !after.body.contains(SCRIPT_KEY)
+    assert post(port, "/api/undo", "{\"version\":2,\"target\":2}")?.status == 200
+    let undone = get(port, "/api/workspace")?
+    assert undone.body.contains("\"undone\":true")
+    assert !undone.body.contains("\"undoable\":true")
+    assert undone.body.contains("\"unrecorded\":[]")
+
+    // 対話の記録を失っても、変更は履歴から一覧に出せる
+    std.sys.Fs.remove("$root/turns.jsonl")?
+    let orphaned = get(port, "/api/workspace")?
+    assert orphaned.body.contains("\"unrecorded\":[{\"version\":2")
+}
+
+priv fn dialogue_client(port: u16, root: str, handle: http.ServerHandle) needs { std.sys.Net, std.sys.Fs } {
+    try { talk(port, root)? } catch { std.sys.IoError { .. } => assert false }
+    handle.shutdown()
+}
+
+test "a dialogue streams over events, applies a change set and can be undone" {
+    provide { std.sys.Host, std.tasks.PoolTasks } {
+        let temp = std.r#test.TempDir.with_prefix("maat-web-chat")?
+        let root = temp.path()
+        defer std.r#test.TempDir.close_quiet(move temp)
+        seed(root, LIBRARY_DECISIONS, LIBRARY_RDRA)?
+        let listener = std.sys.Net.listen(std.sys.SocketAddr.localhost(0), std.sys.ListenOptions {})?
+        defer std.sys.Net.close_quiet(move listener)
+        let llm_port = std.sys.Net.local_port(listener)?
+        let settings = maat.litellm.Settings.parse(.Some("http://127.0.0.1:$llm_port"), .Some("test-model"), .Some(SCRIPT_KEY))?
+        provide { maat.storage.Directory(root) } {
+            provide { maat.storage.SystemTime, maat.storage.RandomIds, maat.storage.TurnLog(root), maat.storage.ShortPause } {
+                let signals = std.sys.Signals.open([.Usr2])?
+                defer signals.close() ?? ()
+                provide {
+                    maat.litellm.LiteLlm(settings),
+                    maat.app.AgentDesk.Live,
+                    LiveChatDesk,
+                    HubFeed,
+                    MaatExchange(site_of(true)),
+                    http.SseHub.Memory(hub_config()),
+                    http.Ticker.None,
+                    http.WorkerLane.None,
+                    http.PipeLane.None
+                } {
+                    let (server, handle) = bind(0)?
+                    defer handle.release()
+                    let port = handle.port()
+                    scope {
+                        let model = fork { fake_llm(listener) }
+                        let client = fork { dialogue_client(port, root, handle) }
+                        try { run_server(move server, signals)? } catch { ServeFailure { .. } => assert false }
+                        client.join_ok()
+                        model.join_ok()
+                    }
+                }
+            }
+        }
+    }
+}
+
+test "the command line takes a directory and a port" {
+    assert Options.parse(["library"])? == Options { root: "library", port: 4700 }
+    assert Options.parse(["--port", "0", "library"])? == Options { root: "library", port: 0 }
+    assert Options.parse(["library", "--port=8080"])? == Options { root: "library", port: 8080 }
+    let refused: Vec<Vec<str>> = [[], ["a", "b"], ["a", "--port"], ["a", "--port", "x"], ["a", "--port", "70000"], ["--help"], [""]]
+    for args in refused {
+        assert (try Options.parse(args)).is_err()
+    }
+}
+
+test "startup explains damaged data and a port in use" {
+    provide { std.sys.Host } {
+        let temp = std.r#test.TempDir.with_prefix("maat-web-start")?
+        let root = temp.path()
+        defer std.r#test.TempDir.close_quiet(move temp)
+        seed(root, "question broken {\n", "")?
+        provide { maat.storage.Directory(root) } {
+            provide { maat.storage.SystemTime, maat.storage.RandomIds, maat.storage.TurnLog(root) } {
+                let damaged = try check_data()
+                let .Err(failure) = move damaged else { assert false; return }
+                assert failure.message.contains("decisions.maat の")
+                seed(root, "", "")?
+                std.sys.write_text("$root/history.jsonl", "{\n")?
+                let torn = try check_data()
+                let .Err(history) = move torn else { assert false; return }
+                assert history.message.contains("history.jsonl の 1 行目")
+            }
+        }
+        let taken = std.sys.Net.listen(std.sys.SocketAddr.localhost(0), std.sys.ListenOptions {})?
+        defer std.sys.Net.close_quiet(move taken)
+        let port = std.sys.Net.local_port(taken)?
+        let bound = try bind(port)
+        match move bound {
+            .Ok(pair) => {
+                let (server, handle) = move pair
+                server.close()
+                handle.release()
+                assert false
+            },
+            .Err(busy) => assert busy.message.contains("は使用中です"),
+        }
+    }
+}
+
+test "a reply that could not be recorded says whether the model already changed" {
+    let applied: maat.app.TurnResult = .Unsaved {
+        applied: [maat.history.Sequence.from_u64(2)],
+        views: [],
+        failure: .None,
+        cause: .Busy,
+    }
+    assert result_message(applied).starts_with("モデルの変更は適用済みですが、対話の記録を保存できませんでした")
+    let untouched: maat.app.TurnResult = .Unsaved { applied: [], views: [], failure: .None, cause: .ReopenRequired }
+    assert result_message(untouched).starts_with("対話の記録を保存できませんでした")
+    assert result_message(untouched).contains("maat を再起動して")
+}
+
+test "failures that need a restart carry the restart code" {
+    let unknown: maat.app.AppError = .CommitUnknown { version: maat.history.Sequence.from_u64(1), cause: .ReopenRequired }
+    assert app_refusal(unknown).code == "restart"
+    assert app_refusal(.Store(.ReopenRequired)).code == "restart"
+    assert app_refusal(.Store(.Busy)).code == "busy"
+    assert app_refusal(.Store(.Diverged)).code == "storage"
+}
+
+test "the list of changes names added, changed and removed assessments" {
+    let before = assessed("  option reject \"認めない\" { affects can-extend }\n")?
+    let after = assessed("  option reject \"認めない\" {\n    assess fairness \"延びない\"\n    affects can-extend\n  }\n")?
+    let revised = assessed("  option reject \"認めない\" {\n    assess fairness \"変わらない\"\n    affects can-extend\n  }\n")?
+    let added = differences(before, after)
+    assert summary_of(added) == "評価を1件追加"
+    assert added[0].name == "認めない（予約者の待ち時間）"
+    assert added[0].detail == "評価を追加。内容「延びない」"
+    assert differences(after, revised)[0].detail == "内容を「変わらない」に変更"
+    assert summary_of(differences(after, before)) == "評価を1件削除"
+}
+
+priv fn assessed(option: str) -> maat.workspace.Workspace fails { maat.workspace.SourceFault } {
+    let core = "requirement r \"要求\" {\n}\n\nquestion q \"問い\" {\n  requirement r\n  criterion fairness \"予約者の待ち時間\"\n$option}\n"
+    let sources = maat.history.Sources.new(maat.dsl.lexer.Source.from_str(core), maat.dsl.lexer.Source.from_str(LIBRARY_RDRA))
+    let manuscript = maat.workspace.Manuscript.read(sources)?
+    manuscript.workspace().to_owned()
+}
+
+test "the list of changes names branches, triggers and state marks, counting repeats" {
+    let before = modeled("activity a \"受け付ける\" { next b \"在庫あり\" }\nactivity b \"渡す\"\nstate lent \"貸出中\" initial { to done by lend }\nstate done \"返却済み\"\nusecase lend \"貸す\"\nusecase give \"渡す\"\n")?
+    let after = modeled("activity a \"受け付ける\" { next b \"在庫なし\" }\nactivity b \"渡す\"\nstate lent \"貸出中\" { to done by give }\nstate done \"返却済み\" final\nusecase lend \"貸す\"\nusecase give \"渡す\"\n")?
+    let found = differences(before, after)
+    let text = std.text.join([item.detail.clone() for item in found], "／")
+    assert text.contains("次のアクティビティ「渡す（条件: 在庫なし）」を追加")
+    assert text.contains("次のアクティビティ「渡す（条件: 在庫あり）」を削除")
+    assert text.contains("遷移先「返却済み（契機: 渡す）」を追加")
+    assert text.contains("遷移先「返却済み（契機: 貸す）」を削除")
+    assert text.contains("開始・終了の印「開始」を削除")
+    assert text.contains("開始・終了の印「終了」を追加")
+
+    let once = Thing { key: "k", kind: "情報", name: "貸出", facts: [fact("属性", "期限")] }
+    let twice = Thing { key: "k", kind: "情報", name: "貸出", facts: [fact("属性", "期限"), fact("属性", "期限")] }
+    assert changed_detail(once, twice) == "属性「期限」を追加"
+    assert changed_detail(twice, once) == "属性「期限」を削除"
+}
+
+priv fn modeled(rdra: str) -> maat.workspace.Workspace fails { maat.workspace.SourceFault } {
+    let sources = maat.history.Sources.new(maat.dsl.lexer.Source.from_str(""), maat.dsl.lexer.Source.from_str("method rdra\n\n$rdra"))
+    let manuscript = maat.workspace.Manuscript.read(sources)?
+    manuscript.workspace().to_owned()
+}
+
+test "origins beyond the impact limit are dropped and counted on both sides" {
+    let conditions = ""
+    let affected = ""
+    for i in 0..52 {
+        conditions.push("condition c$i \"条件$i\"\n")
+        let separator = if i == 0 { "" } else { ", " }
+        affected.push("${separator}c$i")
+    }
+    let core = "requirement r \"要求\" {\n}\n\nquestion q \"問い\" {\n  requirement r\n  option a \"案\" { affects $affected }\n}\n"
+    let sources = maat.history.Sources.new(maat.dsl.lexer.Source.from_str(core), maat.dsl.lexer.Source.from_str("method rdra\n\n$conditions"))
+    let manuscript = maat.workspace.Manuscript.read(sources)?
+    let workspace = manuscript.workspace().to_owned()
+    let trail = maat.history.Trail.of([])?
+    let question = wire_question(workspace, trail, workspace.decisions().entries()[0].clone())
+    assert question.origins.len() == MAX_IMPACT_ORIGINS
+    assert question.omitted == 2
+
+    let asked = view_of_query("view=impact&omitted=2${std.text.repeat("&origin=c1", 51)}")?
+    assert asked.omitted == 3
+    let linked = view_query(.Impact { origins: [maat.core.ElementRef.parse("c$i")? for i in 0..52], limit: maat.rdra.Distance.from_u64(2) })
+    assert linked.ends_with("&origin=c49&omitted=2")
+}

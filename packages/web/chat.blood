@@ -1,0 +1,165 @@
+namespace maat.web
+
+priv const TOPIC: str = "chat"
+
+priv const MAX_UTTERANCE_CHARS: u64 = 4000
+
+priv struct ChatStatus {
+    busy: bool
+    draft: str
+    failure: str
+    reply: u64
+    fragments: u64
+    unrecorded: Vec<u64>
+}
+
+priv struct ChatState {
+    pending: Option<str>
+    closed: bool
+    status: ChatStatus
+}
+
+priv shareable service ChatDesk {
+    fn submit(text: str) -> bool;
+    fn take() -> Option<str>;
+    fn closed() -> bool;
+    fn close();
+    fn append(fragment: str) -> WireFragment;
+    fn applied(version: u64);
+    fn settle(failure: str);
+    fn status() -> ChatStatus;
+}
+
+priv layer LiveChatDesk: ChatDesk {
+    let state: std.sync.Shared<std.sync.Mutex<ChatState>> = std.sync.Shared.new_mutex<ChatState>(ChatState {
+        pending: .None,
+        closed: false,
+        status: ChatStatus { busy: false, draft: "", failure: "", reply: 0, fragments: 0, unrecorded: [] },
+    })
+
+    fn submit(text: str) -> bool {
+        std.sync.Shared.with_mutex(state, { mut s => accept(mut s, text) })
+    }
+    fn take() -> Option<str> {
+        std.sync.Shared.with_mutex(state, { mut s => std.mem.replace(mut s.pending, .None) })
+    }
+    fn closed() -> bool {
+        std.sync.Shared.with_mutex(state, { mut s => s.closed })
+    }
+    fn close() {
+        std.sync.Shared.with_mutex(state, { mut s => s.closed = true })
+    }
+    fn append(fragment: str) -> WireFragment {
+        std.sync.Shared.with_mutex(state, { mut s => extend(mut s, fragment) })
+    }
+    fn applied(version: u64) {
+        std.sync.Shared.with_mutex(state, { mut s => s.status.unrecorded.push(version) })
+    }
+    fn settle(failure: str) {
+        std.sync.Shared.with_mutex(state, { mut s => conclude(mut s, failure) })
+    }
+    fn status() -> ChatStatus {
+        std.sync.Shared.with_mutex(state, { mut s => ChatStatus {
+            busy: s.status.busy,
+            draft: s.status.draft.clone(),
+            failure: s.status.failure.clone(),
+            reply: s.status.reply,
+            fragments: s.status.fragments,
+            unrecorded: s.status.unrecorded.clone(),
+        } })
+    }
+}
+
+priv fn accept(mut state: ChatState, text: str) -> bool {
+    if state.status.busy { return false }
+    state.pending = .Some(text.clone())
+    state.status = ChatStatus { busy: true, draft: "", failure: "", reply: state.status.reply + 1, fragments: 0, unrecorded: [] }
+    true
+}
+
+priv fn extend(mut state: ChatState, fragment: str) -> WireFragment {
+    state.status.draft.push(fragment)
+    state.status.fragments += 1
+    WireFragment { fragment: fragment.clone(), reply: state.status.reply, seq: state.status.fragments }
+}
+
+priv fn conclude(mut state: ChatState, failure: str) {
+    state.status = ChatStatus { busy: false, draft: "", failure: failure.clone(), reply: state.status.reply, fragments: 0, unrecorded: [] }
+}
+
+@derive(std.Json)
+priv struct WireFragment {
+    fragment: str
+    reply: u64
+    seq: u64
+}
+
+@derive(Copy, std.Json)
+priv struct WireVersion { version: u64 }
+
+priv fn announce(event: str, move data: str) needs { http.SseHub } {
+    let _ = http.SseHub.publish(TOPIC, http.SseFrame { event: event.clone(), id: "", data })
+}
+
+priv layer HubFeed: maat.app.ReplyFeed needs { ChatDesk, http.SseHub } {
+    fn publish(progress: maat.app.Progress) {
+        match progress {
+            .Text(fragment) => announce("text", std.json.encode(ChatDesk.append(fragment))),
+            .Applied(version) => {
+                ChatDesk.applied(version.to_u64())
+                announce("applied", std.json.encode(WireVersion { version: version.to_u64() }))
+            },
+            .Shown(request) => announce("shown", std.json.encode(WireLink { title: "", query: view_query(request) })),
+        }
+    }
+}
+
+priv fn answer(utterance: maat.core.Prose)
+    needs { maat.app.Agent, maat.app.AgentDesk, maat.app.ConversationStore, maat.app.TurnStore, maat.app.ReplyFeed, maat.app.Backoff, maat.app.Identifiers, maat.app.Timekeeper, ChatDesk, http.SseHub }
+{
+    let outcome = try maat.app.converse(utterance)
+    match move outcome {
+        .Ok(result) => ChatDesk.settle(result_message(result)),
+        .Err(error) => ChatDesk.settle(unsaved_message(ChatDesk.status(), app_message(error))),
+    }
+    announce("done", "{}")
+}
+
+priv fn result_message(result: maat.app.TurnResult) -> str {
+    match result {
+        .Saved(_) => "",
+        .Unsaved { applied, failure, cause, .. } => {
+            let lead = if applied.is_empty() {
+                "対話の記録を保存できませんでした"
+            } else {
+                "モデルの変更は適用済みですが、対話の記録を保存できませんでした"
+            }
+            let out = "$lead。${store_message(cause)}"
+            if failure is .Some(reason) { out.push("。応答も完了していません。理由: ${reason.as_str()}") }
+            out
+        },
+    }
+}
+
+priv fn unsaved_message(status: ChatStatus, cause: str) -> str {
+    if status.unrecorded.is_empty() { return cause.clone() }
+    "モデルの変更は適用済みですが、対話の記録を保存できませんでした。$cause"
+}
+
+// 応答は別のタスクで待つ。HTTP のスレッドで待つと、閲覧と人の操作が止まる
+priv fn serve_chat()
+    needs { maat.app.Agent, maat.app.AgentDesk, maat.app.ConversationStore, maat.app.TurnStore, maat.app.ReplyFeed, maat.app.Backoff, maat.app.Identifiers, maat.app.Timekeeper, ChatDesk, http.SseHub, std.sys.Clock }
+{
+    while !ChatDesk.closed() {
+        let taken = ChatDesk.take()
+        if taken is .Some(text) {
+            let parsed = try maat.core.Prose.parse(text)
+            match move parsed {
+                .Ok(utterance) => answer(utterance),
+                .Err(_) => ChatDesk.settle(""),
+            }
+        } else {
+            std.sys.Clock.sleep(std.time.millis(50))
+        }
+    }
+}

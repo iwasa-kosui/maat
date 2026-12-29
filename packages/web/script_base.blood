@@ -1,0 +1,133 @@
+namespace maat.web
+
+priv const API_JS: str = r##"async function read(response) {
+  const data = await response.json().catch(() => ({}));
+  if (!response.ok) {
+    const error = new Error(data.error || "要求を処理できませんでした");
+    error.status = response.status;
+    error.code = data.code;
+    throw error;
+  }
+  return data;
+}
+
+async function request(path, options) {
+  let response;
+  try {
+    response = await fetch(path, options);
+  } catch {
+    throw new Error("サーバーに接続できません。maat が起動しているかを確認してください");
+  }
+  return read(response);
+}
+
+export const getState = (question) =>
+  request("/api/workspace" + (question ? "?question=" + encodeURIComponent(question) : ""));
+
+export const getView = (query) => request("/api/view?" + query);
+
+export const post = (path, body) =>
+  request(path, { method: "POST", headers: { "Content-Type": "application/json" }, body: JSON.stringify(body) });
+"##
+
+priv const DOM_JS: str = r##"export function h(tag, attributes, ...children) {
+  const node = document.createElement(tag);
+  for (const [name, value] of Object.entries(attributes || {})) {
+    if (value === undefined || value === null || value === false) continue;
+    if (name.startsWith("on")) node.addEventListener(name.slice(2), value);
+    else if (name === "value") node.value = value;
+    else node.setAttribute(name, value === true ? "" : value);
+  }
+  for (const child of children.flat()) {
+    if (child === undefined || child === null || child === false) continue;
+    node.append(child);
+  }
+  return node;
+}
+
+const PATHS = {
+  question: '<circle cx="8" cy="8" r="5.5"/><path d="M6.6 6.6a1.5 1.5 0 1 1 1.9 1.6c-.4.2-.5.4-.5.9"/><path d="M8 11h.01"/>',
+  evidence: '<path d="M3 13V8M8 13V3M13 13V6"/>',
+  assumption: '<circle cx="8" cy="8" r="5.5" stroke-dasharray="2.4 2"/>',
+  information: '<rect x="3" y="2.8" width="10" height="10.4" rx="1.6"/><path d="M3 6.3h10M6.3 6.3v6.9"/>',
+  condition: '<path d="M8 2.2 13.8 8 8 13.8 2.2 8z"/>',
+  usecase: '<ellipse cx="8" cy="8" rx="6" ry="4"/>',
+  screen: '<rect x="2.3" y="3" width="11.4" height="8" rx="1.4"/><path d="M6 13.4h4"/>',
+  actor: '<circle cx="8" cy="5" r="2.4"/><path d="M3.4 13.4c.5-2.6 2.2-4 4.6-4s4.1 1.4 4.6 4"/>',
+  state: '<rect x="2.3" y="4.4" width="11.4" height="7.2" rx="3.6"/>',
+  list: '<path d="M3 4.5h10M3 8h10M3 11.5h6"/>',
+  check: '<path d="M3.5 8.4 6.6 11.4 12.5 4.9"/>',
+  up: '<path d="M8 13V3.4M4 7.2 8 3.2l4 4"/>',
+  swap: '<path d="M2.8 5h10.4M10.6 2.4 13.2 5l-2.6 2.6"/><path d="M13.2 11H2.8M5.4 8.4 2.8 11l2.6 2.6"/>',
+  tree: '<circle cx="3.5" cy="8" r="1.6"/><circle cx="12.5" cy="3.8" r="1.6"/><circle cx="12.5" cy="12.2" r="1.6"/><path d="M5 8h2.4M10.9 3.8H9a1.6 1.6 0 0 0-1.6 1.6v5.2A1.6 1.6 0 0 0 9 12.2h1.9"/>',
+  undo: '<path d="M5.5 3 2.8 5.7l2.7 2.7"/><path d="M3 5.7h6.2a3.6 3.6 0 0 1 0 7.2H6"/>',
+  considering: '<circle cx="8" cy="8" r="4"/>',
+  "needs-review": '<circle cx="8" cy="8" r="4" fill="currentColor"/>',
+  decided: '<path d="M4 8.4 6.8 11 12 5.4"/>',
+  withdrawn: '<path d="M4.5 8h7"/>',
+};
+
+export function icon(name, size = 16) {
+  const source = `<svg xmlns="http://www.w3.org/2000/svg" width="${size}" height="${size}" viewBox="0 0 16 16" fill="none" stroke="currentColor" stroke-width="1.5" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true">${PATHS[name] || PATHS.list}</svg>`;
+  return document.importNode(new DOMParser().parseFromString(source, "image/svg+xml").documentElement, true);
+}
+
+const signatures = new Map();
+
+// 内容が同じ領域は描き直さない。入力中の文字とフォーカスを保つため
+export function render(container, signature, build) {
+  const next = JSON.stringify(signature);
+  if (signatures.get(container) === next) return false;
+  signatures.set(container, next);
+  const active = document.activeElement;
+  const key = active && container.contains(active) ? active.getAttribute("data-key") : null;
+  const range = key && "selectionStart" in active ? [active.selectionStart, active.selectionEnd] : null;
+  container.replaceChildren(...[build()].flat().filter(Boolean));
+  if (key) {
+    const found = container.querySelector(`[data-key="${CSS.escape(key)}"]`);
+    if (found) {
+      found.focus({ preventScroll: true });
+      if (range) found.setSelectionRange(...range);
+    }
+  }
+  return true;
+}
+"##
+
+priv const NAV_JS: str = r##"import { h, icon, render } from "./dom.js";
+
+const STATUS = { considering: "検討中", decided: "決定済み", "needs-review": "見直しが必要", withdrawn: "取り下げ" };
+
+export function renderNav(container, state, ui, actions) {
+  const selected = ui.view.kind === "question" ? state.question?.id : null;
+  const query = ui.view.kind === "custom" ? ui.view.query : null;
+  const figure = (label, target, extra) =>
+    h("button", { type: "button", class: "nav-item", "data-key": "figure:" + target, "aria-current": query === target ? "true" : null, onclick: () => actions.showFigure(target) },
+      h("span", {}, label), extra);
+  const group = (label, kind, view) => {
+    const found = state.elements.filter((element) => element.kind === kind);
+    if (!found.length) return null;
+    const open = found.some((element) => query === `view=${view}&id=${element.id}`);
+    return h("details", { open: open || ui.openGroups.has(view), ontoggle: (event) => event.target.open ? ui.openGroups.add(view) : ui.openGroups.delete(view) },
+      h("summary", { "data-key": "group:" + view }, label),
+      found.map((element) => figure(element.name, `view=${view}&id=${element.id}`)));
+  };
+  render(container, [state.project, state.questions, selected, query, state.elements, state.inconsistencies, ui.navOpen], () => [
+    h("div", { class: "brand" }, icon("tree", 18), h("span", {}, "maat"), h("small", { title: state.project }, state.project),
+      h("button", { type: "button", class: "menu", "data-key": "menu", "aria-expanded": String(ui.navOpen), "aria-controls": "lists", onclick: actions.toggleNav }, "一覧")),
+    h("div", { class: ui.navOpen ? "lists open" : "lists", id: "lists" },
+    state.questions.length ? h("div", { class: "group-label", id: "questions-label" }, "問い") : null,
+    h("ul", { "aria-labelledby": "questions-label" }, state.questions.map((question) =>
+      h("li", {}, h("button", { type: "button", class: "nav-item", "data-key": "question:" + question.id, "aria-current": question.id === selected ? "true" : null, onclick: () => actions.selectQuestion(question.id) },
+        h("span", { class: "mark " + question.status, role: "img", "aria-label": STATUS[question.status] }, icon(question.status)),
+        h("span", {}, question.title))))),
+    h("h2", {}, "モデル"),
+    figure("不整合の一覧", "view=inconsistencies", state.inconsistencies ? h("span", { class: "count", "aria-label": state.inconsistencies + "件" }, String(state.inconsistencies)) : null),
+    figure("システムコンテキスト", "view=system-context"),
+    figure("情報モデル", "view=information-model"),
+    group("業務フロー", "buc", "business-flow"),
+    group("状態モデル", "state-model", "state-model"),
+    group("ユースケース", "usecase", "usecase-composite")),
+  ]);
+}
+"##

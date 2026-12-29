@@ -1,0 +1,215 @@
+namespace maat.views
+
+priv struct Card {
+    id: str
+    title: str
+    note: str
+    kind: maat.diagram.Kind
+    emphasis: maat.diagram.Emphasis
+    band: str
+    rank: u64
+    attributes: Vec<str>
+}
+
+priv struct Line {
+    from: str
+    to: str
+    words: str
+    dashed: bool
+}
+
+priv struct Band {
+    key: str
+    title: str
+}
+
+// cards と lines は重要な順に並べる。上限を超えた分は後ろから省く
+priv struct Chart {
+    cards: Vec<Card>
+    lines: Vec<Line>
+    bands: Vec<Band>
+}
+
+priv fn element_card(
+    model: maat.rdra.Model,
+    id: maat.core.ElementRef,
+    expected: maat.rdra.ElementKind,
+    emphasis: maat.diagram.Emphasis,
+) -> Card {
+    if model.resolve(id) is .Some(found) {
+        return card(id.as_str().to_owned(), found.name().as_str().to_owned(), kind_word(found.kind()).to_owned(), glyph(found.kind()), emphasis)
+    }
+    card(id.as_str().to_owned(), id.as_str().to_owned(), "${kind_word(expected)}（定義なし）", glyph(expected), .Warning)
+}
+
+priv fn card(id: str, title: str, note: str, kind: maat.diagram.Kind, emphasis: maat.diagram.Emphasis) -> Card {
+    Card { id: id.clone(), title: title.clone(), note: note.clone(), kind, emphasis, band: "", rank: 0, attributes: [] }
+}
+
+priv fn line(from: maat.core.ElementRef, to: maat.core.ElementRef, words: str) -> Line {
+    Line { from: from.as_str().to_owned(), to: to.as_str().to_owned(), words: words.clone(), dashed: false }
+}
+
+priv fn start_dot(id: str) -> Card { card("start:$id", "開始", "", .Start, .Normal) }
+
+priv fn end_dot(id: str) -> Card { card("end:$id", "終了", "", .End, .Normal) }
+
+priv fn is_marker(kind: maat.diagram.Kind) -> bool { kind is .Start | .End }
+
+priv struct Fitted {
+    cards: Vec<Card>
+    lines: Vec<Line>
+}
+
+priv fn fit(chart: Chart) -> Fitted {
+    let room = maat.diagram.MAX_NODES
+    if chart.cards.len() > room { room -= 1 }
+    let kept: Vec<Card> = []
+    let ids: Set<str> = Set.new()
+    let omitted: u64 = 0
+    for candidate in chart.cards {
+        if kept.len() < room {
+            let _ = ids.insert(candidate.id.clone())
+            kept.push(candidate.clone())
+        } else if !is_marker(candidate.kind) {
+            omitted += 1
+        }
+    }
+    let lines: Vec<Line> = []
+    let dropped: u64 = 0
+    for candidate in chart.lines {
+        if !ids.contains(candidate.from) || !ids.contains(candidate.to) { continue }
+        if lines.len() < maat.diagram.MAX_EDGES {
+            lines.push(candidate.clone())
+        } else {
+            dropped += 1
+        }
+    }
+    if omitted > 0 || dropped > 0 {
+        let parts: Vec<str> = []
+        if omitted > 0 { parts.push("ほかの要素${omitted}件") }
+        if dropped > 0 { parts.push("関連${dropped}件") }
+        let rest = card("omitted:elements", "${std.text.join(parts, "・")}を省略", "", .Omitted, .Normal)
+        if !kept.is_empty() {
+            rest.band = kept[kept.len() - 1].band.clone()
+            rest.rank = kept[kept.len() - 1].rank
+        }
+        kept.push(rest)
+    }
+    Fitted { cards: kept, lines }
+}
+
+priv fn edges_from(lines: Vec<Line>) -> Vec<maat.diagram.Edge> fails { ViewError } {
+    let edges: Vec<maat.diagram.Edge> = []
+    for index in 0..lines.len() {
+        let id = maat.diagram.EdgeId.new("edge:$index") catch {
+            cause => fail .Unrenderable(cause.clone()),
+        }
+        let words: Option<maat.diagram.Label> = .None
+        if !lines[index].words.is_empty() { words = .Some(label(lines[index].words.clone())?) }
+        edges.push(maat.diagram.Edge {
+            id,
+            from: node_id(lines[index].from.clone())?,
+            to: node_id(lines[index].to.clone())?,
+            label: words,
+            style: if lines[index].dashed { .Dashed } else { .Solid },
+        })
+    }
+    edges
+}
+
+priv fn note_label(note: str) -> Option<maat.diagram.Label> fails { ViewError } {
+    if note.is_empty() { return .None }
+    .Some(label(note)?)
+}
+
+priv fn node_of(item: Card) -> maat.diagram.Node fails { ViewError } {
+    let group: Option<maat.diagram.GroupId> = .None
+    if !item.band.is_empty() { group = .Some(group_id(item.band)?) }
+    let attributes: Vec<maat.diagram.Label> = []
+    for name in item.attributes { attributes.push(label(name)?) }
+    maat.diagram.Node {
+        id: node_id(item.id)?,
+        label: label(item.title)?,
+        note: note_label(item.note)?,
+        kind: item.kind,
+        emphasis: item.emphasis,
+        group,
+        attributes,
+    }
+}
+
+priv fn draw_graph(chart: Chart, title: str, prefix: maat.diagram.IdPrefix) -> Rendered fails { ViewError } {
+    let fitted = fit(chart)
+    let used: Set<str> = Set.new()
+    let nodes: Vec<maat.diagram.Node> = []
+    for item in fitted.cards {
+        if !item.band.is_empty() { let _ = used.insert(item.band.clone()) }
+        nodes.push(node_of(item)?)
+    }
+    let groups: Vec<maat.diagram.Group> = []
+    for band in chart.bands {
+        if used.contains(band.key) {
+            groups.push(maat.diagram.Group { id: group_id(band.key)?, label: label(band.title)? })
+        }
+    }
+    let graph = maat.diagram.Graph { direction: .LeftToRight, nodes, edges: edges_from(fitted.lines)?, groups }
+    let options = render_options(title, prefix)?
+    let svg = graph.render(options) catch {
+        cause => fail .Unrenderable(cause.clone()),
+    }
+    .Drawing(svg)
+}
+
+priv fn draw_ranked(chart: Chart, title: str, prefix: maat.diagram.IdPrefix) -> Rendered fails { ViewError } {
+    let fitted = fit(chart)
+    let nodes: Vec<maat.diagram.RankedNode> = []
+    for item in fitted.cards { nodes.push(maat.diagram.RankedNode { node: node_of(item)?, rank: item.rank }) }
+    let graph = maat.diagram.RankedGraph { direction: .LeftToRight, nodes, edges: edges_from(fitted.lines)? }
+    let options = render_options(title, prefix)?
+    let svg = graph.render(options) catch {
+        cause => fail .Unrenderable(cause.clone()),
+    }
+    .Drawing(svg)
+}
+
+priv fn draw_swimlane(chart: Chart, title: str, prefix: maat.diagram.IdPrefix) -> Rendered fails { ViewError } {
+    let fitted = fit(chart)
+    let used: Set<str> = Set.new()
+    let steps: Vec<maat.diagram.Step> = []
+    for item in fitted.cards {
+        let _ = used.insert(item.band.clone())
+        steps.push(maat.diagram.Step {
+            id: node_id(item.id)?,
+            label: label(item.title)?,
+            note: note_label(item.note)?,
+            lane: lane_id(item.band)?,
+            kind: item.kind,
+            emphasis: item.emphasis,
+        })
+    }
+    let lanes: Vec<maat.diagram.Lane> = []
+    for band in chart.bands {
+        if used.contains(band.key) {
+            lanes.push(maat.diagram.Lane { id: lane_id(band.key)?, label: label(band.title)? })
+        }
+    }
+    let swimlane = maat.diagram.Swimlane { direction: .LeftToRight, lanes, steps, flows: edges_from(fitted.lines)? }
+    let options = render_options(title, prefix)?
+    let svg = swimlane.render(options) catch {
+        cause => fail .Unrenderable(cause.clone()),
+    }
+    .Drawing(svg)
+}
+
+priv fn group_id(value: str) -> maat.diagram.GroupId fails { ViewError } {
+    maat.diagram.GroupId.new(value) catch {
+        cause => fail .Unrenderable(cause.clone()),
+    }
+}
+
+priv fn lane_id(value: str) -> maat.diagram.LaneId fails { ViewError } {
+    maat.diagram.LaneId.new(value) catch {
+        cause => fail .Unrenderable(cause.clone()),
+    }
+}

@@ -1,0 +1,141 @@
+namespace maat.web
+
+priv const DEFAULT_IMPACT_LIMIT: u64 = 2
+
+priv const MAX_IMPACT_LIMIT: u64 = 10
+
+priv const MAX_IMPACT_ORIGINS: u64 = 50
+
+priv struct ViewQuery {
+    request: maat.workspace.ViewRequest
+    omitted: u64
+}
+
+priv fn omitted_origins(count: u64) -> u64 {
+    if count > MAX_IMPACT_ORIGINS { count - MAX_IMPACT_ORIGINS } else { 0 }
+}
+
+priv fn count_of_query(raw: str) -> u64 fails { Refusal } {
+    try { std.num.parse_u64(raw)? } catch {
+        std.Malformed { .. } => fail bad_view(),
+        std.Overflow { .. } => fail bad_view(),
+    }
+}
+
+priv fn view_of_query(query: str) -> ViewQuery fails { Refusal } {
+    let kind = ""
+    let id = ""
+    let origins: Vec<maat.core.ElementRef> = []
+    let limit: u64 = DEFAULT_IMPACT_LIMIT
+    let omitted: u64 = 0
+    for pair in query.split("&") {
+        if pair.is_empty() { continue }
+        let parts = pair.split("=")
+        if parts.len() != 2 { fail bad_view() }
+        if parts[0] == "view" {
+            kind = parts[1].clone()
+        } else if parts[0] == "id" {
+            id = parts[1].clone()
+        } else if parts[0] == "origin" {
+            origins.push(element_of(parts[1])?)
+        } else if parts[0] == "limit" {
+            limit = std.num.clamp(count_of_query(parts[1])?, 1, MAX_IMPACT_LIMIT)
+        } else if parts[0] == "omitted" {
+            omitted = count_of_query(parts[1])?
+        } else {
+            fail bad_view()
+        }
+    }
+    if kind == "impact" {
+        let cut = omitted_origins(origins.len())
+        origins.truncate(MAX_IMPACT_ORIGINS)
+        return ViewQuery { request: .Impact { origins, limit: maat.rdra.Distance.from_u64(limit) }, omitted: omitted + cut }
+    }
+    let request: maat.workspace.ViewRequest = if kind == "decision-tree" {
+        .DecisionTree(question_of(id)?)
+    } else if kind == "option-comparison" {
+        .OptionComparison(question_of(id)?)
+    } else if kind == "decision-history" {
+        .DecisionHistory(question_of(id)?)
+    } else if kind == "inconsistencies" {
+        .Inconsistencies
+    } else if kind == "business-flow" {
+        .BusinessFlow(element_of(id)?)
+    } else if kind == "usecase-composite" {
+        .UsecaseComposite(element_of(id)?)
+    } else if kind == "information-model" {
+        let context: Option<maat.core.ElementRef> = .None
+        if !id.is_empty() { context = .Some(element_of(id)?) }
+        .InformationModel(context)
+    } else if kind == "state-model" {
+        .StateModelDiagram(element_of(id)?)
+    } else if kind == "system-context" {
+        .SystemContext
+    } else {
+        fail bad_view()
+    }
+    ViewQuery { request, omitted: 0 }
+}
+
+priv fn view_query(request: maat.workspace.ViewRequest) -> str {
+    match request {
+        .DecisionTree(question) => "view=decision-tree&id=${question.as_str()}",
+        .OptionComparison(question) => "view=option-comparison&id=${question.as_str()}",
+        .DecisionHistory(question) => "view=decision-history&id=${question.as_str()}",
+        .Impact { origins, limit } => {
+            let out = "view=impact&limit=${limit.to_u64()}"
+            let omitted = omitted_origins(origins.len())
+            for i in 0..(origins.len() - omitted) { out.push("&origin=${origins[i].as_str()}") }
+            if omitted > 0 { out.push("&omitted=$omitted") }
+            out
+        },
+        .Inconsistencies => "view=inconsistencies",
+        .BusinessFlow(element) => "view=business-flow&id=${element.as_str()}",
+        .UsecaseComposite(element) => "view=usecase-composite&id=${element.as_str()}",
+        .InformationModel(context) => {
+            let out = "view=information-model"
+            if context is .Some(element) { out.push("&id=${element.as_str()}") }
+            out
+        },
+        .StateModelDiagram(element) => "view=state-model&id=${element.as_str()}",
+        .SystemContext => "view=system-context",
+    }
+}
+
+priv fn view_title(request: maat.workspace.ViewRequest, workspace: maat.workspace.Workspace) -> str {
+    match request {
+        .DecisionTree(question) => "決定の木: ${question_title(workspace, question)}",
+        .OptionComparison(question) => "選択肢の比較: ${question_title(workspace, question)}",
+        .DecisionHistory(question) => "決定の履歴: ${question_title(workspace, question)}",
+        .Impact { origins, .. } => {
+            let names = [element_name(workspace, o) for o in origins]
+            "${std.text.join(names, "、")}の影響範囲"
+        },
+        .Inconsistencies => "不整合の一覧",
+        .BusinessFlow(element) => "業務フロー: ${element_name(workspace, element)}",
+        .UsecaseComposite(element) => "ユースケース: ${element_name(workspace, element)}",
+        .InformationModel(context) => {
+            if context is .Some(element) { return "情報モデル: ${element_name(workspace, element)}" }
+            "情報モデル"
+        },
+        .StateModelDiagram(element) => "状態モデル: ${element_name(workspace, element)}",
+        .SystemContext => "システムコンテキスト",
+    }
+}
+
+priv fn question_title(workspace: maat.workspace.Workspace, id: maat.core.QuestionId) -> str {
+    for entry in workspace.decisions().entries() {
+        if entry.question().id() == id { return entry.question().title().as_str().to_owned() }
+    }
+    id.as_str().to_owned()
+}
+
+priv fn question_of(raw: str) -> maat.core.QuestionId fails { Refusal } {
+    maat.core.QuestionId.parse(raw) catch { _invalid => fail bad_view() }
+}
+
+priv fn element_of(raw: str) -> maat.core.ElementRef fails { Refusal } {
+    maat.core.ElementRef.parse(raw) catch { _invalid => fail bad_view() }
+}
+
+priv fn bad_view() -> Refusal { refusal(400, "invalid-view", "表示の指定が正しくありません") }

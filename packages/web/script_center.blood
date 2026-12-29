@@ -1,0 +1,152 @@
+namespace maat.web
+
+priv const CENTER_JS: str = r##"import { h, render } from "./dom.js";
+
+const TABS = [["tree", "決定の木"], ["compare", "比較"], ["impact", "影響範囲"], ["history", "履歴"]];
+
+export function renderHead(title, tabs, state, ui, actions) {
+  const question = state.question;
+  const onQuestion = ui.view.kind === "question";
+  const heading = onQuestion ? question?.title || state.project : ui.view.title || "";
+  render(title, heading, () => [document.createTextNode(heading)]);
+  render(tabs, [onQuestion, question?.id, ui.view.tab], () => {
+    if (!question) return [];
+    if (!onQuestion) return [h("button", { type: "button", class: "back", "data-key": "back", onclick: actions.backToQuestion }, "問いに戻る")];
+    return TABS.map(([tab, label]) =>
+      h("button", { type: "button", class: "tab", "data-key": "tab:" + tab, "aria-pressed": String(ui.view.tab === tab), onclick: () => actions.showTab(tab) }, label));
+  });
+}
+
+export function renderReview(container, state, ui, actions) {
+  const question = ui.view.kind === "question" ? state.question : null;
+  const review = question?.status === "needs-review" ? question : null;
+  render(container, [review, ui.working], () => {
+    if (!review) return [];
+    const previous = review.resolution;
+    return [h("section", { class: "panel", "aria-label": "決定の見直し" },
+      h("p", { class: "cause" }, h("small", {}, "見直しの契機"), review.cause),
+      h("dl", { class: "facts" },
+        h("dt", {}, "以前の採用案"), h("dd", { class: "strong" }, previous.label),
+        h("dt", {}, "理由"), h("dd", {}, previous.reason),
+        h("dt", {}, "受け入れた代償"), h("dd", {}, previous.accepted)),
+      h("div", { class: "actions" },
+        review.can.reopen && h("button", { type: "button", class: "button primary", "data-key": "reopen", disabled: ui.working, onclick: actions.reopen }, "再検討する"),
+        review.can.reaffirm && h("button", { type: "button", class: "button", "data-key": "reaffirm", disabled: ui.working, onclick: actions.reaffirm }, "この決定を維持する")))];
+  });
+}
+
+const DATE = new Intl.DateTimeFormat("ja-JP", { month: "long", day: "numeric" });
+const TIME = new Intl.DateTimeFormat("ja-JP", { dateStyle: "long", timeStyle: "short" });
+
+function listing(entries) {
+  return h("ol", { class: entries.some((entry) => entry.at) ? "entries" : "entries undated" }, entries.map((entry) =>
+    h("li", { class: "entry " + entry.tone },
+      entry.at ? h("time", { datetime: new Date(entry.at).toISOString(), title: TIME.format(entry.at) }, DATE.format(entry.at)) : h("span", {}),
+      h("span", { class: "dot", "aria-hidden": "true" }),
+      h("div", {}, h("h3", {}, entry.title), h("p", {}, entry.detail)))));
+}
+
+function message(text) {
+  return h("div", { class: "empty" }, text);
+}
+
+function drawing(source, state, actions) {
+  const parsed = new DOMParser().parseFromString(source, "image/svg+xml");
+  const svg = document.importNode(parsed.documentElement, true);
+  svg.setAttribute("role", "group");
+  const names = new Map(state.elements.map((element) => [element.id, element.name]));
+  for (const node of svg.querySelectorAll(".mt-node")) {
+    const id = node.getAttribute("data-id");
+    if (!names.has(id)) continue;
+    node.setAttribute("tabindex", "0");
+    node.setAttribute("role", "button");
+    node.setAttribute("data-key", "node:" + id);
+    node.setAttribute("aria-label", node.getAttribute("aria-label") + "。影響範囲を表示");
+    node.addEventListener("click", () => actions.showImpact(id));
+    node.addEventListener("keydown", (event) => {
+      if (event.key !== "Enter" && event.key !== " ") return;
+      event.preventDefault();
+      actions.showImpact(id);
+    });
+  }
+  return svg;
+}
+
+function shade(frame) {
+  const canvas = frame.firstElementChild;
+  const hidden = {
+    left: canvas.scrollLeft > 1,
+    right: canvas.scrollLeft + canvas.clientWidth < canvas.scrollWidth - 1,
+    top: canvas.scrollTop > 1,
+    bottom: canvas.scrollTop + canvas.clientHeight < canvas.scrollHeight - 1,
+  };
+  for (const [side, more] of Object.entries(hidden)) frame.toggleAttribute("data-more-" + side, more);
+}
+
+export function fit(container) {
+  const svg = container.querySelector(".canvas > svg");
+  if (!svg) return;
+  const [, , width, height] = svg.getAttribute("viewBox").split(" ").map(Number);
+  const room = svg.parentElement.clientWidth;
+  // 縮めすぎると文字が読めないため、下限を超える分は枠の中でスクロールする
+  const scale = Math.min(1, Math.max(room / width, 0.82));
+  svg.setAttribute("width", String(Math.floor(width * scale)));
+  svg.setAttribute("height", String(Math.floor(height * scale)));
+  const frame = svg.parentElement;
+  // キーボードでもスクロールできるようにする
+  const scrolls = frame.scrollWidth > frame.clientWidth + 1 || frame.scrollHeight > frame.clientHeight + 1;
+  if (scrolls) frame.setAttribute("tabindex", "0");
+  else frame.removeAttribute("tabindex");
+  shade(frame.parentElement);
+}
+
+export function renderStage(container, content, state, actions) {
+  const changed = render(container, [content, state.elements], () => {
+    const omitted = content.omitted && h("p", { class: "omitted" }, `起点の上限を超えた${content.omitted}件は、影響範囲に含めていません`);
+    if (content.kind === "drawing") {
+      const canvas = h("div", { class: "canvas", role: "region", "aria-label": content.title, onscroll: () => shade(canvas.parentElement) }, drawing(content.svg, state, actions));
+      return [
+        content.further && h("button", { type: "button", class: "button further", "data-key": "further", onclick: () => actions.expandImpact(content.further) }, "さらに先を表示"),
+        omitted,
+        h("div", { class: "frame" }, canvas),
+      ];
+    }
+    if (content.kind === "listing") return [listing(content.entries)];
+    if (content.kind === "loading" || content.kind === "start") return [];
+    return [omitted, message(content.message)];
+  });
+  if (changed) fit(container);
+}
+
+function box(node) {
+  const shape = node.querySelector(".mt-shape");
+  const [x, y, width, height] = ["x", "y", "width", "height"].map((name) => Number(shape.getAttribute(name)));
+  return { left: [x, y + height / 2], right: [x + width, y + height / 2] };
+}
+
+const near = (point, [x, y]) => Math.abs(point.x - x) < 2 && Math.abs(point.y - y) < 2;
+
+// 決定の木の図形は、接続線の端の座標で選択肢との対応を取る
+export function highlight(container, option) {
+  const svg = container.querySelector(".canvas > svg");
+  if (!svg) return;
+  const nodes = [...svg.querySelectorAll(".mt-node")];
+  const choices = nodes.filter((node) => node.getAttribute("data-id").startsWith("option:")).map((node) => ({ node, id: node.getAttribute("data-id").slice(7), ...box(node) }));
+  if (!choices.length) return;
+  for (const element of svg.querySelectorAll(".is-picked, .is-dimmed")) element.classList.remove("is-picked", "is-dimmed");
+  if (!choices.some((choice) => choice.id === option)) return;
+  for (const choice of choices) choice.node.classList.add(choice.id === option ? "is-picked" : "is-dimmed");
+  const others = nodes.filter((node) => !/^(option|question):/.test(node.getAttribute("data-id")));
+  for (const edge of svg.querySelectorAll(".mt-edge")) {
+    const path = edge.querySelector(".mt-line");
+    if (!path) continue;
+    const start = path.getPointAtLength(0);
+    const end = path.getPointAtLength(path.getTotalLength());
+    const owner = choices.find((choice) => near(start, choice.right) || near(end, choice.left));
+    if (!owner) continue;
+    edge.classList.add(owner.id === option ? "is-picked" : "is-dimmed");
+    if (owner.id === option) continue;
+    for (const node of others) if (near(end, box(node).left)) node.classList.add("is-dimmed");
+  }
+}
+"##
