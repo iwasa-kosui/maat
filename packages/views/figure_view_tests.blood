@@ -1,0 +1,205 @@
+namespace maat.views
+
+priv const FIGURE_CORE: str = "requirement extend \"延長したい\" {\n  from member\n}\n\nquestion scope \"延長を認めるか\" {\n  requirement extend\n  option once \"1回だけ認める\"\n  evidence log \"窓口の記録\"\n}\n"
+
+priv const FIGURE_RDRA: str = "method rdra\n\nactor member \"会員\"\n"
+
+priv const FIGURES: str = """
+figures
+
+journey trip "借りて返すまで" {
+  focus extend
+  requirements extend
+  persona "働いている会員" "平日は来館できない"
+  stage borrow "借りる" {
+    action "1"
+    action "2"
+    action "3"
+    action "4"
+    action "5"
+    action "6"
+    action "7番目の行動"
+    evidence log
+  }
+  stage extend "延長する" {
+    feeling -2
+    pain "往復の時間がかかる"
+  }
+}
+
+blueprint flow "延長の流れ" {
+  focus answer
+  requirements extend
+  stage apply "申し込む"
+  stage result "結果を見る"
+  item ask "延長を申し込む" {
+    stage apply
+    layer customer
+    next answer
+    source "窓口の聞き取り"
+  }
+  item answer "電話を受ける" {
+    stage apply
+    layer frontstage
+    wait
+    failure-prone
+  }
+}
+
+table conditions "延長の条件" {
+  focus held
+  result "延長"
+  condition held-by "予約" values "なし", "あり"
+  condition count "回数" values "0回", "1回"
+  rule free {
+    when held-by "なし"
+    when count "0回"
+    then "できる"
+    source "規則集"
+  }
+  rule held {
+    when held-by "あり"
+    undecided
+  }
+  rule any-first {
+    when count "0回"
+    then "できない"
+  }
+}
+
+robustness screens "画面と処理" {
+  focus loan
+  node member actor "会員" {
+  }
+  node loan entity "貸出" {
+    attributes "延長回数"
+  }
+  link member loan
+}
+
+voices clash "延長の対立" {
+  focus waiter
+  voice borrower "借りている会員" "読みたい" {
+    evidence log
+  }
+  voice waiter "待つ会員" "早く回してほしい" {
+  }
+  clash borrower waiter
+}
+"""
+
+priv fn figured() -> maat.workspace.Workspace fails { maat.workspace.SourceFault } {
+    let sources = maat.history.Sources.new(
+        maat.dsl.lexer.Source.from_str(FIGURE_CORE),
+        maat.dsl.lexer.Source.from_str(FIGURE_RDRA),
+        maat.dsl.lexer.Source.from_str(""),
+        maat.dsl.lexer.Source.from_str(FIGURES),
+    )
+    let manuscript = maat.workspace.Manuscript.read(sources)?
+    manuscript.workspace().to_owned()
+}
+
+priv fn figure_id(raw: str) -> maat.figure.FigureId fails { maat.figure.InvalidFigureId } { maat.figure.FigureId.parse(raw)? }
+
+priv fn picture(raw: str, room: u64) -> str
+    fails { maat.workspace.SourceFault, maat.figure.InvalidFigureId, maat.diagram.DiagramError, ViewError }
+{
+    let prefix = maat.diagram.IdPrefix.new("figure")?
+    let drawn = figure_drawing(figured()?, figure_id(raw)?, [], room, prefix)?
+    drawn.svg.text().to_owned()
+}
+
+priv fn content_of(raw: str) -> maat.figure.Figure fails { maat.workspace.SourceFault, maat.figure.InvalidFigureId, NotFound } {
+    let workspace = figured()?
+    let .Some(found) = workspace.figures().figure(figure_id(raw)?) else { fail NotFound {} }
+    found.clone()
+}
+
+test "every kind of figure renders with its caption" {
+    for (id, caption) in [
+        ("trip", "カスタマージャーニーマップ"),
+        ("flow", "サービスブループリント"),
+        ("conditions", "デシジョンテーブル"),
+        ("screens", "ロバストネス図"),
+        ("clash", "要望の対立"),
+    ] {
+        let svg = picture(id, 732)?
+        assert svg.contains(caption)
+        assert svg.contains("（注目）")
+        assert svg.contains("推測")
+    }
+}
+
+test "a journey keeps every action and takes its grounds from the evidence" {
+    let figure = content_of("trip")?
+    let .Journey(journey) = figure.content() else { assert false; return }
+    let map = journey_map(figured()?, journey.clone(), figure.focus().to_owned())?
+    assert map.stages[0].actions.len() == maat.diagram.MAX_STATEMENTS
+    assert map.stages[0].actions[5].text.text() == "6、7番目の行動"
+    assert map.stages[0].evidence[0].text.text() == "窓口の記録"
+    assert map.stages[0].evidence[0].basis == .Grounded
+    assert map.stages[1].evidence[0].basis == .Guess
+    assert map.stages[1].mood == .Some(.VeryLow)
+    assert map.focus.len() == 1
+    assert map.focus[0].text() == "extend"
+}
+
+test "a blueprint names the customer after the requirement source and keeps marks and arrows" {
+    let figure = content_of("flow")?
+    let .Blueprint(blueprint) = figure.content() else { assert false; return }
+    let workspace = figured()?
+    assert customer_of(workspace, figure) == "会員"
+    let map = service_blueprint(customer_of(workspace, figure), blueprint.clone(), figure.focus().to_owned())?
+    assert map.cards[0].basis == .Grounded
+    assert map.cards[1].basis == .Guess
+    assert map.cards[1].marks.len() == 2
+    assert map.arrows.len() == 1
+    assert map.focus[0].text() == "answer"
+}
+
+test "a decision table shows the gaps and contradictions the domain reports" {
+    let figure = content_of("conditions")?
+    let .Table(table) = figure.content() else { assert false; return }
+    let (drawing, omitted) = condition_table(table.clone(), figure.focus().to_owned())?
+    assert omitted == 0
+    assert drawing.rules.len() == table.rules.len() + table.gaps().len()
+    assert table.gaps().len() == 1
+    assert drawing.rules[0].flaw == .Some(.Conflict)
+    assert drawing.rules[1].flaw == .None
+    assert drawing.rules[2].flaw == .Some(.Conflict)
+    assert drawing.rules[3].flaw == .Some(.Gap)
+    assert drawing.rules[0].basis == .Grounded
+    assert drawing.rules[1].basis == .Guess
+    assert drawing.focus.len() == 1
+    assert drawing.focus[0] == maat.diagram.ColumnId.new("rule/held")?
+    let svg = picture("conditions", 732)?
+    assert svg.contains("矛盾")
+    assert svg.contains("抜け")
+    assert svg.contains("未決定")
+}
+
+test "a link that breaks the connection rules is marked, and focus lights the attributes" {
+    let svg = picture("screens", 732)?
+    assert svg.contains("接続の規則に反する線")
+    assert svg.contains("貸出の属性: 延長回数（注目）")
+}
+
+test "voices quote each party with the grounds" {
+    let figure = content_of("clash")?
+    let .Voices(voices) = figure.content() else { assert false; return }
+    let map = voice_conflict(figured()?, voices.clone(), figure.focus().to_owned())?
+    let .Some(source) = map.voices[0].source else { assert false; return }
+    assert source.text() == "窓口の記録"
+    assert map.voices[1].source.is_none()
+    assert map.clashes.len() == 1
+    assert map.focus[0].text() == "waiter"
+}
+
+test "a figure is drawn no wider than the room it is given" {
+    assert picture("trip", 1070)?.contains("width=\"722\"")
+    assert picture("conditions", 400)?.contains("width=")
+    let prefix = maat.diagram.IdPrefix.new("figure")?
+    let missing = (try figure_drawing(figured()?, figure_id("nothing")?, [], 732, prefix)).err()
+    let .Some(error) = move missing else { assert false; return }
+    assert error.message() == "図「nothing」がありません"
+}

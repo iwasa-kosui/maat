@@ -1,0 +1,191 @@
+namespace maat.web
+
+priv const FOCUS_JS: str = r##"import { h, icon, render } from "./dom.js";
+import { markdown } from "./markdown.js";
+import { drawing, fit, framed, listing } from "./center.js";
+
+export const STATUS = { considering: "検討中", decided: "決定済み", "needs-review": "見直しが必要", withdrawn: "取り下げ" };
+const SHOWN_HELD = 2;
+
+export function lastExchange(conversation) {
+  let at = conversation.length - 1;
+  while (at >= 0 && conversation[at].speaker !== "person") at--;
+  return {
+    person: at < 0 ? null : conversation[at],
+    reply: conversation.length - 1 > at ? conversation[conversation.length - 1] : null,
+    before: conversation.slice(0, Math.max(at, 0)),
+  };
+}
+
+// 画面に出すのは、いまの問い1つだけ。問いの状態はサーバーが返す内容に従う
+export function focusModel(state, ui) {
+  const { person, reply, before } = lastExchange(state.conversation);
+  const busy = state.agent.busy || ui.sending;
+  const open = state.focus.asked?.open ? state.focus.asked : null;
+  const model = { busy, person: person?.text || "", reply, before, asked: null, mode: "replied", figure: null, resume: null, stream: "" };
+  if (busy) {
+    model.mode = "waiting";
+    model.asked = ui.notified || (ui.previous === undefined ? state.focus.asked : ui.previous);
+    if (ui.sent) model.person = ui.sent;
+    model.reply = null;
+    model.stream = ui.stream.text;
+    if (model.person !== person?.text) model.before = state.conversation;
+  } else if (ui.notified || open) {
+    model.mode = "asked";
+    model.asked = ui.notified || open;
+  } else if (ui.dismissed) {
+    Object.assign(model, { mode: "blank", person: "", reply: null, before: state.conversation });
+  } else if (state.focus.resume && !ui.heard) {
+    Object.assign(model, { mode: "resume", resume: state.focus.resume, person: "", reply: null, before: state.conversation });
+  } else if (!state.conversation.length && !state.questions.length) {
+    model.mode = "fresh";
+  }
+  const shown = model.reply?.views.at(-1);
+  if (shown) model.figure = { query: shown.query, highlight: [] };
+  else if (model.asked?.figure) model.figure = { query: model.asked.figure, highlight: model.asked.highlight };
+  return model;
+}
+
+const typing = () => h("div", { class: "typing", role: "status", "aria-label": "応答を生成中" }, h("i"), h("i"), h("i"));
+
+function renderTalk(container, model) {
+  const text = model.busy ? model.stream : model.reply?.text || "";
+  const failed = Boolean(model.reply?.failure);
+  render(container, [model.person, text, failed, model.busy], () => [
+    model.person && h("p", { class: "said-person" }, model.person),
+    text && h("div", { class: failed ? "said-agent failed" : "said-agent" }, markdown(text)),
+    model.busy && typing(),
+  ]);
+}
+
+function zoom(dialog, title, svg) {
+  const copy = svg.cloneNode(true);
+  const [, , width, height] = copy.getAttribute("viewBox").split(" ").map(Number);
+  const close = h("button", { type: "button", class: "button", onclick: () => dialog.close() }, "閉じる");
+  dialog.replaceChildren(h("header", {}, h("h2", {}, title), close), h("div", { class: "zoom-body", tabindex: "0" }, copy));
+  dialog.showModal();
+  const room = dialog.querySelector(".zoom-body").clientWidth - 16;
+  const scale = Math.max(1, Math.min(1.6, room / width));
+  copy.setAttribute("width", String(Math.floor(width * scale)));
+  copy.setAttribute("height", String(Math.floor(height * scale)));
+}
+
+function figureCard(model, content, actions) {
+  if (model.figure.query.startsWith("view=task-list")) {
+    return h("div", { class: "column" },
+      h("button", { type: "button", class: "button", "data-key": "tasks-link", onclick: () => actions.showView(model.figure.query) }, "タスクの一覧を表示"));
+  }
+  if (!content) return null;
+  if (content.kind === "listing") return h("div", { class: "figure-card listed" }, listing(content.entries));
+  if (content.kind !== "drawing") return h("div", { class: "figure-card" }, h("div", { class: "empty" }, content.message));
+  const svg = drawing(content.svg, () => null);
+  svg.setAttribute("role", "img");
+  const marked = new Set(model.figure.highlight);
+  for (const node of svg.querySelectorAll(".mt-node")) if (marked.has(node.getAttribute("data-id"))) node.classList.add("is-picked");
+  const open = () => zoom(document.getElementById("zoom"), content.title, svg);
+  return h("figure", { class: "figure-card", "aria-label": content.title },
+    h("button", { type: "button", class: "enlarge", "data-key": "enlarge", "aria-label": "図を拡大", title: "図を拡大", onclick: open }, icon("expand")),
+    content.omitted ? h("p", { class: "omitted" }, `図の上限を超えた${content.omitted}件を省いています`) : null,
+    h("div", { class: "zoomable", onclick: open }, framed(content.title, svg)));
+}
+
+function renderFigure(container, model, ui, actions) {
+  if (!model.figure) {
+    render(container, "none", () => []);
+    return;
+  }
+  // 次の図を読み込むまでは、前の図を残す。順に表示すると画面の位置が動くため
+  if (ui.figure.query !== model.figure.query) return;
+  const changed = render(container, [ui.figure.key, model.figure.highlight], () => [figureCard(model, ui.figure.content, actions)]);
+  if (changed) fit(container);
+}
+
+function choices(asked, model, actions) {
+  if (!asked.choices.length) return null;
+  return h("div", { class: "choices", role: "group", "aria-label": "選択肢" }, asked.choices.map((choice, index) =>
+    h("button", { type: "button", class: "choice", "data-key": "choice:" + index, disabled: model.busy, onclick: () => actions.choose(asked, choice) },
+      h("b", {}, choice.label),
+      choice.note && h("small", {}, choice.note))));
+}
+
+function confirmation(ui, actions) {
+  const { asked, choice } = ui.confirm;
+  const field = (label, name) => h("label", {}, label,
+    h("textarea", { rows: "2", required: true, "data-key": "confirm-" + name, value: ui.confirm[name], oninput: (event) => { ui.confirm[name] = event.target.value; } }));
+  return h("form", { class: "confirm", "aria-label": "決定の確認", onsubmit: (event) => { event.preventDefault(); actions.confirm(); } },
+    h("dl", { class: "adopted" }, h("dt", {}, "採用案"), h("dd", {}, choice.label)),
+    asked.doubts.map((doubt) =>
+      h("p", { class: "premise" }, h("span", { role: "img", "aria-label": doubt.word + "の前提" }, icon("assumption")), h("span", {}, doubt.statement))),
+    field("理由", "reason"),
+    field("受け入れる代償", "accepted"),
+    h("div", { class: "actions" },
+      h("button", { type: "submit", class: "button primary", "data-key": "confirm-decide", disabled: ui.working }, "決定する"),
+      h("button", { type: "button", class: "button", "data-key": "confirm-close", onclick: actions.withholding }, "戻る")));
+}
+
+const title = (...content) => h("h1", { id: "asked", tabindex: "-1", "data-key": "asked" }, ...content);
+
+function renderQuestion(container, state, model, ui, actions) {
+  const asked = model.asked;
+  const confirming = ui.confirm && asked && ui.confirm.asked.question === asked.question ? ui.confirm : null;
+  render(container, [model.mode, asked, model.resume, model.busy, Boolean(confirming), ui.working, state.agent.configured], () => {
+    if (model.mode === "fresh") return [title("最初に何を決定しますか")];
+    if (model.mode === "blank") return [title("何を決定しますか")];
+    if (model.mode === "resume") {
+      const { id, status } = model.resume;
+      return [
+        title(h("span", { class: "mark " + status, role: "img", "aria-label": STATUS[status] }, icon(status, 20)), h("span", {}, model.resume.title)),
+        h("div", { class: "choices" },
+          h("button", { type: "button", class: "choice", "data-key": "resume", onclick: () => actions.resume(model.resume) }, h("b", {}, "この問いを続ける")),
+          h("button", { type: "button", class: "choice", "data-key": "another", onclick: actions.another }, h("b", {}, "別の話を始める"))),
+      ];
+    }
+    if (!asked) return [];
+    return [title(asked.question), confirming ? confirmation(ui, actions) : choices(asked, model, actions)];
+  });
+}
+
+export function renderFocus(elements, state, model, ui, actions) {
+  elements.now.classList.toggle("waiting", model.busy && !ui.notified);
+  renderTalk(elements.talk, model);
+  renderFigure(elements.figure, model, ui, actions);
+  renderQuestion(elements.question, state, model, ui, actions);
+}
+
+let placed = "";
+
+// 応答の受信中は上の余白を変えず、文章の位置が動かないようにする
+export function place(main, now, model, ui, force) {
+  const key = JSON.stringify([model.mode, model.person, model.asked?.question, ui.figure.key, main.clientHeight, main.clientWidth]);
+  if (key === placed && !force) return;
+  placed = key;
+  if (!model.busy) {
+    now.style.paddingTop = "0px";
+    now.style.minHeight = "0px";
+    const spare = main.clientHeight - now.offsetHeight;
+    now.style.paddingTop = Math.max(8, Math.floor(spare / 2)) + "px";
+  }
+  now.style.minHeight = main.clientHeight + "px";
+  main.scrollTop = now.offsetTop;
+}
+
+export const unplace = () => { placed = ""; };
+
+export function renderHeld(container, state) {
+  const held = [...state.focus.held].sort((a, b) => Number(b.now) - Number(a.now));
+  container.hidden = !held.length;
+  render(container, held, () => {
+    const rest = held.length - SHOWN_HELD;
+    return [
+      h("span", { class: "badge" }, "預かり中"),
+      held.slice(0, SHOWN_HELD).map((topic, index) => [
+        index ? "、" : "",
+        topic.now
+          ? h("strong", {}, topic.content, h("span", { class: "sr" }, "（いまの工程で取り上げる話）"))
+          : h("span", {}, `${topic.content}（${topic.phase}）`),
+      ]),
+      rest > 0 ? h("span", { class: "rest" }, ` ほか${rest}件`) : null,
+    ].flat(2);
+  });
+}
+"##

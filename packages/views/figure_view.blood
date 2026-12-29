@@ -1,0 +1,419 @@
+namespace maat.views
+
+// 枠の余白と罫線を足すと、文章の列と図の上限の幅になる
+priv const NARROW_FIGURE: u64 = 722
+priv const WIDE_FIGURE: u64 = 1070
+priv const GUEST: str = "利用者"
+
+pub struct FigureDrawing {
+    pub title: str
+    pub svg: maat.diagram.Svg
+    pub omitted: u64
+}
+
+pub fn figure_drawing(
+    workspace: maat.workspace.Workspace,
+    id: maat.figure.FigureId,
+    focus: Vec<maat.figure.FigureItemId>,
+    room: u64,
+    prefix: maat.diagram.IdPrefix,
+) -> FigureDrawing fails { ViewError } {
+    let .Some(figure) = workspace.figures().figure(id) else { fail .UnknownFigure(id.clone()) }
+    let attended = if focus.is_empty() { figure.focus().to_owned() } else { focus.clone() }
+    let title = figure.title().as_str().to_owned()
+    let width = figure_width(figure.content().to_owned(), room)?
+    let options = render_options(title, prefix)?
+    let omitted: u64 = 0
+    let svg = match figure.content() {
+        .Journey(journey) => {
+            let map = journey_map(workspace, journey, attended)?
+            drawn(move (try map.render(width, options)))?
+        },
+        .Blueprint(blueprint) => {
+            let map = service_blueprint(customer_of(workspace, figure), blueprint, attended)?
+            drawn(move (try map.render(width, options)))?
+        },
+        .Table(table) => {
+            let (map, cut) = condition_table(table, attended)?
+            omitted = cut
+            drawn(move (try map.render(width, options)))?
+        },
+        .Robustness(robustness) => {
+            let map = robustness_diagram(robustness, attended)?
+            drawn(move (try map.render(width, options)))?
+        },
+        .Voices(voices) => {
+            let map = voice_conflict(workspace, voices, attended)?
+            drawn(move (try map.render(width, options)))?
+        },
+    }
+    FigureDrawing { title, svg, omitted }
+}
+
+priv fn drawn(move result: Result<maat.diagram.Svg, maat.diagram.DiagramError>) -> maat.diagram.Svg fails { ViewError } {
+    match move result {
+        .Ok(svg) => svg,
+        .Err(cause) => fail .Unrenderable(cause.clone()),
+    }
+}
+
+// 段階や列が多い図だけを広くし、少ない図は文章の列の幅にそろえる
+priv fn figure_width(content: maat.figure.Content, room: u64) -> maat.diagram.FigureWidth fails { ViewError } {
+    let wanted: u64 = match content {
+        .Journey(journey) => 140 + journey.stages.len() * 188,
+        .Blueprint(blueprint) => 156 + blueprint.stages.len() * 192,
+        .Table(table) => 260 + (table.rules.len() + table.gaps().len()) * 118,
+        .Robustness(_) | .Voices(_) => NARROW_FIGURE,
+    }
+    let preferred = std.num.clamp(wanted, NARROW_FIGURE, WIDE_FIGURE)
+    let width = std.num.clamp(room, maat.diagram.MIN_FIGURE_WIDTH, preferred)
+    maat.diagram.FigureWidth.new(width) catch {
+        cause => fail .Unrenderable(cause.clone()),
+    }
+}
+
+priv fn evidence_summary(workspace: maat.workspace.Workspace, id: maat.core.EvidenceId) -> str {
+    for entry in workspace.decisions().entries() {
+        for evidence in entry.question().evidence() {
+            if evidence.id() == id { return evidence.summary().as_str().to_owned() }
+        }
+    }
+    id.as_str().to_owned()
+}
+
+priv fn grounds(workspace: maat.workspace.Workspace, grounding: maat.figure.Grounding) -> Option<str> {
+    match grounding {
+        .Evidence(id) => .Some(evidence_summary(workspace, id)),
+        .Source(text) => .Some(text.as_str().to_owned()),
+        .Guess => .None,
+    }
+}
+
+priv fn basis_of(grounding: maat.figure.Grounding) -> maat.diagram.Basis {
+    match grounding {
+        .Evidence(_) | .Source(_) => .Grounded,
+        .Guess => .Guess,
+    }
+}
+
+priv fn timeframe_of(tense: maat.figure.Tense) -> maat.diagram.Timeframe {
+    match tense {
+        .AsIs => .AsIs,
+        .ToBe => .ToBe,
+    }
+}
+
+priv fn attended_nodes(focus: Vec<maat.figure.FigureItemId>, known: Vec<maat.figure.FigureItemId>) -> Vec<maat.diagram.NodeId> fails { ViewError } {
+    let found: Vec<maat.diagram.NodeId> = []
+    for item in focus {
+        if known.contains(item) { found.push(node_id(item.as_str().to_owned())?) }
+    }
+    found
+}
+
+priv fn mood_of(feeling: maat.figure.Feeling) -> maat.diagram.Mood {
+    match feeling {
+        .VeryBad => .VeryLow,
+        .Bad => .Low,
+        .Neutral => .Neutral,
+        .Good => .High,
+        .VeryGood => .VeryHigh,
+    }
+}
+
+// 図の行の上限を超える分は、最後の項目にまとめて残す
+priv fn statements(owner: str, row: str, texts: Vec<maat.core.Prose>) -> Vec<maat.diagram.Statement> fails { ViewError } {
+    let found: Vec<str> = []
+    for text in texts {
+        if found.len() < maat.diagram.MAX_STATEMENTS {
+            found.push(text.as_str().to_owned())
+        } else {
+            let at = found.len() - 1
+            found[at] = "${found[at]}、${text.as_str()}"
+        }
+    }
+    let out: Vec<maat.diagram.Statement> = []
+    for i in 0..found.len() {
+        out.push(maat.diagram.Statement { id: node_id("$owner/$row/$i")?, text: label(found[i].clone())?, basis: .Grounded })
+    }
+    out
+}
+
+priv fn journey_map(
+    workspace: maat.workspace.Workspace,
+    journey: maat.figure.Journey,
+    focus: Vec<maat.figure.FigureItemId>,
+) -> maat.diagram.JourneyMap fails { ViewError } {
+    let stages: Vec<maat.diagram.JourneyStage> = []
+    for stage in journey.stages {
+        let owner = stage.id.as_str().to_owned()
+        let mood: Option<maat.diagram.Mood> = .None
+        if stage.feeling is .Some(feeling) { mood = .Some(mood_of(feeling)) }
+        let said = grounds(workspace, stage.grounding) ?? ""
+        let evidence: Vec<maat.diagram.Statement> = [
+            maat.diagram.Statement { id: node_id("$owner/evidence")?, text: label(said)?, basis: basis_of(stage.grounding) },
+        ]
+        stages.push(maat.diagram.JourneyStage {
+            id: node_id(owner)?,
+            label: label(stage.name.as_str().to_owned())?,
+            actions: statements(owner, "action", stage.actions)?,
+            touchpoints: statements(owner, "touchpoint", stage.touchpoints)?,
+            thoughts: statements(owner, "thought", stage.thoughts)?,
+            mood,
+            pains: statements(owner, "pain", stage.pains)?,
+            opportunities: statements(owner, "opportunity", stage.opportunities)?,
+            evidence,
+        })
+    }
+    maat.diagram.JourneyMap {
+        persona: maat.diagram.Persona {
+            name: label(journey.persona.name.as_str().to_owned())?,
+            situation: label(journey.persona.situation.as_str().to_owned())?,
+        },
+        timeframe: timeframe_of(journey.tense),
+        stages,
+        focus: attended_nodes(focus, [s.id.clone() for s in journey.stages])?,
+    }
+}
+
+// 図の「客」の名称は、図が扱う要求を出した関係者から取る
+priv fn customer_of(workspace: maat.workspace.Workspace, figure: maat.figure.Figure) -> str {
+    for wanted in figure.requirements() {
+        for requirement in workspace.decisions().requirements() {
+            if requirement.id() != wanted { continue }
+            for source in requirement.sources() {
+                if workspace.elements().resolve(source) is .Some(element) && element.kind() == .Actor {
+                    return element.name().as_str().to_owned()
+                }
+            }
+        }
+    }
+    GUEST.clone()
+}
+
+priv fn layer_of(layer: maat.figure.Layer) -> maat.diagram.BlueprintLayer {
+    match layer {
+        .Artifact => .Evidence,
+        .Customer => .Customer,
+        .Frontstage => .Frontstage,
+        .Backstage => .Backstage,
+        .Support => .Support,
+    }
+}
+
+priv fn service_blueprint(
+    customer: str,
+    blueprint: maat.figure.Blueprint,
+    focus: Vec<maat.figure.FigureItemId>,
+) -> maat.diagram.ServiceBlueprint fails { ViewError } {
+    let stages: Vec<maat.diagram.BlueprintStage> = []
+    for stage in blueprint.stages {
+        stages.push(maat.diagram.BlueprintStage { id: node_id(stage.id.as_str().to_owned())?, label: label(stage.name.as_str().to_owned())? })
+    }
+    let cards: Vec<maat.diagram.BlueprintCard> = []
+    let arrows: Vec<maat.diagram.BlueprintArrow> = []
+    for item in blueprint.items {
+        let duration: Option<maat.diagram.Label> = .None
+        if item.duration is .Some(text) { duration = .Some(label(text.as_str().to_owned())?) }
+        let marks: Vec<maat.diagram.CardMark> = []
+        if item.marks.contains(.FailureProne) { marks.push(.FailurePoint) }
+        if item.marks.contains(.Wait) { marks.push(.Wait) }
+        let id = item.id.as_str().to_owned()
+        cards.push(maat.diagram.BlueprintCard {
+            id: node_id(id)?,
+            stage: node_id(item.stage.as_str().to_owned())?,
+            layer: layer_of(item.layer),
+            text: label(item.name.as_str().to_owned())?,
+            duration,
+            marks,
+            basis: basis_of(item.grounding),
+        })
+        for next in item.next {
+            arrows.push(maat.diagram.BlueprintArrow {
+                id: edge_id("$id/${next.as_str()}")?,
+                from: node_id(id)?,
+                to: node_id(next.as_str().to_owned())?,
+            })
+        }
+    }
+    let known = [s.id.clone() for s in blueprint.stages]
+    for item in blueprint.items { known.push(item.id.clone()) }
+    maat.diagram.ServiceBlueprint {
+        timeframe: timeframe_of(blueprint.tense),
+        customer: label(customer)?,
+        stages,
+        cards,
+        arrows,
+        focus: attended_nodes(focus, known)?,
+    }
+}
+
+priv fn cell_value(cells: Vec<maat.figure.Cell>, condition: maat.figure.FigureItemId) -> str {
+    for cell in cells {
+        if cell.condition == condition { return cell.value.as_str().to_owned() }
+    }
+    ""
+}
+
+priv fn rule_column(
+    conditions: Vec<maat.figure.TableCondition>,
+    cells: Vec<maat.figure.Cell>,
+    id: str,
+    result: maat.diagram.ResultValue,
+    flaw: Option<maat.diagram.RuleFlaw>,
+    basis: maat.diagram.Basis,
+) -> maat.diagram.TableRule fails { ViewError } {
+    let values: Vec<maat.diagram.Label> = []
+    for condition in conditions { values.push(label(cell_value(cells, condition.id))?) }
+    maat.diagram.TableRule { id: column_id(id)?, conditions: values, results: [result.clone()], flaw, basis }
+}
+
+// 抜けと矛盾はドメインの検査の結果を使い、抜けている組み合わせは列を足して示す
+priv fn condition_table(
+    table: maat.figure.DecisionTable,
+    focus: Vec<maat.figure.FigureItemId>,
+) -> (maat.diagram.DecisionTable, u64) fails { ViewError } {
+    let clashing: Vec<maat.figure.FigureItemId> = []
+    for found in table.contradictions() {
+        clashing.push(found.first.clone())
+        clashing.push(found.second.clone())
+    }
+    let rules: Vec<maat.diagram.TableRule> = []
+    let columns: Vec<maat.diagram.ColumnId> = []
+    let omitted: u64 = 0
+    for rule in table.rules {
+        if rules.len() >= maat.diagram.MAX_RULES {
+            omitted += 1
+            continue
+        }
+        let id = "rule/${rule.id.as_str()}"
+        let result: maat.diagram.ResultValue = match rule.verdict {
+            .Decided(text) => .Decided(label(text.as_str().to_owned())?),
+            .Undecided => .Undecided,
+        }
+        let flaw: Option<maat.diagram.RuleFlaw> = .None
+        if clashing.contains(rule.id) { flaw = .Some(.Conflict) }
+        rules.push(rule_column(table.conditions, rule.cells, id, result, flaw, basis_of(rule.grounding))?)
+        if focus.contains(rule.id) { columns.push(column_id(id)?) }
+    }
+    let gaps = table.gaps()
+    for i in 0..gaps.len() {
+        if rules.len() >= maat.diagram.MAX_RULES {
+            omitted += 1
+            continue
+        }
+        rules.push(rule_column(table.conditions, gaps[i], "gap/$i", .Decided(label("")?), .Some(.Gap), .Grounded)?)
+    }
+    let conditions: Vec<maat.diagram.TableCriterion> = []
+    for condition in table.conditions {
+        conditions.push(maat.diagram.TableCriterion {
+            id: row_id("condition/${condition.id.as_str()}")?,
+            label: label(condition.name.as_str().to_owned())?,
+        })
+    }
+    let result_name = "結果"
+    if table.result is .Some(name) { result_name = name.as_str().to_owned() }
+    let drawing = maat.diagram.DecisionTable {
+        conditions,
+        results: [maat.diagram.TableCriterion { id: row_id("result")?, label: label(result_name)? }],
+        rules,
+        focus: columns,
+    }
+    (drawing, omitted)
+}
+
+priv fn role_of(kind: maat.figure.NodeKind) -> maat.diagram.RobustnessKind {
+    match kind {
+        .Actor => .Actor,
+        .Boundary => .Boundary,
+        .Control => .Control,
+        .Entity => .Entity,
+    }
+}
+
+priv fn robustness_diagram(
+    robustness: maat.figure.Robustness,
+    focus: Vec<maat.figure.FigureItemId>,
+) -> maat.diagram.RobustnessDiagram fails { ViewError } {
+    let elements: Vec<maat.diagram.RobustnessElement> = []
+    let attended: Vec<maat.diagram.NodeId> = []
+    for node in robustness.nodes {
+        let id = node.id.as_str().to_owned()
+        let chosen = focus.contains(node.id)
+        if chosen { attended.push(node_id(id)?) }
+        let names: Vec<str> = []
+        for attribute in node.attributes {
+            if names.len() < maat.diagram.MAX_ATTRIBUTES {
+                names.push(attribute.as_str().to_owned())
+            } else {
+                let at = names.len() - 1
+                names[at] = "${names[at]}、${attribute.as_str()}"
+            }
+        }
+        let attributes: Vec<maat.diagram.EntityAttribute> = []
+        for i in 0..names.len() {
+            let owned = "$id/$i"
+            attributes.push(maat.diagram.EntityAttribute { id: node_id(owned)?, name: label(names[i].clone())? })
+            // 注目する項目の属性は、項目と一緒に強調する
+            if chosen { attended.push(node_id(owned)?) }
+        }
+        elements.push(maat.diagram.RobustnessElement {
+            id: node_id(id)?,
+            kind: role_of(node.kind),
+            label: label(node.name.as_str().to_owned())?,
+            attributes,
+            basis: basis_of(node.grounding),
+        })
+    }
+    let associations: Vec<maat.diagram.Association> = []
+    for link in robustness.links {
+        associations.push(maat.diagram.Association {
+            id: edge_id("${link.first.as_str()}/${link.second.as_str()}")?,
+            from: node_id(link.first.as_str().to_owned())?,
+            to: node_id(link.second.as_str().to_owned())?,
+            basis: .Grounded,
+        })
+    }
+    maat.diagram.RobustnessDiagram { elements, associations, focus: attended }
+}
+
+priv fn voice_conflict(
+    workspace: maat.workspace.Workspace,
+    voices: maat.figure.Voices,
+    focus: Vec<maat.figure.FigureItemId>,
+) -> maat.diagram.VoiceConflict fails { ViewError } {
+    let found: Vec<maat.diagram.Voice> = []
+    for voice in voices.voices {
+        let source: Option<maat.diagram.Label> = .None
+        if grounds(workspace, voice.grounding) is .Some(text) { source = .Some(label(text)?) }
+        found.push(maat.diagram.Voice {
+            id: node_id(voice.id.as_str().to_owned())?,
+            stance: label(voice.party.as_str().to_owned())?,
+            quote: label(voice.words.as_str().to_owned())?,
+            source,
+            basis: basis_of(voice.grounding),
+        })
+    }
+    let clashes: Vec<maat.diagram.Clash> = []
+    for clash in voices.clashes {
+        clashes.push(maat.diagram.Clash {
+            id: edge_id("${clash.first.as_str()}/${clash.second.as_str()}")?,
+            first: node_id(clash.first.as_str().to_owned())?,
+            second: node_id(clash.second.as_str().to_owned())?,
+            about: .None,
+        })
+    }
+    maat.diagram.VoiceConflict { voices: found, clashes, focus: attended_nodes(focus, [v.id.clone() for v in voices.voices])? }
+}
+
+priv fn edge_id(value: str) -> maat.diagram.EdgeId fails { ViewError } {
+    maat.diagram.EdgeId.new(value) catch {
+        cause => fail .Unrenderable(cause.clone()),
+    }
+}
+
+priv fn row_id(value: str) -> maat.diagram.RowId fails { ViewError } {
+    maat.diagram.RowId.new(value) catch {
+        cause => fail .Unrenderable(cause.clone()),
+    }
+}

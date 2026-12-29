@@ -1,38 +1,42 @@
 namespace maat.web
 
 priv const MAIN_JS: str = r##"import { getAgent, getPlan, getState, getView, post } from "./api.js";
-import { icon } from "./dom.js";
-import { renderNav } from "./nav.js";
+import { icon, render } from "./dom.js";
 import { fit, highlight, renderHead, renderReview, renderStage } from "./center.js";
-import { renderCard, renderLog, renderStart } from "./chat.js";
-import { setSolo, startLayout } from "./layout.js";
+import { renderCard, renderHistory, renderRecords } from "./chat.js";
+import { focusModel, place, renderFocus, renderHeld, unplace } from "./focus.js";
+import { heading, renderList, renderMenu, renderPhases } from "./menu.js";
 import { planActions, renderPlanHead, renderPlanNotices, renderPlanStage, startPlan } from "./plan.js";
 
 const $ = (id) => document.getElementById(id);
+const PAGES = ["questions", "models", "phase", "records", "history"];
 let state = null;
 let plan = null;
 let content = { kind: "loading" };
 let loads = 0;
 let views = 0;
+let figures = 0;
 let poll = 0;
 let tick = 0;
 let repliedAt = 0;
 let told = "";
+let spoken = null;
+let width = 0;
 let alerted = { source: null, at: 0 };
 
 const silent = (reply = 0) => ({ reply, seq: 0, text: "", held: new Map() });
 
 const ui = {
   questionId: "",
-  view: { kind: "question", tab: "tree" },
+  view: { kind: "focus" },
   pick: null,
   reason: "",
   accepted: "",
   withdrawing: false,
   withdrawReason: "",
-  openGroups: new Set(),
   stream: silent(),
   sending: false,
+  sent: "",
   working: false,
   halted: false,
   navOpen: false,
@@ -44,6 +48,13 @@ const ui = {
   allNotices: false,
   agent: null,
   stopping: false,
+  heard: false,
+  dismissed: false,
+  notified: null,
+  previous: undefined,
+  confirm: null,
+  refocus: false,
+  figure: { key: "", query: "", content: null },
 };
 
 function resetForm() {
@@ -109,31 +120,83 @@ function adopt(agent) {
 
 function paint() {
   if (!state) return;
-  const solo = !state.questions.length && ui.view.kind === "question";
-  const fresh = solo && !state.conversation.length && !state.agent.unrecorded.length && !state.agent.busy && !ui.sending;
-  setSolo(fresh ? "fresh" : solo ? "talk" : "");
-  renderStart($("start"), fresh, state);
-  renderNav($("nav"), state, plan, ui, actions);
-  if (ui.view.kind === "plan") {
+  const model = focusModel(state, ui);
+  const away = ui.view.kind !== "focus";
+  const asking = model.mode === "asked" || model.mode === "waiting";
+  const current = asking && model.asked ? model.asked.phase : model.mode === "fresh" ? "" : state.focus.phase;
+  renderPhases($("phases"), state, ui, current, actions);
+  renderMenu($("menu"), state, plan, ui, actions);
+  renderMove(model, away);
+  renderHeld($("held"), state);
+  $("app").toggleAttribute("data-away", away);
+  $("focus").hidden = away;
+  $("screen").hidden = !away;
+  if (away) {
+    // 同じ識別子を持つ図を2つ置かないように、隠す側の図は外す
+    render($("figure"), "away", () => []);
+    paintScreen();
+  } else {
+    for (const id of ["stage", "card", "review"]) render($(id), "away", () => []);
+    renderHistory($("past"), model.before, actions, "past");
+    renderFocus({ now: $("now"), talk: $("talk"), figure: $("figure"), question: $("question") }, state, model, ui, actions);
+    place($("main"), $("now"), model, ui);
+    speak(model);
+    refocus(model);
+  }
+  paintComposer();
+}
+
+function renderMove(model, away) {
+  const shown = !away && (model.mode === "asked" || ui.notified);
+  const reason = shown ? model.asked?.reason || "" : "";
+  $("move").hidden = !reason;
+  if ($("move").textContent !== reason) $("move").textContent = reason;
+}
+
+// 問いが変わったことを読み上げる
+function speak(model) {
+  if (model.busy) return;
+  const asked = model.mode === "asked" ? "問い: " + model.asked.question : "";
+  const text = [model.asked?.reason, model.reply?.text, asked].filter(Boolean).join(" ");
+  if (spoken !== null && text !== spoken) $("announce").textContent = text;
+  spoken = text;
+}
+
+function refocus(model) {
+  if (!ui.refocus || model.busy) return;
+  ui.refocus = false;
+  const active = document.activeElement;
+  if (active === document.body || $("question").contains(active)) $("asked")?.focus({ preventScroll: true });
+}
+
+function paintScreen() {
+  const kind = ui.view.kind;
+  $("stage").dataset.kind = PAGES.includes(kind) ? kind : "figure";
+  if (kind === "plan") {
     renderPlanHead($("title"), $("tabs"), plan, ui, actions, content);
     renderPlanNotices($("review"), plan, ui, actions);
     renderPlanStage($("stage"), content, state, plan, ui, actions);
+    render($("card"), "none", () => []);
+  } else if (PAGES.includes(kind)) {
+    const text = heading(state, ui.view);
+    render($("title"), text, () => [document.createTextNode(text)]);
+    for (const id of ["tabs", "review", "card"]) render($(id), "none", () => []);
+    if (kind === "history") renderHistory($("stage"), state.conversation, actions, "history", "対話はまだありません");
+    else if (kind === "records") renderRecords($("stage"), state, ui, actions);
+    else renderList($("stage"), state, ui.view, actions);
   } else {
     renderHead($("title"), $("tabs"), state, ui, actions);
     renderReview($("review"), state, plan, ui, actions);
     renderStage($("stage"), content, state, actions);
     highlight($("stage"), ui.pick);
+    renderCard($("card"), state, plan, ui, actions);
   }
-  renderCard($("card"), state, plan, ui, actions);
-  renderLog($("log"), state, ui, actions);
-  paintComposer();
 }
 
 function paintComposer() {
   const configured = state.agent.configured;
   const busy = state.agent.busy || ui.sending;
   $("message").disabled = !configured || ui.halted;
-  $("message").placeholder = state.questions.length ? "質問や条件を入力" : "決定したいことを入力";
   paintSend(configured, busy);
   const notice = ui.agent?.notice || "";
   $("hint").hidden = configured && !notice;
@@ -171,6 +234,34 @@ async function cancel(event) {
   await load();
 }
 
+const figureRoom = () => Math.max(320, Math.min(1070, Math.floor(($("main").clientWidth - 42) / 2) * 2));
+
+// 問いと図を同時に置き換えるため、図は描画の前に読み込む
+async function prepare() {
+  if (!state || ui.view.kind !== "focus") return;
+  const figure = focusModel(state, ui).figure;
+  const room = figureRoom();
+  const key = figure ? `${figure.query}|${room}|${state.version}` : "";
+  if (key === ui.figure.key) return;
+  const ticket = ++figures;
+  let next = null;
+  if (figure && !figure.query.startsWith("view=task-list")) {
+    const query = figure.query.startsWith("view=figure&") ? `${figure.query}&width=${room}` : figure.query;
+    try {
+      next = await getView(query);
+    } catch (error) {
+      next = { kind: "empty", message: error.message };
+    }
+  }
+  if (ticket !== figures) return;
+  ui.figure = { key, query: figure?.query || "", content: next };
+}
+
+async function refresh() {
+  await prepare();
+  paint();
+}
+
 function currentQuery() {
   if (ui.view.kind === "custom") return ui.view.query;
   if (ui.view.kind === "plan") {
@@ -178,7 +269,7 @@ function currentQuery() {
     return "view=roadmap" + detail + (ui.view.scope ? "&" + ui.view.scope : "");
   }
   const question = state.question;
-  if (!question) return null;
+  if (ui.view.kind !== "question" || !question) return null;
   const tab = ui.view.tab;
   if (tab === "impact") {
     if (!question.origins.length) return null;
@@ -191,13 +282,14 @@ function currentQuery() {
 }
 
 async function loadView() {
+  if (ui.view.kind === "focus" || PAGES.includes(ui.view.kind)) return;
   const ticket = ++views;
   const query = currentQuery();
   let next;
   if (ui.view.kind === "plan" && ui.view.screen !== "roadmap") {
     next = { kind: "plan" };
   } else if (!query) {
-    next = state.question ? { kind: "empty", message: "影響を受ける要素が選択肢に登録されていません。" } : { kind: "start" };
+    next = { kind: "empty", message: state.question ? "影響を受ける要素が選択肢に登録されていません。" : "問いはまだありません" };
   } else {
     try {
       next = await getView(query);
@@ -237,7 +329,11 @@ async function load() {
   state = next;
   plan = planned;
   adopt(state.agent);
-  if (!state.agent.busy) ui.sending = false;
+  if (!state.agent.busy) {
+    ui.sending = false;
+    ui.sent = "";
+    ui.previous = undefined;
+  }
   if (state.question?.id !== previous) {
     resetForm();
     ui.questionId = state.question?.id || "";
@@ -245,7 +341,7 @@ async function load() {
   }
   report(state.agent);
   schedule();
-  paint();
+  await refresh();
   await loadView();
 }
 
@@ -267,7 +363,7 @@ async function visit(id, view) {
   if (id !== state.question?.id) {
     ui.view = before.view;
     content = before.content;
-    paint();
+    await refresh();
     await loadView();
   }
   return false;
@@ -283,6 +379,20 @@ function show(view) {
   loadView();
 }
 
+function open(view) {
+  fail(null);
+  show(view);
+  $("main").scrollTop = 0;
+  $("title").focus({ preventScroll: true });
+}
+
+async function back() {
+  show({ kind: "focus" });
+  unplace();
+  await refresh();
+  ($("asked") || $("message")).focus({ preventScroll: true });
+}
+
 async function operate(path, body, settles = true, refused = () => {}) {
   if (ui.working) return false;
   let done = false;
@@ -296,50 +406,75 @@ async function operate(path, body, settles = true, refused = () => {}) {
   } catch (error) {
     refused(error);
     fail(error);
-    $("alert").scrollIntoView({ block: "nearest" });
   }
   ui.working = ui.halted;
   await load();
   return done;
 }
 
+async function send(text, previous) {
+  if (!text.trim() || ui.sending || state.agent.busy) return false;
+  fail(null);
+  const shown = previous === undefined ? focusModel(state, ui).asked : previous;
+  Object.assign(ui, { previous: shown, sending: true, sent: text, heard: true, dismissed: false, notified: null, confirm: null, refocus: true, navOpen: false, view: { kind: "focus" } });
+  ui.stream = silent(ui.stream.reply);
+  paint();
+  let accepted = false;
+  try {
+    await post("/api/messages", { text });
+    accepted = true;
+  } catch (error) {
+    ui.sending = false;
+    ui.sent = "";
+    fail(error);
+  }
+  await load();
+  return accepted;
+}
+
 const actions = {
-  ...planActions({ ui, show, paint, operate, content: $("content"), latest: (id) => plan?.tasks.find((task) => task.id === id) }),
+  ...planActions({ ui, show, paint, operate, content: $("main"), latest: (id) => plan?.tasks.find((task) => task.id === id) }),
   organize(title) {
     const box = $("message");
     const request = `決定「${title}」を実行する作業を整理してください`;
     box.value = box.value.trim() ? box.value + "\n" + request : request;
-    box.focus();
+    back().then(() => box.focus());
   },
   async selectQuestion(id) {
     fail(null);
     ui.navOpen = false;
     const chosen = state.questions.find((question) => question.id === id);
-    if (await visit(id, { kind: "question", tab: chosen?.status === "needs-review" ? "history" : "tree" })) {
-      $("content").scrollIntoView({ block: "nearest" });
+    const from = ui.view.kind === "questions" || ui.view.kind === "phase" ? ui.view : undefined;
+    if (await visit(id, { kind: "question", tab: chosen?.status === "needs-review" ? "history" : "tree", from })) {
+      $("main").scrollTop = 0;
+      $("title").focus({ preventScroll: true });
     }
   },
   toggleNav() {
     ui.navOpen = !ui.navOpen;
     paint();
   },
-  showTab: (tab) => show({ kind: "question", tab }),
-  backToQuestion: () => show({ kind: "question", tab: "tree" }),
-  showFigure: (query) => show({ kind: "custom", query, title: "" }),
+  showList: (kind) => open({ kind }),
+  showPhase(phase) {
+    if (ui.view.kind === "phase" && ui.view.phase === phase) return back();
+    open({ kind: "phase", phase });
+  },
+  showTab: (tab) => show({ ...ui.view, tab }),
+  showFigure: (query) => open({ kind: "custom", query, title: "", from: ui.view.kind === "models" ? ui.view : undefined }),
   // 見直しの欄は問いの画面にあるので、履歴は問いの画面で開く
   async showView(query) {
     const params = new URLSearchParams(query);
     if (params.get("view") === "roadmap") {
       const scope = ["theme", "milestone"].filter((name) => params.has(name)).map((name) => `${name}=${params.get(name)}`)[0];
-      show({ kind: "plan", screen: "roadmap", scope });
+      open({ kind: "plan", screen: "roadmap", scope });
       return;
     }
     if (params.get("view") === "task-list") {
-      show({ kind: "plan", screen: "tasks", epic: params.get("epic") || "", question: params.get("question") || "" });
+      open({ kind: "plan", screen: "tasks", epic: params.get("epic") || "", question: params.get("question") || "" });
       return;
     }
     if (params.get("view") !== "decision-history") {
-      show({ kind: "custom", query, title: "" });
+      open({ kind: "custom", query, title: "" });
       return;
     }
     fail(null);
@@ -347,7 +482,7 @@ const actions = {
     ui.view.tab = "history";
     await loadView();
   },
-  showImpact: (id) => show({ kind: "custom", query: "view=impact&origin=" + id, title: "", from: ui.view.kind === "plan" ? ui.view : ui.view.from }),
+  showImpact: (id) => show({ kind: "custom", query: "view=impact&origin=" + id, title: "", from: ui.view.kind === "custom" ? ui.view.from : ui.view }),
   async expandImpact(limit) {
     if (ui.view.kind === "custom") {
       const params = new URLSearchParams(ui.view.query);
@@ -357,12 +492,12 @@ const actions = {
       ui.view = { ...ui.view, limit };
     }
     await loadView();
-    if (!document.querySelector('[data-key="further"]')) $("content").focus({ preventScroll: true });
+    if (!document.querySelector('[data-key="further"]')) $("main").focus({ preventScroll: true });
   },
   pick(id) {
     ui.pick = ui.pick === id ? null : id;
     if (ui.pick && ui.view.tab !== "tree") {
-      show({ kind: "question", tab: "tree" });
+      show({ ...ui.view, tab: "tree" });
       return;
     }
     paint();
@@ -378,25 +513,47 @@ const actions = {
   reaffirm: () => operate("/api/reaffirm", { question: state.question.id }),
   reopen: () => operate("/api/reopen", { question: state.question.id }),
   undo: (target) => operate("/api/undo", { target }, false),
+  choose(asked, choice) {
+    if (!choice.draft || !asked.topic) return send(choice.label);
+    ui.confirm = { asked, choice, reason: choice.draft.reason, accepted: choice.draft.accepted };
+    paint();
+    const field = choice.draft.reason ? "decide" : "reason";
+    document.querySelector(`[data-key="confirm-${field}"]`)?.focus({ preventScroll: true });
+    document.querySelector(".confirm").scrollIntoView({ block: "nearest" });
+  },
+  withholding() {
+    ui.confirm = null;
+    paint();
+    $("asked")?.focus({ preventScroll: true });
+  },
+  async confirm() {
+    const { asked, choice, reason, accepted } = ui.confirm;
+    ui.heard = true;
+    const done = await operate("/api/decide", { question: asked.topic, option: choice.draft.option, reason, accepted }, false);
+    if (!done) return;
+    ui.confirm = null;
+    ui.notified = null;
+    if (state.agent.configured) await send(`「${choice.label}」に決定しました。次に進んでください。`, asked);
+    else await refresh();
+  },
+  resume(question) {
+    if (question.status === "needs-review" || !state.agent.configured) return actions.selectQuestion(question.id);
+    return send(`「${question.title}」の検討を続けます。`, null);
+  },
+  async another() {
+    ui.dismissed = true;
+    await refresh();
+    $("message").focus({ preventScroll: true });
+  },
 };
 
-async function send(event) {
+async function submit(event) {
   event.preventDefault();
   const box = $("message");
   const text = box.value;
   if (!text.trim() || ui.sending || state.agent.busy) return;
-  fail(null);
-  ui.sending = true;
-  paint();
-  try {
-    await post("/api/messages", { text });
-    box.value = "";
-  } catch (error) {
-    ui.sending = false;
-    fail(error);
-  }
-  await load();
-  $("log").scrollTop = $("log").scrollHeight;
+  box.value = "";
+  if (!(await send(text)) && !box.value) box.value = text;
 }
 
 // 再起動で対話の相手が変わることがあるので、接続のたびに取得する
@@ -420,35 +577,57 @@ function listen() {
   });
   source.addEventListener("text", (event) => {
     receive(JSON.parse(event.data));
-    if (state) renderLog($("log"), state, ui, actions);
+    paint();
+  });
+  source.addEventListener("asked", (event) => {
+    ui.notified = JSON.parse(event.data);
+    ui.heard = true;
+    refresh();
   });
   source.addEventListener("applied", load);
-  source.addEventListener("shown", (event) => actions.showView(JSON.parse(event.data).query));
+  // 利用者が求めた図は応答の中に出すので、応答中は画面を移さない
+  source.addEventListener("shown", (event) => {
+    if (!ui.sending && !state?.agent.busy) actions.showView(JSON.parse(event.data).query);
+  });
   source.addEventListener("done", async () => {
     repliedAt = ++tick;
     ui.sending = false;
+    ui.notified = null;
     await load();
-    const last = state?.conversation.at(-1);
-    if (last?.speaker === "agent") $("announce").textContent = last.text;
   });
 }
 
 $("send").dataset.mode = "up";
 $("send").append(icon("up"));
 $("send").addEventListener("click", cancel);
-$("swap").append(icon("swap"));
-startLayout();
 startPlan(ui, actions);
-$("composer").addEventListener("submit", send);
+$("return").addEventListener("click", back);
+$("composer").addEventListener("submit", submit);
 $("message").addEventListener("keydown", (event) => {
   // Safari は変換を確定する Enter を isComposing ではなく keyCode 229 で通知する
   if (event.key !== "Enter" || event.shiftKey || event.isComposing || event.keyCode === 229) return;
   event.preventDefault();
   $("composer").requestSubmit();
 });
-new ResizeObserver(() => fit($("stage"))).observe($("stage"));
-listen();
-load().then(() => {
-  $("log").scrollTop = $("log").scrollHeight;
+document.addEventListener("click", (event) => {
+  if (ui.navOpen && event.target.isConnected && !event.target.closest("#menu")) actions.toggleNav();
 });
+document.addEventListener("keydown", (event) => {
+  if (event.key !== "Escape" || !ui.navOpen) return;
+  actions.toggleNav();
+  $("menu").querySelector("button")?.focus();
+});
+new ResizeObserver(() => {
+  fit($("stage"));
+  fit($("figure"));
+  if (!state || ui.view.kind !== "focus") return;
+  if (width === $("main").clientWidth) {
+    place($("main"), $("now"), focusModel(state, ui), ui);
+    return;
+  }
+  width = $("main").clientWidth;
+  refresh();
+}).observe($("main"));
+listen();
+load();
 "##

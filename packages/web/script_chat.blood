@@ -6,6 +6,8 @@ import { markdown } from "./markdown.js";
 
 const ICONS = { "問い": "question", "根拠": "evidence", "前提": "assumption", "情報": "information", "条件": "condition", "ユースケース": "usecase", "画面": "screen", "アクター": "actor", "状態": "state", "状態モデル": "state", "選択肢": "question", "テーマ": "information", "エピック": "tree", "タスク": "list", "マイルストーン": "condition" };
 
+const WHEN = new Intl.DateTimeFormat("ja-JP", { month: "long", day: "numeric", hour: "2-digit", minute: "2-digit" });
+
 function changeCard(change, ui, actions) {
   const items = h("ul", {}, change.items.map((item) =>
     h("li", {}, icon(ICONS[item.kind] || "list"), h("div", {}, h("b", {}, item.name), h("span", {}, item.detail)))));
@@ -13,7 +15,8 @@ function changeCard(change, ui, actions) {
     h("header", {},
       h("h3", {}, change.summary),
       change.undone && h("span", { class: "sr" }, "取り消し済み"),
-      change.undoable && h("button", { type: "button", class: "button quiet", "data-key": "undo:" + change.version, onclick: () => actions.undo(change.version) }, icon("undo"), "取り消す")),
+      change.undoable && h("button", { type: "button", class: "button quiet", "data-key": "undo:" + change.version, disabled: ui.working, onclick: () => actions.undo(change.version) }, icon("undo"), "取り消す")),
+    h("time", { class: "origin", datetime: new Date(change.at).toISOString() }, WHEN.format(change.at)),
     change.origin && h("p", { class: "origin" }, change.origin),
     h("p", { class: "reason" }, change.reason),
     change.items.length > 4
@@ -21,75 +24,27 @@ function changeCard(change, ui, actions) {
       : items);
 }
 
-const typing = () => h("div", { class: "typing", role: "status", "aria-label": "応答を生成中" }, h("i"), h("i"), h("i"));
-
-export function renderStart(container, fresh, state) {
-  const configured = state.agent.configured;
-  render(container, [fresh, configured], () => fresh
-    ? [h("h1", {}, "最初に何を決定しますか"), configured && h("p", {}, "サービスの提供について入力すると、問いと選択肢を図で表示します。")]
-    : []);
+// 対話の履歴は読み返すためのものなので、変更のカードを混ぜない
+function said(entry, actions, prefix) {
+  if (entry.speaker === "person") return [h("p", { class: "said-person" }, entry.text)];
+  return [
+    h("div", { class: entry.failure ? "said-agent failed" : "said-agent" }, markdown(entry.text)),
+    entry.asked ? h("p", { class: "said-question" }, entry.asked) : null,
+    ...entry.views.map((view, at) => h("button", { type: "button", class: "shown", "data-key": `${prefix}:${entry.id}:${at}`, onclick: () => actions.showView(view.query) }, view.title)),
+  ];
 }
 
-const signatures = new WeakMap();
-const written = new WeakMap();
-
-// 変わった項目だけを置き換える。開いた一覧と文字の選択を保つため
-function sync(container, items) {
-  const wanted = new Set(items.map(([key]) => key));
-  const active = container.contains(document.activeElement) ? document.activeElement.getAttribute("data-key") : null;
-  for (const node of [...container.children]) if (!wanted.has(node.dataset.item)) node.remove();
-  const found = new Map([...container.children].map((node) => [node.dataset.item, node]));
-  items.forEach(([key, data, build], index) => {
-    const signature = JSON.stringify(data);
-    let node = found.get(key);
-    if (!node || signatures.get(node) !== signature) {
-      const next = build();
-      next.dataset.item = key;
-      signatures.set(next, signature);
-      if (node?.querySelector("details")?.open) next.querySelector("details")?.setAttribute("open", "");
-      node?.replaceWith(next);
-      node = next;
-    }
-    if (container.children[index] !== node) container.insertBefore(node, container.children[index] || null);
-  });
-  if (active && !container.contains(document.activeElement)) {
-    container.querySelector(`[data-key="${CSS.escape(active)}"]`)?.focus({ preventScroll: true });
-  }
+export function renderHistory(container, messages, actions, prefix, empty) {
+  render(container, [prefix, messages], () => messages.length
+    ? messages.flatMap((entry) => said(entry, actions, prefix))
+    : empty ? [h("p", { class: "empty" }, empty)] : []);
 }
 
-export function renderLog(container, state, ui, actions) {
-  const busy = state.agent.busy || ui.sending;
-  const pinned = container.scrollHeight - container.scrollTop - container.clientHeight < 40;
-  const height = container.scrollHeight;
-  const items = [];
-  const orphans = [...state.agent.unrecorded];
-  const change = (found) => items.push(["change:" + found.version, found, () => changeCard(found, ui, actions)]);
-  for (const entry of state.conversation) {
-    while (orphans.length && orphans[0].at < entry.at) change(orphans.shift());
-    const person = entry.speaker === "person";
-    const kind = person ? "said-person" : entry.failure ? "said-agent failed" : "said-agent";
-    const said = () => person ? h("p", { class: kind }, entry.text) : h("div", { class: kind }, markdown(entry.text));
-    items.push(["said:" + entry.id, [kind, entry.text], said]);
-    if (person) continue;
-    entry.changes.forEach(change);
-    entry.views.forEach((view, at) => {
-      const key = "shown:" + entry.id + ":" + at;
-      items.push([key, view, () => h("button", { type: "button", class: "shown", "data-key": key, onclick: () => actions.showView(view.query) }, view.title)]);
-    });
-  }
-  orphans.forEach(change);
-  if (busy) {
-    if (ui.stream.text) items.push(["draft", null, () => h("div", { class: "said-agent" })]);
-    items.push(["typing", null, typing]);
-  }
-  sync(container, items);
-  const draft = container.querySelector('[data-item="draft"]');
-  if (draft && written.get(draft) !== ui.stream.text) {
-    written.set(draft, ui.stream.text);
-    draft.replaceChildren(...markdown(ui.stream.text));
-  }
-  for (const button of container.querySelectorAll('[data-key^="undo:"]')) button.disabled = ui.working;
-  if (pinned && container.scrollHeight !== height) container.scrollTop = container.scrollHeight;
+export function renderRecords(container, state, ui, actions) {
+  const changes = [...state.conversation.flatMap((entry) => entry.changes), ...state.agent.unrecorded].sort((a, b) => b.version - a.version);
+  render(container, ["records", changes, ui.working], () => changes.length
+    ? changes.map((change) => changeCard(change, ui, actions))
+    : [h("p", { class: "empty" }, "変更の記録はありません")]);
 }
 
 function textarea(label, key, value, onInput) {
