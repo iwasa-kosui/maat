@@ -1,0 +1,123 @@
+namespace maat.mapper
+
+pub const FEATURES_ALL: u64 = 1048575
+pub const FEATURES_WITHOUT_COMPLETION: u64 = 1048571
+pub const FEATURES_WITHOUT_RENAME: u64 = 1048319
+
+pub const KIND_VERBATIM: u64 = 0
+pub const KIND_ATOM: u64 = 1
+pub const KIND_ALIAS: u64 = 2
+
+@derive(Copy, std.Eq, std.Show)
+pub struct Segment {
+    pub virtual_start: u64
+    pub virtual_length: u64
+    pub original_start: u64
+    pub original_length: u64
+    pub kind: u64
+    pub features: u64
+}
+
+priv struct Mirror {
+    table: str
+    id: str
+    span: maat.dsl.lexer.Span
+}
+
+pub struct Virtual {
+    pub text: str
+    pub segments: Vec<Segment>
+    priv mirrors: Vec<Mirror>
+}
+
+pub fn Virtual.new() -> Virtual { Virtual { text: "", segments: [], mirrors: [] } }
+
+pub fn Virtual.write(mut out: Virtual, text: str) { out.text.push(text) }
+
+pub fn Virtual.line(mut out: Virtual, text: str) {
+    out.text.push(text)
+    out.text.push("\n")
+}
+
+pub fn Virtual.declare(mut out: Virtual, table: str, id: str, span: maat.dsl.lexer.Span) {
+    // 宣言名は改名で書き換えられないので、書き換えを受け持つ参照を末尾に足す
+    out.mirrors.push(Mirror { table: table.clone(), id: id.clone(), span })
+    out.key(id, span, FEATURES_WITHOUT_RENAME)
+}
+
+// 定義ジャンプの結果は引用符を含むので、全体を1つの区間にしないと原文に戻らない
+pub fn Virtual.key(mut out: Virtual, id: str, span: maat.dsl.lexer.Span, features: u64) {
+    out.segments.push(Segment {
+        virtual_start: out.text.len(),
+        virtual_length: id.len() + 2,
+        original_start: span.offset.to_u64(),
+        original_length: span.length.to_u64(),
+        kind: KIND_ALIAS,
+        features,
+    })
+    out.text.push("\"$id\"")
+}
+
+pub fn Virtual.reference(mut out: Virtual, table: str, id: str, span: maat.dsl.lexer.Span) {
+    out.write("(typeof $table)[")
+    out.name(id, span, FEATURES_ALL)
+    out.write("]")
+}
+
+pub fn Virtual.finish(mut out: Virtual) {
+    if out.mirrors.is_empty() { return }
+    let mirrors = std.mem.take(mut out.mirrors)
+    out.line("type __maatDeclarations = [")
+    for mirror in mirrors {
+        out.write("  ")
+        out.reference(mirror.table, mirror.id, mirror.span)
+        out.line(",")
+    }
+    out.line("];")
+}
+
+pub fn Virtual.name(mut out: Virtual, id: str, span: maat.dsl.lexer.Span, features: u64) {
+    let start = span.offset.to_u64()
+    let end = start + span.length.to_u64()
+    // 引用符を長さ0の原文に対応付けないと、引用符を含む型エラーの範囲が識別子からずれる
+    out.quote(start, features)
+    out.segments.push(Segment {
+        virtual_start: out.text.len(),
+        virtual_length: id.len(),
+        original_start: start,
+        original_length: id.len(),
+        kind: KIND_VERBATIM,
+        features,
+    })
+    out.text.push(id)
+    out.quote(end, features)
+}
+
+priv fn Virtual.quote(mut out: Virtual, at: u64, features: u64) {
+    out.segments.push(Segment {
+        virtual_start: out.text.len(),
+        virtual_length: 1,
+        original_start: at,
+        original_length: 0,
+        kind: KIND_ATOM,
+        features: features & FEATURES_WITHOUT_COMPLETION,
+    })
+    out.text.push("\"")
+}
+
+pub fn Virtual.doc(mut out: Virtual, indent: str, lines: Vec<str>) {
+    if lines.is_empty() { return }
+    if lines.len() == 1 {
+        out.line("$indent/** ${comment_text(lines[0])} */")
+        return
+    }
+    out.line("$indent/**")
+    for text in lines { out.line("$indent * ${comment_text(text)}") }
+    out.line("$indent */")
+}
+
+pub fn comment_text(text: str) -> str {
+    let flat = text.replace("\r", " ").replace("\n", " ").replace("\u{2028}", " ").replace("\u{2029}", " ")
+    let closed = flat.replace("*/", "*\\/").replace("{@", "{\\@")
+    if closed.starts_with("@") { "\\$closed" } else { closed }
+}

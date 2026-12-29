@@ -1,0 +1,196 @@
+namespace maat.mapper
+
+pub fn central(tree: maat.dsl.tree.Tree) -> Virtual {
+    let out = Virtual.new()
+    requirements(mut out, tree.requirements)
+    for index in 0..tree.questions.len() { parts(mut out, index, tree.questions[index]) }
+    questions(mut out, tree.questions)
+    unions(mut out, tree.questions.len())
+    decisions(mut out, tree)
+    out.finish()
+    out
+}
+
+priv fn requirements(mut out: Virtual, blocks: Vec<maat.dsl.tree.RequirementBlock>) {
+    out.line("export declare const requirements: {")
+    for block in blocks {
+        out.doc("  ", [block.statement.value.as_str().to_owned()])
+        let id = block.id.value.as_str().to_owned()
+        out.write("  readonly ")
+        out.declare("requirements", id, block.id.span)
+        out.line(": {")
+        out.line("    readonly kind: \"requirement\";")
+        out.line("    readonly id: \"$id\";")
+        out.write("    readonly sources: readonly [")
+        for i in 0..block.sources.len() {
+            if i > 0 { out.write(", ") }
+            out.name(block.sources[i].value.as_str(), block.sources[i].span, FEATURES_WITHOUT_RENAME)
+        }
+        out.line("];")
+        out.line("  };")
+    }
+    out.line("};")
+    out.line("export type RequirementId = keyof typeof requirements;")
+}
+
+priv fn member(mut out: Virtual, table: str, kind: str, id: str, span: maat.dsl.lexer.Span, label: str) {
+    out.doc("  ", [label.clone()])
+    out.write("  readonly ")
+    out.declare(table, id, span)
+    out.line(": {")
+    out.line("    readonly kind: \"$kind\";")
+    out.line("    readonly id: \"$id\";")
+}
+
+priv fn id_of(mut out: Virtual, table: str, id: str, span: maat.dsl.lexer.Span) {
+    out.reference(table, id, span)
+    out.write("[\"id\"]")
+}
+
+priv fn parts(mut out: Virtual, index: u64, block: maat.dsl.tree.QuestionBlock) {
+    out.line("declare const q${index}criteria: {")
+    for item in block.criteria {
+        member(mut out, "q${index}criteria", "criterion", item.id.value.as_str().to_owned(), item.id.span, item.label.value.as_str())
+        out.line("  };")
+    }
+    out.line("};")
+    out.line("declare const q${index}options: {")
+    for item in block.alternatives {
+        member(mut out, "q${index}options", "option", item.id.value.as_str().to_owned(), item.id.span, item.label.value.as_str())
+        out.write("    readonly affects: readonly [")
+        for i in 0..item.affects.len() {
+            if i > 0 { out.write(", ") }
+            out.name(item.affects[i].value.as_str(), item.affects[i].span, FEATURES_WITHOUT_RENAME)
+        }
+        out.line("];")
+        out.line("  };")
+    }
+    out.line("};")
+    out.line("declare const q${index}assumptions: {")
+    for item in block.assumptions {
+        member(mut out, "q${index}assumptions", "assumption", item.id.value.as_str().to_owned(), item.id.span, item.statement.value.as_str())
+        out.line("    readonly status: \"${assumption_status(item.status.value)}\";")
+        out.line("  };")
+    }
+    out.line("};")
+    out.line("declare const q${index}evidence: {")
+    for item in block.evidence {
+        member(mut out, "q${index}evidence", "evidence", item.id.value.as_str().to_owned(), item.id.span, item.summary.value.as_str())
+        out.write("    readonly supports: readonly [")
+        for i in 0..item.supports.len() {
+            if i > 0 { out.write(", ") }
+            id_of(mut out, "q${index}options", item.supports[i].value.as_str(), item.supports[i].span)
+        }
+        out.line("];")
+        out.line("  };")
+    }
+    out.line("};")
+}
+
+priv fn assumption_status(status: maat.core.AssumptionStatus) -> str {
+    match status {
+        .Unverified => "unverified",
+        .Verified => "verified",
+        .Falsified => "falsified",
+    }
+}
+
+priv fn questions(mut out: Virtual, blocks: Vec<maat.dsl.tree.QuestionBlock>) {
+    out.line("export declare const questions: {")
+    for index in 0..blocks.len() {
+        member(mut out, "questions", "question", blocks[index].id.value.as_str().to_owned(), blocks[index].id.span, blocks[index].title.value.as_str())
+        out.write("    readonly requirement: ")
+        id_of(mut out, "requirements", blocks[index].requirement.value.as_str(), blocks[index].requirement.span)
+        out.line(";")
+        out.line("    readonly criteria: typeof q${index}criteria;")
+        out.line("    readonly options: typeof q${index}options;")
+        out.line("    readonly assumptions: typeof q${index}assumptions;")
+        out.line("    readonly evidence: typeof q${index}evidence;")
+        out.line("  };")
+    }
+    out.line("};")
+    out.line("export type QuestionId = keyof typeof questions;")
+}
+
+priv fn unions(mut out: Virtual, count: u64) {
+    for (name, suffix) in [("CriterionId", "criteria"), ("OptionId", "options"), ("AssumptionId", "assumptions"), ("EvidenceId", "evidence")] {
+        out.write("export type $name = never")
+        for index in 0..count { out.write(" | keyof typeof q$index$suffix") }
+        out.line(";")
+    }
+}
+
+priv fn decisions(mut out: Virtual, tree: maat.dsl.tree.Tree) {
+    out.line("export declare const decisions: {")
+    for block in tree.decisions {
+        let id = block.question.value.as_str()
+        out.doc("  ", decision_doc(block.body))
+        out.write("  readonly ")
+        // 問いの改名は question の参照が受け持つ。この見出しも改名の対象にすると問いの定義が直らない
+        out.key(id, block.question.span, FEATURES_WITHOUT_RENAME)
+        out.line(": {")
+        out.line("    readonly kind: \"decision\";")
+        out.write("    readonly question: ")
+        id_of(mut out, "questions", id, block.question.span)
+        out.line(";")
+        let asked: Option<u64> = question_index(tree.questions, block.question.value)
+        match block.body {
+            .Decided(lines) => {
+                out.line("    readonly status: \"decided\";")
+                adopted(mut out, asked, lines)
+            },
+            .NeedsReview { previous, cause } => {
+                out.line("    readonly status: \"needs-review\";")
+                adopted(mut out, asked, previous)
+                review_cause(mut out, cause)
+            },
+            .Withdrawn(_) => out.line("    readonly status: \"withdrawn\";"),
+        }
+        out.line("  };")
+    }
+    out.line("};")
+    out.line("export type DecisionId = keyof typeof decisions;")
+}
+
+priv fn decision_doc(body: maat.dsl.tree.DecisionBody) -> Vec<str> {
+    match body {
+        .Decided(lines) => [lines.reason.value.as_str().to_owned()],
+        .NeedsReview { previous, .. } => [previous.reason.value.as_str().to_owned()],
+        .Withdrawn(reason) => [reason.value.as_str().to_owned()],
+    }
+}
+
+priv fn question_index(blocks: Vec<maat.dsl.tree.QuestionBlock>, id: maat.core.QuestionId) -> Option<u64> {
+    for index in 0..blocks.len() {
+        if blocks[index].id.value == id { return .Some(index) }
+    }
+    .None
+}
+
+priv fn adopted(mut out: Virtual, asked: Option<u64>, lines: maat.dsl.tree.ResolutionLines) {
+    let id = lines.adopt.value.as_str()
+    out.write("    readonly adopted: ")
+    // 問いが未定義なら question の参照が型エラーになるので、採用案は検査しない
+    if asked is .Some(index) {
+        id_of(mut out, "q${index}options", id, lines.adopt.span)
+    } else {
+        out.name(id, lines.adopt.span, FEATURES_WITHOUT_RENAME)
+    }
+    out.line(";")
+}
+
+priv fn review_cause(mut out: Virtual, cause: maat.dsl.tree.CauseLine) {
+    let (change, target) = match cause.change {
+        .Changed(target) => ("changed", target.clone()),
+        .Removed(target) => ("removed", target.clone()),
+    }
+    let (kind, id) = match target {
+        .Element(id) => ("element", id.as_str().to_owned()),
+        .Requirement(id) => ("requirement", id.as_str().to_owned()),
+        .Assumption(id) => ("assumption", id.as_str().to_owned()),
+        .Evidence(id) => ("evidence", id.as_str().to_owned()),
+    }
+    out.write("    readonly cause: { readonly change: \"$change\"; readonly target: \"$kind\"; readonly id: ")
+    out.name(id, cause.target, FEATURES_WITHOUT_RENAME)
+    out.line(" };")
+}
