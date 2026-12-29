@@ -8,7 +8,10 @@ requirement extend-online "会員は、来館せずに貸出を延長したい" 
 question extension-scope "予約が入っている本の延長を認めるか" {
   requirement extend-online
   criterion fairness "予約者の待ち時間"
-  option reject "認めない" { affects can-extend }
+  option reject "認めない" {
+    affects can-extend
+    assess fairness "予約者の待ち時間は延びない"
+  }
   option allow-once "1回だけ認める" { affects can-extend, loan }
   assumption few-reserved "予約が入る本は少ない" unverified
   evidence reservation-count "予約件数の集計" { supports reject }
@@ -126,7 +129,13 @@ priv fn check_broken_input(port: u16) needs { std.sys.Net } fails { std.sys.IoEr
     assert post(port, "/api/withdraw", "{\"version\":0,\"question\":\"a\",\"reason\":\"  \"}")?.status == 422
     assert post(port, "/api/messages", "{\"text\":\"\"}")?.status == 422
     assert post(port, "/api/messages", "{\"text\":\"${std.text.repeat("あ", 4001)}\"}")?.status == 422
-    assert post(port, "/api/messages", "{\"text\":\"${std.text.repeat("a", 70000)}\"}")?.status == 413
+    let oversized = post(port, "/api/messages", "{\"text\":\"${std.text.repeat("a", 70000)}\"}")?
+    assert oversized.status == 413
+    assert oversized.head.contains("Content-Security-Policy")
+    assert oversized.head.contains("X-Content-Type-Options: nosniff")
+    let chunked = exchange_raw(port, "POST /api/messages HTTP/1.1\r\nHost: 127.0.0.1:$port\r\nTransfer-Encoding: chunked\r\nConnection: close\r\n\r\n0\r\n\r\n")?
+    assert chunked.status == 411
+    assert chunked.head.contains("Content-Security-Policy")
     for query in ["view=unknown", "view=decision-tree&id=Bad", "view=impact&limit=x&origin=member", "view", "x=%zz", "view=decision-tree&id=%E3"] {
         assert get(port, "/api/view?$query")?.status == 400
     }
@@ -163,6 +172,9 @@ priv fn client_without_agent(port: u16, root: str, handle: http.ServerHandle) ne
         assert state.body.contains("\"configured\":false")
         assert state.body.contains("MAAT_LITELLM_MODEL")
         assert state.body.contains("\"decidable\":true")
+        assert state.body.contains("\"assessments\":[\"予約者の待ち時間は延びない\"]")
+        let near = get(port, "/api/view?view=impact&origin=member")?
+        assert near.body.contains("\"further\":0")
         assert state.body.contains("\"reopen\":false")
         check_broken_input(port)?
         check_views(port)?
@@ -416,4 +428,44 @@ test "startup explains damaged data and a port in use" {
             .Err(busy) => assert busy.message.contains("は使用中です"),
         }
     }
+}
+
+test "a reply that could not be recorded says whether the model already changed" {
+    let applied: maat.app.TurnResult = .Unsaved {
+        applied: [maat.history.Sequence.from_u64(2)],
+        views: [],
+        failure: .None,
+        cause: .Busy,
+    }
+    assert result_message(applied).starts_with("モデルの変更は適用済みですが、対話の記録を保存できませんでした")
+    let untouched: maat.app.TurnResult = .Unsaved { applied: [], views: [], failure: .None, cause: .ReopenRequired }
+    assert result_message(untouched).starts_with("対話の記録を保存できませんでした")
+    assert result_message(untouched).contains("maat を再起動して")
+}
+
+test "failures that need a restart carry the restart code" {
+    let unknown: maat.app.AppError = .CommitUnknown { version: maat.history.Sequence.from_u64(1), cause: .ReopenRequired }
+    assert app_refusal(unknown).code == "restart"
+    assert app_refusal(.Store(.ReopenRequired)).code == "restart"
+    assert app_refusal(.Store(.Busy)).code == "busy"
+    assert app_refusal(.Store(.Diverged)).code == "storage"
+}
+
+test "the list of changes names added, changed and removed assessments" {
+    let before = assessed("  option reject \"認めない\" { affects can-extend }\n")?
+    let after = assessed("  option reject \"認めない\" {\n    assess fairness \"延びない\"\n    affects can-extend\n  }\n")?
+    let revised = assessed("  option reject \"認めない\" {\n    assess fairness \"変わらない\"\n    affects can-extend\n  }\n")?
+    let added = differences(before, after)
+    assert summary_of(added) == "評価を1件追加"
+    assert added[0].name == "認めない（予約者の待ち時間）"
+    assert added[0].detail == "評価を追加。内容「延びない」"
+    assert differences(after, revised)[0].detail == "内容を「変わらない」に変更"
+    assert summary_of(differences(after, before)) == "評価を1件削除"
+}
+
+priv fn assessed(option: str) -> maat.workspace.Workspace fails { maat.workspace.SourceFault } {
+    let core = "requirement r \"要求\" {\n}\n\nquestion q \"問い\" {\n  requirement r\n  criterion fairness \"予約者の待ち時間\"\n$option}\n"
+    let sources = maat.history.Sources.new(maat.dsl.lexer.Source.from_str(core), maat.dsl.lexer.Source.from_str(LIBRARY_RDRA))
+    let manuscript = maat.workspace.Manuscript.read(sources)?
+    manuscript.workspace().to_owned()
 }

@@ -14,6 +14,9 @@ priv const ROUTE_UNDO: u32 = 11
 
 priv const MAX_BODY_BYTES: u64 = 65_536
 
+// http の上限で断る応答にはヘッダーを付けられないので、上限は check_head で判定する
+priv const TRANSPORT_BODY_BYTES: u64 = 1_048_576
+
 priv struct Site {
     project: str
     configured: bool
@@ -30,6 +33,7 @@ priv struct WireView {
     svg: str
     entries: Vec<WireEntry>
     message: str
+    further: u64
 }
 
 @derive(std.Json)
@@ -45,7 +49,7 @@ priv fn add_get(mut b: http.RouterBuilder, path: str, route: u32) fails { http.R
 }
 
 priv fn add_post(mut b: http.RouterBuilder, path: str, route: u32) fails { http.RouteConflict } {
-    b.add_with_plan(http.Method.Post, path, route, http.BodyPlan.Buffer { max_bytes: .Some(MAX_BODY_BYTES) })?
+    b.add_with_plan(http.Method.Post, path, route, http.BodyPlan.Buffer { max_bytes: .Some(TRANSPORT_BODY_BYTES) })?
 }
 
 priv layer MaatExchange(site: Site): http.Exchange
@@ -63,6 +67,14 @@ priv layer MaatExchange(site: Site): http.Exchange
         add_post(mut b, "/api/reaffirm", ROUTE_REAFFIRM)?
         add_post(mut b, "/api/reopen", ROUTE_REOPEN)?
         add_post(mut b, "/api/undo", ROUTE_UNDO)?
+    }
+
+    fn check_head(_meta: http.RequestMeta, req: http.Request) -> http.ExchangeHeadVerdict {
+        let checked = try require_bounded_body(req.header("content-length"), req.header("transfer-encoding"))
+        match move checked {
+            .Ok(_) => .Proceed,
+            .Err(found) => .Reply(refusal_reply(found)),
+        }
     }
 
     fn handle(meta: http.RequestMeta, mut req: http.Request, _body: http.CompletedBody) -> http.Outcome {
@@ -163,19 +175,26 @@ priv fn rendered_view(request: maat.workspace.ViewRequest) -> WireView
     let workspace = snapshot.workspace().to_owned()
     let title = view_title(request, workspace)
     let prefix = maat.diagram.IdPrefix.new("view") catch { _invalid => fail bad_view() }
+    let further: u64 = 0
+    if request is .Impact { origins, limit } {
+        if maat.views.further_impact(workspace, origins, limit) is .Some(next) && next.to_u64() <= MAX_IMPACT_LIMIT {
+            further = next.to_u64()
+        }
+    }
     let drawn = try maat.views.render(workspace, history, request, prefix)
     match move drawn {
         .Ok(rendered) => match move rendered {
-            .Drawing(svg) => WireView { title, kind: "drawing", svg: svg.text().to_owned(), entries: [], message: "" },
+            .Drawing(svg) => WireView { title, kind: "drawing", svg: svg.text().to_owned(), entries: [], message: "", further },
             .Listing(entries) => WireView {
                 title,
                 kind: "listing",
                 svg: "",
                 entries: [wire_entry(e) for e in entries],
                 message: "",
+                further: 0,
             },
         },
-        .Err(error) => WireView { title, kind: "empty", svg: "", entries: [], message: error.message() },
+        .Err(error) => WireView { title, kind: "empty", svg: "", entries: [], message: error.message(), further: 0 },
     }
 }
 
