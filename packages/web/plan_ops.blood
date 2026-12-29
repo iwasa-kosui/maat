@@ -1,0 +1,98 @@
+namespace maat.web
+
+priv enum PlanTarget {
+    NotStarted,
+    InProgress,
+    Done,
+    Cancelled(maat.core.Prose),
+}
+
+priv enum PlanOp {
+    Move { task: maat.plan.TaskId, to: PlanTarget },
+    Schedule {
+        task: maat.plan.TaskId,
+        assignee: Option<maat.plan.Assignee>,
+        start: Option<maat.plan.Date>,
+        due: Option<maat.plan.Date>,
+    },
+}
+
+@derive(std.Json)
+priv struct WireTaskStatus {
+    version: u64
+    task: str
+    status: str
+    reason: Option<str>
+}
+
+@derive(std.Json)
+priv struct WireTaskSchedule {
+    version: u64
+    task: str
+    assignee: str
+    start: str
+    due: str
+}
+
+priv fn attempt_plan(expected: maat.history.Sequence, op: PlanOp) -> maat.app.Snapshot
+    needs { maat.app.ModelStore, maat.app.HistoryStore, maat.app.Timekeeper }
+    fails { maat.app.AppError }
+{
+    match op {
+        .Move { task, to } => {
+            let progress: maat.plan.Progress = match to {
+                .NotStarted => .NotStarted,
+                .InProgress => .InProgress,
+                .Done => {
+                    let today = maat.app.Timekeeper.today() catch {
+                        error => fail maat.app.AppError.Store(error.clone()),
+                    }
+                    .Done(today)
+                },
+                .Cancelled(reason) => .Cancelled(reason.clone()),
+            }
+            maat.app.change_task_progress(expected, task, progress)?
+        },
+        .Schedule { task, assignee, start, due } =>
+            maat.app.reschedule_task(expected, task, assignee.clone(), start.clone(), due.clone())?,
+    }
+}
+
+priv fn task_id_of(raw: str) -> maat.plan.TaskId fails { Refusal } {
+    maat.plan.TaskId.parse(raw) catch { _invalid => fail bad_input("タスクの指定が正しくありません") }
+}
+
+priv fn target_of(status: str, reason: Option<str>) -> PlanTarget fails { Refusal } {
+    if status == "not-started" { return .NotStarted }
+    if status == "in-progress" { return .InProgress }
+    if status == "done" { return .Done }
+    if status != "cancelled" { fail bad_input("状態の指定が正しくありません") }
+    .Cancelled(prose(reason ?? "", "中止の理由")?)
+}
+
+priv fn assignee_of(raw: str) -> Option<maat.plan.Assignee> fails { Refusal } {
+    if raw.trim().is_empty() { return .None }
+    let parsed = maat.plan.Assignee.parse(raw.trim()) catch { _blank => fail bad_input("担当者の指定が正しくありません") }
+    .Some(parsed)
+}
+
+priv fn date_of(raw: str, label: str) -> Option<maat.plan.Date> fails { Refusal } {
+    if raw.is_empty() { return .None }
+    let parsed = maat.plan.Date.parse(raw) catch { _invalid => fail bad_input("${label}の日付が正しくありません") }
+    .Some(parsed)
+}
+
+priv fn plan_command(route: u32, body: str) -> Command fails { Refusal } {
+    if route == ROUTE_TASK_STATUS {
+        let wire = decode<WireTaskStatus>(body)?
+        let task = task_id_of(wire.task)?
+        let to = target_of(wire.status, wire.reason)?
+        return Command { expected: maat.history.Sequence.from_u64(wire.version), op: .Plan(.Move { task, to }) }
+    }
+    let wire = decode<WireTaskSchedule>(body)?
+    let task = task_id_of(wire.task)?
+    let assignee = assignee_of(wire.assignee)?
+    let start = date_of(wire.start, "開始日")?
+    let due = date_of(wire.due, "期限")?
+    Command { expected: maat.history.Sequence.from_u64(wire.version), op: .Plan(.Schedule { task, assignee, start, due }) }
+}

@@ -1,14 +1,16 @@
 namespace maat.web
 
-priv const MAIN_JS: str = r##"import { getState, getView, post } from "./api.js";
+priv const MAIN_JS: str = r##"import { getPlan, getState, getView, post } from "./api.js";
 import { icon } from "./dom.js";
 import { renderNav } from "./nav.js";
 import { fit, highlight, renderHead, renderReview, renderStage } from "./center.js";
 import { renderCard, renderLog, renderStart } from "./chat.js";
 import { setSolo, startLayout } from "./layout.js";
+import { planActions, renderPlanHead, renderPlanNotices, renderPlanStage, startPlan } from "./plan.js";
 
 const $ = (id) => document.getElementById(id);
 let state = null;
+let plan = null;
 let content = { kind: "loading" };
 let loads = 0;
 let views = 0;
@@ -34,6 +36,12 @@ const ui = {
   working: false,
   halted: false,
   navOpen: false,
+  menu: null,
+  editing: null,
+  cancelling: null,
+  cancelReason: "",
+  drafts: new Map(),
+  allNotices: false,
 };
 
 function resetForm() {
@@ -103,12 +111,18 @@ function paint() {
   const fresh = solo && !state.conversation.length && !state.agent.unrecorded.length && !state.agent.busy && !ui.sending;
   setSolo(fresh ? "fresh" : solo ? "talk" : "");
   renderStart($("start"), fresh, state);
-  renderNav($("nav"), state, ui, actions);
-  renderHead($("title"), $("tabs"), state, ui, actions);
-  renderReview($("review"), state, ui, actions);
-  renderStage($("stage"), content, state, actions);
-  highlight($("stage"), ui.pick);
-  renderCard($("card"), state, ui, actions);
+  renderNav($("nav"), state, plan, ui, actions);
+  if (ui.view.kind === "plan") {
+    renderPlanHead($("title"), $("tabs"), plan, ui, actions, content);
+    renderPlanNotices($("review"), plan, ui, actions);
+    renderPlanStage($("stage"), content, state, plan, ui, actions);
+  } else {
+    renderHead($("title"), $("tabs"), state, ui, actions);
+    renderReview($("review"), state, plan, ui, actions);
+    renderStage($("stage"), content, state, actions);
+    highlight($("stage"), ui.pick);
+  }
+  renderCard($("card"), state, plan, ui, actions);
   renderLog($("log"), state, ui, actions);
   paintComposer();
 }
@@ -125,6 +139,10 @@ function paintComposer() {
 
 function currentQuery() {
   if (ui.view.kind === "custom") return ui.view.query;
+  if (ui.view.kind === "plan") {
+    const detail = ui.view.detail ? "&detail=" + ui.view.detail : "";
+    return "view=roadmap" + detail + (ui.view.scope ? "&" + ui.view.scope : "");
+  }
   const question = state.question;
   if (!question) return null;
   const tab = ui.view.tab;
@@ -142,7 +160,9 @@ async function loadView() {
   const ticket = ++views;
   const query = currentQuery();
   let next;
-  if (!query) {
+  if (ui.view.kind === "plan" && ui.view.screen !== "roadmap") {
+    next = { kind: "plan" };
+  } else if (!query) {
     next = state.question ? { kind: "empty", message: "影響を受ける要素が選択肢に登録されていません。" } : { kind: "start" };
   } else {
     try {
@@ -167,8 +187,9 @@ async function load() {
   const ticket = ++loads;
   const asked = ui.questionId;
   let next;
+  let planned;
   try {
-    next = await getState(asked);
+    [next, planned] = await Promise.all([getState(asked), getPlan()]);
   } catch (error) {
     if (ticket !== loads) return;
     if (error.code === "question-not-found") return forget(asked, error);
@@ -180,6 +201,7 @@ async function load() {
   if (alerted.source === "load") fail(null);
   const previous = state?.question?.id;
   state = next;
+  plan = planned;
   adopt(state.agent);
   if (!state.agent.busy) ui.sending = false;
   if (state.question?.id !== previous) {
@@ -217,29 +239,41 @@ async function visit(id, view) {
 }
 
 function show(view) {
+  const keepsFigure = view.screen === "roadmap" && ui.view.screen === "roadmap";
   ui.view = view;
   ui.navOpen = false;
-  content = { kind: "loading" };
+  if (!keepsFigure) content = { kind: "loading" };
   paint();
   loadView();
 }
 
 async function operate(path, body, settles = true) {
-  if (ui.working) return;
+  if (ui.working) return false;
+  let done = false;
   ui.working = true;
   fail(null);
   paint();
   try {
     await post(path, { version: state.version, ...body });
+    done = true;
     if (settles) resetForm();
   } catch (error) {
     fail(error);
+    $("alert").scrollIntoView({ block: "nearest" });
   }
   ui.working = ui.halted;
   await load();
+  return done;
 }
 
 const actions = {
+  ...planActions({ ui, show, paint, operate, content: $("content") }),
+  organize(title) {
+    const box = $("message");
+    const request = `決定「${title}」を実行する作業を整理してください`;
+    box.value = box.value.trim() ? box.value + "\n" + request : request;
+    box.focus();
+  },
   async selectQuestion(id) {
     fail(null);
     ui.navOpen = false;
@@ -258,6 +292,15 @@ const actions = {
   // 見直しの欄は問いの画面にあるので、履歴は問いの画面で開く
   async showView(query) {
     const params = new URLSearchParams(query);
+    if (params.get("view") === "roadmap") {
+      const scope = ["theme", "milestone"].filter((name) => params.has(name)).map((name) => `${name}=${params.get(name)}`)[0];
+      show({ kind: "plan", screen: "roadmap", scope });
+      return;
+    }
+    if (params.get("view") === "task-list") {
+      show({ kind: "plan", screen: "tasks", epic: params.get("epic") || "", question: params.get("question") || "" });
+      return;
+    }
     if (params.get("view") !== "decision-history") {
       show({ kind: "custom", query, title: "" });
       return;
@@ -267,7 +310,7 @@ const actions = {
     ui.view.tab = "history";
     await loadView();
   },
-  showImpact: (id) => show({ kind: "custom", query: "view=impact&origin=" + id, title: "" }),
+  showImpact: (id) => show({ kind: "custom", query: "view=impact&origin=" + id, title: "", from: ui.view.kind === "plan" ? ui.view : ui.view.from }),
   async expandImpact(limit) {
     if (ui.view.kind === "custom") {
       const params = new URLSearchParams(ui.view.query);
@@ -345,6 +388,7 @@ function listen() {
 $("send").append(icon("up"));
 $("swap").append(icon("swap"));
 startLayout();
+startPlan(ui, actions);
 $("composer").addEventListener("submit", send);
 $("message").addEventListener("keydown", (event) => {
   // Safari は変換を確定する Enter を isComposing ではなく keyCode 229 で通知する

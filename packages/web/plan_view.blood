@@ -1,0 +1,139 @@
+namespace maat.web
+
+@derive(std.Json)
+priv struct WireRoadmap {
+    title: str
+    kind: str
+    svg: str
+    message: str
+    detail: str
+    omitted_epics: u64
+    omitted_tasks: u64
+    omitted_milestones: u64
+    omitted_dependencies: u64
+    loose: u64
+}
+
+priv fn plan_query(kind: str, params: Vec<(str, str)>) -> ViewQuery fails { Refusal } {
+    let roadmap = kind == "roadmap"
+    let detail: Option<maat.diagram.TimelineDetail> = .None
+    let theme: Option<maat.plan.ThemeId> = .None
+    let milestone: Option<maat.plan.MilestoneId> = .None
+    let epic: Option<maat.plan.EpicId> = .None
+    let question: Option<maat.core.QuestionId> = .None
+    for i in 0..params.len() {
+        let name = params[i].0
+        let value = params[i].1
+        if roadmap && name == "detail" && value == "epics" {
+            detail = .Some(.Epics)
+        } else if roadmap && name == "detail" && value == "tasks" {
+            detail = .Some(.Tasks)
+        } else if roadmap && name == "theme" && milestone.is_none() {
+            theme = .Some(maat.plan.ThemeId.parse(value) catch { _invalid => fail bad_view() })
+        } else if roadmap && name == "milestone" && theme.is_none() {
+            milestone = .Some(maat.plan.MilestoneId.parse(value) catch { _invalid => fail bad_view() })
+        } else if !roadmap && name == "epic" && question.is_none() {
+            epic = .Some(maat.plan.EpicId.parse(value) catch { _invalid => fail bad_view() })
+        } else if !roadmap && name == "question" && epic.is_none() {
+            question = .Some(question_of(value)?)
+        } else {
+            fail bad_view()
+        }
+    }
+    if roadmap {
+        let scope: maat.workspace.RoadmapScope = .All
+        if theme is .Some(id) { scope = .Theme(id.clone()) }
+        if milestone is .Some(id) { scope = .Milestone(id.clone()) }
+        return ViewQuery { request: .Roadmap(scope), omitted: 0, detail }
+    }
+    let scope: maat.workspace.TaskScope = .All
+    if epic is .Some(id) { scope = .Epic(id.clone()) }
+    if question is .Some(id) { scope = .Question(id.clone()) }
+    ViewQuery { request: .TaskList(scope), omitted: 0, detail: .None }
+}
+
+priv fn roadmap_query(scope: maat.workspace.RoadmapScope) -> str {
+    match scope {
+        .All => "view=roadmap",
+        .Theme(id) => "view=roadmap&theme=${id.as_str()}",
+        .Milestone(id) => "view=roadmap&milestone=${id.as_str()}",
+    }
+}
+
+priv fn task_list_query(scope: maat.workspace.TaskScope) -> str {
+    match scope {
+        .All => "view=task-list",
+        .Epic(id) => "view=task-list&epic=${id.as_str()}",
+        .Question(id) => "view=task-list&question=${id.as_str()}",
+    }
+}
+
+priv fn roadmap_heading(scope: maat.workspace.RoadmapScope, workspace: maat.workspace.Workspace) -> str {
+    let plan = workspace.plan()
+    let name = ""
+    match scope {
+        .All => {},
+        .Theme(id) => {
+            if plan.theme(id) is .Some(theme) { name = theme.name.as_str().to_owned() }
+        },
+        .Milestone(id) => {
+            if plan.milestone(id) is .Some(milestone) { name = milestone.name.as_str().to_owned() }
+        },
+    }
+    if name.is_empty() { "ロードマップ" } else { "ロードマップ: $name" }
+}
+
+priv fn task_list_heading(scope: maat.workspace.TaskScope, workspace: maat.workspace.Workspace) -> str {
+    match scope {
+        .All => "タスクの一覧",
+        .Epic(id) => {
+            if workspace.plan().epic(id) is .Some(epic) { return "タスクの一覧: ${epic.name.as_str()}" }
+            "タスクの一覧"
+        },
+        .Question(id) => "タスクの一覧: ${question_title(workspace, id)}",
+    }
+}
+
+priv fn roadmap_view(scope: maat.workspace.RoadmapScope, detail: Option<maat.diagram.TimelineDetail>) -> WireRoadmap
+    needs { maat.app.ModelStore, maat.app.HistoryStore, maat.app.Timekeeper, std.sys.Clock }
+    fails { Refusal }
+{
+    let loaded = try current()
+    let snapshot = match move loaded {
+        .Ok(found) => found,
+        .Err(error) => fail app_refusal(error),
+    }
+    let workspace = snapshot.workspace().to_owned()
+    let today = maat.app.Timekeeper.today() catch {
+        error => fail app_refusal(.Store(error.clone())),
+    }
+    let prefix = maat.diagram.IdPrefix.new("view") catch { _invalid => fail bad_view() }
+    let title = roadmap_heading(scope, workspace)
+    let drawn = try maat.views.roadmap(workspace, scope, detail, today, prefix)
+    match move drawn {
+        .Ok(roadmap) => WireRoadmap {
+            title,
+            kind: "drawing",
+            svg: roadmap.svg.text().to_owned(),
+            message: "",
+            detail: if roadmap.detail == .Epics { "epics" } else { "tasks" },
+            omitted_epics: roadmap.omitted.epics,
+            omitted_tasks: roadmap.omitted.tasks,
+            omitted_milestones: roadmap.omitted.milestones,
+            omitted_dependencies: roadmap.omitted.dependencies,
+            loose: roadmap.hidden_tasks_without_epic,
+        },
+        .Err(error) => WireRoadmap {
+            title,
+            kind: "empty",
+            svg: "",
+            message: error.message(),
+            detail: "",
+            omitted_epics: 0,
+            omitted_tasks: 0,
+            omitted_milestones: 0,
+            omitted_dependencies: 0,
+            loose: 0,
+        },
+    }
+}

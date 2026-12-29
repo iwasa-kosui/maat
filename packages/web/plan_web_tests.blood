@@ -1,0 +1,249 @@
+namespace maat.web
+
+priv const PLANNED: str = """
+plan
+
+theme self-service "来館せずに使えるようにする" {
+  achieves extend-online
+}
+
+epic online-extension "貸出の延長をオンラインで受け付ける" {
+  theme self-service
+  based-on extension-scope
+  milestone spring-release
+}
+
+milestone spring-release "春の公開" due 2027-03-31
+
+task define-limit "延長の上限を定義する" done 2027-01-08 {
+  epic online-extension
+}
+
+task extend-api "延長の処理を追加する" {
+  epic online-extension
+  start 2025-01-01
+  due 2025-02-01
+  after define-limit
+}
+
+task notify "会員に案内する" {
+  after extend-api
+}
+"""
+
+priv fn planned_of(plan: str) -> maat.workspace.Workspace fails { maat.workspace.SourceFault } {
+    let sources = maat.history.Sources.new(
+        maat.dsl.lexer.Source.from_str(LIBRARY_DECISIONS),
+        maat.dsl.lexer.Source.from_str(LIBRARY_RDRA),
+        maat.dsl.lexer.Source.from_str(plan),
+    )
+    let manuscript = maat.workspace.Manuscript.read(sources)?
+    manuscript.workspace().to_owned()
+}
+
+priv fn move_task(port: u16, version: u64, task: str, status: str, reason: str) -> Answer needs { std.sys.Net } fails { std.sys.IoError } {
+    post(port, "/api/task/status", "{\"version\":$version,\"task\":\"$task\",\"status\":\"$status\",\"reason\":\"$reason\"}")?
+}
+
+priv fn schedule_task(port: u16, version: u64, assignee: str, start: str, due: str) -> Answer needs { std.sys.Net } fails { std.sys.IoError } {
+    post(port, "/api/task/schedule", "{\"version\":$version,\"task\":\"extend-api\",\"assignee\":\"$assignee\",\"start\":\"$start\",\"due\":\"$due\"}")?
+}
+
+priv fn check_plan_read(port: u16) needs { std.sys.Net } fails { std.sys.IoError } {
+    let found = get(port, "/api/plan")?
+    assert found.status == 200
+    assert found.head.contains("Content-Security-Policy")
+    assert found.body.contains("\"version\":1")
+    assert found.body.contains("\"moves\":[\"in-progress\",\"done\",\"cancelled\"]")
+    assert found.body.contains("\"moves\":[\"in-progress\"]")
+    assert found.body.contains("期限の2025-02-01を過ぎています")
+    assert found.body.contains("\"notices\":[{\"target\":\"task\",\"id\":\"extend-api\"")
+    assert found.body.contains("\"successors\":[{\"id\":\"notify\"")
+    assert found.body.contains("\"standing\":\"in-progress\",\"done\":1,\"total\":2")
+    assert found.body.contains("\"question\":\"extension-scope\",\"epics\":[\"online-extension\"]")
+    assert found.body.contains("\"unfinished\":[\"extend-api\"]")
+    assert get(port, "/api/task/status")?.status == 405
+
+    let epics = get(port, "/api/view?view=roadmap&detail=epics")?
+    assert epics.body.contains("\"detail\":\"epics\"")
+    assert epics.body.contains("\"loose\":1")
+    assert epics.body.contains("data-id=\\\"epic:online-extension\\\"")
+    assert !epics.body.contains("data-id=\\\"task:extend-api\\\"")
+    let tasks = get(port, "/api/view?view=roadmap&detail=tasks&theme=self-service")?
+    assert tasks.body.contains("\"title\":\"ロードマップ: 来館せずに使えるようにする\"")
+    assert tasks.body.contains("data-id=\\\"task:extend-api\\\"")
+    assert !tasks.body.contains("data-id=\\\"task:notify\\\"")
+    let milestone = get(port, "/api/view?view=roadmap&milestone=spring-release")?
+    assert milestone.body.contains("\"kind\":\"drawing\"")
+    assert get(port, "/api/view?view=roadmap&theme=none")?.body.contains("指定した計画の項目がありません")
+    for query in [
+        "view=roadmap&theme=self-service&milestone=spring-release",
+        "view=roadmap&detail=all",
+        "view=roadmap&epic=online-extension",
+        "view=roadmap&theme=Bad",
+        "view=task-list&theme=self-service",
+        "view=inconsistencies&theme=self-service",
+    ] {
+        assert get(port, "/api/view?$query")?.status == 400
+    }
+}
+
+priv fn check_refused_changes(port: u16) needs { std.sys.Net } fails { std.sys.IoError } {
+    let host = "127.0.0.1:$port"
+    let body = "{\"version\":1,\"task\":\"extend-api\",\"status\":\"done\"}"
+    assert post_as(port, "/api/task/status", host, "http://evil.example", "application/json", body)?.status == 403
+    assert post_as(port, "/api/task/schedule", host, "", "application/json", body)?.status == 403
+    assert post_as(port, "/api/task/status", host, "http://$host", "text/plain", body)?.status == 415
+    assert post(port, "/api/task/status", "{")?.status == 400
+
+    let stale = move_task(port, 0, "extend-api", "done", "")?
+    assert stale.status == 409
+    assert stale.body.contains("ほかの変更が先に適用されました")
+    let unchanged = move_task(port, 1, "extend-api", "not-started", "")?
+    assert unchanged.status == 422
+    assert unchanged.body.contains("「未着手」のタスクは「未着手」に変更できません")
+    let reopened = move_task(port, 1, "define-limit", "cancelled", "不要")?
+    assert reopened.body.contains("「完了」のタスクは「中止」に変更できません")
+    let silent = move_task(port, 1, "extend-api", "cancelled", "  ")?
+    assert silent.status == 422
+    assert silent.body.contains("中止の理由を入力してください")
+    assert move_task(port, 1, "extend-api", "paused", "")?.body.contains("状態の指定が正しくありません")
+    let unknown = move_task(port, 1, "none", "done", "")?
+    assert unknown.status == 422
+    assert unknown.body.contains("タスク none は存在しません")
+
+    let invalid = schedule_task(port, 1, "", "2027-02-30", "")?
+    assert invalid.status == 422
+    assert invalid.body.contains("開始日の日付が正しくありません")
+    assert schedule_task(port, 1, "", "", "tomorrow")?.body.contains("期限の日付が正しくありません")
+    let reversed = schedule_task(port, 1, "", "2027-03-01", "2027-02-01")?
+    assert reversed.status == 422
+    assert reversed.body.contains("開始日 2027-03-01 が期限 2027-02-01 より後です")
+    assert get(port, "/api/plan")?.body.contains("\"version\":1")
+}
+
+priv fn check_plan_changes(port: u16) needs { std.sys.Net } fails { std.sys.IoError } {
+    let started = move_task(port, 1, "extend-api", "in-progress", "")?
+    assert started.status == 200
+    assert started.body == "{\"version\":2}"
+    assert move_task(port, 2, "extend-api", "cancelled", "窓口で継続する")?.status == 200
+    let cancelled = get(port, "/api/plan")?
+    assert cancelled.body.contains("\"status\":\"cancelled\",\"done_on\":\"\",\"reason\":\"窓口で継続する\"")
+    assert cancelled.body.contains("\"from\":\"in-progress\",\"to\":\"cancelled\"")
+    let state = get(port, "/api/workspace")?
+    assert state.body.contains("タスクを1件変更")
+    assert state.body.contains("状態を「中止（理由: 窓口で継続する）」に変更")
+    assert post(port, "/api/undo", "{\"version\":3,\"target\":3}")?.status == 200
+    assert get(port, "/api/plan")?.body.contains("\"from\":\"cancelled\",\"to\":\"in-progress\"")
+
+    assert schedule_task(port, 4, "  開発担当  ", "2027-01-12", "2027-02-05")?.status == 200
+    let scheduled = get(port, "/api/plan")?
+    assert scheduled.body.contains("\"assignee\":\"開発担当\",\"start\":\"2027-01-12\",\"due\":\"2027-02-05\"")
+    assert schedule_task(port, 5, "", "", "")?.status == 200
+    assert get(port, "/api/plan")?.body.contains("\"assignee\":\"\",\"start\":\"\",\"due\":\"\"")
+    let done = move_task(port, 6, "extend-api", "done", "")?
+    assert done.status == 200
+    assert get(port, "/api/plan")?.body.contains("\"to\":\"done\",\"done_on\":\"2")
+}
+
+priv fn plan_client(port: u16, handle: http.ServerHandle) needs { std.sys.Net } {
+    try {
+        check_plan_read(port)?
+        check_refused_changes(port)?
+        check_plan_changes(port)?
+    } catch {
+        std.sys.IoError { .. } => assert false,
+    }
+    handle.shutdown()
+}
+
+test "the server reads the plan and lets a person move and reschedule tasks" {
+    provide { std.sys.Host, std.tasks.PoolTasks } {
+        let temp = std.r#test.TempDir.with_prefix("maat-web-plan")?
+        let root = temp.path()
+        defer std.r#test.TempDir.close_quiet(move temp)
+        seed(root, LIBRARY_DECISIONS, LIBRARY_RDRA)?
+        std.sys.write_text("$root/plan.maat", PLANNED)?
+        provide { maat.storage.Directory(root) } {
+            provide { maat.storage.SystemTime, maat.storage.RandomIds, maat.storage.TurnLog(root), maat.storage.ShortPause } {
+                check_data()?
+                let signals = std.sys.Signals.open([.Hup])?
+                defer signals.close() ?? ()
+                provide {
+                    maat.litellm.LiteLlm(offline_agent()?),
+                    maat.app.AgentDesk.Live,
+                    LiveChatDesk,
+                    HubFeed,
+                    MaatExchange(site_of(false)),
+                    http.SseHub.Memory(hub_config()),
+                    http.Ticker.None,
+                    http.WorkerLane.None,
+                    http.PipeLane.None
+                } {
+                    let (server, handle) = bind(0)?
+                    defer handle.release()
+                    let port = handle.port()
+                    scope {
+                        let client = fork { plan_client(port, handle) }
+                        try { run_server(move server, signals)? } catch { ServeFailure { .. } => assert false }
+                        client.join_ok()
+                    }
+                }
+            }
+        }
+    }
+}
+
+test "the list of changes names themes, epics, milestones and tasks" {
+    let empty = planned_of("")?
+    let full = planned_of(PLANNED)?
+    let added = differences(empty, full)
+    assert summary_of(added).contains("テーマを1件")
+    assert summary_of(added).contains("エピックを1件")
+    assert summary_of(added).contains("マイルストーンを1件")
+    assert summary_of(added).contains("タスクを3件")
+    assert added.any({ i => i.kind == "タスク" && i.detail.contains("状態「完了（2027-01-08）」") })
+    assert added.any({ i => i.kind == "エピック" && i.detail.contains("基づく問い「予約が入っている本の延長を認めるか」") })
+    let moved = planned_of(PLANNED.replace("  start 2025-01-01\n  due 2025-02-01\n  after define-limit", "  due 2025-03-01\n  assignee \"開発担当\""))?
+    let changed = differences(full, moved)
+    assert changed.len() == 1
+    assert changed[0].detail.contains("期限を「2025-03-01」に変更")
+    assert changed[0].detail.contains("担当者「開発担当」を追加")
+    assert changed[0].detail.contains("開始日「2025-01-01」を削除")
+    assert changed[0].detail.contains("先行タスク「延長の上限を定義する」を削除")
+    assert summary_of(differences(full, empty)).contains("タスクを3件")
+}
+
+test "a rejected change to the plan says why" {
+    let task = maat.plan.TaskId.parse("a")?
+    let epic = maat.plan.EpicId.parse("e")?
+    let question = maat.core.QuestionId.parse("q")?
+    let cases: Vec<(maat.plan.PlanViolation, str)> = [
+        (.Duplicate(.Task(task.clone())), "タスク a が重複しています"),
+        (.Unknown(.Epic(epic.clone())), "エピック e は存在しません"),
+        (.InUse { subject: .Epic(epic.clone()), by: .Task(task.clone()) }, "エピック e は タスク a が参照しているため削除できません"),
+        (.Cycle([task.clone(), task.clone()]), "先行タスクの指定が循環しています（a → a）"),
+        (.RedundantBasis { task: task.clone(), question: question.clone() }, "問い q はエピックに指定済みのため、タスクには指定できません"),
+        (.Refused { task: task.clone(), from: .Cancelled, to: .Done }, "「中止」のタスクは「完了」に変更できません"),
+    ]
+    for (violation, message) in cases {
+        let refused = maat.workspace.ApplyRefusal { operation: maat.workspace.OperationNumber.from_u64(1), fault: .Plan(violation.clone()) }
+        let found = app_refusal(.Rejected(refused))
+        assert found.status == 422
+        assert found.message == message
+    }
+}
+
+test "views of the plan keep their target in links and titles" {
+    let workspace = planned_of(PLANNED)?
+    let theme = maat.plan.ThemeId.parse("self-service")?
+    let epic = maat.plan.EpicId.parse("online-extension")?
+    let roadmap: maat.workspace.ViewRequest = .Roadmap(.Theme(theme.clone()))
+    let listed: maat.workspace.ViewRequest = .TaskList(.Epic(epic.clone()))
+    for request in [roadmap.clone(), listed.clone()] {
+        assert view_of_query(view_query(request))?.request == request
+    }
+    assert view_query(.TaskList(.All)) == "view=task-list"
+    assert view_title(roadmap, workspace) == "ロードマップ: 来館せずに使えるようにする"
+    assert view_title(listed, workspace) == "タスクの一覧: 貸出の延長をオンラインで受け付ける"
+}
