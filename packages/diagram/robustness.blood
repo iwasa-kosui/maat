@@ -1,0 +1,422 @@
+namespace maat.diagram
+
+pub const MAX_ELEMENTS: u64 = 40
+pub const MAX_ASSOCIATIONS: u64 = 80
+
+const KIND_COLUMNS: i64 = 4
+const KIND_COLUMN: i64 = 170
+const LABEL_HALF: i64 = 74
+const SYMBOL_HEIGHT: i64 = 60
+const BLOCK_GAP_Y: i64 = 34
+
+@derive(Copy, std.Eq, std.Show)
+pub enum RobustnessKind {
+    Actor
+    Boundary
+    Control
+    Entity
+}
+
+pub struct EntityAttribute {
+    pub id: NodeId
+    pub name: Label
+}
+
+pub struct RobustnessElement {
+    pub id: NodeId
+    pub kind: RobustnessKind
+    pub label: Label
+    pub attributes: Vec<EntityAttribute>
+    pub basis: Basis
+}
+
+pub struct Association {
+    pub id: EdgeId
+    pub from: NodeId
+    pub to: NodeId
+    pub basis: Basis
+}
+
+pub struct RobustnessDiagram {
+    pub elements: Vec<RobustnessElement>
+    pub associations: Vec<Association>
+    pub focus: Vec<NodeId>
+}
+
+pub fn RobustnessKind.may_connect(a: RobustnessKind, b: RobustnessKind) -> bool {
+    let low = if kind_column(a) <= kind_column(b) { a } else { b }
+    let high = if kind_column(a) <= kind_column(b) { b } else { a }
+    match low {
+        .Actor => high == .Boundary,
+        .Boundary => high == .Control,
+        .Control => high == .Control || high == .Entity,
+        .Entity => false,
+    }
+}
+
+priv fn kind_column(kind: RobustnessKind) -> u64 {
+    match kind {
+        .Actor => 0,
+        .Boundary => 1,
+        .Control => 2,
+        .Entity => 3,
+    }
+}
+
+priv fn kind_word(kind: RobustnessKind) -> view str {
+    match kind {
+        .Actor => "アクター",
+        .Boundary => "バウンダリ",
+        .Control => "コントロール",
+        .Entity => "エンティティ",
+    }
+}
+
+priv fn check_robustness(diagram: RobustnessDiagram) -> Set<str> fails { DiagramError } {
+    check_count(diagram.elements.len(), .Element, MAX_ELEMENTS)?
+    check_count(diagram.associations.len(), .Association, MAX_ASSOCIATIONS)?
+    let seen: Set<str> = Set.new()
+    let elements: Set<str> = Set.new()
+    for element in diagram.elements {
+        claim(mut seen, element.id)?
+        let _ = elements.insert(element.id.value.clone())
+        check_count(element.attributes.len(), .Attribute, MAX_ATTRIBUTES)?
+        for attribute in element.attributes {
+            claim(mut seen, attribute.id)?
+        }
+    }
+    let links: Set<str> = Set.new()
+    for link in diagram.associations {
+        if !links.insert(link.id.value.clone()) { fail .DuplicateEdge { id: link.id.clone() } }
+        if !elements.contains(link.from.value) { fail .UnknownEnd { edge: link.id.clone(), node: link.from.clone() } }
+        if !elements.contains(link.to.value) { fail .UnknownEnd { edge: link.id.clone(), node: link.to.clone() } }
+        if link.from == link.to { fail .SelfLink { edge: link.id.clone() } }
+    }
+    focus_set(diagram.focus, seen)?
+}
+
+priv fn untangled(columns: Vec<u64>, pairs: Vec<(u64, u64)>) -> Vec<u64> {
+    let place: Vec<u64> = []
+    let filled: Vec<u64> = [0, 0, 0, 0]
+    for column in columns {
+        place.push(filled[column])
+        filled[column] = filled[column] + 1
+    }
+    let best: Vec<u64> = place.clone()
+    let fewest = crossings(columns, pairs, place)
+    for sweep in 0..8u64 {
+        let target: u64 = if sweep % 2 == 0 { 1 + (sweep / 2) % 3 } else { 2 - (sweep / 2) % 3 }
+        let keys: Vec<(u64, u64, u64)> = []
+        for i in 0..columns.len() {
+            if columns[i] != target { continue }
+            let sum: u64 = 0
+            let count: u64 = 0
+            for pair in pairs {
+                let other: u64 = if pair.0 == i { pair.1 } else if pair.1 == i { pair.0 } else { continue }
+                if columns[other] == target { continue }
+                sum += (place[other] * 2 + 1) * 1000 / (filled[columns[other]] * 2)
+                count += 1
+            }
+            let key = if count > 0 { sum / count } else { (place[i] * 2 + 1) * 1000 / (filled[target] * 2) }
+            keys.push((key, place[i], i))
+        }
+        for rank in 0..keys.len() {
+            let ahead: u64 = 0
+            for other in keys {
+                if other.0 < keys[rank].0 || (other.0 == keys[rank].0 && other.1 < keys[rank].1) { ahead += 1 }
+            }
+            place[keys[rank].2] = ahead
+        }
+        let now = crossings(columns, pairs, place)
+        if now < fewest {
+            fewest = now
+            best = place.clone()
+        }
+    }
+    best
+}
+
+priv fn crossings(columns: Vec<u64>, pairs: Vec<(u64, u64)>, place: Vec<u64>) -> u64 {
+    let total: u64 = 0
+    for i in 0..pairs.len() {
+        for j in i + 1..pairs.len() {
+            let a = if columns[pairs[i].0] <= columns[pairs[i].1] { pairs[i] } else { (pairs[i].1, pairs[i].0) }
+            let b = if columns[pairs[j].0] <= columns[pairs[j].1] { pairs[j] } else { (pairs[j].1, pairs[j].0) }
+            if columns[a.0] != columns[b.0] || columns[a.1] != columns[b.1] { continue }
+            let left = place[a.0] < place[b.0] && place[a.1] > place[b.1]
+            let right = place[a.0] > place[b.0] && place[a.1] < place[b.1]
+            if left || right { total += 1 }
+        }
+    }
+    total
+}
+
+priv fn put_symbol(mut sheet: Sheet, kind: RobustnessKind, class: str, x: i64, y: i64) {
+    match kind {
+        .Actor => {
+            put_circle(mut sheet, class, x, y - 18, 8)
+            put_path(mut sheet, "mt-ink", "M$x ${y - 10}V${y + 10}M${x - 15} ${y - 3}H${x + 15}M$x ${y + 10}l-12 17M$x ${y + 10}l12 17")
+        }
+        .Boundary => {
+            put_circle(mut sheet, class, x, y, 24)
+            put_path(mut sheet, class, "M${x - 40} ${y - 24}v48M${x - 40} ${y}h16")
+        }
+        .Control => {
+            put_circle(mut sheet, class, x, y, 24)
+            put_path(mut sheet, "mt-ink", "M${x - 2} ${y - 31}l9 7l-10 6")
+        }
+        .Entity => {
+            put_circle(mut sheet, class, x, y - 2, 24)
+            put_path(mut sheet, class, "M${x - 25} ${y + 24}h50")
+        }
+    }
+}
+
+priv fn reach(kind: RobustnessKind, leftward: bool) -> i64 {
+    match kind {
+        .Actor => 17,
+        .Boundary => if leftward { 40 } else { 25 },
+        .Control | .Entity => 25,
+    }
+}
+
+@derive(Copy)
+priv struct Stood {
+    column: u64
+    x: i64
+    y: i64
+    top: i64
+    bottom: i64
+}
+
+// A line that skips a column passes it between two of its blocks, never through them.
+priv fn clear_height(stood: Vec<Stood>, column: u64, wanted: i64) -> Option<i64> {
+    let gaps: Vec<i64> = []
+    let lowest: i64 = -1
+    for item in stood {
+        if item.column != column { continue }
+        gaps.push(item.top - BLOCK_GAP_Y / 2)
+        lowest = std.num.max(lowest, item.bottom + BLOCK_GAP_Y / 2)
+    }
+    if gaps.is_empty() { return .None }
+    gaps.push(lowest)
+    let best = gaps[0]
+    for gap in gaps {
+        if dist(gap, wanted) < dist(best, wanted) { best = gap }
+    }
+    .Some(best)
+}
+
+priv fn association_points(stood: Vec<Stood>, kinds: Vec<RobustnessKind>, a: u64, b: u64, step: i64) -> Vec<Point> {
+    let first = if stood[a].column <= stood[b].column { a } else { b }
+    let second = if first == a { b } else { a }
+    let p = stood[first]
+    let q = stood[second]
+    if p.column == q.column {
+        let upper = if p.y <= q.y { first } else { second }
+        let lower = if upper == first { second } else { first }
+        let u = stood[upper]
+        let l = stood[lower]
+        let bulge = u.x - LABEL_HALF - 6
+        return [
+            point_of(u.x - reach(kinds[upper], true), u.y),
+            point_of(bulge, u.y + 18),
+            point_of(bulge, l.y - 18),
+            point_of(l.x - reach(kinds[lower], true), l.y),
+        ]
+    }
+    let start = point_of(p.x + reach(kinds[first], false), p.y)
+    let end = point_of(q.x - reach(kinds[second], true), q.y)
+    let out: Vec<Point> = [start, point_of(p.x + LABEL_HALF + 2, p.y)]
+    let from_x = p.x + LABEL_HALF + 2
+    let to_x = q.x - LABEL_HALF - 2
+    for column in p.column + 1..q.column {
+        let centre = step / 2 + column.to_i64() * step
+        let wanted = p.y + (q.y - p.y) * (centre - from_x) / (to_x - from_x)
+        if clear_height(stood, column, wanted) is .Some(y) {
+            out.push(point_of(centre - LABEL_HALF - 2, y))
+            out.push(point_of(centre + LABEL_HALF + 2, y))
+        }
+    }
+    out.push(point_of(to_x, q.y))
+    out.push(end)
+    out
+}
+
+priv fn speak_robustness(diagram: RobustnessDiagram, focus: Set<str>) -> str {
+    let out: str = "ロバストネス図。"
+    let names: Map<str, str> = Map.new()
+    let kinds: Map<str, RobustnessKind> = Map.new()
+    for element in diagram.elements {
+        names.insert(element.id.value.clone(), "${kind_word(element.kind)}「${one_line(element.label)}」")
+        kinds.insert(element.id.value.clone(), element.kind)
+    }
+    for element in diagram.elements {
+        out.push("${kind_word(element.kind)}「${one_line(element.label)}」")
+        if !element.attributes.is_empty() {
+            out.push("、属性は")
+            for i in 0..element.attributes.len() {
+                if i > 0 { out.push("と") }
+                out.push(one_line(element.attributes[i].name))
+                if focus.contains(element.attributes[i].id.value) { out.push("（注目）") }
+            }
+        }
+        if element.basis == .Guess { out.push("（推測）") }
+        if focus.contains(element.id.value) { out.push("（注目）") }
+        out.push("。")
+    }
+    if !diagram.associations.is_empty() { out.push("つながり: ") }
+    for i in 0..diagram.associations.len() {
+        let link = diagram.associations[i]
+        if i > 0 { out.push("、") }
+        let from = names.lookup(link.from.value) ?? ""
+        let to = names.lookup(link.to.value) ?? ""
+        out.push("$from と $to")
+        let a = kinds.lookup(link.from.value) ?? .Actor
+        let b = kinds.lookup(link.to.value) ?? .Actor
+        if !RobustnessKind.may_connect(a, b) { out.push("（接続の規則に反する）") }
+        if link.basis == .Guess { out.push("（推測）") }
+    }
+    if !diagram.associations.is_empty() { out.push("。") }
+    out
+}
+
+pub fn RobustnessDiagram.layout(diagram: RobustnessDiagram, width: FigureWidth) -> FigureLayout fails { DiagramError } {
+    let focus = check_robustness(diagram)?
+    let total = std.num.max(room_of(width), KIND_COLUMNS * KIND_COLUMN)
+    let step = total / KIND_COLUMNS
+
+    let columns: Vec<u64> = []
+    let kinds: Vec<RobustnessKind> = []
+    let found: Map<str, u64> = Map.new()
+    let names: Vec<Vec<str>> = []
+    let notes: Vec<Vec<Vec<str>>> = []
+    let heights: Vec<i64> = []
+    for i in 0..diagram.elements.len() {
+        let element = diagram.elements[i]
+        columns.push(kind_column(element.kind))
+        kinds.push(element.kind)
+        found.insert(element.id.value.clone(), i)
+        let name = folded(element.label.value, .Strong, 2 * LABEL_HALF)
+        let attributes: Vec<Vec<str>> = []
+        let height = SYMBOL_HEIGHT + 8 + lines_height(name, .Strong)
+        for attribute in element.attributes {
+            let lines = folded(attribute.name.value, .Small, 2 * LABEL_HALF)
+            height += lines_height(lines, .Small)
+            attributes.push(move lines)
+        }
+        if element.basis == .Guess { height += GUESS_HEIGHT + 4 }
+        names.push(move name)
+        notes.push(move attributes)
+        heights.push(height)
+    }
+    let pairs: Vec<(u64, u64)> = []
+    for link in diagram.associations {
+        pairs.push((found.lookup(link.from.value) ?? 0, found.lookup(link.to.value) ?? 0))
+    }
+    let place = untangled(columns, pairs)
+
+    let order: Vec<u64> = []
+    let spans: Vec<i64> = [0, 0, 0, 0]
+    for column in 0..4u64 {
+        for rank in 0..diagram.elements.len() {
+            for i in 0..diagram.elements.len() {
+                if columns[i] == column && place[i] == rank {
+                    order.push(i)
+                    spans[column] = spans[column] + heights[i] + BLOCK_GAP_Y
+                }
+            }
+        }
+    }
+    let tallest: i64 = 0
+    for span in spans {
+        tallest = std.num.max(tallest, span - BLOCK_GAP_Y)
+    }
+
+    let header = CAPTION_ROOM + 30
+    let stood: Vec<Stood> = Vec.filled(diagram.elements.len(), Stood { column: 0, x: 0, y: 0, top: 0, bottom: 0 })
+    let next: Vec<i64> = []
+    for span in spans {
+        next.push(header + BLOCK_GAP_Y / 2 + (tallest - std.num.max(0, span - BLOCK_GAP_Y)) / 2)
+    }
+    for i in order {
+        let column = columns[i]
+        let top = next[column]
+        stood[i] = Stood { column, x: step / 2 + column.to_i64() * step, y: top + 32, top, bottom: top + heights[i] }
+        next[column] = top + heights[i] + BLOCK_GAP_Y
+    }
+    let bottom = header + tallest + BLOCK_GAP_Y
+
+    let sheet = sheet_new()
+    put_caption(mut sheet, "ロバストネス図")
+    let headings: [RobustnessKind; 4] = [.Actor, .Boundary, .Control, .Entity]
+    for kind in headings {
+        let x = step / 2 + kind_column(kind).to_i64() * step
+        let _ = put_text(mut sheet, "", .Label, "", [kind_word(kind).to_owned()], x, CAPTION_ROOM, true, .None)
+        put_path(mut sheet, "mt-hair", "M${x - LABEL_HALF} ${CAPTION_ROOM + 21}h${2 * LABEL_HALF}")
+    }
+
+    let broken = false
+    for i in 0..diagram.associations.len() {
+        let link = diagram.associations[i]
+        let a = pairs[i].0
+        let b = pairs[i].1
+        let points = association_points(stood, kinds, a, b, step)
+        let wrong = !RobustnessKind.may_connect(kinds[a], kinds[b])
+        if wrong { broken = true }
+        let class: str = if wrong { "mt-warn-edge" } else { "mt-link" }
+        if link.basis == .Guess { class.push(" mt-dash") }
+        let name = "つながり: ${one_line(diagram.elements[a].label)} と ${one_line(diagram.elements[b].label)}"
+        if wrong { name.push("（接続の規則に反する）") }
+        put_open(mut sheet, link.id.value, if wrong { "mt-association mt-broken" } else { "mt-association" }, name)
+        let d: str = "M${points[0].x.value} ${points[0].y.value}"
+        for k in 1..points.len() {
+            d.push("L${points[k].x.value} ${points[k].y.value}")
+        }
+        put_path(mut sheet, class, d)
+        put_close(mut sheet)
+        sheet.strokes.push(FigureStroke { key: link.id.value.clone(), points })
+    }
+
+    for i in order {
+        let element = diagram.elements[i]
+        let at = stood[i]
+        let key: str = element.id.value.clone()
+        let chosen = focus.contains(key)
+        for attribute in element.attributes {
+            if focus.contains(attribute.id.value) { chosen = true }
+        }
+        let name = "${kind_word(element.kind)} ${one_line(element.label)}"
+        if element.basis == .Guess { name.push("（推測）") }
+        if chosen { name.push("（注目）") }
+        put_open(mut sheet, key, "mt-element", name)
+        let _ = put_box(mut sheet, key, .Symbol, frame_of(at.x - reach(element.kind, true), at.y - 32, reach(element.kind, true) + reach(element.kind, false), SYMBOL_HEIGHT))
+        let class: str = if chosen { "mt-symbol-focus" } else { "mt-symbol" }
+        if element.basis == .Guess { class.push(" mt-dash") }
+        put_symbol(mut sheet, element.kind, class, at.x, at.y)
+        let y = at.top + SYMBOL_HEIGHT + 2
+        y += put_text(mut sheet, key, .Strong, "", names[i], at.x, y, true, .None)
+        put_close(mut sheet)
+        for k in 0..element.attributes.len() {
+            let attribute = element.attributes[k]
+            let lit = focus.contains(attribute.id.value)
+            let told = if lit { "（注目）" } else { "" }
+            put_open(mut sheet, attribute.id.value, "mt-attribute-item", "${one_line(element.label)}の属性: ${one_line(attribute.name)}$told")
+            y += put_text(mut sheet, attribute.id.value, if lit { .Label } else { .Small }, if lit { " mt-fx-accent" } else { "" }, notes[i][k], at.x, y, true, .None)
+            put_close(mut sheet)
+        }
+        if element.basis == .Guess { put_guess(mut sheet, key, at.x - GUESS_WIDTH / 2, y + 4) }
+    }
+
+    let height = bottom
+    if broken {
+        put_path(mut sheet, "mt-warn-edge", "M0 ${bottom + 18}h28")
+        height = bottom + 10 + put_text(mut sheet, "", .Small, " mt-fx-warn", ["接続の規則に反する線"], 36, bottom + 10, false, .None)
+    }
+    sheet.spoken = speak_robustness(diagram, focus)
+    sheet_finish(move sheet, total, height)
+}
+
+pub fn RobustnessDiagram.render(diagram: RobustnessDiagram, width: FigureWidth, options: RenderOptions) -> Svg fails { DiagramError } {
+    RobustnessDiagram.layout(diagram, width)?.to_svg(options)
+}

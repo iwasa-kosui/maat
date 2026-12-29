@@ -1,0 +1,328 @@
+namespace maat.diagram
+
+pub const MAX_CONDITIONS: u64 = 12
+pub const MAX_RESULTS: u64 = 8
+pub const MAX_RULES: u64 = 32
+
+const SECTION_WIDTH: i64 = 44
+const RULE_LEAST: i64 = 68
+const RULE_MOST: i64 = 240
+const STUB_MOST: i64 = 260
+const DOUBLE_LINE: i64 = 3
+
+pub struct TableCriterion {
+    pub id: RowId
+    pub label: Label
+}
+
+@derive(std.Eq, std.Show)
+pub enum ResultValue {
+    Decided(Label)
+    Undecided
+}
+
+@derive(Copy, std.Eq, std.Show)
+pub enum RuleFlaw {
+    Gap
+    Conflict
+}
+
+pub struct TableRule {
+    pub id: ColumnId
+    pub conditions: Vec<Label>
+    pub results: Vec<ResultValue>
+    pub flaw: Option<RuleFlaw>
+    pub basis: Basis
+}
+
+pub struct DecisionTable {
+    pub conditions: Vec<TableCriterion>
+    pub results: Vec<TableCriterion>
+    pub rules: Vec<TableRule>
+    pub focus: Vec<ColumnId>
+}
+
+priv fn is_open(rule: TableRule) -> bool {
+    for result in rule.results {
+        if result is .Undecided { return true }
+    }
+    false
+}
+
+priv fn rule_states(rule: TableRule) -> Vec<str> {
+    let out: Vec<str> = []
+    if is_open(rule) { out.push("未決定") }
+    if rule.flaw is .Some(flaw) {
+        out.push(if flaw == .Gap { "抜け" } else { "矛盾" })
+    }
+    if rule.basis == .Guess { out.push("推測") }
+    out
+}
+
+priv fn check_table(table: DecisionTable) -> Set<str> fails { DiagramError } {
+    check_count(table.conditions.len(), .Condition, MAX_CONDITIONS)?
+    check_count(table.results.len(), .Result, MAX_RESULTS)?
+    check_range(table.rules.len(), .Rule, 1, MAX_RULES)?
+    let rows: Set<str> = Set.new()
+    for list in [table.conditions.clone(), table.results.clone()] {
+        for row in list {
+            if !rows.insert(row.id.value.clone()) { fail .DuplicateRow { id: row.id.clone() } }
+        }
+    }
+    let columns: Set<str> = Set.new()
+    for rule in table.rules {
+        if !columns.insert(rule.id.value.clone()) { fail .DuplicateColumn { id: rule.id.clone() } }
+        if rule.conditions.len() != table.conditions.len() || rule.results.len() != table.results.len() {
+            fail .EntryCountMismatch { rule: rule.id.clone() }
+        }
+    }
+    let focus: Set<str> = Set.new()
+    for id in table.focus {
+        if !columns.contains(id.value) { fail .UnknownFocus { value: id.value.clone() } }
+        let _ = focus.insert(id.value.clone())
+    }
+    focus
+}
+
+priv fn condition_text(rule: TableRule, row: u64) -> str {
+    let value = one_line(rule.conditions[row])
+    if value.is_empty() { return "―" }
+    value
+}
+
+priv fn result_text(rule: TableRule, row: u64) -> str {
+    if rule.results[row] is .Decided(value) {
+        let text = one_line(value)
+        if text.is_empty() { return "―" }
+        return text
+    }
+    "未決定"
+}
+
+priv fn speak_table(table: DecisionTable, focus: Set<str>) -> str {
+    let out: str = "デシジョンテーブル。条件${table.conditions.len()}つ、結果${table.results.len()}つ、規則${table.rules.len()}列。"
+    for i in 0..table.rules.len() {
+        let rule = table.rules[i]
+        out.push("規則${i + 1}: ")
+        for r in 0..table.conditions.len() {
+            let value = condition_text(rule, r)
+            let said: str = if value == "―" { "問わない" } else { value.clone() }
+            out.push("${one_line(table.conditions[r].label)}が「$said」、")
+        }
+        out.push("のとき、")
+        for r in 0..table.results.len() {
+            if r > 0 { out.push("、") }
+            out.push("${one_line(table.results[r].label)}は「${result_text(rule, r)}」")
+        }
+        for state in rule_states(rule) {
+            out.push("（$state）")
+        }
+        if focus.contains(rule.id.value) { out.push("（注目）") }
+        out.push("。")
+    }
+    out
+}
+
+priv fn state_class(state: str) -> view str {
+    if state == "未決定" { return "mt-blue" }
+    if state == "推測" { return "mt-guess" }
+    "mt-clash-disc"
+}
+
+priv fn put_state_chip(mut sheet: Sheet, key: str, state: str, x: i64, y: i64) {
+    let width = text_width(state, 12) + 14
+    let frame = frame_of(x - width / 2, y, width, GUESS_HEIGHT)
+    let holder = put_box(mut sheet, key, .Badge, frame)
+    let class: str = state_class(state).to_owned()
+    if state == "抜け" { class.push(" mt-dash") }
+    put_rect(mut sheet, class, frame, 4)
+    let tone = if state == "未決定" { " mt-fx-accent" } else if state == "推測" { "" } else { " mt-fx-warn" }
+    let _ = put_text(mut sheet, key, .Small, tone, [state.clone()], x, y, true, .Some(holder))
+}
+
+priv fn put_table_legend(mut sheet: Sheet, table: DecisionTable, y: i64, limit: i64) -> i64 {
+    let used: Set<str> = Set.new()
+    for rule in table.rules {
+        for state in rule_states(rule) {
+            let _ = used.insert(state.clone())
+        }
+    }
+    let entries: [(str, str); 3] = [
+        ("抜け", "どの規則でも定めていない組み合わせ"),
+        ("矛盾", "同じ条件で結果が食い違う規則"),
+        ("推測", "確かめていない規則"),
+    ]
+    let x: i64 = 0
+    let top = y + 10
+    let drawn = false
+    for i in 0..3 {
+        let state = entries[i].0
+        let meaning = entries[i].1
+        if !used.contains(state) { continue }
+        let chip = text_width(state, 12) + 14
+        let wide = chip + 6 + text_width(meaning, 12)
+        if x > 0 && x + wide > limit {
+            x = 0
+            top += 24
+        }
+        put_state_chip(mut sheet, "", state, x + chip / 2, top)
+        let _ = put_text(mut sheet, "", .Small, "", [meaning.clone()], x + chip + 6, top, false, .None)
+        x += wide + 20
+        drawn = true
+    }
+    if drawn { top + 18 } else { y }
+}
+
+pub fn DecisionTable.layout(table: DecisionTable, width: FigureWidth) -> FigureLayout fails { DiagramError } {
+    let focus = check_table(table)?
+    let room = room_of(width)
+    let count = table.rules.len().to_i64()
+
+    let stub: i64 = 132
+    let criteria: Vec<TableCriterion> = table.conditions.clone()
+    for row in table.results {
+        criteria.push(row.clone())
+    }
+    for row in criteria {
+        stub = std.num.max(stub, round4(text_width(row.label.value, 13) + 24))
+    }
+    stub = std.num.min(stub, STUB_MOST)
+    let column = std.num.max(RULE_LEAST, std.num.min(RULE_MOST, (room - SECTION_WIDTH - DOUBLE_LINE - stub) / count))
+    // The stub gives up room before the table has to grow sideways.
+    if SECTION_WIDTH + DOUBLE_LINE + stub + count * column > room { stub = std.num.max(132, room - SECTION_WIDTH - DOUBLE_LINE - count * column) }
+    let left = SECTION_WIDTH + stub + DOUBLE_LINE
+    let right = left + count * column
+    let total = std.num.max(room, right)
+
+    let conditions = table.conditions.len()
+    let names: Vec<Vec<str>> = []
+    let values: Vec<Vec<str>> = []
+    let heights: Vec<i64> = []
+    for r in 0..criteria.len() {
+        let name = folded(criteria[r].label.value, .Strong, stub - 20)
+        let tallest = lines_height(name, .Strong)
+        for rule in table.rules {
+            let text = if r < conditions { condition_text(rule, r) } else { result_text(rule, r - conditions) }
+            let lines = folded(text, .Body, column - 12)
+            tallest = std.num.max(tallest, lines_height(lines, .Body))
+            values.push(move lines)
+        }
+        names.push(move name)
+        heights.push(round4(tallest + 18))
+    }
+
+    let head_height: i64 = 34
+    for rule in table.rules {
+        head_height = std.num.max(head_height, 30 + rule_states(rule).len().to_i64() * (GUESS_HEIGHT + 3))
+    }
+    let top = CAPTION_ROOM
+    let body = top + head_height
+    let split = body
+    for r in 0..conditions {
+        split += heights[r]
+    }
+    let bottom = split + DOUBLE_LINE
+    for r in conditions..criteria.len() {
+        bottom += heights[r]
+    }
+
+    let sheet = sheet_new()
+    put_caption(mut sheet, "デシジョンテーブル")
+    put_rect(mut sheet, "mt-band", frame_of(0, top, left - DOUBLE_LINE, bottom - top), 0)
+    for i in 0..table.rules.len() {
+        let rule = table.rules[i]
+        let x = left + i.to_i64() * column
+        let frame = frame_of(x, top, column, bottom - top)
+        let _ = put_box(mut sheet, rule.id.value, .Column, frame)
+        if focus.contains(rule.id.value) {
+            put_rect(mut sheet, "mt-focus", frame, 0)
+        } else if is_open(rule) {
+            put_rect(mut sheet, "mt-blue-fill", frame, 0)
+        }
+    }
+
+    put_path(mut sheet, "mt-hair", "M0 ${body}H$right")
+    let y = body
+    for r in 0..criteria.len() {
+        if r == conditions { y += DOUBLE_LINE }
+        if r != 0 && r != conditions { put_path(mut sheet, "mt-hair", "M$SECTION_WIDTH ${y}H$right") }
+        let _ = put_box(mut sheet, criteria[r].id.value, .Row, frame_of(0, y, right, heights[r]))
+        y += heights[r]
+    }
+    for i in 1..table.rules.len() {
+        put_path(mut sheet, "mt-hair", "M${left + i.to_i64() * column} ${top}V$bottom")
+    }
+    put_path(mut sheet, "mt-hair", "M$SECTION_WIDTH ${body}V$bottom")
+
+    let _ = put_text(mut sheet, "", .Strong, "", ["規則"], SECTION_WIDTH + 10, top + (head_height - 19) / 2, false, .None)
+    for i in 0..table.rules.len() {
+        let rule = table.rules[i]
+        let x = left + i.to_i64() * column
+        let states = rule_states(rule)
+        let name: str = "規則${i + 1}"
+        for state in states {
+            name.push("（$state）")
+        }
+        put_open(mut sheet, rule.id.value, "mt-rule-head", name)
+        let holder = put_box(mut sheet, rule.id.value, .Card, frame_of(x, top, column, head_height))
+        let _ = put_text(mut sheet, rule.id.value, .Head, "", ["${i + 1}"], x + column / 2, top + 7, true, .Some(holder))
+        let at = top + 29
+        for state in states {
+            put_state_chip(mut sheet, rule.id.value, state, x + column / 2, at)
+            at += GUESS_HEIGHT + 3
+        }
+        put_close(mut sheet)
+    }
+
+    let cell_top = body
+    for r in 0..criteria.len() {
+        if r == conditions { cell_top += DOUBLE_LINE }
+        let key: str = criteria[r].id.value.clone()
+        let kind = if r < conditions { "条件" } else { "結果" }
+        put_open(mut sheet, key, "mt-criterion", "$kind: ${one_line(criteria[r].label)}")
+        let holder = put_box(mut sheet, key, .Card, frame_of(SECTION_WIDTH, cell_top, stub, heights[r]))
+        let _ = put_text(mut sheet, key, .Strong, "", names[r], SECTION_WIDTH + 10, cell_top + (heights[r] - lines_height(names[r], .Strong)) / 2, false, .Some(holder))
+        put_close(mut sheet)
+        for i in 0..table.rules.len() {
+            let rule = table.rules[i]
+            let lines = values[r * table.rules.len() + i]
+            let x = left + i.to_i64() * column
+            let text = if r < conditions { condition_text(rule, r) } else { result_text(rule, r - conditions) }
+            let open = r >= conditions && rule.results[r - conditions] is .Undecided
+            let face: Face = if r < conditions { .Body } else { .Strong }
+            let tone = if open { " mt-fx-accent" } else { "" }
+            put_open(mut sheet, rule.id.value, "mt-entry", "規則${i + 1}の${one_line(criteria[r].label)}: $text")
+            let cell = put_box(mut sheet, rule.id.value, .Cell, frame_of(x, cell_top, column, heights[r]))
+            let _ = put_text(mut sheet, rule.id.value, face, tone, lines, x + column / 2, cell_top + (heights[r] - lines_height(lines, face)) / 2, true, .Some(cell))
+            put_close(mut sheet)
+        }
+        cell_top += heights[r]
+    }
+
+    if conditions > 0 {
+        let _ = put_text(mut sheet, "", .Label, "", ["条件"], 10, body + (split - body - 17) / 2, false, .None)
+    }
+    if !table.results.is_empty() {
+        let _ = put_text(mut sheet, "", .Label, "", ["結果"], 10, split + DOUBLE_LINE + (bottom - split - DOUBLE_LINE - 17) / 2, false, .None)
+    }
+    put_path(mut sheet, "mt-ink", "M${left - DOUBLE_LINE} ${top}V${bottom}M$left ${top}V$bottom")
+    put_path(mut sheet, "mt-ink", "M0 ${split}H${right}M0 ${split + DOUBLE_LINE}H$right")
+    put_rect(mut sheet, "mt-frame", frame_of(0, top, right, bottom - top), 0)
+    for i in 0..table.rules.len() {
+        let rule = table.rules[i]
+        let frame = frame_of(left + i.to_i64() * column + 1, top + 1, column - 2, bottom - top - 2)
+        if rule.flaw is .Some(flaw) {
+            put_rect(mut sheet, if flaw == .Gap { "mt-warn-edge mt-dash" } else { "mt-warn-edge" }, frame, 0)
+        } else if is_open(rule) {
+            put_rect(mut sheet, "mt-open-edge", frame, 0)
+        }
+    }
+
+    let height = put_table_legend(mut sheet, table, bottom, total)
+    sheet.spoken = speak_table(table, focus)
+    sheet_finish(move sheet, total, height)
+}
+
+pub fn DecisionTable.render(table: DecisionTable, width: FigureWidth, options: RenderOptions) -> Svg fails { DiagramError } {
+    DecisionTable.layout(table, width)?.to_svg(options)
+}
