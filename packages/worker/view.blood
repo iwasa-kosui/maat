@@ -1,0 +1,101 @@
+namespace maat.worker
+
+priv const IMPACT_LIMIT: u64 = 2
+
+@derive(Copy, std.Eq, std.Show)
+pub enum Outcome {
+    Drawing,
+    Listing,
+    Empty,
+    BadRequest,
+    BadSource,
+}
+
+// JS 側の OUTCOMES と同じ順に並べる
+pub fn Outcome.code(outcome: Outcome) -> u32 {
+    match outcome {
+        .Drawing => 0,
+        .Listing => 1,
+        .Empty => 2,
+        .BadRequest => 3,
+        .BadSource => 4,
+    }
+}
+
+@derive(std.Eq, std.Show)
+pub struct Answer {
+    pub outcome: Outcome
+    pub body: str
+}
+
+@derive(Copy, std.Eq, std.Show)
+priv struct BadRequest {}
+
+priv struct Asked {
+    request: maat.workspace.ViewRequest
+    today: maat.plan.Date
+    prefix: maat.diagram.IdPrefix
+}
+
+pub fn answer(sources: maat.history.Sources, kind: str, id: str, today: str) -> Answer {
+    try {
+        drawn(sources, asked(kind, id, today)?)
+    } catch {
+        BadRequest {} => Answer { outcome: .BadRequest, body: "図の指定が正しくありません" },
+    }
+}
+
+priv fn asked(kind: str, id: str, today: str) -> Asked fails { BadRequest } {
+    Asked {
+        request: view_request(kind, id)?,
+        today: maat.plan.Date.parse(today) catch { _invalid => fail BadRequest {} },
+        prefix: maat.diagram.IdPrefix.new("view") catch { _invalid => fail BadRequest {} },
+    }
+}
+
+priv fn drawn(sources: maat.history.Sources, asked: Asked) -> Answer {
+    let read = try maat.workspace.Manuscript.read(sources)
+    match move read {
+        .Err(fault) => Answer {
+            outcome: .BadSource,
+            body: "${maat.app.file_name(fault.file)} の${fault.span.line.to_u64()}行目を読み取れません",
+        },
+        .Ok(manuscript) => {
+            let made = try maat.views.render(manuscript.workspace(), [], asked.request, asked.today, asked.prefix)
+            match move made {
+                .Ok(rendered) => match move rendered {
+                    .Drawing(svg) => Answer { outcome: .Drawing, body: svg.text().to_owned() },
+                    .Listing(entries) => Answer {
+                        outcome: .Listing,
+                        body: std.text.join(["${e.title}\t${e.detail}" for e in entries], "\n"),
+                    },
+                },
+                .Err(error) => Answer { outcome: .Empty, body: error.message() },
+            }
+        },
+    }
+}
+
+priv fn view_request(kind: str, id: str) -> maat.workspace.ViewRequest fails { BadRequest } {
+    match kind {
+        "decision-tree" => .DecisionTree(question(id)?),
+        "option-comparison" => .OptionComparison(question(id)?),
+        "impact" => .Impact { origins: [element(id)?], limit: maat.rdra.Distance.from_u64(IMPACT_LIMIT) },
+        "business-flow" => .BusinessFlow(element(id)?),
+        "usecase-composite" => .UsecaseComposite(element(id)?),
+        "information-model" => .InformationModel(if id.is_empty() { .None } else { .Some(element(id)?) }),
+        "state-model" => .StateModelDiagram(element(id)?),
+        "system-context" => .SystemContext,
+        "roadmap" => .Roadmap(.All),
+        "inconsistencies" => .Inconsistencies,
+        _ => fail BadRequest {},
+    }
+}
+
+priv fn question(id: str) -> maat.core.QuestionId fails { BadRequest } {
+    maat.core.QuestionId.parse(id) catch { _invalid => fail BadRequest {} }
+}
+
+priv fn element(id: str) -> maat.core.ElementRef fails { BadRequest } {
+    maat.core.ElementRef.parse(id) catch { _invalid => fail BadRequest {} }
+}
