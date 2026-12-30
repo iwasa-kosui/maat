@@ -1,34 +1,133 @@
 namespace maat.worker
 
-// 戻り値は本文の長さで、out に収まらない場合は何も書き込まない
-@export("maat_view")
-pub fn maat_view(
-    decisions: [u8],
-    rdra: [u8],
-    plan: [u8],
-    figures: [u8],
-    kind: [u8],
-    id: [u8],
-    today: [u8],
-    mut out: [u8],
-    mut outcome: u32,
-) -> u32 {
-    let made = respond(decisions, rdra, plan, figures, kind, id, today)
-    outcome = made.outcome.code()
-    let bytes = std.bytes.of_str(made.body)
-    if bytes.len() <= out.len() { std.slice.copy_from(mut out, bytes) }
-    bytes.len().to_u32()
+@derive(std.Json)
+priv struct WireSetting {
+    project: str
+    model: str
+    url: str
+    key: str
 }
 
-priv fn respond(decisions: [u8], rdra: [u8], plan: [u8], figures: [u8], kind: [u8], id: [u8], today: [u8]) -> Answer {
-    try {
-        let sources = maat.history.Sources.new(source(decisions)?, source(rdra)?, source(plan)?, source(figures)?)
-        answer(sources, std.bytes.to_str(kind)?, std.bytes.to_str(id)?, std.bytes.to_str(today)?)
-    } catch {
-        std.Malformed { .. } => Answer { outcome: .BadRequest, body: "入力が UTF-8 ではありません" },
+@derive(std.Json)
+priv struct WireHeader {
+    name: str
+    value: str
+}
+
+@derive(std.Json)
+priv struct WireRequest {
+    method: str
+    target: str
+    headers: Vec<WireHeader>
+}
+
+priv struct Setting {
+    site: maat.web.Site
+    agent: Option<maat.litellm.Settings>
+    partner: maat.app.Partner
+}
+
+priv const NO_MODEL: str = "対話を利用するには、Worker の変数 MAAT_LITELLM_MODEL と MAAT_LITELLM_URL を指定して、デプロイし直してください"
+
+priv fn setting_of(bytes: [u8]) -> Setting {
+    let wire = WireSetting { project: "maat", model: "", url: "", key: "" }
+    let decoded = try std.json.decode<WireSetting>(std.bytes.to_str(bytes) ?? "")
+    if move decoded is .Ok(found) { wire = found.clone() }
+    if wire.model.trim().is_empty() || wire.url.trim().is_empty() { return disabled(wire.project, NO_MODEL) }
+    let read = try maat.litellm.Settings.relayed(wire.url, wire.model, .Some(wire.key.clone()))
+    match move read {
+        .Err(error) => disabled(wire.project, "対話の設定に誤りがあります。${error.message()}"),
+        .Ok(agent) => {
+            let partner: maat.app.Partner = .Direct { model: agent.model().to_owned(), endpoint: agent.endpoint().to_owned() }
+            Setting { site: maat.web.Site { project: wire.project.clone(), configured: true, hint: "" }, agent: .Some(agent), partner }
+        },
     }
 }
 
-priv fn source(bytes: [u8]) -> maat.dsl.lexer.Source fails { std.Malformed } {
-    maat.dsl.lexer.Source.from_str(std.bytes.to_str(bytes)?)
+priv fn disabled(project: str, hint: str) -> Setting {
+    Setting { site: maat.web.Site { project: project.clone(), configured: false, hint: hint.clone() }, agent: .None, partner: .Disabled }
+}
+
+priv fn request_of(head: [u8], body: [u8]) -> Option<http.TestReq> {
+    let decoded = try std.json.decode<WireRequest>(std.bytes.to_str(head) ?? "")
+    let .Some(wire) = (move decoded).ok() else { return .None }
+    let request = if wire.method == "GET" {
+        http.TestReq.get(wire.target)
+    } else if wire.method == "POST" {
+        http.TestReq.post(wire.target).body_bytes(body)
+    } else if wire.method == "DELETE" {
+        http.TestReq.delete(wire.target)
+    } else {
+        return .None
+    }
+    for header in wire.headers {
+        request = if header.name == "host" { request.host(header.value) } else { request.header(header.name, header.value) }
+    }
+    .Some(request)
+}
+
+priv fn send(response: http.TestRes) needs { Host } {
+    let headers = std.json.encode([WireHeader { name: h.0.clone(), value: h.1.clone() } for h in response.headers])
+    Host.respond(response.status.to_u32(), std.bytes.of_str(headers), response.body.view_of())
+}
+
+@export("maat_exchange")
+pub fn maat_exchange(setting: [u8], head: [u8], body: [u8]) {
+    let given = setting_of(setting)
+    let .Some(request) = request_of(head, body) else {
+        provide { Host } { Host.respond(405, std.bytes.of_str("[]"), std.bytes.of_str("")) }
+        return
+    }
+    provide {
+        Host,
+        HostShelf, HostTime, HostIds,
+        maat.storage.Cabinet,
+        std.sys.Clock.Fixed,
+        maat.web.LiveChatDesk,
+        maat.web.Outbox,
+        maat.web.HubFeed,
+        maat.web.NoPause,
+        maat.app.AgentDesk.Live,
+        maat.app.HostedAgent.None(given.partner.clone()),
+        maat.app.HostedTurns.Live,
+        maat.web.MaatExchange(given.site)
+    } {
+        resume_desk()
+        send(http.call_exchange(request))
+        settle_desk()
+    }
+}
+
+// JSPI の promising で呼ぶ。応答の生成が終わるまで戻らない
+@export("maat_converse")
+pub fn maat_converse(setting: [u8]) {
+    let given = setting_of(setting)
+    let .Some(agent) = given.agent else { return }
+    provide {
+        Host,
+        HostShelf, HostTime, HostIds,
+        maat.storage.Cabinet,
+        maat.web.LiveChatDesk,
+        maat.web.Outbox,
+        maat.web.HubFeed,
+        maat.web.NoPause,
+        maat.app.AgentDesk.Live,
+        maat.app.HostedAgent.None(given.partner.clone()),
+        maat.app.HostedTurns.Live,
+        HostUpstream,
+        maat.litellm.Relayed(agent.clone())
+    } {
+        resume_desk()
+        maat.web.answer_pending()
+        settle_desk()
+    }
+}
+
+@export("maat_abandon")
+pub fn maat_abandon(reason: [u8]) {
+    provide { Host, maat.web.LiveChatDesk, maat.web.Outbox } {
+        resume_desk()
+        maat.web.abandon(std.bytes.to_str(reason) ?? "")
+        settle_desk()
+    }
 }

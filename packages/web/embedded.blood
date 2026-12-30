@@ -1,0 +1,92 @@
+namespace maat.web
+
+// ソケットと常駐のタスクを持たない環境が、画面と API と対話を1回の呼び出しごとに動かすための入口
+
+@derive(std.Json)
+priv struct WireDesk {
+    words: str
+    asked: Option<str>
+    pending: Option<str>
+    busy: bool
+    draft: str
+    failure: str
+    reply: u64
+    fragments: u64
+    unrecorded: Vec<u64>
+}
+
+priv fn packed_desk(state: ChatState) -> str {
+    let asked: Option<str> = .None
+    if state.posed.asked is .Some(found) { asked = .Some(maat.storage.pack_asked(found)) }
+    let pending: Option<str> = .None
+    if state.pending is .Some(prompt) { pending = .Some(maat.storage.pack_message(prompt)) }
+    std.json.encode(WireDesk {
+        words: state.posed.words.clone(),
+        asked,
+        pending,
+        busy: state.status.busy,
+        draft: state.status.draft.clone(),
+        failure: state.status.failure.clone(),
+        reply: state.status.reply,
+        fragments: state.status.fragments,
+        unrecorded: state.status.unrecorded.clone(),
+    })
+}
+
+priv fn unpacked_desk(saved: str) -> ChatState {
+    let decoded = try std.json.decode<WireDesk>(saved)
+    let .Some(wire) = (move decoded).ok() else { return empty_desk() }
+    let state = empty_desk()
+    state.posed.words = wire.words.clone()
+    if wire.asked is .Some(line) { state.posed.asked = maat.storage.unpack_asked(line) }
+    if wire.pending is .Some(line) { state.pending = maat.storage.unpack_message(line) }
+    state.status = ChatStatus {
+        busy: wire.busy,
+        draft: wire.draft.clone(),
+        failure: wire.failure.clone(),
+        reply: wire.reply,
+        fragments: wire.fragments,
+        unrecorded: wire.unrecorded.clone(),
+    }
+    state
+}
+
+// 通知は呼び出しの区切りでまとめて取り出す
+pub service Mailbag {
+    fn collect() -> Vec<http.SseFrame>;
+}
+
+pub layer Outbox: http.SseHub, Mailbag {
+    let queue: std.sync.Shared<std.sync.Mutex<Vec<http.SseFrame>>> = std.sync.Shared.new_mutex<Vec<http.SseFrame>>([])
+
+    fn subscribe(_conn: http.ConnId, _topic: str) -> bool { true }
+    fn unsubscribe(_conn: http.ConnId, _topic: str) {}
+    fn unsubscribe_all(_conn: http.ConnId) {}
+    fn publish(_topic: str, frame: http.SseFrame) -> u64 {
+        std.sync.Shared.with_mutex(queue, { mut q => q.push(frame.clone()) })
+        1
+    }
+    fn push_to(_conn: http.ConnId, _frame: http.SseFrame) -> bool { false }
+    fn drain_pending() -> Vec<http.SseDelivery> { [] }
+    fn collect() -> Vec<http.SseFrame> {
+        std.sync.Shared.with_mutex(queue, { mut q => std.mem.take(mut q) })
+    }
+    fn subscriber_count(_topic: str) -> u64 { 0 }
+}
+
+// 1回の呼び出しの間に他の処理は保存先を使わないので、待たない
+pub layer NoPause: maat.app.Backoff {
+    fn pause() {}
+}
+
+pub fn answer_pending()
+    needs { maat.app.Agent, maat.app.HostedAgent, maat.app.HostedTurns, maat.app.AgentDesk, maat.app.ConversationStore, maat.app.TurnStore, maat.app.ReplyFeed, maat.app.Backoff, maat.app.Identifiers, maat.app.Timekeeper, ChatDesk, http.SseHub }
+{
+    if ChatDesk.take() is .Some(prompt) { answer(prompt) }
+}
+
+// 応答の途中で実行環境が止まった場合に、画面を応答待ちのままにしない
+pub fn abandon(reason: str) needs { ChatDesk, http.SseHub } {
+    ChatDesk.settle(reason)
+    announce("done", "{}")
+}

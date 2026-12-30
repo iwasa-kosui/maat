@@ -1,0 +1,211 @@
+import { DurableObject } from "cloudflare:workers";
+import module from "../build/maat.wasm";
+import { Feed } from "./feed.js";
+import { plain, SECURITY } from "./reply.js";
+import { Shelf, SOURCES } from "./shelf.js";
+import { Upstream } from "./upstream.js";
+import { instantiate } from "./wasm.js";
+
+const MAX_BODY_BYTES = 1024 * 1024;
+const MAX_SOURCES_BYTES = 4 * MAX_BODY_BYTES;
+const KEEP_ALIVE_MS = 30_000;
+const FORWARDED = ["content-type", "authorization", "mcp-protocol-version"];
+const DROPPED = new Set(["connection", "content-length", "date", "keep-alive", "transfer-encoding"]);
+const BROKEN = "maat の内部でエラーが発生しました。もう一度操作してください";
+
+/** 1つのモデルを持つ。保存・画面・対話を1つの Durable Object にまとめ、書き込みを直列にする */
+export class Workshop extends DurableObject {
+  #shelf;
+  #feed = new Feed();
+  // 対話の途中の状態は、手元の maat と同じくプロセスの中だけに持つ
+  #desk = "";
+  #reserved = false;
+  #answering = false;
+  #desktop = null;
+
+  constructor(ctx, env) {
+    super(ctx, env);
+    this.#shelf = new Shelf(ctx.storage.sql);
+  }
+
+  async fetch(request) {
+    const url = new URL(request.url);
+    const origin = request.headers.get("Origin");
+    if (origin !== null && origin !== url.origin) return plain("この要求は受け付けられません", 403);
+    if (url.pathname === "/api/events" && request.method === "GET") {
+      return new Response(this.#feed.subscribe(), { headers: { ...SECURITY, "Content-Type": "text/event-stream; charset=utf-8" } });
+    }
+    if (url.pathname === "/api/sources") return this.#sources(request);
+    const body = new Uint8Array(await request.arrayBuffer());
+    if (body.length > MAX_BODY_BYTES) return plain("入力が長すぎます", 413);
+    return this.#exchange(request.method, url.pathname + url.search, this.#headers(request, origin), body);
+  }
+
+  // 応答を待つ間に画面が閉じても、Durable Object が止められないようにする
+  async alarm() {
+    if (this.#answering) await this.ctx.storage.setAlarm(Date.now() + KEEP_ALIVE_MS);
+  }
+
+  // wasm の中の検査は手元の名前だけを許す。公開の名前との一致は fetch で確認済み
+  #headers(request, origin) {
+    const headers = [{ name: "host", value: "localhost" }];
+    if (origin !== null) headers.push({ name: "origin", value: "http://localhost" });
+    for (const name of FORWARDED) {
+      const value = request.headers.get(name);
+      if (value !== null) headers.push({ name, value });
+    }
+    return headers;
+  }
+
+  #exchange(method, target, headers, body = new Uint8Array(0)) {
+    let answered;
+    try {
+      answered = this.#transact(method, target, headers, body);
+    } catch (error) {
+      console.error("maat: 要求の処理に失敗しました", error);
+      return Response.json({ error: BROKEN, code: "internal" }, { status: 500, headers: SECURITY });
+    }
+    for (const [event, data] of answered.events) this.#feed.publish(event, data);
+    this.#answer();
+    const reply = new Headers();
+    for (const { name, value } of answered.headers) {
+      if (!DROPPED.has(name.toLowerCase())) reply.append(name, value);
+    }
+    const empty = answered.status === 204 || answered.status === 304;
+    return new Response(empty ? null : answered.body, { status: answered.status, headers: reply });
+  }
+
+  // 途中で失敗したら、保存と対話の状態を要求の前に戻す
+  #transact(method, target, headers, body) {
+    const events = [];
+    const before = { desk: this.#desk, reserved: this.#reserved };
+    let answered = null;
+    const host = {
+      publish: (event, data) => events.push([event, data]),
+      respond: (status, found, bytes) => { answered = { status, headers: found, body: bytes, events }; },
+    };
+    try {
+      return this.ctx.storage.transactionSync(() => {
+        this.#requests(host).exchange(this.#setting(), JSON.stringify({ method, target, headers }), body);
+        if (!answered) throw new Error("wasm が応答を返しませんでした");
+        return answered;
+      });
+    } catch (error) {
+      this.#desktop = null;
+      this.#desk = before.desk;
+      this.#reserved = before.reserved;
+      throw error;
+    }
+  }
+
+  #requests(host) {
+    if (!this.#desktop) {
+      const port = {};
+      this.#desktop = { port, instance: instantiate(module, { ...this.#ports(), publish: (...a) => port.host.publish(...a), respond: (...a) => port.host.respond(...a) }) };
+    }
+    this.#desktop.port.host = host;
+    return this.#desktop.instance;
+  }
+
+  #ports() {
+    const zone = this.env.MAAT_TIME_ZONE || "Asia/Tokyo";
+    return {
+      read: (name) => this.#shelf.read(name),
+      write: (name, body) => this.#shelf.write(name, body),
+      append: (name, line) => this.#shelf.append(name, line),
+      reserve: () => (this.#reserved ? false : (this.#reserved = true)),
+      release: () => { this.#reserved = false; },
+      now: () => Date.now(),
+      today: () => new Intl.DateTimeFormat("sv-SE", { timeZone: zone }).format(new Date()),
+      identifier: () => crypto.randomUUID().replaceAll("-", ""),
+      recall: () => this.#desk,
+      remember: (desk) => { this.#desk = desk; },
+      publish: (event, data) => this.#feed.publish(event, data),
+      respond: () => {},
+      open: () => { throw new Error("対話の外では接続しません"); },
+      chunk: () => null,
+      failure: () => "",
+    };
+  }
+
+  #setting() {
+    const { MAAT_PROJECT, MAAT_LITELLM_MODEL, MAAT_LITELLM_URL, MAAT_LITELLM_API_KEY } = this.env;
+    return JSON.stringify({
+      project: MAAT_PROJECT || "maat",
+      model: MAAT_LITELLM_MODEL || "",
+      url: MAAT_LITELLM_URL || "",
+      key: MAAT_LITELLM_API_KEY || "",
+    });
+  }
+
+  #answer() {
+    if (this.#answering || !this.#desk || JSON.parse(this.#desk).pending == null) return;
+    this.#answering = true;
+    this.ctx.waitUntil(this.#converse().finally(() => {
+      this.#answering = false;
+      // 応答を締めくくる間に次の発言が届いていることがある
+      this.#answer();
+    }));
+  }
+
+  // 応答を待つ間も画面の要求を処理できるように、対話は別のインスタンスで動かす
+  async #converse() {
+    const upstream = new Upstream(this.env.MAAT_LITELLM_API_KEY);
+    try {
+      await this.ctx.storage.setAlarm(Date.now() + KEEP_ALIVE_MS);
+      const instance = instantiate(module, {
+        ...this.#ports(),
+        open: (endpoint, body) => upstream.open(endpoint, body),
+        chunk: () => upstream.chunk(),
+        failure: () => upstream.failure(),
+      });
+      await instance.converse(this.#setting());
+    } catch (error) {
+      console.error("maat: 応答の生成に失敗しました", error);
+      this.#reserved = false;
+      this.#desk = JSON.stringify({ ...JSON.parse(this.#desk), pending: null });
+      instantiate(module, this.#ports()).abandon(BROKEN);
+    } finally {
+      upstream.close();
+      await this.ctx.storage.deleteAlarm();
+    }
+  }
+
+  async #sources(request) {
+    if (request.method === "GET") {
+      const found = SOURCES.map((name) => [name, this.#shelf.read(name)]).filter(([, body]) => body !== null);
+      return Response.json(Object.fromEntries(found), { headers: SECURITY });
+    }
+    if (request.method !== "PUT") return plain("この方法では要求できません", 405);
+    const text = await request.text();
+    if (text.length > MAX_SOURCES_BYTES) return plain("入力が長すぎます", 413);
+    let given;
+    try {
+      given = JSON.parse(text);
+    } catch {
+      return plain("要求の形式が正しくありません", 400);
+    }
+    const names = given && typeof given === "object" ? Object.keys(given) : [];
+    if (!names.length || names.some((name) => !SOURCES.includes(name) || typeof given[name] !== "string")) {
+      return plain(`指定できるファイルは ${SOURCES.join("・")} です`, 400);
+    }
+    return this.#replaceSources(given);
+  }
+
+  // 手作業の編集として取り込ませ、読み取れない内容なら元に戻す
+  #replaceSources(given) {
+    let checked;
+    const undo = new Error("undo");
+    try {
+      this.ctx.storage.transactionSync(() => {
+        for (const [name, body] of Object.entries(given)) this.#shelf.write(name, body);
+        checked = this.#exchange("GET", "/api/workspace", this.#headers(new Request("https://maat"), null));
+        if (!checked.ok) throw undo;
+      });
+    } catch (error) {
+      if (error !== undo) throw error;
+      return new Response(checked.body, { status: 422, headers: checked.headers });
+    }
+    return checked;
+  }
+}

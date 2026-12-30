@@ -9,7 +9,7 @@
 利用者は、このリポジトリの直下で次のコマンドを実行します。利用者は、例をコピーしてから maat で開きます。
 
 ```sh
-blood build maat.web.main -o "$HOME/.local/bin/maat"
+blood build maat.server.main -o "$HOME/.local/bin/maat"
 cp -R examples/library "$HOME/maat-library"
 "$HOME/.local/bin/maat" "$HOME/maat-library"
 ```

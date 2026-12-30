@@ -1,0 +1,55 @@
+const CERTS_TTL_MS = 60 * 60 * 1000;
+const LEEWAY_S = 60;
+const LOCAL = new Set(["localhost", "127.0.0.1"]);
+
+const certs = new Map();
+
+const decode = (part) => Uint8Array.from(atob(part.replaceAll("-", "+").replaceAll("_", "/")), (c) => c.charCodeAt(0));
+const parse = (part) => JSON.parse(new TextDecoder().decode(decode(part)));
+
+async function keyOf(team, kid, now) {
+  let known = certs.get(team);
+  // 鍵は入れ替わるので、知らない番号なら取得し直す。ただし1分に1回までにする
+  const stale = !known || now - known.at > CERTS_TTL_MS || (!known.keys.has(kid) && now - known.at > 60_000);
+  if (stale) {
+    const response = await fetch(`https://${team}/cdn-cgi/access/certs`);
+    if (!response.ok) throw new Error(`Access の鍵を取得できません (${response.status})`);
+    const { keys } = await response.json();
+    known = { at: now, keys: new Map(keys.map((key) => [key.kid, key])) };
+    certs.set(team, known);
+  }
+  return known.keys.get(kid) ?? null;
+}
+
+async function verified(token, team, audience, now) {
+  const parts = token.split(".");
+  if (parts.length !== 3) return false;
+  const [head, claims] = [parse(parts[0]), parse(parts[1])];
+  if (head.alg !== "RS256") return false;
+  const jwk = await keyOf(team, head.kid, now);
+  if (!jwk) return false;
+  const key = await crypto.subtle.importKey("jwk", jwk, { name: "RSASSA-PKCS1-v1_5", hash: "SHA-256" }, false, ["verify"]);
+  const signed = new TextEncoder().encode(`${parts[0]}.${parts[1]}`);
+  if (!(await crypto.subtle.verify("RSASSA-PKCS1-v1_5", key, decode(parts[2]), signed))) return false;
+  const seconds = now / 1000;
+  return claims.iss === `https://${team}`
+    && [claims.aud].flat().includes(audience)
+    && typeof claims.exp === "number" && claims.exp > seconds - LEEWAY_S
+    && (claims.nbf === undefined || claims.nbf < seconds + LEEWAY_S);
+}
+
+/** 通してよければ null、だめなら理由と状態を返す。設定がなければ誰も通さない */
+export async function refuse(request, env, now = Date.now()) {
+  if (env.MAAT_LOCAL_WITHOUT_ACCESS === "1" && LOCAL.has(new URL(request.url).hostname)) return null;
+  if (!env.ACCESS_TEAM_DOMAIN || !env.ACCESS_AUD) {
+    return { status: 503, message: "Cloudflare Access の設定がないため、maat を公開していません" };
+  }
+  const token = request.headers.get("Cf-Access-Jwt-Assertion");
+  if (!token) return { status: 401, message: "Cloudflare Access でのログインが必要です" };
+  try {
+    if (await verified(token, env.ACCESS_TEAM_DOMAIN, env.ACCESS_AUD, now)) return null;
+  } catch (error) {
+    console.error("maat: Access の検証に失敗しました", error);
+  }
+  return { status: 403, message: "Cloudflare Access のログインを確認できません" };
+}

@@ -7,14 +7,18 @@ pub layer LiteLlm(settings: Settings): maat.app.Agent needs { std.sys.Net, std.s
             let held = ""
             let after = ""
             let outcome = try relay(settings, request, mut held, mut after, emit)
-            // 失敗した応答は呼び出しを渡さないので、残った文章はここで渡す
-            after.push(std.mem.take(mut held))
-            flush(mut after, emit)
-            match move outcome {
-                .Ok(_) => emit(.Finished),
-                .Err(broken) => emit(.Failed(broken.failure.clone())),
-            }
+            finish(move outcome, mut held, mut after, emit)
         }
+    }
+}
+
+// 失敗した応答は呼び出しを渡さないので、残った文章はここで渡す
+priv fn finish(move outcome: Result<(), Broken>, mut held: str, mut after: str, emit: maat.app.AgentEvent -> ()) {
+    after.push(std.mem.take(mut held))
+    flush(mut after, emit)
+    match move outcome {
+        .Ok(_) => emit(.Finished),
+        .Err(broken) => emit(.Failed(broken.failure.clone())),
     }
 }
 
@@ -87,15 +91,13 @@ priv fn converse_over_http(
     defer stream.close()
     if !stream.is_ok() {
         let code = stream.status().to_u64()
-        let body = stream.read_all_text() ?? ""
-        if code == 413 || (code == 400 && exceeds_input(body)) { fail broken(.InputTooLong) }
-        fail broken(.Status { code, detail: scrubbed(body, settings) })
+        fail refused_status(code, stream.read_all_text() ?? "", settings)
     }
     let parser = http.SseParser.new()
     let draft = Draft { calls: [], finish: "" }
     let done = false
     while stream.next_sse(mut parser)? is .Some(event) {
-        if event.data == "[DONE]" {
+        if event.data == END_OF_STREAM {
             done = true
             break
         }
@@ -103,6 +105,25 @@ priv fn converse_over_http(
         draft = take(move draft, event.data, settings, mut held, mut after, emit)?
     }
     if !done { fail broken(.Unterminated) }
+    settle(draft, request, settings, mut held, mut after, emit)?
+}
+
+priv const END_OF_STREAM: str = "[DONE]"
+
+priv fn refused_status(code: u64, body: str, settings: Settings) -> Broken {
+    if code == 413 || (code == 400 && exceeds_input(body)) { return broken(.InputTooLong) }
+    broken(.Status { code, detail: scrubbed(body, settings) })
+}
+
+// 応答を最後まで受け取ってから、ツールの呼び出しを渡す
+priv fn settle(
+    draft: Draft,
+    request: maat.app.AgentRequest,
+    settings: Settings,
+    mut held: str,
+    mut after: str,
+    emit: maat.app.AgentEvent -> (),
+) fails { Broken } {
     if refused_ending(draft.finish) is .Some(failure) { fail broken(scrubbed_failure(failure, settings)) }
     let received = named_calls(draft)?
     if asking_started(draft) { after.push(std.mem.take(mut held)) } else { flush(mut held, emit) }

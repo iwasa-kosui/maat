@@ -1,0 +1,81 @@
+namespace maat.litellm
+
+pub enum Opened {
+    Answered(u64),
+    Unreachable(str),
+    TimedOut,
+}
+
+pub enum Chunk {
+    Bytes(Vec<u8>),
+    End,
+    Interrupted(str),
+    TimedOut,
+}
+
+// ソケットを開けない環境で、HTTPS の接続を実行環境に任せる。認証ヘッダーは実装する側が付ける
+pub service Upstream {
+    fn open(endpoint: str, body: str) -> Opened;
+    fn read() -> Chunk;
+}
+
+pub layer Relayed(settings: Settings): maat.app.Agent needs { Upstream } {
+    fn respond(request: maat.app.AgentRequest, emit: maat.app.AgentEvent -> ()) {
+        let held = ""
+        let after = ""
+        let outcome = try converse_relayed(settings, request, mut held, mut after, emit)
+        finish(move outcome, mut held, mut after, emit)
+    }
+}
+
+priv fn converse_relayed(
+    settings: Settings,
+    request: maat.app.AgentRequest,
+    mut held: str,
+    mut after: str,
+    emit: maat.app.AgentEvent -> (),
+) needs { Upstream } fails { Broken } {
+    match Upstream.open(settings.endpoint, request_body(settings, request)) {
+        .Unreachable(detail) => fail broken(.Unreachable(scrubbed(detail, settings))),
+        .TimedOut => fail broken(.TimedOut),
+        .Answered(code) => {
+            if code < 200 || code > 299 { fail refused_status(code, refusal_text(settings), settings) }
+        },
+    }
+    let parser = http.SseParser.new()
+    let draft = Draft { calls: [], finish: "" }
+    let received: u64 = 0
+    let done = false
+    while !done {
+        let bytes = match Upstream.read() {
+            .Bytes(found) => found.clone(),
+            .End => fail broken(.Unterminated),
+            .Interrupted(detail) => fail broken(.Interrupted(scrubbed(detail, settings))),
+            .TimedOut => fail broken(.TimedOut),
+        }
+        received += bytes.len()
+        if received > settings.limits.body_bytes { fail broken(.TooLarge) }
+        let at: u64 = 0
+        while !done && at < bytes.len() {
+            let stepped = parser.step(bytes.view_of(), mut at) catch {
+                _bad => fail broken(.Malformed("SSE の形式が正しくありません")),
+            }
+            let .Some(event) = stepped else { break }
+            if event.data == END_OF_STREAM {
+                done = true
+            } else if !event.data.is_empty() {
+                draft = take(move draft, event.data, settings, mut held, mut after, emit)?
+            }
+        }
+    }
+    settle(draft, request, settings, mut held, mut after, emit)?
+}
+
+priv fn refusal_text(settings: Settings) -> str needs { Upstream } {
+    let body: Vec<u8> = []
+    while body.len() < settings.limits.body_bytes {
+        let .Bytes(found) = Upstream.read() else { break }
+        for byte in found { body.push(byte) }
+    }
+    std.bytes.to_str(body) ?? ""
+}
