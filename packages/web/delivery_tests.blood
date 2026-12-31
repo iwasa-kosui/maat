@@ -19,6 +19,7 @@ const idle = d.idle();
 const sending = d.dispatch(idle, open, message, asked);
 const accepted = d.accept(sending);
 const offline = d.reject(sending, new Error("サーバーに接続できません"));
+const stored = d.reject(sending, Object.assign(new Error("保存できません"), { status: 503, code: "store-busy" }));
 const refused = d.reject(sending, Object.assign(new Error("論点が変わりました"), { code: "question-changed" }));
 const editing = d.startEdit(offline, open, false);
 const states = { idle, sending, accepted, offline, refused, editing };
@@ -27,7 +28,8 @@ for (const [name, state] of Object.entries(states)) states["halted-" + name] = d
 assert.deepEqual({ ...idle }, { kind: "idle", halted: false });
 assert.deepEqual({ ...sending }, { kind: "sending", halted: false, ...message, shown: asked, accepted: false });
 assert.equal(accepted.accepted, true);
-assert.deepEqual({ ...offline }, { kind: "failed", halted: false, ...message, reason: "サーバーに接続できません", resendable: true });
+assert.deepEqual({ ...offline }, { kind: "failed", halted: false, ...message, unanswered: true, reason: "サーバーに接続できません", resendable: true });
+assert.deepEqual({ ...stored }, { kind: "failed", halted: false, ...message, reason: "保存できません", resendable: true });
 assert.equal(refused.resendable, false);
 assert.equal(refused.reason, "論点が変わりました");
 for (const [status, resendable] of [["question-closed", false], ["question-changed", false], ["busy", true], ["store-busy", true], ["restart", true]]) {
@@ -103,6 +105,44 @@ assert.equal(d.addresseeTyped("", "r1", listed), "");
 assert.equal(d.stillLatest("r1", { key: "r1" }), "r1");
 for (const latest of [{ key: "r2" }, null, undefined]) assert.equal(d.stillLatest("r1", latest), "");
 assert.equal(d.stillLatest("", { key: "" }), "");
+
+const dated = d.dispatch(idle, open, { ...message, after: "m1" }, asked);
+const lost = d.restore(d.pack(dated));
+assert.deepEqual({ ...lost }, { kind: "unconfirmed", halted: false, ...message, after: "m1" });
+assert.deepEqual([d.canSend(lost, open), d.canResend(lost, open), d.canDiscard(lost), d.canDecide(lost, open)], [false, false, false, false]);
+assert.equal(d.pack(idle), null);
+assert.equal(d.pack(d.accept(dated)), null);
+
+const before = { id: "m1", speaker: "person", text: "本文" };
+const recordedAfter = [before, { id: "m2", speaker: "person", text: "本文" }];
+assert.equal(d.reconcile(lost, recordedAfter, false).kind, "idle");
+assert.equal(d.reconcile(lost, recordedAfter, true).kind, "idle");
+assert.equal(d.reconcile(lost, [before], true), lost);
+for (const messages of [[before], [before, { id: "m2", speaker: "agent", text: "本文" }], [{ id: "m9", speaker: "person", text: "本文" }], []]) {
+  const found = d.reconcile(lost, messages, false);
+  assert.deepEqual([found.kind, found.resendable, found.interrupted, found.after], ["failed", true, true, "m1"]);
+  assert.equal(d.reconcile(found, messages, false), found);
+  assert.equal(d.reconcile(found, recordedAfter, false).kind, "idle");
+}
+const first = d.restore(d.pack(d.dispatch(idle, open, { ...message, after: "" }, asked)));
+assert.equal(d.reconcile(first, [before], false).kind, "idle");
+for (const state of [idle, sending, offline, editing]) assert.equal(d.reconcile(state, recordedAfter, false), state);
+
+assert.equal(d.resend(offline, open, asked, "m2").after, "m2");
+const reloaded = (state) => d.restore(JSON.parse(JSON.stringify(d.pack(state))));
+for (const state of [stored, d.startEdit(stored, open, false)]) assert.deepEqual(reloaded(state), state);
+for (const state of [offline, refused]) {
+  const found = reloaded(state);
+  assert.deepEqual([found.kind, found.body, found.reason, found.resendable, found.interrupted], ["failed", state.body, state.reason, state.resendable, true]);
+  assert.equal(d.reconcile(found, recordedAfter, false).kind, "idle");
+  assert.equal(d.reconcile(state, recordedAfter, false), state);
+}
+assert.equal(reloaded(editing).failure.interrupted, true);
+for (const broken of [null, {}, { kind: "failed" }, { ...message, kind: "failed" }, { ...message, kind: "editing" }, { ...message, kind: "other" }]) {
+  assert.equal(d.restore(broken).kind, "idle");
+}
+assert.equal(d.baselineOf(recordedAfter), "m2");
+assert.equal(d.baselineOf([]), "");
 
 assert.equal(d.answering(sending, "q1"), true);
 assert.equal(d.answering(sending, "q2"), false);

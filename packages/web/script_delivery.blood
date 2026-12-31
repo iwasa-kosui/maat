@@ -1,6 +1,7 @@
 namespace maat.web
 
 priv const DELIVERY_JS: str = r##"const UNRESENDABLE = ["question-changed", "question-closed"];
+const UNCONFIRMED = "再読み込みの前に送信した発言を、チャットの記録で確認できませんでした";
 
 export const idle = () => Object.freeze({ kind: "idle", halted: false });
 
@@ -51,11 +52,13 @@ export const addresseeTyped = (painted, closedList, latest) =>
 
 const rest = (state) => Object.freeze({ kind: "idle", halted: state.halted });
 
-const sending = (state, { body, conversation, posed, asked }, shown) =>
-  Object.freeze({ kind: "sending", halted: state.halted, body, conversation, posed, asked, shown, accepted: false });
+const since = (after) => (after === undefined ? {} : { after });
 
-const failed = (state, { body, conversation, posed, asked }, reason, resendable) =>
-  Object.freeze({ kind: "failed", halted: state.halted, body, conversation, posed, asked, reason, resendable });
+const sending = (state, { body, conversation, posed, asked, after }, shown) =>
+  Object.freeze({ kind: "sending", halted: state.halted, body, conversation, posed, asked, ...since(after), shown, accepted: false });
+
+const failed = (state, { body, conversation, posed, asked, after, interrupted, unanswered }, reason, resendable) =>
+  Object.freeze({ kind: "failed", halted: state.halted, body, conversation, posed, asked, ...since(after), ...(interrupted ? { interrupted } : {}), ...(unanswered ? { unanswered } : {}), reason, resendable });
 
 export function dispatch(state, facts, message, shown) {
   const outgoing = state.kind === "editing" ? { ...message, posed: state.posed, asked: state.asked } : message;
@@ -64,12 +67,13 @@ export function dispatch(state, facts, message, shown) {
   return state;
 }
 
-export const resend = (state, facts, shown) => (canResend(state, facts) ? sending(state, state, shown) : state);
+export const resend = (state, facts, shown, after) =>
+  canResend(state, facts) ? sending(state, { ...state, ...since(after) }, shown) : state;
 
 export const accept = (state) => (state.kind === "sending" ? Object.freeze({ ...state, accepted: true }) : state);
 
 export const reject = (state, error) =>
-  state.kind === "sending" ? failed(state, state, error.message, !UNRESENDABLE.includes(error.code)) : state;
+  state.kind === "sending" ? failed(state, { ...state, unanswered: !error.status }, error.message, !UNRESENDABLE.includes(error.code)) : state;
 
 export const finish = (state, busy) => (state.kind === "sending" && state.accepted && !busy ? rest(state) : state);
 
@@ -92,4 +96,43 @@ export const stopEdit = (state) =>
 export const discard = (state) => (canDiscard(state) ? rest(state) : state);
 
 export const halt = (state) => Object.freeze({ ...state, halted: true });
+
+export const baselineOf = (messages) => messages.at(-1)?.id || "";
+
+const recorded = (messages, { body, after }) => {
+  const from = after ? messages.findIndex((message) => message.id === after) + 1 : 0;
+  if (after && !from) return false;
+  return messages.slice(from).some((message) => message.speaker === "person" && message.text === body);
+};
+
+export function reconcile(state, messages, busy) {
+  if (state.kind !== "unconfirmed" && !(state.kind === "failed" && state.interrupted)) return state;
+  if (recorded(messages, state)) return rest(state);
+  if (state.kind === "failed" || busy) return state;
+  return failed(state, { ...state, interrupted: true }, UNCONFIRMED, true);
+}
+
+export function pack(state) {
+  if (state.kind === "idle" || (state.kind === "sending" && state.accepted)) return null;
+  const { kind, body, conversation, posed, asked, after } = state;
+  const words = { body, conversation, posed, asked, after };
+  if (kind === "failed") {
+    return { kind, ...words, reason: state.reason, resendable: state.resendable, interrupted: Boolean(state.interrupted || state.unanswered) };
+  }
+  if (kind === "editing") return { kind, ...words, failure: pack(state.failure) };
+  return { kind: "sending", ...words };
+}
+
+export function restore(saved) {
+  if (!["body", "conversation", "posed", "asked"].every((name) => typeof saved?.[name] === "string")) return idle();
+  const { kind, body, conversation, posed, asked, after, reason } = saved;
+  const message = { body, conversation, posed, asked, ...since(typeof after === "string" ? after : undefined) };
+  if (kind === "sending") return Object.freeze({ kind: "unconfirmed", halted: false, ...message });
+  if (kind === "failed" && typeof reason === "string") {
+    return failed(idle(), { ...message, interrupted: saved.interrupted === true }, reason, saved.resendable === true);
+  }
+  if (kind !== "editing") return idle();
+  const failure = restore(saved.failure);
+  return failure.kind === "failed" ? Object.freeze({ kind, halted: false, ...message, failure }) : idle();
+}
 "##

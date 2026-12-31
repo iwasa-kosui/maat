@@ -6,7 +6,8 @@ import { fit, highlight, renderHead, renderReview, renderStage } from "./center.
 import { renderCard, renderHistory, renderRecords } from "./chat.js";
 import { renderUnsent } from "./unsent.js";
 import { confirms, focusModel, holding, identityOf, INLINE, outsideOf, place, priorOf, renderDrafts, renderFocus, renderHeld, subjectOf, superseded, tracked, unplace } from "./focus.js";
-import { accept, addresseeOf, addresseeOfList, addresseeShown, addresseeTyped, canCancel, canDecide, canSend, canType, discard, dispatch, factsOf, finish, halt, idle, reject, resend, startEdit, stillLatest, stopEdit } from "./delivery.js";
+import { accept, addresseeOf, addresseeOfList, addresseeShown, addresseeTyped, baselineOf, canCancel, canDecide, canSend, canType, discard, dispatch, factsOf, finish, halt, idle, reconcile, reject, resend, startEdit, stillLatest, stopEdit } from "./delivery.js";
+import { chatOf, cleared, dropChat, enterChat, FIRST_CHAT, keepChat, packBook, silent, unpackBook } from "./chats.js";
 import { heading, renderList, renderMenu, renderPhases } from "./menu.js";
 import { editOf, reviewDrafts } from "./review.js";
 import { deviationsOf, forgetReasons, importRequest, renderConstraints } from "./constraints.js";
@@ -16,9 +17,11 @@ import { untouched } from "./estimate.js";
 const $ = (id) => document.getElementById(id);
 const PAGES = ["questions", "constraints", "models", "phase", "records", "history"];
 const CLOSED_QUESTIONS = "maat.closedQuestions";
-const CLOSED_LIST = "maat.closedList";
+const CHATS = "maat.chats";
+const OPENED_CHAT = "maat.chat";
 const CLOSED_LIMIT = 50;
 let state = null;
+let loaded = "";
 let plan = null;
 let content = { kind: "loading" };
 let contentVersion = -1;
@@ -33,7 +36,24 @@ let spoken = null;
 let width = 0;
 let alerted = { source: null, at: 0 };
 
-const silent = (reply = 0) => ({ reply, seq: 0, text: "", held: new Map() });
+function stored(key) {
+  try {
+    return sessionStorage.getItem(key) || "";
+  } catch {
+    return "";
+  }
+}
+
+function save(key, value) {
+  try {
+    if (value) sessionStorage.setItem(key, value);
+    else sessionStorage.removeItem(key);
+  } catch {
+    return;
+  }
+}
+
+let book = unpackBook(stored(CHATS));
 
 function storedClosed() {
   try {
@@ -56,25 +76,14 @@ function closeQuestion(key) {
   }
 }
 
-function storedList() {
-  try {
-    return sessionStorage.getItem(CLOSED_LIST) || "";
-  } catch {
-    return "";
-  }
-}
-
 function closeList(key) {
   if (!key) return;
   ui.closedList = key;
-  try {
-    sessionStorage.setItem(CLOSED_LIST, key);
-  } catch {
-    return;
-  }
+  persist();
 }
 
 const ui = {
+  conversation: FIRST_CHAT,
   questionId: "",
   view: { kind: "focus" },
   pick: null,
@@ -101,7 +110,7 @@ const ui = {
   confirm: null,
   review: null,
   closedQuestions: storedClosed(),
-  closedList: storedList(),
+  closedList: "",
   emptied: false,
   taken: null,
   redrafted: null,
@@ -162,10 +171,28 @@ function fail(error, source = "operation") {
   if (error?.code === "restart") deliver(halt(ui.delivery));
 }
 
+const live = () => ({ delivery: ui.delivery, draft: $("message").value, closedList: ui.closedList });
+
+function persist() {
+  book = keepChat(book, ui.conversation, live());
+  save(CHATS, packBook(book));
+}
+
 function deliver(next, draw = paint) {
   ui.delivery = next;
+  persist();
   return draw();
 }
+
+const deliveryOf = (chat) => (chat === ui.conversation ? ui.delivery : enterChat(book, chat, ui.delivery.halted).delivery);
+
+function deliverTo(chat, next) {
+  if (chat === ui.conversation) return deliver(next);
+  book = keepChat(book, chat, { ...chatOf(book, chat), delivery: next });
+  save(CHATS, packBook(book));
+}
+
+const ready = () => loaded === ui.conversation;
 
 const facts = () => factsOf(state.agent, ui.working);
 
@@ -248,7 +275,7 @@ function focused() {
 }
 
 function paint() {
-  if (!state) return;
+  if (!ready()) return;
   const model = focused();
   const away = ui.view.kind !== "focus";
   ui.addressee = away ? "" : addresseeShown(model, state.focus.asked, ui.closedList);
@@ -361,31 +388,38 @@ function paintComposer() {
   $("partner").textContent = ui.agent ? ui.agent.label + " · " + ui.agent.destination : "";
 }
 
+function dressSend(stops) {
+  const button = $("send");
+  const mode = stops ? "stop" : "up";
+  if (button.dataset.mode === mode) return;
+  button.dataset.mode = mode;
+  button.replaceChildren(icon(mode));
+  button.setAttribute("aria-label", stops ? "中止" : "送信");
+  button.title = stops ? "中止" : "";
+}
+
 // 中止に対応する相手の応答中は、送信のボタンを中止のボタンにする
 function paintSend() {
   const button = $("send");
   const stops = state.agent.busy && ui.agent?.partner === "claude";
-  const mode = stops ? "stop" : "up";
   if (!state.agent.busy) ui.stopping = false;
-  if (button.dataset.mode !== mode) {
-    button.dataset.mode = mode;
-    button.replaceChildren(icon(mode));
-    button.setAttribute("aria-label", stops ? "中止" : "送信");
-    button.title = stops ? "中止" : "";
-  }
+  dressSend(stops);
   button.disabled = stops ? !canCancel(ui.delivery) || ui.stopping : !canSend(ui.delivery, facts());
 }
 
 async function cancel(event) {
   if ($("send").dataset.mode !== "stop") return;
   event.preventDefault();
+  const chat = ui.conversation;
   ui.stopping = true;
   paint();
   try {
-    await post("/api/agent/cancel", {});
+    await post("/api/agent/cancel", { conversation: chat });
   } catch (error) {
-    ui.stopping = false;
-    fail(error);
+    if (chat === ui.conversation) {
+      ui.stopping = false;
+      fail(error);
+    }
   }
   await load();
 }
@@ -434,7 +468,7 @@ const retained = (settled) => settled.status === "switch-failed" || settled.stat
 
 // 論点と図を同時に置き換えるため、図は描画の前に読み込む
 async function prepare() {
-  if (!state || ui.view.kind !== "focus") return;
+  if (!ready() || ui.view.kind !== "focus") return;
   const figure = focused().figure;
   const room = figureRoom();
   const key = figure ? `${figure.query}|${room}|${state.version}` : "";
@@ -524,19 +558,21 @@ async function loadView() {
 function schedule() {
   clearTimeout(poll);
   // 完了の通知は未送信の上限を超えると失われるため、応答中は定期的にも取得する
-  if (state?.agent.busy || state?.agent.held || ui.delivery.kind === "sending") poll = setTimeout(load, 5000);
+  if (state && (!ready() || state.agent.busy || state.agent.held) || ui.delivery.kind === "sending") poll = setTimeout(load, 5000);
 }
 
 async function load() {
   const ticket = ++loads;
   const asked = ui.questionId;
+  const chat = ui.conversation;
   let next;
   let planned;
   try {
-    [next, planned] = await Promise.all([getState(asked), getPlan()]);
+    [next, planned] = await Promise.all([getState(chat, asked), getPlan()]);
   } catch (error) {
     if (ticket !== loads) return;
     if (error.code === "question-not-found") return forget(asked, error);
+    if (error.code === "conversation-not-found" && chat !== FIRST_CHAT) return abandon(chat, error);
     fail(error, "load");
     schedule();
     paint();
@@ -545,10 +581,12 @@ async function load() {
   if (ticket !== loads) return;
   if (alerted.source === "load") fail(null);
   const previous = state?.question?.id;
-  const topic = state?.focus.asked?.topic;
+  const topic = ready() ? state.focus.asked?.topic : "";
   if (topic && topic !== next.focus.asked?.topic) forgetReasons(ui, topic);
   state = next;
+  loaded = chat;
   plan = planned;
+  save(OPENED_CHAT, chat);
   adopt(state.agent);
   if (!state.agent.busy) ui.announced = null;
   if (state.question?.id !== previous) {
@@ -561,7 +599,8 @@ async function load() {
     followDraft(state.question?.draft);
   }
   report(state.agent);
-  const drawn = deliver(finish(ui.delivery, state.agent.busy), refresh);
+  const reconciled = reconcile(ui.delivery, state.conversation, state.agent.busy);
+  const drawn = deliver(finish(reconciled, state.agent.busy), refresh);
   schedule();
   await drawn;
   await loadView();
@@ -573,6 +612,62 @@ async function forget(asked, error) {
   ui.questionId = shown && asked !== shown ? shown : "";
   await load();
   return "missing";
+}
+
+function take(id) {
+  const chat = enterChat(book, id, ui.delivery.halted);
+  ui.conversation = id;
+  ui.delivery = chat.delivery;
+  ui.closedList = chat.closedList;
+  $("message").value = chat.draft;
+}
+
+function vacate() {
+  for (const id of ["past", "talk", "figure", "question", "review", "stage", "card", "held", "drafts", "unsent"]) render($(id), "away", () => []);
+  for (const id of ["held", "drafts", "unsent", "hint", "move", "beyond", "more", "screen"]) $(id).hidden = true;
+  $("focus").hidden = false;
+  $("app").toggleAttribute("data-away", false);
+  $("question").classList.remove("ask");
+  $("now").classList.remove("waiting");
+  delete $("figure").dataset.query;
+  $("figure").style.minHeight = "";
+  $("zoom").close();
+  $("announce").textContent = "";
+  dressSend(false);
+  $("send").disabled = true;
+  $("main").scrollTop = 0;
+  unplace();
+}
+
+function enter(id) {
+  take(id);
+  loaded = "";
+  Object.assign(ui, cleared());
+  content = { kind: "loading" };
+  views++;
+  figures++;
+  told = "";
+  spoken = null;
+  repliedAt = 0;
+  clearTimeout(poll);
+  if (!ui.delivery.halted) fail(null);
+  vacate();
+}
+
+export function openChat(id) {
+  if (id === ui.conversation) return Promise.resolve();
+  persist();
+  enter(id);
+  return load();
+}
+
+function abandon(chat, error) {
+  book = dropChat(book, chat);
+  save(CHATS, packBook(book));
+  save(OPENED_CHAT, "");
+  enter(FIRST_CHAT);
+  fail(error);
+  return load();
 }
 
 async function visit(id, view) {
@@ -634,37 +729,43 @@ async function operate(path, body, settles = true, refused = () => {}) {
   return done;
 }
 
-async function send(text, previous, { posed, addressee } = {}) {
+async function send(text, previous, { posed, addressee, chat = ui.conversation, after } = {}) {
   if (!text.trim()) return false;
+  const here = chat === ui.conversation && ready();
   const shown = previous === undefined ? focusModel(state, ui).asked : previous;
   const message = {
     body: text,
-    conversation: state.conversation_id,
-    posed: posed ?? shown?.posed ?? ui.review?.posed ?? "",
+    conversation: chat,
+    posed: posed ?? shown?.posed ?? (here ? ui.review?.posed : undefined) ?? "",
     asked: addressee ?? (previous === undefined ? addresseeTyped(ui.addressee, ui.closedList, state.focus.asked) : addresseeOf(previous)),
+    after: after ?? (here ? baselineOf(state.conversation) : ""),
   };
-  return transmit(dispatch(ui.delivery, facts(), message, shown));
+  const before = deliveryOf(chat);
+  const known = here ? facts() : factsOf({ configured: state.agent.configured, busy: false, held: "" }, ui.working);
+  return transmit(chat, before, dispatch(before, known, message, shown));
 }
 
-async function transmit(next) {
-  if (next === ui.delivery) return false;
+async function transmit(chat, before, next) {
+  if (next === before) return false;
   if (next.kind !== "sending") {
-    deliver(next);
+    deliverTo(chat, next);
     return false;
   }
-  fail(null);
-  Object.assign(ui, { announced: null, heard: true, dismissed: false, emptied: false, confirm: null, review: null, discarding: null, refocus: true, navOpen: false, view: { kind: "focus" } });
-  ui.stream = silent(ui.stream.reply);
-  deliver(next);
+  if (chat === ui.conversation) {
+    fail(null);
+    Object.assign(ui, { announced: null, heard: true, dismissed: false, emptied: false, confirm: null, review: null, discarding: null, refocus: true, navOpen: false, view: { kind: "focus" } });
+    ui.stream = silent(ui.stream.reply);
+  }
+  deliverTo(chat, next);
   let accepted = false;
   try {
     await post("/api/messages", { text: next.body, conversation: next.conversation, posed: next.posed || null, asked: next.asked });
     accepted = true;
-    deliver(accept(ui.delivery));
+    deliverTo(chat, accept(deliveryOf(chat)));
   } catch (error) {
-    deliver(reject(ui.delivery, error));
+    deliverTo(chat, reject(deliveryOf(chat), error));
     if (error.code === "restart") fail(error);
-    else if ($("alert").textContent === error.message) fail(null);
+    else if (chat === ui.conversation && $("alert").textContent === error.message) fail(null);
   }
   await load();
   return accepted;
@@ -677,6 +778,7 @@ const actions = {
     const box = $("message");
     const request = `決定事項「${title}」の実行タスクを作成してください`;
     box.value = box.value.trim() ? box.value + "\n" + request : request;
+    persist();
     back().then(() => box.focus());
   },
   async selectQuestion(id) {
@@ -877,14 +979,18 @@ const actions = {
     focused();
     if (!confirming || ui.confirm !== confirming || !canDecide(ui.delivery, facts())) return paint();
     const { asked, choice, reason, accepted } = confirming;
+    const chat = ui.conversation;
+    const addressed = addresseeOf(asked);
+    const after = baselineOf(state.conversation);
     ui.heard = true;
     const deviations = deviationsOf(ui, state, asked.topic, choice.draft.option);
     const done = await operate("/api/decide", { question: asked.topic, option: choice.draft.option, reason, accepted, deviations }, false);
     if (!done) return;
     forgetReasons(ui, asked.topic);
-    ui.confirm = null;
-    const addressee = stillLatest(addresseeOf(asked), state.focus.asked);
-    if (state.agent.configured) await send(`「${choice.label}」を採用しました。次に進んでください。`, asked, { addressee });
+    const here = chat === ui.conversation && ready();
+    if (here) ui.confirm = null;
+    const addressee = here ? stillLatest(addressed, state.focus.asked) : addressed;
+    if (state.agent.configured) await send(`「${choice.label}」を採用しました。次に進んでください。`, asked, { addressee, chat, after });
     else await refresh();
   },
   openDrafts() {
@@ -945,9 +1051,13 @@ const actions = {
       item.deviations = deviationsOf(ui, state, draft.question, draft.option);
       return item;
     });
+    const chat = ui.conversation;
+    const addressed = addresseeOfList(review);
+    const after = baselineOf(state.conversation);
     ui.faults.clear();
     ui.heard = true;
     const done = await operate("/api/confirm", { items }, false, (error) => {
+      if (chat !== ui.conversation) return;
       for (const failure of error.failures || []) ui.faults.set(failure.question, failure.message);
     });
     if (!done) {
@@ -959,12 +1069,14 @@ const actions = {
       forgetReasons(ui, draft.question);
     }
     if (review.key) closeQuestion(review.key);
-    ui.review = null;
-    ui.later.clear();
+    if (chat === ui.conversation) {
+      ui.review = null;
+      ui.later.clear();
+    }
     const what = drafts.length <= 3 ? drafts.map((draft) => `「${draft.title}」`).join("") : `${drafts.length}件の論点`;
     const next = review.next ? `次の工程の${review.next}に進んでください。` : "現在の工程を引き続き進めてください。";
-    const addressee = stillLatest(addresseeOfList(review), state.focus.asked);
-    if (state.agent.configured) return send(`${what}の決定案を確定しました。${next}`, null, { posed: review.posed || "", addressee });
+    const addressee = chat === ui.conversation && ready() ? stillLatest(addressed, state.focus.asked) : addressed;
+    if (state.agent.configured) return send(`${what}の決定案を確定しました。${next}`, null, { posed: review.posed || "", addressee, chat, after });
     await refresh();
   },
   resume(question) {
@@ -972,7 +1084,8 @@ const actions = {
     return send(`「${question.title}」の検討を再開します。`, null);
   },
   resendUnsent() {
-    return transmit(resend(ui.delivery, facts(), focusModel(state, ui).asked));
+    const next = resend(ui.delivery, facts(), focusModel(state, ui).asked, baselineOf(state.conversation));
+    return transmit(ui.conversation, ui.delivery, next);
   },
   editUnsent() {
     const box = $("message");
@@ -999,7 +1112,7 @@ async function submit(event) {
   event.preventDefault();
   const box = $("message");
   const text = box.value;
-  if (!text.trim() || !canSend(ui.delivery, facts())) return;
+  if (!ready() || !text.trim() || !canSend(ui.delivery, facts())) return;
   box.value = "";
   await send(text);
 }
@@ -1024,7 +1137,7 @@ function listen() {
     loadAgent();
     load();
   });
-  const elsewhere = (data) => data.conversation && data.conversation !== "main";
+  const elsewhere = (data) => data.conversation && data.conversation !== ui.conversation;
   source.addEventListener("text", (event) => {
     const data = JSON.parse(event.data);
     if (elsewhere(data)) return;
@@ -1054,7 +1167,7 @@ function listen() {
   // 利用者が求めた図は応答の中に出すので、応答中は画面を移さない
   source.addEventListener("shown", (event) => {
     const data = JSON.parse(event.data);
-    if (!elsewhere(data) && ui.delivery.kind !== "sending" && !state?.agent.busy) actions.showView(data.query);
+    if (!elsewhere(data) && ready() && ui.delivery.kind !== "sending" && !state.agent.busy) actions.showView(data.query);
   });
   source.addEventListener("done", async (event) => {
     if (elsewhere(JSON.parse(event.data))) return load();
@@ -1085,8 +1198,9 @@ INLINE.addEventListener("change", () => {
 });
 $("return").addEventListener("click", back);
 $("message").addEventListener("input", () => {
-  if (ui.delivery.kind === "editing" && !$("message").value) deliver(stopEdit(ui.delivery));
-  else if (ui.delivery.kind === "failed") paint();
+  if (ui.delivery.kind === "editing" && !$("message").value) return deliver(stopEdit(ui.delivery));
+  persist();
+  if (ui.delivery.kind === "failed") paint();
 });
 $("composer").addEventListener("submit", submit);
 $("message").addEventListener("keydown", (event) => {
@@ -1115,7 +1229,7 @@ document.addEventListener("keydown", (event) => {
 new ResizeObserver(() => {
   fit($("stage"));
   fit($("figure"));
-  if (!state || ui.view.kind !== "focus") return;
+  if (!ready() || ui.view.kind !== "focus") return;
   if (width === $("main").clientWidth) {
     place($("main"), $("now"), focused(), ui);
     signalBeyond();
@@ -1124,6 +1238,7 @@ new ResizeObserver(() => {
   width = $("main").clientWidth;
   refresh();
 }).observe($("main"));
+take(stored(OPENED_CHAT) || FIRST_CHAT);
 listen();
 load();
 "##
