@@ -1,0 +1,165 @@
+namespace maat.web
+
+priv const RULED_DECISIONS: str = """
+requirement extend-online "会員は、来館せずに貸出を延長したい" {
+  from member
+}
+
+constraint tls "TLS を求める" {
+  kind standard
+  source "架空の規格" section "1"
+  level should
+  unverified
+}
+
+question extension-scope "予約が入っている本の延長を認めるか" {
+  requirement extend-online
+  constraint tls
+  criterion fairness "予約者の待ち時間"
+  option reject "認めない" {
+    affects can-extend
+    assess fairness "予約者の待ち時間は延びない"
+  }
+  option allow-once "1回だけ認める" { affects can-extend, loan }
+}
+
+"""
+
+priv const DECIDE: str = "{\"version\":1,\"question\":\"extension-scope\",\"option\":\"allow-once\",\"reason\":\"手間を減らす\",\"accepted\":\"待ち時間が延びる\"}"
+
+priv const VERIFY: str = "{\"version\":2,\"constraint\":\"tls\"}"
+
+priv const EXEMPT: str = "{\"version\":3,\"question\":\"extension-scope\",\"constraint\":\"tls\",\"reason\":\"対象外の通信だけを扱う\"}"
+
+priv const SPEAK: str = "{\"text\":\"延長を認めるか\"}"
+
+priv fn posted(path: str, body: str) -> http.TestReq {
+    http.TestReq.post(path)
+        .host("127.0.0.1:4700")
+        .header("origin", "http://127.0.0.1:4700")
+        .header("content-type", "application/json")
+        .body_bytes(std.bytes.of_str(body))
+}
+
+priv fn fetched(path: str) -> http.TestReq { http.TestReq.get(path).host("127.0.0.1:4700") }
+
+priv fn status_of(request: http.TestReq) -> u32 needs { http.Exchange } { http.call_exchange(request).status.to_u32() }
+
+priv fn check_service() needs { http.Exchange } {
+    for path in ["/", "/assets/main.js", "/api/workspace", "/api/view?view=inconsistencies", "/api/plan", "/api/agent"] {
+        assert status_of(fetched(path)) == 200
+    }
+    assert status_of(posted("/mcp", "{\"jsonrpc\":\"2.0\",\"id\":1,\"method\":\"ping\"}")) == 200
+    assert status_of(posted("/api/constraint/preview", "{\"version\":1,\"source\":\"\"}")) != 403
+    for path in [
+        "/api/messages", "/api/decide", "/api/withdraw", "/api/reaffirm", "/api/reopen", "/api/confirm",
+        "/api/discard", "/api/undo", "/api/constraint/add", "/api/constraint/verify", "/api/constraint/remove",
+        "/api/constraint/exempt", "/api/constraint/revoke", "/api/constraint/import", "/api/task/status",
+        "/api/task/schedule", "/api/agent/cancel",
+    ] {
+        assert status_of(posted(path, "{}")) == 403
+    }
+    assert status_of(posted("/api/decide", DECIDE)) == 403
+    assert status_of(posted("/api/constraint/verify", "{\"version\":1,\"constraint\":\"tls\"}")) == 403
+    assert status_of(posted("/api/constraint/exempt", EXEMPT)) == 403
+    assert status_of(posted("/api/messages", SPEAK)) == 403
+    let state = http.call_exchange(fetched("/api/workspace"))
+    assert (std.bytes.to_str(state.body.view_of()) ?? "").contains("\"version\":1")
+}
+
+priv fn check_person() needs { http.Exchange } {
+    assert status_of(posted("/api/decide", DECIDE)) == 200
+    assert status_of(posted("/api/constraint/verify", VERIFY)) == 200
+    assert status_of(posted("/api/constraint/exempt", EXEMPT)) == 200
+    assert status_of(posted("/api/messages", SPEAK)) == 503
+}
+
+test "a service reads and connects an agent, but cannot decide, verify, exempt or speak" {
+    provide { std.sys.Host } {
+        let temp = std.r#test.TempDir.with_prefix("maat-web-service")?
+        let root = temp.path()
+        defer std.r#test.TempDir.close_quiet(move temp)
+        seed(root, RULED_DECISIONS, LIBRARY_RDRA)?
+        provide { maat.storage.Directory(root) } {
+            provide { maat.storage.SystemTime, maat.storage.RandomIds, maat.storage.TurnLog(root), maat.storage.ShortPause } {
+                provide {
+                    maat.app.AgentDesk.Live,
+                    maat.app.HostedAgent.None(.Disabled),
+                    maat.app.HostedTurns.Live,
+                    LiveChatDesk,
+                    Outbox,
+                    HubFeed,
+                    MaatExchange(site_of(false).serving(.Service))
+                } {
+                    check_service()
+                }
+            }
+        }
+    }
+}
+
+test "a person decides, verifies and exempts as before" {
+    provide { std.sys.Host } {
+        let temp = std.r#test.TempDir.with_prefix("maat-web-person")?
+        let root = temp.path()
+        defer std.r#test.TempDir.close_quiet(move temp)
+        seed(root, RULED_DECISIONS, LIBRARY_RDRA)?
+        provide { maat.storage.Directory(root) } {
+            provide { maat.storage.SystemTime, maat.storage.RandomIds, maat.storage.TurnLog(root), maat.storage.ShortPause } {
+                provide {
+                    maat.app.AgentDesk.Live,
+                    maat.app.HostedAgent.None(.Disabled),
+                    maat.app.HostedTurns.Live,
+                    LiveChatDesk,
+                    Outbox,
+                    HubFeed,
+                    MaatExchange(site_of(false))
+                } {
+                    check_person()
+                }
+            }
+        }
+    }
+}
+
+test "routes that are not mapped are treated as judging, and reading routes as viewing" {
+    for route in [ROUTE_PAGE, ROUTE_ASSET, ROUTE_STATE, ROUTE_VIEW, ROUTE_EVENTS, ROUTE_PLAN, ROUTE_AGENT, ROUTE_PREVIEW] {
+        assert operation_of(route) == .View
+    }
+    assert operation_of(ROUTE_MCP) == .ConnectAgent
+    assert operation_of(ROUTE_MESSAGE) == .Converse
+    assert operation_of(ROUTE_DECIDE) == .Judge
+    assert operation_of(1000) == .Judge
+}
+
+test "only claims of a signed-in user identify a person, and unreadable claims are refused" {
+    let person: maat.core.Principal = .Person
+    let service: maat.core.Principal = .Service
+    assert principal_of_claims("{\"email\":\"a@example.com\",\"sub\":\"u1\",\"aud\":[\"x\"],\"exp\":1}")? == person
+    for claims in [
+        "{}",
+        "{\"common_name\":\"id.access\",\"sub\":\"\"}",
+        "{\"email\":\"a@example.com\",\"sub\":\"u1\",\"common_name\":\"id.access\"}",
+        "{\"email\":\"a@example.com\",\"sub\":\"u1\",\"common_name\":\"\"}",
+        "{\"email\":\"a@example.com\",\"sub\":\"\"}",
+        "{\"email\":\"\",\"sub\":\"u1\"}",
+        "{\"email\":\"a@example.com\"}",
+        "{\"sub\":\"u1\"}",
+    ] {
+        assert principal_of_claims(claims)? == service
+    }
+    for claims in ["", "[]", "null", "\"person\"", "{\"email\":1,\"sub\":\"u1\"}"] {
+        assert (try principal_of_claims(claims)).is_err()
+    }
+}
+
+test "abandoning a reply leaves no utterance waiting for an answer" {
+    provide { LiveChatDesk, Outbox } {
+        assert ChatDesk.claim()
+        ChatDesk.submit(spoken("p1", 1, .Person, "延長を見直したい")?)
+        abandon("失敗しました")
+        assert ChatDesk.take().is_none()
+        assert !ChatDesk.status().busy
+        assert ChatDesk.status().failure == "失敗しました"
+    }
+}

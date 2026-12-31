@@ -1,0 +1,99 @@
+namespace maat.worker
+
+// 文字列を返す関数は長さだけを返す。中身は直後の take で受け取る。-1 は値がないことを表す
+extern service Host {
+    fn take(mut out: [u8]) = "maat_host_take"
+    fn read(name: [u8]) -> i32 = "maat_host_read"
+    fn write(name: [u8], text: [u8]) = "maat_host_write"
+    fn append(name: [u8], line: [u8]) = "maat_host_append"
+    fn line(name: [u8], number: u64) -> i32 = "maat_host_line"
+    fn reserve() -> u32 = "maat_host_reserve"
+    fn release() = "maat_host_release"
+    fn now() -> u64 = "maat_host_now"
+    fn today() -> i32 = "maat_host_today"
+    fn identifier() -> i32 = "maat_host_identifier"
+    fn recall() -> i32 = "maat_host_recall"
+    fn remember(desk: [u8]) = "maat_host_remember"
+    fn publish(event: [u8], data: [u8]) = "maat_host_publish"
+    fn respond(status: u32, headers: [u8], body: [u8]) = "maat_host_respond"
+    // この2つは JSPI で停止し、応答が届くと再開する
+    fn open(endpoint: [u8], body: [u8]) -> i32 = "maat_host_open"
+    fn chunk() -> i32 = "maat_host_chunk"
+    fn recall_failure() -> i32 = "maat_host_failure"
+}
+
+priv const TIMED_OUT: i32 = -2
+priv const FAILED: i32 = -3
+
+priv fn taken(length: i32) -> Vec<u8> needs { Host } {
+    if length <= 0 { return [] }
+    let out: Vec<u8> = Vec.filled(length.to_u64(), 0)
+    Host.take(mut out)
+    out
+}
+
+priv fn taken_text(length: i32) -> str needs { Host } { std.bytes.to_str(taken(length)) ?? "" }
+
+priv layer HostShelf: maat.storage.Shelf needs { Host } {
+    fn read(name: str) -> Option<Vec<u8>> {
+        let length = Host.read(std.bytes.of_str(name))
+        if length < 0 { return .None }
+        .Some(taken(length))
+    }
+    fn write(name: str, text: str) { Host.write(std.bytes.of_str(name), std.bytes.of_str(text)) }
+    fn append(name: str, line: str) { Host.append(std.bytes.of_str(name), std.bytes.of_str(line)) }
+    fn line(name: str, number: u64) -> Option<Vec<u8>> {
+        let length = Host.line(std.bytes.of_str(name), number)
+        if length < 0 { return .None }
+        .Some(taken(length))
+    }
+    fn reserve() -> bool { Host.reserve() == 1 }
+    fn release() { Host.release() }
+}
+
+priv layer HostTime: maat.app.Timekeeper needs { Host } {
+    fn now() -> maat.core.Timestamp { maat.core.Timestamp.from_millis(Host.now()) }
+    fn today() -> maat.plan.Date fails { maat.app.StoreError } {
+        maat.plan.Date.parse(taken_text(Host.today())) catch {
+            _invalid => fail maat.app.StoreError.Unavailable { path: "clock", detail: "the date is outside 1970 to 2199" },
+        }
+    }
+}
+
+priv layer HostIds: maat.app.Identifiers needs { Host } {
+    fn next_message_id() -> maat.app.MessageId fails { maat.app.StoreError } {
+        maat.app.MessageId.from_str(taken_text(Host.identifier()))
+    }
+}
+
+// 停止している間は、別のインスタンスが対話の状態を読み書きする
+priv layer HostUpstream: maat.litellm.Upstream needs { Host, maat.web.ChatDesk, maat.web.Mailbag } {
+    fn open(endpoint: str, body: str) -> maat.litellm.Opened {
+        settle_desk()
+        let status = Host.open(std.bytes.of_str(endpoint), std.bytes.of_str(body))
+        resume_desk()
+        if status == TIMED_OUT { return .TimedOut }
+        if status < 0 { return .Unreachable(taken_text(Host.recall_failure())) }
+        .Answered(status.to_u64())
+    }
+    fn read() -> maat.litellm.Chunk {
+        settle_desk()
+        let length = Host.chunk()
+        // 次の呼び出しが受け渡しの内容を置き換えるので、先に受け取る
+        let bytes = taken(length)
+        resume_desk()
+        if length == TIMED_OUT { return .TimedOut }
+        if length == FAILED { return .Interrupted(taken_text(Host.recall_failure())) }
+        if length < 0 { return .End }
+        .Bytes(bytes)
+    }
+}
+
+priv fn resume_desk() needs { Host, maat.web.ChatDesk } { maat.web.ChatDesk.restore(taken_text(Host.recall())) }
+
+priv fn settle_desk() needs { Host, maat.web.ChatDesk, maat.web.Mailbag } {
+    Host.remember(std.bytes.of_str(maat.web.ChatDesk.saved()))
+    for frame in maat.web.Mailbag.collect() {
+        Host.publish(std.bytes.of_str(frame.event), std.bytes.of_str(frame.data))
+    }
+}

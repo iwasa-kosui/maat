@@ -31,7 +31,7 @@ maat の名前は、エジプト神話で心臓を羽根と天秤にかける女
 利用者は、このリポジトリの直下で次のコマンドを実行します。
 
 ```sh
-blood build maat.web.main -o "$HOME/.local/bin/maat"
+blood build maat.server.main -o "$HOME/.local/bin/maat"
 mkdir -p ~/my-service
 "$HOME/.local/bin/maat" ~/my-service
 ```
@@ -41,6 +41,8 @@ LiteLLM を使う利用者は、環境変数 `MAAT_LITELLM_MODEL` を指定し�
 maat は http://127.0.0.1:4700 で待ち受けます。
 利用者は `--port` でポートを変更できます。
 利用者は Ctrl-C で maat を終了します。
+
+Cloudflare で動かす手順は [cloudflare/README.md](cloudflare/README.md) にあります。
 
 ## 環境変数
 

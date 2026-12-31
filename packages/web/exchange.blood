@@ -32,10 +32,15 @@ priv const MAX_BODY_BYTES: u64 = 65_536
 // http の上限で断る応答にはヘッダーを付けられないので、上限は check_head で判定する
 priv const TRANSPORT_BODY_BYTES: u64 = 1_048_576
 
-priv struct Site {
-    project: str
-    configured: bool
-    hint: str
+pub struct Site {
+    pub project: str
+    pub configured: bool
+    pub hint: str
+    pub principal: maat.core.Principal
+}
+
+pub fn Site.serving(site: Site, principal: maat.core.Principal) -> Site {
+    Site { project: site.project.clone(), configured: site.configured, hint: site.hint.clone(), principal }
 }
 
 @derive(std.Json)
@@ -71,68 +76,81 @@ priv fn add_post(mut b: http.RouterBuilder, path: str, route: u32) fails { http.
     b.add_with_plan(http.Method.Post, path, route, http.BodyPlan.Buffer { max_bytes: .Some(TRANSPORT_BODY_BYTES) })?
 }
 
-priv layer MaatExchange(site: Site): http.Exchange
+pub layer MaatExchange(site: Site): http.Exchange
     needs { ChatDesk, http.SseHub, maat.app.HostedAgent, maat.app.HostedTurns, maat.app.AgentDesk, maat.app.ReplyFeed, maat.app.Backoff, maat.app.ModelStore, maat.app.HistoryStore, maat.app.ConversationStore, maat.app.TurnStore, maat.app.Timekeeper, maat.app.Identifiers, std.sys.Clock }
 {
-    let cache: std.sync.Shared<std.sync.Mutex<Map<u64, Described>>> = std.sync.Shared.new_mutex<Map<u64, Described>>(Map.new())
+    fn routes(mut b: http.RouterBuilder) fails { http.RouteConflict } { add_routes(mut b)? }
 
-    fn routes(mut b: http.RouterBuilder) fails { http.RouteConflict } {
-        add_get(mut b, "/", ROUTE_PAGE)?
-        add_get(mut b, "/assets/{name}", ROUTE_ASSET)?
-        add_get(mut b, "/api/workspace", ROUTE_STATE)?
-        add_get(mut b, "/api/view", ROUTE_VIEW)?
-        add_get(mut b, "/api/events", ROUTE_EVENTS)?
-        add_post(mut b, "/api/messages", ROUTE_MESSAGE)?
-        add_post(mut b, "/api/decide", ROUTE_DECIDE)?
-        add_post(mut b, "/api/withdraw", ROUTE_WITHDRAW)?
-        add_post(mut b, "/api/reaffirm", ROUTE_REAFFIRM)?
-        add_post(mut b, "/api/reopen", ROUTE_REOPEN)?
-        add_post(mut b, "/api/confirm", ROUTE_CONFIRM)?
-        add_post(mut b, "/api/discard", ROUTE_DISCARD)?
-        add_post(mut b, "/api/undo", ROUTE_UNDO)?
-        add_post(mut b, "/api/constraint/add", ROUTE_CONSTRAINT_ADD)?
-        add_post(mut b, "/api/constraint/verify", ROUTE_CONSTRAINT_VERIFY)?
-        add_post(mut b, "/api/constraint/remove", ROUTE_CONSTRAINT_REMOVE)?
-        add_post(mut b, "/api/constraint/exempt", ROUTE_EXEMPT)?
-        add_post(mut b, "/api/constraint/revoke", ROUTE_REVOKE)?
-        add_post(mut b, "/api/constraint/import", ROUTE_IMPORT)?
-        add_post(mut b, "/api/constraint/preview", ROUTE_PREVIEW)?
-        add_get(mut b, "/api/plan", ROUTE_PLAN)?
-        add_post(mut b, "/api/task/status", ROUTE_TASK_STATUS)?
-        add_post(mut b, "/api/task/schedule", ROUTE_TASK_SCHEDULE)?
-        add_post(mut b, "/api/agent/cancel", ROUTE_CANCEL)?
-        add_get(mut b, "/api/agent", ROUTE_AGENT)?
-        add_post(mut b, "/mcp", ROUTE_MCP)?
-    }
-
-    fn check_head(meta: http.RequestMeta, req: http.Request) -> http.ExchangeHeadVerdict {
-        let limit = if meta.route_id == ROUTE_MCP { maat.mcp.MAX_BODY_BYTES } else { MAX_BODY_BYTES }
-        let checked = try require_bounded_body(req.header("content-length"), req.header("transfer-encoding"), limit)
-        match move checked {
-            .Ok(_) => .Proceed,
-            .Err(found) => .Reply(refusal_reply(found)),
-        }
-    }
+    fn check_head(meta: http.RequestMeta, req: http.Request) -> http.ExchangeHeadVerdict { head_verdict(meta, req) }
 
     fn handle(meta: http.RequestMeta, mut req: http.Request, _body: http.CompletedBody) -> http.Outcome {
-        let answered = try route(site, cache, meta, req)
-        match move answered {
-            .Ok(outcome) => outcome,
-            .Err(found) => .Reply(refusal_reply(found)),
-        }
+        outcome_of(site, meta, req)
     }
 
-    fn on_send(meta: http.RequestMeta, mut head: http.ResponseHead) {
-        harden(mut head)
-        if meta.route_id == ROUTE_EVENTS && head.status == 200 {
-            let _ = http.SseHub.subscribe(meta.conn_id, TOPIC)
-        }
+    fn on_send(meta: http.RequestMeta, mut head: http.ResponseHead) { sending(meta, mut head) }
+}
+
+priv fn add_routes(mut b: http.RouterBuilder) fails { http.RouteConflict } {
+    add_get(mut b, "/", ROUTE_PAGE)?
+    add_get(mut b, "/assets/{name}", ROUTE_ASSET)?
+    add_get(mut b, "/api/workspace", ROUTE_STATE)?
+    add_get(mut b, "/api/view", ROUTE_VIEW)?
+    add_get(mut b, "/api/events", ROUTE_EVENTS)?
+    add_post(mut b, "/api/messages", ROUTE_MESSAGE)?
+    add_post(mut b, "/api/decide", ROUTE_DECIDE)?
+    add_post(mut b, "/api/withdraw", ROUTE_WITHDRAW)?
+    add_post(mut b, "/api/reaffirm", ROUTE_REAFFIRM)?
+    add_post(mut b, "/api/reopen", ROUTE_REOPEN)?
+    add_post(mut b, "/api/confirm", ROUTE_CONFIRM)?
+    add_post(mut b, "/api/discard", ROUTE_DISCARD)?
+    add_post(mut b, "/api/undo", ROUTE_UNDO)?
+    add_post(mut b, "/api/constraint/add", ROUTE_CONSTRAINT_ADD)?
+    add_post(mut b, "/api/constraint/verify", ROUTE_CONSTRAINT_VERIFY)?
+    add_post(mut b, "/api/constraint/remove", ROUTE_CONSTRAINT_REMOVE)?
+    add_post(mut b, "/api/constraint/exempt", ROUTE_EXEMPT)?
+    add_post(mut b, "/api/constraint/revoke", ROUTE_REVOKE)?
+    add_post(mut b, "/api/constraint/import", ROUTE_IMPORT)?
+    add_post(mut b, "/api/constraint/preview", ROUTE_PREVIEW)?
+    add_get(mut b, "/api/plan", ROUTE_PLAN)?
+    add_post(mut b, "/api/task/status", ROUTE_TASK_STATUS)?
+    add_post(mut b, "/api/task/schedule", ROUTE_TASK_SCHEDULE)?
+    add_post(mut b, "/api/agent/cancel", ROUTE_CANCEL)?
+    add_get(mut b, "/api/agent", ROUTE_AGENT)?
+    add_post(mut b, "/mcp", ROUTE_MCP)?
+}
+
+priv fn head_verdict(meta: http.RequestMeta, req: http.Request) -> http.ExchangeHeadVerdict {
+    let limit = if meta.route_id == ROUTE_MCP { maat.mcp.MAX_BODY_BYTES } else { MAX_BODY_BYTES }
+    let checked = try require_bounded_body(req.header("content-length"), req.header("transfer-encoding"), limit)
+    match move checked {
+        .Ok(_) => .Proceed,
+        .Err(found) => .Reply(refusal_reply(found)),
+    }
+}
+
+priv fn outcome_of(
+    site: Site,
+    meta: http.RequestMeta,
+    req: http.Request,
+) -> http.Outcome
+    needs { ChatDesk, http.SseHub, maat.app.HostedAgent, maat.app.HostedTurns, maat.app.AgentDesk, maat.app.ReplyFeed, maat.app.Backoff, maat.app.ModelStore, maat.app.HistoryStore, maat.app.ConversationStore, maat.app.TurnStore, maat.app.Timekeeper, maat.app.Identifiers, std.sys.Clock }
+{
+    let answered = try route(site, meta, req)
+    match move answered {
+        .Ok(outcome) => outcome,
+        .Err(found) => .Reply(refusal_reply(found)),
+    }
+}
+
+priv fn sending(meta: http.RequestMeta, mut head: http.ResponseHead) needs { http.SseHub } {
+    harden(mut head)
+    if meta.route_id == ROUTE_EVENTS && head.status == 200 {
+        let _ = http.SseHub.subscribe(meta.conn_id, TOPIC)
     }
 }
 
 priv fn route(
     site: Site,
-    cache: std.sync.Shared<std.sync.Mutex<Map<u64, Described>>>,
     meta: http.RequestMeta,
     req: http.Request,
 ) -> http.Outcome
@@ -142,6 +160,7 @@ priv fn route(
     let host = require_local_host(req.header("host"))?
     if meta.match_status == 404 { fail refusal(404, "not-found", "該当する内容がありません") }
     if meta.match_status == 405 { fail refusal(405, "method", "この方法では要求できません") }
+    require_permitted(site.principal, operation_of(meta.route_id))?
     if meta.route_id == ROUTE_MCP { return .Reply(mcp_reply(host, req)?) }
     if meta.route_id == ROUTE_AGENT { return .Reply(partner_reply(site)) }
     if meta.route_id >= ROUTE_MESSAGE && meta.route_id != ROUTE_PLAN {
@@ -164,7 +183,7 @@ priv fn route(
                 selected = value.to_owned()
             }
         }
-        let state = try workspace_state(cache, site.project, selected, site.configured, site.hint)
+        let state = try workspace_state(site.project, selected, site.configured, site.hint)
         match move state {
             .Ok(found) => {
                 let .Some(shown) = found else { fail refusal(404, "question-not-found", "指定された論点が見つかりません") }

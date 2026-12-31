@@ -201,17 +201,7 @@ priv fn target_text(workspace: maat.workspace.Workspace, question: maat.core.Que
     .None
 }
 
-// 削除された対象の名前は、以前の版の記録から探す
-priv fn past_target_text(trail: maat.history.Trail, question: maat.core.QuestionId, target: maat.core.Target) -> str {
-    let count = trail.records().len()
-    for back in 0..count {
-        let index = count - 1 - back
-        let .Some(workspace) = workspace_of(trail.records()[index].after()) else { continue }
-        for entry in workspace.decisions().entries() {
-            if entry.question().id() != question { continue }
-            if target_text(workspace, entry.question(), target) is .Some(text) { return text.clone() }
-        }
-    }
+priv fn kind_word_of(target: maat.core.Target) -> str {
     match target {
         .Element(_) => "要素",
         .Question(_) => "論点の表示名",
@@ -223,15 +213,26 @@ priv fn past_target_text(trail: maat.history.Trail, question: maat.core.Question
     }.clone()
 }
 
+priv fn named_text(
+    workspace: maat.workspace.Workspace,
+    past: Map<str, str>,
+    question: maat.core.Question,
+    target: maat.core.Target,
+) -> str {
+    if target_text(workspace, question, target) is .Some(text) { return text.clone() }
+    if past.lookup(sought_key(question.id(), target)) is .Some(text) { return text.clone() }
+    kind_word_of(target)
+}
+
 priv fn cause_text(
     workspace: maat.workspace.Workspace,
-    trail: maat.history.Trail,
+    past: Map<str, str>,
     question: maat.core.Question,
     change: maat.core.Change,
 ) -> str {
     match change {
         .Changed(target) => {
-            let name = target_text(workspace, question, target) ?? past_target_text(trail, question.id(), target)
+            let name = named_text(workspace, past, question, target)
             if target is .Assumption(id) {
                 for assumption in question.assumptions() {
                     if assumption.id() == id && assumption.status() == .Falsified { return "${name}が誤りと判明しました" }
@@ -240,7 +241,7 @@ priv fn cause_text(
             "${name}が変更されました"
         },
         .Removed(target) => {
-            let name = target_text(workspace, question, target) ?? past_target_text(trail, question.id(), target)
+            let name = named_text(workspace, past, question, target)
             "${name}が削除されました"
         },
     }
@@ -255,7 +256,7 @@ priv fn wire_resolution(question: maat.core.Question, resolution: maat.core.Reso
     }
 }
 
-priv fn wire_question(workspace: maat.workspace.Workspace, trail: maat.history.Trail, entry: maat.core.Entry) -> WireQuestion {
+priv fn wire_question(workspace: maat.workspace.Workspace, past: Map<str, str>, entry: maat.core.Entry) -> WireQuestion {
     let question = entry.question()
     let id = question.id().to_owned()
     let options: Vec<WireOption> = []
@@ -288,7 +289,7 @@ priv fn wire_question(workspace: maat.workspace.Workspace, trail: maat.history.T
         .NeedsReview(state) => {
             resolution = .Some(wire_resolution(question, state.previous()))
             adopted = .Some(state.previous().adopted().to_owned())
-            cause = cause_text(workspace, trail, question, state.cause())
+            cause = cause_text(workspace, past, question, state.cause())
         },
         .Withdrawn(state) => withdrawn = state.reason().as_str().to_owned(),
     }
@@ -328,68 +329,32 @@ priv fn wire_question(workspace: maat.workspace.Workspace, trail: maat.history.T
     }
 }
 
-// 変更セットの内容は適用後に変わらないので、差分は連番ごとに1回だけ計算する。日付の表記は年が変わると変わる
-priv struct Described {
-    today: maat.plan.Date
-    origin: str
-    reason: str
-    summary: str
-    items: Vec<WireItem>
-}
-
-priv fn describe(trail: maat.history.Trail, number: u64, today: maat.plan.Date) -> Described {
-    let reason = ""
-    if trail.records()[number - 1].action().reason() is .Some(given) { reason = given.as_str().to_owned() }
-    let before = if number == 1 { maat.history.Sources.empty() } else { trail.records()[number - 2].after().to_owned() }
-    let items: Vec<WireItem> = []
-    if workspace_of(before) is .Some(old) && workspace_of(trail.records()[number - 1].after().to_owned()) is .Some(new) {
-        items = differences(old, new, today)
-    }
-    let origin = ""
-    if trail.records()[number - 1].action() is .SessionChange { .. } { origin = "Claude Code のセッション" }
-    Described { today: today.clone(), origin, reason, summary: summary_of(items), items }
-}
-
-priv fn described(
-    cache: std.sync.Shared<std.sync.Mutex<Map<u64, Described>>>,
-    trail: maat.history.Trail,
-    number: u64,
-    today: maat.plan.Date,
-) -> Described {
-    let kept = std.sync.Shared.with_mutex(cache, { mut found => {
-        let hit: Option<Described> = .None
-        if found.lookup(number) is .Some(value) && value.today == today { hit = .Some(value.clone()) }
-        hit
-    } })
-    if kept is .Some(value) { return value.clone() }
-    let value = describe(trail, number, today)
-    std.sync.Shared.with_mutex(cache, { mut found => found.insert(number, value.clone()) })
-    value
-}
-
 priv fn wire_change(
-    cache: std.sync.Shared<std.sync.Mutex<Map<u64, Described>>>,
     trail: maat.history.Trail,
     version: maat.history.Sequence,
     today: maat.plan.Date,
-) -> Option<WireChange> {
+) -> Option<WireChange> needs { maat.app.HistoryStore } fails { maat.app.AppError } {
     let number = version.to_u64()
-    if number == 0 || number > trail.records().len() { return .None }
-    let change = described(cache, trail, number, today)
+    if number == 0 || number > trail.headings().len() { return .None }
+    let change = described(number)?
     let undoable = false
     let undone = false
-    let checked = try trail.sources_to_undo(version)
+    let checked = try trail.undo_destination(version)
     match checked {
         .Ok(_) => undoable = true,
         .Err(refused) => undone = refused is .AlreadyUndone(_),
     }
+    let reason = ""
+    if trail.headings()[number - 1].action().reason() is .Some(given) { reason = given.as_str().to_owned() }
+    let origin = ""
+    if trail.headings()[number - 1].action() is .SessionChange { .. } { origin = "Claude Code のセッション" }
     .Some(WireChange {
         version: number,
-        at: trail.records()[number - 1].at().to_millis(),
-        origin: change.origin.clone(),
-        reason: change.reason.clone(),
+        at: trail.headings()[number - 1].at().to_millis(),
+        origin,
+        reason,
         summary: change.summary.clone(),
-        items: change.items.clone(),
+        items: dated(change.items, today),
         undoable,
         undone,
     })
@@ -397,13 +362,12 @@ priv fn wire_change(
 
 // 記録に失敗した応答の変更も取り消せるように、対話に結び付いていない変更セットを履歴から集める
 priv fn unrecorded_changes(
-    cache: std.sync.Shared<std.sync.Mutex<Map<u64, Described>>>,
     trail: maat.history.Trail,
     messages: Vec<maat.app.Message>,
     turns: Vec<maat.app.TurnRecord>,
     status: ChatStatus,
     today: maat.plan.Date,
-) -> Vec<WireChange> {
+) -> Vec<WireChange> needs { maat.app.HistoryStore } fails { maat.app.AppError } {
     let linked: Set<u64> = Set.new()
     for turn in turns {
         if !messages.any({ m => m.id() == turn.reply() }) { continue }
@@ -416,20 +380,19 @@ priv fn unrecorded_changes(
         if linked.contains(version.to_u64()) { continue }
         // 応答中の変更は、応答を記録するまで対話に結び付かない
         if status.busy && status.unrecorded.contains(version.to_u64()) { continue }
-        if wire_change(cache, trail, version, today) is .Some(change) { found.push(change.clone()) }
+        if wire_change(trail, version, today)? is .Some(change) { found.push(change.clone()) }
     }
     found
 }
 
 priv fn wire_message(
-    cache: std.sync.Shared<std.sync.Mutex<Map<u64, Described>>>,
     message: maat.app.Message,
     messages: Vec<maat.app.Message>,
     turns: Vec<maat.app.TurnRecord>,
     workspace: maat.workspace.Workspace,
     trail: maat.history.Trail,
     today: maat.plan.Date,
-) -> WireMessage {
+) -> WireMessage needs { maat.app.HistoryStore } fails { maat.app.AppError } {
     let changes: Vec<WireChange> = []
     let views: Vec<WireLink> = []
     let failure = ""
@@ -440,7 +403,7 @@ priv fn wire_message(
         for turn in turns {
             if turn.reply() != message.id() { continue }
             for version in turn.applied() {
-                if wire_change(cache, trail, version, today) is .Some(change) { changes.push(change.clone()) }
+                if wire_change(trail, version, today)? is .Some(change) { changes.push(change.clone()) }
             }
             for request in turn.views() {
                 views.push(WireLink { title: view_title(request, workspace), query: view_query(request) })
@@ -464,7 +427,6 @@ priv fn wire_message(
 }
 
 priv fn workspace_state(
-    cache: std.sync.Shared<std.sync.Mutex<Map<u64, Described>>>,
     project: str,
     selected: str,
     configured: bool,
@@ -503,10 +465,15 @@ priv fn workspace_state(
         }
     }
     if missing { return .None }
+    let selected_entry: Option<maat.core.Entry> = .None
+    if chosen < entries.len() { selected_entry = .Some(entries[chosen].clone()) }
+    let past = past_names(workspace, trail, selected_entry)?
     let question: Option<WireQuestion> = .None
-    if chosen < entries.len() { question = .Some(wire_question(workspace, trail, entries[chosen])) }
-    let unrecorded = unrecorded_changes(cache, trail, messages, turns, status, today)
-    let focus = wire_focus(workspace, trail, messages, turns, status.busy)
+    if chosen < entries.len() { question = .Some(wire_question(workspace, past, entries[chosen])) }
+    let unrecorded = unrecorded_changes(trail, messages, turns, status, today)?
+    let focus = wire_focus(workspace, trail, past, messages, turns, status.busy)
+    let conversation: Vec<WireMessage> = []
+    for message in messages { conversation.push(wire_message(message, messages, turns, workspace, trail, today)?) }
     .Some(WireState {
         project: project.clone(),
         version: snapshot.version().to_u64(),
@@ -514,7 +481,7 @@ priv fn workspace_state(
         question,
         elements: [wire_element(workspace, n.element().id()) for n in workspace.elements().nodes()],
         inconsistencies: workspace.inconsistencies().len(),
-        conversation: [wire_message(cache, m, messages, turns, workspace, trail, today) for m in messages],
+        conversation,
         agent: WireAgent {
             configured,
             hint: hint.clone(),
