@@ -49,7 +49,7 @@ pub fn Site.serving(site: Site, principal: maat.core.Principal) -> Site {
 @derive(std.Json)
 priv struct WireSay {
     text: str
-    session: Option<bool>
+    posed: Option<str>
     conversation: Option<str>
 }
 
@@ -243,6 +243,12 @@ priv fn body_text(req: http.Request) -> str fails { Refusal } {
     std.bytes.to_str(req.body_bytes()) catch { _malformed => fail refusal(400, "malformed", "要求の形式が正しくありません") }
 }
 
+priv fn posed_of(raw: Option<str>) -> Option<maat.workspace.PosedId> fails { Refusal } {
+    let .Some(given) = raw else { return .None }
+    let key = maat.core.Slug.parse(given) catch { _invalid => fail bad_input("論点の指定が正しくありません") }
+    .Some(maat.workspace.PosedId.of(move key))
+}
+
 priv fn submit(site: Site, body: str) -> http.Outcome
     needs { ChatDesk, http.SseHub, maat.app.HostedTurns, maat.app.AgentDesk, maat.app.ConversationStore, maat.app.TurnStore, maat.app.Backoff, maat.app.Identifiers, maat.app.Timekeeper }
     fails { Refusal }
@@ -254,12 +260,18 @@ priv fn submit(site: Site, body: str) -> http.Outcome
     if length > MAX_UTTERANCE_CHARS { fail bad_input("メッセージは ${MAX_UTTERANCE_CHARS} 文字以内で入力してください") }
     if !site.configured { fail refusal(503, "agent-unavailable", site.hint) }
     let conversation = known_conversation(wire.conversation)?
+    let answered = posed_of(wire.posed)?
     ChatDesk.claim(conversation) catch {
         maat.core.ResponderBusy { answering } => fail responder_busy(conversation, answering.clone()),
     }
     maat.app.HostedTurns.rearm()
+    let found = ChatDesk.answer_posed(answered)
+    if found.target == .Changed {
+        ChatDesk.release()
+        fail refusal(409, "question-changed", "回答先の論点が変わったため、送信していません")
+    }
     // 画面が別のセッションの論点に答えている場合だけ、その論点をチャット履歴に残す
-    if wire.session == .Some(true) && ChatDesk.take_posed() is .Some(posed) {
+    if found.question is .Some(posed) {
         let recorded = try maat.app.record_question(conversation, posed.0, posed.1)
         if move recorded is .Err(error) {
             ChatDesk.release()

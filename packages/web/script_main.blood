@@ -4,6 +4,7 @@ priv const MAIN_JS: str = r##"import { getAgent, getPlan, getState, getView, pos
 import { icon, render } from "./dom.js";
 import { fit, highlight, renderHead, renderReview, renderStage } from "./center.js";
 import { renderCard, renderHistory, renderRecords } from "./chat.js";
+import { renderUnsent } from "./unsent.js";
 import { focusModel, INLINE, place, priorOf, renderDrafts, renderFocus, renderHeld, unplace } from "./focus.js";
 import { heading, renderList, renderMenu, renderPhases } from "./menu.js";
 import { editOf, reviewDrafts } from "./review.js";
@@ -50,7 +51,7 @@ const ui = {
   allNotices: false,
   agent: null,
   stopping: false,
-  unsent: "",
+  unsent: null,
   heard: false,
   dismissed: false,
   notified: null,
@@ -172,7 +173,7 @@ function focused() {
   const session = ui.notified?.said ? ui.notified : null;
   // 別のセッションからの確認はチャット履歴にないので、届いた通知から一覧を開く
   if (!state.agent.busy && !ui.sending && session?.review) {
-    ui.review = { origin: "session", key: "", said: session.said, headline: session.question, ids: session.review.drafts, next: session.review.next };
+    ui.review = { origin: "session", key: "", said: session.said, posed: session.posed, headline: session.question, ids: session.review.drafts, next: session.review.next };
     ui.notified = null;
   }
   const asked = state.focus.asked;
@@ -289,9 +290,10 @@ function paintScreen() {
 
 function paintComposer() {
   const configured = state.agent.configured;
-  const busy = state.agent.busy || ui.sending || Boolean(state.agent.held);
+  const busy = state.agent.busy || ui.sending || Boolean(state.agent.held) || Boolean(ui.unsent && !ui.unsent.editing);
   $("message").disabled = !configured || ui.halted;
   paintSend(configured, busy);
+  renderUnsent($("unsent"), ui, { drafting: Boolean($("message").value), waiting: state.agent.busy || ui.sending || Boolean(state.agent.held) }, actions);
   const notice = state.agent.held || ui.agent?.notice || "";
   $("hint").hidden = configured && !notice;
   $("hint").textContent = configured ? notice : state.agent.hint;
@@ -512,34 +514,33 @@ async function operate(path, body, settles = true, refused = () => {}) {
   return done;
 }
 
-function keepUnsent(text, session) {
-  ui.unsent = session ? text : "";
-  if (!$("message").value) $("message").value = text;
-}
-
-async function send(text, previous, answering = false) {
+async function send(text, previous, posed) {
   if (!text.trim() || ui.sending || state.agent.busy) return false;
   const shown = previous === undefined ? focusModel(state, ui).asked : previous;
   // 別のセッションの論点に答える場合は、サーバーが論点をチャット履歴に残す
-  const session = answering || text === ui.unsent || Boolean(shown?.said || ui.review?.said);
+  const message = { text, conversation: state.conversation_id, posed: posed ?? shown?.posed ?? ui.review?.posed ?? "" };
   if (state.agent.held) {
-    keepUnsent(text, session);
+    ui.unsent = message;
     paint();
     return false;
   }
+  const notified = ui.notified;
   fail(null);
   Object.assign(ui, { previous: shown, sending: true, sent: text, heard: true, dismissed: false, emptied: false, notified: null, confirm: null, review: null, discarding: null, refocus: true, navOpen: false, view: { kind: "focus" } });
   ui.stream = silent(ui.stream.reply);
   paint();
   let accepted = false;
   try {
-    await post("/api/messages", { text, session });
+    await post("/api/messages", { text, conversation: message.conversation, posed: message.posed || null });
     accepted = true;
+    ui.unsent = null;
   } catch (error) {
     ui.sending = false;
     ui.sent = "";
-    keepUnsent(text, session);
-    fail(error);
+    const stale = error.code === "question-changed";
+    ui.unsent = { ...message, stale };
+    if (!stale) ui.notified ||= notified;
+    if (error.code !== "busy" && !stale) fail(error);
   }
   await load();
   return accepted;
@@ -796,12 +797,30 @@ const actions = {
     ui.later.clear();
     const what = drafts.length <= 3 ? drafts.map((draft) => `「${draft.title}」`).join("") : `${drafts.length}件の論点`;
     const next = review.next ? `次の工程の${review.next}に進んでください。` : "現在の工程を引き続き進めてください。";
-    if (state.agent.configured) return send(`${what}の決定案を確定しました。${next}`, null, Boolean(review.said));
+    if (state.agent.configured) return send(`${what}の決定案を確定しました。${next}`, null, review.posed || "");
     await refresh();
   },
   resume(question) {
     if (question.status === "needs-review" || !state.agent.configured) return actions.selectQuestion(question.id);
     return send(`「${question.title}」の検討を再開します。`, null);
+  },
+  resendUnsent() {
+    return send(ui.unsent.text, undefined, ui.unsent.posed);
+  },
+  editUnsent() {
+    const box = $("message");
+    if (box.value) return;
+    box.value = ui.unsent.text;
+    ui.unsent = { ...ui.unsent, posed: ui.unsent.stale ? "" : ui.unsent.posed, stale: false, editing: true };
+    paint();
+    box.focus();
+  },
+  discardUnsent() {
+    fail(null);
+    if (ui.unsent.editing) $("message").value = "";
+    ui.unsent = null;
+    paint();
+    $("message").focus({ preventScroll: true });
   },
   async another() {
     ui.dismissed = true;
@@ -814,9 +833,10 @@ async function submit(event) {
   event.preventDefault();
   const box = $("message");
   const text = box.value;
-  if (!text.trim() || ui.sending || state.agent.busy || state.agent.held) return;
+  const edited = ui.unsent?.editing ? ui.unsent : null;
+  if (!text.trim() || ui.sending || state.agent.busy || state.agent.held || (ui.unsent && !edited)) return;
   box.value = "";
-  if (!(await send(text)) && !box.value) box.value = text;
+  await send(text, undefined, edited?.posed);
 }
 
 // 再起動で対話の相手が変わることがあるので、接続のたびに取得する
@@ -902,6 +922,11 @@ INLINE.addEventListener("change", () => {
   paint();
 });
 $("return").addEventListener("click", back);
+$("message").addEventListener("input", () => {
+  if (!ui.unsent) return;
+  if (ui.unsent.editing && !$("message").value) ui.unsent = { ...ui.unsent, editing: false };
+  paint();
+});
 $("composer").addEventListener("submit", submit);
 $("message").addEventListener("keydown", (event) => {
   // Safari は変換を確定する Enter を isComposing ではなく keyCode 229 で通知する
