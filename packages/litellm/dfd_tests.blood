@@ -1,0 +1,50 @@
+namespace maat.litellm
+
+priv const PROPOSED_DFD: str = r#"{"reason":"r","operations":[{"op":"add_dfd","dfd":{"id":"accounting","title":"会計への連携","compare":"link","nodes":[{"id":"accountant","kind":"external","name":"経理"},{"id":"journal","kind":"process","name":"仕訳を作成"},{"id":"claims","kind":"store","name":"経費申請","source":"経理の聞き取り"}],"flows":[{"id":"read","from":"claims","to":"journal","data":"確認済みの申請"}],"variants":[{"option_id":"csv","flows":[{"id":"send","from":"journal","to":"accountant","data":"仕訳のCSV"}]},{"option_id":"api","drop":["accountant"],"nodes":[{"id":"software","kind":"external","name":"会計ソフト"}],"flows":[{"id":"register","from":"journal","to":"software","data":"仕訳の登録要求"}]}]}}]}"#
+
+priv fn dfd_explained(arguments: str) -> str fails { NotFound } {
+    let .Unreadable { detail, .. } = request_of("propose_changes", arguments) else { fail NotFound {} }
+    detail.clone()
+}
+
+test "a data flow diagram is converted with its elements, flows and differences" {
+    let .Propose { operations, .. } = request_of("propose_changes", PROPOSED_DFD) else { assert false; return }
+    let .AddFigure(figure) = operations[0] else { assert false; return }
+    assert figure.comparison().to_owned() == .Some(maat.core.QuestionId.parse("link")?)
+    let .Dfd(dfd) = figure.content() else { assert false; return }
+    assert [n.kind for n in dfd.nodes] == [.External, .Process, .Store]
+    assert dfd.nodes[0].grounding == .Guess
+    assert dfd.nodes[2].grounding == .Source(maat.core.Prose.parse("経理の聞き取り")?)
+    assert dfd.flows[0].from.as_str() == "claims"
+    assert dfd.flows[0].to.as_str() == "journal"
+    assert dfd.flows[0].data.as_str() == "確認済みの申請"
+    assert dfd.variants.len() == 2
+    assert dfd.variants[1].drop[0].as_str() == "accountant"
+    assert dfd.variants[1].nodes[0].name.as_str() == "会計ソフト"
+    let replaced = request_of("propose_changes", PROPOSED_DFD.replace("add_dfd", "replace_dfd"))
+    let .Unreadable { detail, .. } = replaced else { assert false; return }
+    assert detail.contains("focus, elements, requirements")
+}
+
+test "a data flow diagram that cannot be converted is explained" {
+    for (from, to, expected) in [
+        ("\"kind\":\"store\"", "\"kind\":\"file\"", "kind が不正です"),
+        ("\"to\":\"journal\"", "\"to\":\"ghost\"", "図 accounting では、データの流れ read の端 ghost がありません"),
+        ("\"to\":\"software\"", "\"to\":\"ghost\"", "図 accounting の選択肢 api の差分では、データの流れ register の端 ghost がありません"),
+        ("\"drop\":[\"accountant\"]", "\"drop\":[\"ghost\"]", "drop の ghost が本体にありません"),
+        ("\"id\":\"register\"", "\"id\":\"claims\"", "識別子 claims が要素とデータの流れの両方に使われています"),
+        ("\"compare\":\"link\",", "", "図 accounting には差分がありますが、compare がありません"),
+    ] {
+        let detail = dfd_explained(PROPOSED_DFD.replace(from, to))?
+        assert detail.contains(expected)
+    }
+}
+
+test "the schema of a data flow diagram offers the kinds of elements and the differences" {
+    let added = operation_schema(.AddDfd)
+    assert added.contains("\"enum\":[\"external\",\"process\",\"store\"]")
+    assert added.contains("\"required\":[\"id\",\"title\",\"nodes\",\"flows\"]")
+    assert added.contains("\"variants\":{\"type\":\"array\"")
+    assert operation_schema(.ReplaceDfd).contains("replace_dfd")
+    assert tools_json(maat.app.ToolKind.all()).contains("add_dfd")
+}

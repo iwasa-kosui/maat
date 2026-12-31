@@ -1,0 +1,184 @@
+namespace maat.app
+
+priv const DFD_CORE: str = "requirement close \"経費を会計に反映したい\" {\n}\n\nquestion link \"連携方法をどれにするか\" {\n  requirement close\n  option csv \"CSVの手渡し\"\n  option api \"API連携\"\n  evidence log \"経理の聞き取り\"\n}\n"
+
+priv const DFD_HEAD: str = "figures\n\ndfd accounting \"会計への連携\" {\n  compare link\n"
+
+priv const DFD_BODY: str = "  external accountant \"経理\" {\n    guess\n  }\n  process journal \"仕訳を作成\" {\n    guess\n  }\n  store claims \"経費申請\" {\n    evidence log\n  }\n  flow f1 claims journal \"確認済みの申請\" {\n    guess\n  }\n"
+
+priv const DFD_VARIANTS: str = "  variant csv {\n    flow f2 journal accountant \"仕訳のCSV\" {\n      guess\n    }\n  }\n  variant api {\n    drop accountant\n    external software \"会計ソフト\" {\n      guess\n    }\n    flow f3 journal software \"仕訳の登録要求\" {\n      guess\n    }\n  }\n}\n"
+
+priv fn dfd_sources(figures: str) -> maat.history.Sources {
+    maat.history.Sources.new(
+        maat.dsl.lexer.Source.from_str(DFD_CORE),
+        maat.dsl.lexer.Source.from_str(""),
+        maat.dsl.lexer.Source.from_str(""),
+        maat.dsl.lexer.Source.from_str(figures),
+    )
+}
+
+priv fn dfd_read(figures: str) -> maat.workspace.Manuscript fails { maat.workspace.SourceFault } {
+    maat.workspace.Manuscript.read(dfd_sources(figures))?
+}
+
+priv fn dfd_workspace(figures: str) -> maat.workspace.Workspace fails { maat.workspace.SourceFault } {
+    let manuscript = dfd_read(figures)?
+    manuscript.workspace().to_owned()
+}
+
+priv fn dfd_figure(figures: str) -> maat.figure.Figure fails { maat.workspace.SourceFault, maat.figure.InvalidFigureId, NotFound } {
+    let workspace = dfd_workspace(figures)?
+    let .Some(found) = workspace.figures().figure(maat.figure.FigureId.parse("accounting")?) else { fail NotFound {} }
+    found.clone()
+}
+
+priv fn dfd_refused(figures: str) -> maat.workspace.SourceFault fails { NotFound } {
+    let outcome = try dfd_read(figures)
+    let .Some(fault) = outcome.err() else { fail NotFound {} }
+    fault.clone()
+}
+
+priv fn chosen(raw: str) -> maat.core.OptionId fails { maat.core.InvalidId } { maat.core.OptionId.parse(raw)? }
+
+priv fn both_links() -> Vec<maat.core.OptionId> fails { maat.core.InvalidId } { [chosen("csv")?, chosen("api")?] }
+
+priv fn named(ids: Vec<maat.figure.FigureItemId>) -> Vec<str> { [i.as_str().to_owned() for i in ids] }
+
+priv fn added(figures: str) -> Option<str>
+    fails { maat.workspace.SourceFault, maat.figure.InvalidFigureId, maat.workspace.ChangeSetRefusal, maat.core.BlankText, NotFound }
+{
+    let figure = dfd_figure(figures)?
+    let reason = maat.core.Prose.parse("追加する")?
+    let change = maat.workspace.ChangeSet.new([.AddFigure(figure)], reason.clone(), reason)?
+    let empty = dfd_workspace("")?
+    let refusal = (try empty.apply(change, maat.core.Timestamp.from_millis(1))).err()
+    let .Some(found) = refusal else { return .None }
+    let .Figures(violation) = found.fault else { fail NotFound {} }
+    .Some(figure_violation_text(violation))
+}
+
+test "a data flow diagram with variants and comments is read and written in the same form" {
+    let text = "$DFD_HEAD$DFD_BODY$DFD_VARIANTS"
+    let manuscript = dfd_read(text)?
+    let written = manuscript.write()
+    assert written.figures().as_str().to_owned() == text
+    let commented = text.replace("  variant api {\n", "  # API の案\n  variant api {\n").replace("    drop accountant\n", "    drop accountant # 手渡しをやめる\n")
+    let again = dfd_read(commented)?
+    let rewritten = again.write()
+    assert rewritten.figures().as_str().to_owned() == commented
+}
+
+test "lines of a data flow diagram may omit braces and are written with their grounds" {
+    let loose = "figures\ndfd accounting \"連携\" {\n  process journal \"仕訳を作成\"\n  store claims \"経費申請\"\n  flow f1 claims journal \"申請\"\n}\n"
+    let manuscript = dfd_read(loose)?
+    let written = manuscript.write()
+    let printed = written.figures().as_str().to_owned()
+    assert printed.contains("flow f1 claims journal \"申請\" {\n    guess\n  }\n")
+}
+
+test "resolving a data flow diagram applies the difference and tells what varies" {
+    let figure = dfd_figure("$DFD_HEAD$DFD_BODY$DFD_VARIANTS")?
+    let csv = figure.resolve(.Some(chosen("csv")?), both_links()?)
+    assert named(csv.changed) == ["accountant", "f2"]
+    assert [a.name.as_str().to_owned() for a in csv.absent] == ["会計ソフト", "仕訳の登録要求"]
+    let api = figure.resolve(.Some(chosen("api")?), both_links()?)
+    assert named(api.figure.item_ids()) == ["journal", "claims", "software", "f1", "f3"]
+    assert named(api.changed) == ["software", "f3"]
+    assert [a.name.as_str().to_owned() for a in api.absent] == ["経理", "仕訳のCSV"]
+}
+
+test "dropping an element removes the flows of the body that reach it" {
+    let text = "$DFD_HEAD$DFD_BODY  variant csv {\n    drop claims\n  }\n}\n"
+    let figure = dfd_figure(text)?
+    let resolved = figure.resolve(.Some(chosen("csv")?), both_links()?)
+    assert named(resolved.figure.item_ids()) == ["accountant", "journal"]
+}
+
+test "a flow that bypasses every process is refused when added, in the body and in a difference" {
+    for (from, to, ends) in [
+        ("accountant", "vendor", "外部実体と外部実体"),
+        ("claims", "books", "データの保存先とデータの保存先"),
+        ("accountant", "claims", "外部実体とデータの保存先"),
+    ] {
+        let extra = "  external vendor \"取引先\"\n  store books \"仕訳帳\"\n"
+        let body = "$DFD_HEAD$DFD_BODY$extra  flow bad $from $to \"値\"\n$DFD_VARIANTS"
+        let .Some(in_body) = added(body)? else { assert false; return }
+        assert in_body.contains("図 accounting では、データの流れ bad は、${ends}を直接つないでいます。from か to を処理にしてください")
+        let variant = DFD_VARIANTS.replace("  variant csv {\n", "  variant csv {\n    flow bad $from $to \"値\"\n")
+        let difference = "$DFD_HEAD$DFD_BODY$extra$variant"
+        let .Some(in_variant) = added(difference)? else { assert false; return }
+        assert in_variant.contains("図 accounting の選択肢 csv の差分では、データの流れ bad")
+    }
+    assert added("$DFD_HEAD$DFD_BODY$DFD_VARIANTS")?.is_none()
+}
+
+test "a saved flow that bypasses every process is read and listed as an inconsistency" {
+    let text = "$DFD_HEAD$DFD_BODY  flow bad accountant claims \"値\"\n$DFD_VARIANTS"
+    let found = dfd_workspace(text)?.inconsistencies()
+    assert found.len() == 1
+    assert inconsistency_text(found[0])
+        == "図 accounting では、データの流れ bad は、外部実体とデータの保存先を直接つないでいます。from か to を処理にしてください"
+}
+
+test "a process without input or output is listed with the options that show it" {
+    let text = "$DFD_HEAD$DFD_BODY  variant csv {\n    flow f2 journal accountant \"仕訳のCSV\"\n  }\n  variant api {\n    drop f1\n    flow f3 journal accountant \"仕訳\"\n  }\n}\n"
+    let found = [inconsistency_text(i) for i in dfd_workspace(text)?.inconsistencies()]
+    assert found == ["図 accounting の選択肢 api では、処理 journal に入力がありません。この処理を to にしたデータの流れを追加してください"]
+    let body = "figures\ndfd accounting \"連携\" {\n  process journal \"仕訳を作成\"\n}\n"
+    let loose = [inconsistency_text(i) for i in dfd_workspace(body)?.inconsistencies()]
+    assert loose.len() == 2
+    assert loose[1] == "図 accounting では、処理 journal に出力がありません。この処理を from にしたデータの流れを追加してください"
+    assert added(body)?.is_none()
+}
+
+test "a flow to a missing element is refused at its position" {
+    let body = dfd_refused("$DFD_HEAD$DFD_BODY  flow f9 journal ghost \"値\"\n$DFD_VARIANTS")?
+    let .Figures(.Dataflow { defect, .. }) = body.reason else { assert false; return }
+    let .UnknownEnd { .. } = defect else { assert false; return }
+    let variant = dfd_refused("$DFD_HEAD$DFD_BODY${DFD_VARIANTS.replace("journal software", "journal ghost")}")?
+    let text = figure_violation_text_of(variant)?
+    assert text == "図 accounting の選択肢 api の差分では、データの流れ f3 の端 ghost がありません。from と to には表示する外部実体、処理、データの保存先の識別子を指定してください"
+    let dropped = dfd_refused("$DFD_HEAD$DFD_BODY${DFD_VARIANTS.replace("journal software", "journal accountant")}")?
+    assert figure_violation_text_of(dropped)?.contains("端 accountant がありません")
+}
+
+priv fn figure_violation_text_of(fault: maat.workspace.SourceFault) -> str fails { NotFound } {
+    let .Figures(violation) = fault.reason else { fail NotFound {} }
+    figure_violation_text(violation)
+}
+
+test "a difference that does not match the diagram is refused" {
+    let drop = dfd_refused("$DFD_HEAD$DFD_BODY${DFD_VARIANTS.replace("drop accountant", "drop ghost")}")?
+    assert figure_violation_text_of(drop)?.contains("図 accounting の選択肢 api の差分では、drop の ghost が本体にありません")
+    let mixed = dfd_refused("$DFD_HEAD$DFD_BODY${DFD_VARIANTS.replace("flow f3 journal", "flow claims journal")}")?
+    assert figure_violation_text_of(mixed)?.contains("識別子 claims が要素とデータの流れの両方に使われています")
+    let twice = dfd_refused("$DFD_HEAD$DFD_BODY${DFD_VARIANTS.replace("variant api", "variant csv")}")?
+    let .Figures(.Duplicate(.Variant { .. })) = twice.reason else { assert false; return }
+    let looped = dfd_refused("$DFD_HEAD$DFD_BODY  flow f9 journal journal \"値\"\n$DFD_VARIANTS")?
+    assert figure_violation_text_of(looped)?.contains("from と to が同じです")
+    let bare = dfd_refused("figures\ndfd accounting \"連携\" {\n$DFD_BODY$DFD_VARIANTS")?
+    let .Figures(.VariantWithoutComparison(_)) = bare.reason else { assert false; return }
+}
+
+test "an option that a data flow diagram compares cannot be removed, and grounds it cites are in use" {
+    let workspace = dfd_workspace("$DFD_HEAD$DFD_BODY$DFD_VARIANTS")?
+    let question = maat.core.QuestionId.parse("link")?
+    let reason = maat.core.Prose.parse("整理")?
+    let remove: maat.workspace.Operation = .RemoveAlternative { question: question.clone(), alternative: chosen("api")? }
+    let change = maat.workspace.ChangeSet.new([remove], reason.clone(), reason.clone())?
+    let .Some(refusal) = (try workspace.apply(change, maat.core.Timestamp.from_millis(1))).err() else { assert false; return }
+    let .Figures(violation) = refusal.fault else { assert false; return }
+    assert figure_violation_text(violation)
+        == "選択肢 api は図 accounting が参照しているため削除できません。同じ変更の中で、先に図 accounting を置換してから削除してください"
+    let log = maat.core.EvidenceId.parse("log")?
+    assert (try workspace.figures().require_unused_evidence(log)).is_err()
+}
+
+test "a data flow diagram over the limits is reported" {
+    let text = "figures\ndfd accounting \"連携\" {\n"
+    for i in 0..25 { text.push("  external e$i \"外部\"\n") }
+    text.push("}\n")
+    let figure = dfd_figure(text)?
+    assert (try figure.require_drawable()).is_err()
+    assert range_fault_text(figure.range_faults()[0]) == "要素は24件までです"
+}

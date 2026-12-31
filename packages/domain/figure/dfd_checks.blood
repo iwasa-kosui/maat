@@ -1,0 +1,185 @@
+namespace maat.figure
+
+@derive(std.Eq, std.Show)
+pub enum DataflowFault {
+    Bypass { flow: FigureItemId, from: DfdKind, to: DfdKind },
+    NoInput { process: FigureItemId, name: maat.core.DisplayName },
+    NoOutput { process: FigureItemId, name: maat.core.DisplayName },
+}
+
+@derive(std.Eq, std.Show)
+pub struct Dataflow {
+    pub figure: FigureId
+    pub title: maat.core.DisplayName
+    pub options: Vec<maat.core.OptionId>
+    pub fault: DataflowFault
+}
+
+priv struct DfdCase {
+    option: Option<maat.core.OptionId>
+    dfd: Dfd
+}
+
+pub fn Dfd.bypassing(dfd: Dfd) -> Vec<FigureItemId> {
+    let found: Vec<FigureItemId> = []
+    for fault in bypasses(dfd) {
+        if fault is .Bypass { flow, .. } { found.push(flow.clone()) }
+    }
+    found
+}
+
+pub fn Figure.require_connectable(figure: Figure) fails { FigureViolation } {
+    let .Dfd(dfd) = figure.content else { return }
+    for found in written_cases(dfd) {
+        for fault in bypasses(found.dfd) {
+            let .Bypass { flow, from, to } = fault else { continue }
+            fail .Dataflow {
+                figure: figure.id.clone(),
+                option: found.option.clone(),
+                defect: .Bypass { flow: flow.clone(), from, to },
+            }
+        }
+    }
+}
+
+pub fn Figure.dataflow_faults(figure: Figure, offered: Vec<maat.core.OptionId>) -> Vec<Dataflow> {
+    let .Dfd(dfd) = figure.content else { return [] }
+    let found: Vec<Dataflow> = []
+    for written in written_cases(dfd) {
+        for fault in bypasses(written.dfd) { noted(mut found, figure, written.option, fault) }
+    }
+    let shown: Vec<DfdCase> = [DfdCase { option: .Some(o.clone()), dfd: applied_dfd(dfd, .Some(o.clone())) } for o in offered]
+    if shown.is_empty() { shown.push(DfdCase { option: .None, dfd: applied_dfd(dfd, .None) }) }
+    for case in shown {
+        for fault in unfed(case.dfd) { noted(mut found, figure, case.option, fault) }
+    }
+    found
+}
+
+priv fn written_cases(dfd: Dfd) -> Vec<DfdCase> {
+    let found: Vec<DfdCase> = [DfdCase { option: .None, dfd: applied_dfd(dfd, .None) }]
+    for variant in dfd.variants {
+        found.push(DfdCase { option: .Some(variant.option.clone()), dfd: applied_dfd(dfd, .Some(variant.option.clone())) })
+    }
+    found
+}
+
+priv fn noted(mut found: Vec<Dataflow>, figure: Figure, option: Option<maat.core.OptionId>, fault: DataflowFault) {
+    for i in 0..found.len() {
+        if found[i].fault != fault { continue }
+        if option is .Some(chosen) && !found[i].options.is_empty() { found[i].options.push(chosen.clone()) }
+        return
+    }
+    let options: Vec<maat.core.OptionId> = []
+    if option is .Some(chosen) { options.push(chosen.clone()) }
+    found.push(Dataflow { figure: figure.id.clone(), title: figure.title.clone(), options, fault: fault.clone() })
+}
+
+priv fn kind_of(dfd: Dfd, id: FigureItemId) -> Option<DfdKind> {
+    for node in dfd.nodes {
+        if node.id == id { return .Some(node.kind) }
+    }
+    .None
+}
+
+priv fn bypasses(dfd: Dfd) -> Vec<DataflowFault> {
+    let found: Vec<DataflowFault> = []
+    for flow in dfd.flows {
+        let .Some(from) = kind_of(dfd, flow.from) else { continue }
+        let .Some(to) = kind_of(dfd, flow.to) else { continue }
+        if from != .Process && to != .Process { found.push(.Bypass { flow: flow.id.clone(), from, to }) }
+    }
+    found
+}
+
+priv fn unfed(dfd: Dfd) -> Vec<DataflowFault> {
+    let found: Vec<DataflowFault> = []
+    for node in dfd.nodes {
+        if node.kind != .Process { continue }
+        if !dfd.flows.any({ f => f.to == node.id }) { found.push(.NoInput { process: node.id.clone(), name: node.name.clone() }) }
+        if !dfd.flows.any({ f => f.from == node.id }) { found.push(.NoOutput { process: node.id.clone(), name: node.name.clone() }) }
+    }
+    found
+}
+
+priv fn dfd_item_ids(dfd: Dfd) -> Vec<FigureItemId> {
+    let ids: Vec<FigureItemId> = [n.id.clone() for n in dfd.nodes]
+    for flow in dfd.flows { ids.push(flow.id.clone()) }
+    let added: Vec<FigureItemId> = []
+    for variant in dfd.variants {
+        for node in variant.nodes {
+            if !ids.contains(node.id) && !added.contains(node.id) { added.push(node.id.clone()) }
+        }
+        for flow in variant.flows {
+            if !ids.contains(flow.id) && !added.contains(flow.id) { added.push(flow.id.clone()) }
+        }
+    }
+    for id in added { ids.push(id.clone()) }
+    ids
+}
+
+priv fn require_dfd(figure: FigureId, dfd: Dfd) fails { FigureViolation } {
+    require_ends(figure, .None, dfd.nodes, dfd.flows)?
+}
+
+priv fn require_ends(
+    figure: FigureId,
+    option: Option<maat.core.OptionId>,
+    nodes: Vec<DfdNode>,
+    flows: Vec<DfdFlow>,
+) fails { FigureViolation } {
+    for flow in flows {
+        for end in [flow.from.clone(), flow.to.clone()] {
+            if !nodes.any({ n => n.id == end }) {
+                fail .Dataflow {
+                    figure: figure.clone(),
+                    option: option.clone(),
+                    defect: .UnknownEnd { flow: flow.id.clone(), end: end.clone() },
+                }
+            }
+        }
+        if flow.from == flow.to {
+            fail .Dataflow { figure: figure.clone(), option: option.clone(), defect: .Loop(flow.id.clone()) }
+        }
+    }
+}
+
+priv fn require_dfd_variants(figure: FigureId, dfd: Dfd) fails { FigureViolation } {
+    require_unmixed(figure, dfd)?
+    let body: Vec<FigureItemId> = [n.id.clone() for n in dfd.nodes]
+    for flow in dfd.flows { body.push(flow.id.clone()) }
+    for variant in dfd.variants {
+        let touched: Vec<FigureItemId> = []
+        for id in variant.drop {
+            require_untouched(figure, variant.option, touched, id)?
+            if !body.contains(id) {
+                fail .Dataflow { figure: figure.clone(), option: .Some(variant.option.clone()), defect: .UnknownDrop(id.clone()) }
+            }
+            touched.push(id.clone())
+        }
+        for node in variant.nodes {
+            require_untouched(figure, variant.option, touched, node.id)?
+            touched.push(node.id.clone())
+        }
+        for flow in variant.flows {
+            require_untouched(figure, variant.option, touched, flow.id)?
+            touched.push(flow.id.clone())
+        }
+        let shown = applied_dfd(dfd, .Some(variant.option.clone()))
+        require_ends(figure, .Some(variant.option.clone()), shown.nodes, shown.flows)?
+    }
+}
+
+priv fn require_unmixed(figure: FigureId, dfd: Dfd) fails { FigureViolation } {
+    let nodes: Vec<FigureItemId> = [n.id.clone() for n in dfd.nodes]
+    for variant in dfd.variants {
+        for node in variant.nodes { nodes.push(node.id.clone()) }
+    }
+    let flows: Vec<FigureItemId> = [f.id.clone() for f in dfd.flows]
+    for variant in dfd.variants {
+        for flow in variant.flows { flows.push(flow.id.clone()) }
+    }
+    for id in flows {
+        if nodes.contains(id) { fail .Dataflow { figure: figure.clone(), option: .None, defect: .MixedId(id.clone()) } }
+    }
+}
