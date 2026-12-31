@@ -1,0 +1,185 @@
+namespace maat.core
+
+priv const EXCERPT_LIMIT: u64 = 30
+priv const TITLE_LIMIT: u64 = 60
+
+@derive(std.Eq, std.Show)
+pub struct ConversationId { priv key: Slug }
+
+pub fn ConversationId.first() -> ConversationId { ConversationId { key: Slug { value: "main" } } }
+
+pub fn ConversationId.of(move key: Slug) -> ConversationId { ConversationId { key } }
+
+pub fn ConversationId.key(id: ConversationId) -> view Slug { id.key }
+
+@derive(Copy, std.Eq, std.Show)
+pub enum TitleOrigin {
+    Utterance,
+    Topic,
+    Chosen,
+}
+
+@derive(std.Eq, std.Show)
+pub enum ConversationTitle {
+    Untitled,
+    Titled { origin: TitleOrigin, name: DisplayName },
+}
+
+@derive(Copy, std.Eq, std.Show)
+pub enum Retitling {
+    Allowed,
+    Kept,
+}
+
+pub fn ConversationTitle.untitled() -> ConversationTitle { .Untitled }
+
+pub fn ConversationTitle.titled(origin: TitleOrigin, move name: DisplayName) -> ConversationTitle { .Titled { origin, name } }
+
+pub fn ConversationTitle.retitling(title: ConversationTitle, origin: TitleOrigin) -> Retitling {
+    match title {
+        .Untitled => .Allowed,
+        .Titled { origin: current, .. } => match (current, origin) {
+            (.Utterance, .Topic) | (.Utterance, .Chosen) | (.Topic, .Chosen) | (.Chosen, .Chosen) => .Allowed,
+            _ => .Kept,
+        },
+    }
+}
+
+@derive(std.Eq, std.Show)
+pub struct Conversation {
+    priv id: ConversationId
+    priv title: ConversationTitle
+    priv created_at: Option<Timestamp>
+    priv updated_at: Option<Timestamp>
+}
+
+@derive(Copy, std.Eq, std.Show)
+pub enum TitleViolation {
+    TooLong,
+    NotOneLine,
+}
+
+pub fn Conversation.start(move id: ConversationId, at: Timestamp) -> Conversation {
+    Conversation { id, title: .Untitled, created_at: .Some(at), updated_at: .Some(at) }
+}
+
+pub fn Conversation.undated(move id: ConversationId) -> Conversation {
+    Conversation { id, title: .Untitled, created_at: .None, updated_at: .None }
+}
+
+pub fn Conversation.restore(move id: ConversationId, move title: ConversationTitle, created_at: Option<Timestamp>) -> Conversation {
+    Conversation { id, title, created_at, updated_at: created_at }
+}
+
+pub fn Conversation.id(conversation: Conversation) -> view ConversationId { conversation.id }
+
+pub fn Conversation.title(conversation: Conversation) -> view ConversationTitle { conversation.title }
+
+pub fn Conversation.created_at(conversation: Conversation) -> Option<Timestamp> { conversation.created_at }
+
+pub fn Conversation.updated_at(conversation: Conversation) -> Option<Timestamp> { conversation.updated_at }
+
+pub fn Conversation.heard(move conversation: Conversation, utterance: Prose, at: Timestamp) -> Conversation {
+    let next = active_at(move conversation, at)
+    if excerpt(utterance) is .Some(name) { return retitled(move next, .Utterance, name.clone()) }
+    next
+}
+
+pub fn Conversation.replied(move conversation: Conversation, at: Timestamp) -> Conversation { active_at(move conversation, at) }
+
+pub fn Conversation.discussed(move conversation: Conversation, move topic: DisplayName) -> Conversation {
+    retitled(move conversation, .Topic, move topic)
+}
+
+pub fn Conversation.renamed(move conversation: Conversation, move name: DisplayName) -> Conversation fails { TitleViolation } {
+    let length: u64 = 0
+    for c in name.as_str().chars() {
+        if c == '\n' || c == '\r' { fail .NotOneLine }
+        length += 1
+    }
+    if length > TITLE_LIMIT { fail .TooLong }
+    retitled(move conversation, .Chosen, move name)
+}
+
+pub fn Conversation.refiled(move earlier: Conversation, later: Conversation) -> Conversation {
+    let next = move earlier
+    if next.created_at is .None {
+        next.created_at = later.created_at
+        next.updated_at = later.updated_at
+    }
+    if later.title is .Titled { origin, name } { return retitled(move next, origin, name.clone()) }
+    next
+}
+
+priv fn retitled(move conversation: Conversation, origin: TitleOrigin, move name: DisplayName) -> Conversation {
+    if conversation.title.retitling(origin) == .Kept { return conversation }
+    let next = move conversation
+    next.title = .Titled { origin, name }
+    next
+}
+
+priv fn active_at(move conversation: Conversation, at: Timestamp) -> Conversation {
+    let next = move conversation
+    if next.created_at is .None { next.created_at = .Some(at) }
+    let latest = at
+    if next.updated_at is .Some(known) && known.millis > at.millis { latest = known }
+    next.updated_at = .Some(latest)
+    next
+}
+
+priv fn excerpt(utterance: Prose) -> Option<DisplayName> {
+    for line in utterance.as_str().lines() {
+        let trimmed = line.trim()
+        if is_blank(trimmed) { continue }
+        let out = ""
+        let length: u64 = 0
+        for c in trimmed.chars() {
+            if length == EXCERPT_LIMIT {
+                out.push("…")
+                break
+            }
+            std.text.push_scalar(mut out, c)
+            length += 1
+        }
+        return .Some(DisplayName { value: out })
+    }
+    .None
+}
+
+@derive(std.Eq, std.Show)
+pub enum Responding {
+    Idle,
+    Answering(ConversationId),
+}
+
+@derive(std.Eq, std.Show)
+pub struct ResponderBusy { pub answering: ConversationId }
+
+pub fn Responding.idle() -> Responding { .Idle }
+
+pub fn Responding.claim(move responding: Responding, move conversation: ConversationId) -> Responding fails { ResponderBusy } {
+    if responding is .Answering(current) { fail ResponderBusy { answering: current.clone() } }
+    .Answering(conversation)
+}
+
+pub fn Responding.finished(responding: Responding) -> Responding { .Idle }
+
+@derive(Copy, std.Eq, std.Show)
+pub enum Turnstile {
+    Free,
+    Own,
+    Taken,
+}
+
+pub fn Responding.turnstile(responding: Responding, conversation: ConversationId) -> Turnstile {
+    match responding {
+        .Idle => .Free,
+        .Answering(current) => if current == conversation { .Own } else { .Taken },
+    }
+}
+
+pub fn Responding.require_cancellable(responding: Responding, conversation: ConversationId) fails { ResponderBusy } {
+    if responding is .Answering(current) && responding.turnstile(conversation) == .Taken {
+        fail ResponderBusy { answering: current.clone() }
+    }
+}

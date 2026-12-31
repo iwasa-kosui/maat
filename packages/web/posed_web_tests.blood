@@ -1,0 +1,402 @@
+namespace maat.web
+
+priv shareable service Mishap {
+    fn refuse(speaker: maat.app.Speaker);
+    fn interrupt(speaker: maat.app.Speaker);
+    fn refused(speaker: maat.app.Speaker) -> bool;
+    fn interrupted(speaker: maat.app.Speaker) -> bool;
+    fn refuse_keeping();
+    fn unkept() -> bool;
+}
+
+@derive(Copy)
+priv struct Mishaps {
+    refusal: Option<maat.app.Speaker>
+    interruption: Option<maat.app.Speaker>
+    keeping: bool
+}
+
+priv layer ArmedMishap: Mishap {
+    let state: std.sync.Shared<std.sync.Mutex<Mishaps>> = std.sync.Shared.new_mutex<Mishaps>(Mishaps { refusal: .None, interruption: .None, keeping: false })
+
+    fn refuse(speaker: maat.app.Speaker) {
+        std.sync.Shared.with_mutex(state, { mut s => s.refusal = .Some(speaker) })
+    }
+    fn interrupt(speaker: maat.app.Speaker) {
+        std.sync.Shared.with_mutex(state, { mut s => s.interruption = .Some(speaker) })
+    }
+    fn refused(speaker: maat.app.Speaker) -> bool {
+        std.sync.Shared.with_mutex(state, { mut s => spent(mut s.refusal, speaker) })
+    }
+    fn interrupted(speaker: maat.app.Speaker) -> bool {
+        std.sync.Shared.with_mutex(state, { mut s => spent(mut s.interruption, speaker) })
+    }
+    fn refuse_keeping() {
+        std.sync.Shared.with_mutex(state, { mut s => s.keeping = true })
+    }
+    fn unkept() -> bool {
+        std.sync.Shared.with_mutex(state, { mut s => std.mem.replace(mut s.keeping, false) })
+    }
+}
+
+priv layer MishapTurns: maat.app.TurnStore needs { maat.app.TurnStore, Mishap } {
+    fn keep(id: maat.core.ConversationId, record: maat.app.TurnRecord) fails { maat.app.StoreError } {
+        if Mishap.unkept() { fail .Busy }
+        maat.app.TurnStore.keep(id, record)?
+    }
+    ..
+}
+
+priv fn spent(mut armed: Option<maat.app.Speaker>, speaker: maat.app.Speaker) -> bool {
+    if armed != .Some(speaker) { return false }
+    armed = .None
+    true
+}
+
+priv layer MishapRecords: maat.app.ConversationStore needs { maat.app.ConversationStore, ChatDesk, Mishap } {
+    fn record(id: maat.core.ConversationId, message: maat.app.Message) fails { maat.app.StoreError } {
+        if Mishap.refused(message.speaker()) { fail .Busy }
+        if Mishap.interrupted(message.speaker()) { offer_later() }
+        maat.app.ConversationStore.record(id, message)?
+    }
+    ..
+}
+
+priv fn offer_later() needs { ChatDesk } {
+    let .Some(content) = ChatDesk.posed_question().content() else { return }
+    let key = try maat.core.Slug.parse("later")
+    let .Some(slug) = (move key).ok() else { return }
+    ChatDesk.offer(maat.workspace.PosedId.of(slug.clone()), content.asked().clone(), content.words().clone())
+}
+
+priv const OUTSIDE_WORDS: str = "待つ人が気になるのですね。"
+
+priv const AIMLESS: str = "\"choices\":[{\"label\":\"待つ会員\"}]"
+
+priv const TOPICAL: str = "\"question_id\":\"extension-scope\",\"choices\":[{\"label\":\"待つ会員\",\"option_id\":\"reject\",\"reason\":\"待つ会員を優先できる\",\"accepted\":\"延長できない\"}]"
+
+priv fn asked_outside() -> str needs { http.Exchange, Mailbag } { asked_with(AIMLESS) }
+
+priv fn asked_with(rest: str) -> str needs { http.Exchange, Mailbag } {
+    let asking = "{\"jsonrpc\":\"2.0\",\"id\":1,\"method\":\"tools/call\",\"params\":{\"name\":\"ask\",\"arguments\":{\"phase\":\"analysis\",\"question\":\"どちらを優先しますか\",\"reply\":\"$OUTSIDE_WORDS\",$rest}}}"
+    assert answered_with(posted("/mcp", asking)).0 == 200
+    let frames = framed()
+    assert frames.contains("said {\"text\":\"$OUTSIDE_WORDS\"}")
+    let id = posed_in(frames)
+    assert !id.is_empty()
+    id
+}
+
+priv fn replied(posed: str, conversation: str) -> (u32, str) needs { http.Exchange } {
+    answered_with(posted("/api/messages", "{\"text\":\"待つ会員\",\"posed\":\"$posed\",\"conversation\":\"$conversation\"}"))
+}
+
+priv fn times_recorded(conversation: str) -> u64 needs { http.Exchange } {
+    body_of("/api/workspace?conversation=$conversation").split("\"text\":\"$OUTSIDE_WORDS\"").len() - 1
+}
+
+priv fn shows_posed(posed: str) -> bool needs { http.Exchange } {
+    let body = body_of("/api/workspace")
+    body.contains("\"posed\":{") && body.contains("\"posed\":\"$posed\",\"said\":\"$OUTSIDE_WORDS\"}")
+}
+
+priv fn check_failed_record()
+    needs { http.Exchange, ChatDesk, Mailbag, Mishap }
+{
+    let posed = asked_outside()
+    Mishap.refuse(.Agent)
+    let (status, body) = replied(posed, "main")
+    assert status == 503
+    assert body.contains("\"code\":\"store-busy\"")
+    assert ChatDesk.responding() == .Idle
+    assert shows_posed(posed)
+    assert times_recorded("main") == 0
+
+    assert replied(posed, "main").0 == 202
+    assert times_recorded("main") == 1
+    assert body_of("/api/workspace").contains("\"posed\":null")
+}
+
+priv fn check_failed_utterance()
+    needs { http.Exchange, ChatDesk, Mailbag, Mishap }
+    fails { std.json.Bad }
+{
+    let added = started_talk()?
+    let posed = asked_outside()
+    Mishap.refuse(.Person)
+    assert replied(posed, "main").0 == 503
+    assert ChatDesk.responding() == .Idle
+    assert shows_posed(posed)
+    assert times_recorded("main") == 1
+
+    let saved = ChatDesk.saved()
+    ChatDesk.restore(saved)
+    assert ChatDesk.saved() == saved
+
+    Mishap.refuse(.Person)
+    assert replied(posed, "main").0 == 503
+    assert times_recorded("main") == 1
+
+    assert replied(posed, added).0 == 202
+    assert times_recorded(added) == 1
+    assert times_recorded("main") == 1
+    assert body_of("/api/workspace").contains("\"posed\":null")
+}
+
+priv fn turns_in(conversation: str) -> u64
+    needs { maat.app.TurnStore }
+    fails { maat.core.InvalidSlug, maat.app.StoreError }
+{
+    let id = maat.core.ConversationId.of(maat.core.Slug.parse(conversation)?)
+    maat.app.TurnStore.turns(id)?.len()
+}
+
+priv fn check_failed_keep()
+    needs { http.Exchange, ChatDesk, Mailbag, Mishap, maat.app.TurnStore }
+    fails { std.json.Bad, maat.core.InvalidSlug, maat.app.StoreError }
+{
+    let added = started_talk()?
+    let posed = asked_outside()
+    for _ in [0u64, 1] {
+        Mishap.refuse_keeping()
+        assert replied(posed, "main").0 == 503
+        assert ChatDesk.responding() == .Idle
+        assert shows_posed(posed)
+        assert times_recorded("main") == 1
+        assert turns_in("main")? == 0
+
+        let saved = ChatDesk.saved()
+        let question = ChatDesk.posed_question()
+        ChatDesk.restore("")
+        ChatDesk.restore(saved)
+        assert ChatDesk.posed_question() == question
+        assert ChatDesk.saved() == saved
+    }
+
+    assert replied(posed, "main").0 == 202
+    assert times_recorded("main") == 1
+    assert turns_in("main")? == 1
+    assert body_of("/api/workspace").contains("\"posed\":null")
+    ChatDesk.release()
+
+    let again = asked_outside()
+    Mishap.refuse_keeping()
+    assert replied(again, added).0 == 503
+    assert times_recorded(added) == 1
+    assert turns_in(added)? == 0
+    assert replied(again, "main").0 == 202
+    assert times_recorded("main") == 2
+    assert turns_in("main")? == 2
+    assert times_recorded(added) == 1
+    assert turns_in(added)? == 0
+}
+
+priv fn decided_status(path: str, body: str) -> u32 needs { http.Exchange } { answered_with(posted(path, body)).0 }
+
+priv fn check_decided(path: str, body: str)
+    needs { http.Exchange, Mailbag, maat.app.TurnStore }
+    fails { maat.core.InvalidSlug, maat.app.StoreError }
+{
+    let posed = asked_with(TOPICAL)
+    assert shows_posed(posed)
+    assert decided_status(path, body) == 200
+    assert body_of("/api/workspace").contains("\"posed\":null")
+
+    assert replied(posed, "main").0 == 202
+    assert times_recorded("main") == 1
+    assert turns_in("main")? == 1
+}
+
+priv fn check_decided_unconfigured()
+    needs { http.Exchange, Mailbag }
+{
+    let posed = asked_with(TOPICAL)
+    assert shows_posed(posed)
+    assert decided_status("/api/decide", DECIDING) == 200
+    assert body_of("/api/workspace").contains("\"posed\":null")
+    assert replied(posed, "main").1.contains("\"code\":\"agent-unavailable\"")
+}
+
+priv fn check_aimless()
+    needs { http.Exchange, Mailbag }
+{
+    let posed = asked_outside()
+    assert decided_status("/api/decide", DECIDING) == 200
+    assert shows_posed(posed)
+}
+
+priv const DECIDING: str = "{\"version\":1,\"question\":\"extension-scope\",\"option\":\"allow-once\",\"reason\":\"手間を減らす\",\"accepted\":\"待ち時間が延びる\"}"
+
+priv const CONFIRMING: str = "{\"version\":1,\"items\":[{\"question\":\"extension-scope\",\"accepted\":\"待ち時間が延びる\"}]}"
+
+priv fn check_later_question()
+    needs { http.Exchange, ChatDesk, Mailbag, Mishap }
+{
+    for speaker in [maat.app.Speaker.Agent, maat.app.Speaker.Person] {
+        let posed = asked_outside()
+        Mishap.interrupt(speaker)
+        assert replied(posed, "main").0 == 202
+        assert shows_posed("later")
+        ChatDesk.release()
+        assert replied(posed, "main").1.contains("\"code\":\"question-changed\"")
+    }
+}
+
+priv fn check_refusals()
+    needs { http.Exchange, ChatDesk, Mailbag }
+{
+    assert body_of("/api/workspace").contains("\"posed\":null")
+    assert replied("gone", "main").1.contains("\"code\":\"question-closed\"")
+    let posed = asked_outside()
+    let (status, body) = replied("other", "main")
+    assert status == 409
+    assert body.contains("\"code\":\"question-changed\"")
+    assert ChatDesk.responding() == .Idle
+
+    assert answered_with(posted("/api/messages", "{\"text\":\"別の話です\"}")).0 == 202
+    assert shows_posed(posed)
+    assert times_recorded("main") == 0
+    ChatDesk.release()
+
+    assert replied(posed, "main").0 == 202
+    ChatDesk.release()
+    let (again, closed) = replied(posed, "main")
+    assert again == 409
+    assert closed.contains("\"code\":\"question-closed\"")
+    assert closed.contains("この論点は回答済みか、再起動により失われたため、回答できません")
+    assert ChatDesk.responding() == .Idle
+}
+
+priv fn check_restored()
+    needs { http.Exchange, ChatDesk, Mailbag }
+{
+    let posed = asked_outside()
+    let offered = ChatDesk.saved()
+    let question = ChatDesk.posed_question()
+    ChatDesk.restore("")
+    assert body_of("/api/workspace").contains("\"posed\":null")
+    assert replied(posed, "main").1.contains("\"code\":\"question-closed\"")
+
+    ChatDesk.restore(offered)
+    assert ChatDesk.posed_question() == question
+    assert shows_posed(posed)
+
+    let .Some(content) = question.content() else { assert false; return }
+    ChatDesk.recorded(content.id().clone(), maat.core.ConversationId.first())
+    let recorded = ChatDesk.saved()
+    let moved = ChatDesk.posed_question()
+    assert moved != question
+    ChatDesk.restore(recorded)
+    assert ChatDesk.posed_question() == moved
+
+    ChatDesk.restore(recorded.replace("\"recorded\":\"main\"", "\"recorded\":\"Bad Id\""))
+    assert ChatDesk.posed_question() == .Absent
+    ChatDesk.restore(offered.replace("\"words\":\"$OUTSIDE_WORDS\"", "\"words\":\" \""))
+    assert ChatDesk.posed_question() == .Absent
+    ChatDesk.restore(offered.replace("\"id\":\"$posed\"", "\"id\":\"Bad Id\""))
+    assert ChatDesk.posed_question() == .Absent
+}
+
+priv fn check_restart()
+    needs { http.Exchange }
+{
+    assert body_of("/api/workspace").contains("\"posed\":null")
+}
+
+test "a question of an outside session survives a failed save and is not recorded twice" {
+    provide { std.sys.Host } {
+        for scenario in [0u64, 1, 2, 3, 4] {
+            let temp = std.r#test.TempDir.with_prefix("maat-web-posed")?
+            let root = temp.path()
+            defer std.r#test.TempDir.close_quiet(move temp)
+            seed(root, LIBRARY_DECISIONS, LIBRARY_RDRA)?
+            provide { maat.storage.Directory(root) } {
+                provide { maat.storage.SystemTime, maat.storage.RandomIds, maat.storage.TurnLog(root), maat.storage.ShortPause } {
+                    provide { LiveChatDesk, ArmedMishap, MishapRecords, MishapTurns } {
+                        provide {
+                            maat.app.AgentDesk.Live,
+                            maat.app.HostedAgent.None(.Disabled),
+                            maat.app.HostedTurns.Live,
+                            Outbox,
+                            HubFeed,
+                            MaatExchange(site_of(true))
+                        } {
+                            if scenario == 0 {
+                                check_failed_record()
+                            } else if scenario == 1 {
+                                check_failed_utterance()?
+                            } else if scenario == 2 {
+                                check_later_question()
+                            } else if scenario == 3 {
+                                check_refusals()
+                            } else {
+                                check_failed_keep()?
+                            }
+                        }
+                    }
+                }
+            }
+        }
+    }
+}
+
+test "a question of an outside session leaves the workspace once a person decides its topic" {
+    provide { std.sys.Host } {
+        for scenario in [0u64, 1, 2, 3] {
+            let temp = std.r#test.TempDir.with_prefix("maat-web-decided")?
+            let root = temp.path()
+            defer std.r#test.TempDir.close_quiet(move temp)
+            let decisions = if scenario == 1 { "$LIBRARY_DECISIONS$DRAFTED_LIBRARY" } else { LIBRARY_DECISIONS.clone() }
+            seed(root, decisions, LIBRARY_RDRA)?
+            provide { maat.storage.Directory(root) } {
+                provide { maat.storage.SystemTime, maat.storage.RandomIds, maat.storage.TurnLog(root), maat.storage.ShortPause } {
+                    provide {
+                        maat.app.AgentDesk.Live,
+                        maat.app.HostedAgent.None(.Disabled),
+                        maat.app.HostedTurns.Live,
+                        LiveChatDesk,
+                        Outbox,
+                        HubFeed,
+                        MaatExchange(site_of(scenario != 2))
+                    } {
+                        if scenario == 0 {
+                            check_decided("/api/decide", DECIDING)?
+                        } else if scenario == 1 {
+                            check_decided("/api/confirm", CONFIRMING)?
+                        } else if scenario == 2 {
+                            check_decided_unconfigured()
+                        } else {
+                            check_aimless()
+                        }
+                    }
+                }
+            }
+        }
+    }
+}
+
+test "a question of an outside session is saved with the desk and lost on a restart" {
+    provide { std.sys.Host } {
+        let temp = std.r#test.TempDir.with_prefix("maat-web-restart")?
+        let root = temp.path()
+        defer std.r#test.TempDir.close_quiet(move temp)
+        seed(root, LIBRARY_DECISIONS, LIBRARY_RDRA)?
+        provide { maat.storage.Directory(root) } {
+            provide { maat.storage.SystemTime, maat.storage.RandomIds, maat.storage.TurnLog(root), maat.storage.ShortPause } {
+                for restarted in [false, true] {
+                    provide {
+                        maat.app.AgentDesk.Live,
+                        maat.app.HostedAgent.None(.Disabled),
+                        maat.app.HostedTurns.Live,
+                        LiveChatDesk,
+                        Outbox,
+                        HubFeed,
+                        MaatExchange(site_of(true))
+                    } {
+                        if restarted { check_restart() } else { check_restored() }
+                    }
+                }
+            }
+        }
+    }
+}

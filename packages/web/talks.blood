@@ -1,0 +1,168 @@
+namespace maat.web
+
+@derive(std.Json)
+priv struct WireTalk {
+    id: str
+    title: str
+    created_at: Option<u64>
+    updated_at: Option<u64>
+    phase: str
+    phase_label: str
+    topic: str
+    question: str
+    activity: str
+    unreadable: str
+}
+
+@derive(std.Json)
+priv struct WireTalks {
+    conversations: Vec<WireTalk>
+    answering: str
+}
+
+@derive(std.Json)
+priv struct WireStarted { conversation: str }
+
+@derive(std.Json)
+priv struct WireRename {
+    conversation: str
+    title: str
+}
+
+priv fn title_text(conversation: maat.core.Conversation) -> str {
+    if conversation.title() is .Titled { name, .. } { return name.as_str().to_owned() }
+    ""
+}
+
+priv fn known_conversation(raw: Option<str>) -> maat.core.ConversationId
+    needs { maat.app.ConversationStore }
+    fails { Refusal }
+{
+    let .Some(given) = raw else { return maat.core.ConversationId.first() }
+    let key = maat.core.Slug.parse(given) catch { _invalid => fail bad_input("チャットの指定が正しくありません") }
+    let id = maat.core.ConversationId.of(move key)
+    let known = try maat.app.knows_conversation(id)
+    match move known {
+        .Ok(found) => {
+            if !found { fail refusal(404, "conversation-not-found", "指定されたチャットが見つかりません") }
+            id
+        },
+        .Err(error) => fail app_refusal(error),
+    }
+}
+
+priv const HELD: str = "別のチャットで応答を生成中です。完了してから送信してください"
+
+priv fn responder_busy(wanted: maat.core.ConversationId, answering: maat.core.ConversationId) -> Refusal {
+    let message = HELD.clone()
+    if wanted == answering { message = "応答を生成中です。完了してから送信してください" }
+    let found = refusal(409, "busy", message)
+    found.conversation = answering.key().as_str().to_owned()
+    found
+}
+
+priv fn workspace_now() -> maat.workspace.Workspace
+    needs { maat.app.ModelStore, maat.app.HistoryStore, maat.app.Timekeeper, std.sys.Clock }
+    fails { Refusal }
+{
+    let loaded = try current()
+    match move loaded {
+        .Ok(snapshot) => snapshot.workspace().to_owned(),
+        .Err(error) => fail app_refusal(error),
+    }
+}
+
+priv fn wire_talk(
+    talk: Talk,
+    responding: maat.core.Responding,
+    workspace: maat.workspace.Workspace,
+    trail: maat.history.Trail,
+) -> WireTalk {
+    let phase = ""
+    let phase_label = ""
+    let topic = ""
+    let question = ""
+    if talk.digest.asked is .Some(asked) {
+        phase = phase_code(asked.prompt.phase())
+        phase_label = maat.app.phase_label(asked.prompt.phase())
+        if asked.prompt.topic() is .Some(id) { topic = id.as_str().to_owned() }
+        question = asked.prompt.question().as_str().to_owned()
+    }
+    let open = maat.app.still_open(talk.digest.asked, talk.digest.awaited, trail)
+    let activity = match maat.workspace.Activity.of(responding, talk.id.clone(), open, workspace) {
+        .Answering => "answering",
+        .AwaitingReply => "waiting",
+        .Resting => "idle",
+    }
+    let created_at: Option<u64> = .None
+    if talk.conversation.created_at() is .Some(at) { created_at = .Some(at.to_millis()) }
+    let updated_at: Option<u64> = .None
+    if talk.conversation.updated_at() is .Some(at) { updated_at = .Some(at.to_millis()) }
+    let unreadable = ""
+    if talk.unreadable is .Some(broken) { unreadable = log_message(broken.file, broken.cause) }
+    WireTalk {
+        id: talk.id.key().as_str().to_owned(),
+        title: title_text(talk.conversation),
+        created_at,
+        updated_at,
+        phase,
+        phase_label,
+        topic,
+        question,
+        activity: activity.clone(),
+        unreadable,
+    }
+}
+
+priv fn conversations_reply() -> http.Response
+    needs { ChatDesk, maat.app.ModelStore, maat.app.HistoryStore, maat.app.ConversationStore, maat.app.TurnStore, maat.app.Timekeeper, std.sys.Clock }
+    fails { Refusal }
+{
+    let responding = ChatDesk.responding()
+    let workspace = workspace_now()?
+    let trail = try read_trail()
+    let history = match move trail {
+        .Ok(found) => found,
+        .Err(error) => fail app_refusal(error),
+    }
+    let read = try maat.app.talk_entries()
+    let entries = match move read {
+        .Ok(found) => found,
+        .Err(error) => fail app_refusal(error),
+    }
+    let gathered = try listed_talks(entries, .None, .Some(workspace.clone()))
+    let talks = match move gathered {
+        .Ok(found) => found,
+        .Err(error) => fail app_refusal(error),
+    }
+    let conversations: Vec<WireTalk> = []
+    for talk in talks { conversations.push(wire_talk(talk, responding, workspace, history)) }
+    json_reply(200, std.json.encode(WireTalks { conversations, answering: answering_word(responding) }))
+}
+
+priv fn new_conversation_reply() -> http.Response
+    needs { maat.app.ConversationStore, maat.app.Identifiers, maat.app.Timekeeper }
+    fails { Refusal }
+{
+    let started = try maat.app.start_conversation()
+    match move started {
+        .Ok(conversation) => json_reply(201, std.json.encode(WireStarted { conversation: conversation.id().key().as_str().to_owned() })),
+        .Err(error) => fail app_refusal(error),
+    }
+}
+
+priv fn rename_reply(body: str) -> http.Response
+    needs { maat.app.ModelStore, maat.app.HistoryStore, maat.app.ConversationStore, maat.app.TurnStore, maat.app.Timekeeper, std.sys.Clock }
+    fails { Refusal }
+{
+    let wire = decode<WireRename>(body)?
+    let conversation = known_conversation(.Some(wire.conversation.clone()))?
+    let name = maat.core.DisplayName.parse(wire.title.trim()) catch { _blank => fail bad_input("題名を入力してください") }
+    let workspace = workspace_now()?
+    try { maat.app.rename_conversation(conversation, name, workspace)? } catch {
+        maat.core.TitleViolation.TooLong => fail bad_input("題名は 60 文字以内で入力してください"),
+        maat.core.TitleViolation.NotOneLine => fail bad_input("題名は1行で入力してください"),
+        e => fail app_refusal(e),
+    }
+    json_reply(200, "{}")
+}

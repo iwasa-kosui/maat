@@ -5,6 +5,7 @@ import { agentText, askedLine } from "./chat.js";
 import { absentNote, drawing, fit, framed, listing, pin, reveal, switcher } from "./center.js";
 import { reviewCard, reviewSignature } from "./review.js";
 import { blocked, excluded, foldedRules, gate, gateOf, gateSignature, notesOf } from "./constraints.js";
+import { answering, canChoose, canClose, canDecide, canResume, factsOf } from "./delivery.js";
 
 export const STATUS = { considering: "検討中", drafted: "決定案", decided: "決定済み", "needs-review": "要見直し", withdrawn: "取り下げ" };
 const SHOWN_HELD = 2;
@@ -21,16 +22,50 @@ export function lastExchange(conversation) {
   };
 }
 
+export const identityOf = (asked) => asked?.posed || asked?.key || "";
+
+export const confirms = (asked, choice) => Boolean(choice.draft && asked.topic);
+
+export function outsideOf(state, ui) {
+  const posed = state.posed;
+  if (!posed || answering(ui.delivery, posed.posed) || ui.closedQuestions.has(posed.posed)) return null;
+  return posed;
+}
+
+export const subjectOf = (state, ui) => identityOf(outsideOf(state, ui) || state.focus.asked);
+
+export const superseded = (review, outside, asked) => {
+  if (!review.outside) return review.subject !== identityOf(outside || asked);
+  if (outside) return outside.posed !== review.outside;
+  return Boolean(asked?.open) && identityOf(asked) !== review.chat;
+};
+
+export const tracked = (review, outside, asked) =>
+  review.outside && outside?.posed === review.outside && review.chat !== identityOf(asked)
+    ? { ...review, chat: identityOf(asked) }
+    : review;
+
 // 画面に出すのは、現在の論点1つだけ。論点の状態はサーバーが返す内容に従う
 export function focusModel(state, ui) {
   const { person, reply, before } = lastExchange(state.conversation);
-  const busy = state.agent.busy || ui.sending;
+  const sending = ui.delivery.kind === "sending" ? ui.delivery : null;
+  const busy = state.agent.busy || Boolean(sending);
+  const outside = outsideOf(state, ui);
+  const notice = outside || ui.announced;
   const open = state.focus.asked?.open ? state.focus.asked : null;
-  const model = { busy, person: person?.text || "", reply, before, asked: null, mode: "replied", figure: null, resume: null, stream: "", review: null };
+  const facts = factsOf(state.agent, ui.working);
+  const can = {
+    confirm: canChoose(ui.delivery, facts, true),
+    send: canChoose(ui.delivery, facts, false),
+    decide: canDecide(ui.delivery, facts),
+    resume: canResume(ui.delivery, facts, state.focus.resume?.status),
+    close: canClose(ui.delivery, facts),
+  };
+  const model = { busy, can, notice, person: person?.text || "", reply, before, asked: null, mode: "replied", figure: null, resume: null, stream: "", review: null };
   if (busy) {
     model.mode = "waiting";
-    model.asked = ui.notified || (ui.previous === undefined ? state.focus.asked : ui.previous);
-    if (ui.sent) model.person = ui.sent;
+    model.asked = notice || (sending ? sending.shown : state.focus.asked);
+    if (sending) model.person = sending.body;
     model.reply = null;
     model.stream = ui.stream.text;
     if (model.person !== person?.text) model.before = state.conversation;
@@ -38,20 +73,20 @@ export function focusModel(state, ui) {
     Object.assign(model, { mode: "review", review: ui.review });
     if (ui.review.origin === "footer") Object.assign(model, { person: "", reply: null, before: state.conversation });
     if (ui.review.origin === "session") Object.assign(model, { person: "", reply: { text: ui.review.said, views: [] }, before: state.conversation });
-  } else if (open?.review && open.key === ui.closedReview) {
+  } else if (!outside && open?.review && ui.closedQuestions.has(open.key)) {
     model.mode = "blank";
-  } else if (ui.notified || open) {
+  } else if (notice || open) {
     model.mode = "asked";
-    model.asked = ui.notified || open;
+    model.asked = notice || open;
     // 別のセッションの論点はチャット履歴にないので、直前の対話の代わりに、届いた文章を示す
-    if (ui.notified?.said) Object.assign(model, { person: "", reply: { text: ui.notified.said, views: [] }, before: state.conversation });
+    if (notice?.said) Object.assign(model, { person: "", reply: { text: notice.said, views: [] }, before: state.conversation });
   } else if (ui.emptied || state.focus.asked?.emptied) {
     // 確認する案が残っていない場合は、続きから始める
     const resume = state.focus.resume;
     Object.assign(model, { mode: resume ? "resume" : "blank", resume, person: "", reply: null, before: state.conversation });
   } else if (ui.dismissed) {
     Object.assign(model, { mode: "blank", person: "", reply: null, before: state.conversation });
-  } else if (state.focus.resume && !ui.heard) {
+  } else if (state.focus.resume && (!state.conversation.length || !ui.heard)) {
     Object.assign(model, { mode: "resume", resume: state.focus.resume, person: "", reply: null, before: state.conversation });
   } else if (!state.conversation.length && !state.questions.length) {
     model.mode = "fresh";
@@ -180,14 +215,19 @@ function choices(state, asked, model, actions) {
       const button = event.currentTarget;
       requestAnimationFrame(() => button.matches(":focus-visible") && holding(button, compare));
     };
-    return numbered(index, { class: barred ? "choice barred" : "choice", "data-key": "choice:" + index, disabled: model.busy, onfocus: focused, onpointermove: pointed, onclick: () => actions.choose(asked, choice) },
+    const allowed = confirms(asked, choice) ? model.can.confirm : model.can.send;
+    return numbered(index, { class: barred ? "choice barred" : "choice", "data-key": "choice:" + index, disabled: !allowed, onfocus: focused, onpointermove: pointed, onclick: () => actions.choose(asked, choice) },
       h("b", {}, choice.label),
       choice.note && h("small", {}, choice.note),
       notesOf(state, asked.topic, option).map((note) => h("small", { class: "ruled" }, note)));
   }));
 }
 
-function confirmation(state, ui, actions) {
+const closing = (asked, model, actions) => asked.posed
+  ? h("button", { type: "button", class: "button", "data-key": "close-outside", disabled: !model.can.close, onclick: () => actions.closeOutside(asked.posed) }, "閉じる")
+  : null;
+
+function confirmation(state, model, ui, actions) {
   const { asked, choice } = ui.confirm;
   const field = (label, name) => h("label", {}, label,
     h("textarea", { rows: "2", required: true, "data-key": "confirm-" + name, value: ui.confirm[name], oninput: (event) => { ui.confirm[name] = event.target.value; } }));
@@ -199,13 +239,14 @@ function confirmation(state, ui, actions) {
     field("採用理由", "reason"),
     field("デメリット", "accepted"),
     h("div", { class: "actions" },
-      h("button", { type: "submit", class: "button primary", "data-key": "confirm-decide", disabled: ui.working || blocked(gateOf(state, asked.topic, choice.draft.option)) }, "決定する"),
-      h("button", { type: "button", class: "button", "data-key": "confirm-close", onclick: actions.withholding }, "戻る")));
+      h("button", { type: "submit", class: "button primary", "data-key": "confirm-decide", disabled: !model.can.decide || blocked(gateOf(state, asked.topic, choice.draft.option)) }, "決定する"),
+      h("button", { type: "button", class: "button", "data-key": "confirm-close", onclick: actions.withholding }, "戻る"),
+      closing(asked, model, actions)));
 }
 
 const title = (...content) => h("h1", { id: "asked", tabindex: "-1", "data-key": "asked" }, ...content);
 
-const cardedOf = (model, ui) => (model.mode === "waiting" && !ui.notified ? null : model.asked);
+const cardedOf = (model) => (model.mode === "waiting" && !model.notice ? null : model.asked);
 
 function dockCard(container, now, dock, carded) {
   container.classList.toggle("ask", carded);
@@ -217,11 +258,11 @@ function dockCard(container, now, dock, carded) {
 }
 
 function renderQuestion(container, state, model, ui, actions) {
-  const asked = cardedOf(model, ui);
-  const confirming = ui.confirm && asked && ui.confirm.asked.question === asked.question ? ui.confirm : null;
+  const asked = cardedOf(model);
+  const confirming = ui.confirm && ui.confirm.id === identityOf(asked) ? ui.confirm : null;
   const review = model.mode === "review" ? reviewSignature(state, model, ui) : null;
   const ruled = gateSignature(state, ui);
-  render(container, [model.mode, asked, model.resume, model.busy, Boolean(confirming), ui.working, state.agent.configured, review, ruled], () => {
+  render(container, [model.mode, asked, model.resume, model.busy, model.can, Boolean(confirming), ui.working, state.agent.configured, review, ruled], () => {
     if (model.mode === "review") return [title(model.review.headline), reviewCard(state, model, ui, actions)];
     if (model.mode === "fresh") return [title("最初に検討する内容を入力してください。")];
     if (model.mode === "blank") return [title("検討する内容を入力してください。")];
@@ -231,21 +272,26 @@ function renderQuestion(container, state, model, ui, actions) {
         title(h("span", { class: "mark " + status, role: "img", "aria-label": STATUS[status] }, icon(status, 20)), h("span", {}, model.resume.title)),
         foldedRules(state, model.resume.id, ui, actions, "now"),
         h("div", { class: "choices" },
-          numbered(0, { class: "choice", "data-key": "resume", onclick: () => actions.resume(model.resume) }, h("b", {}, "この論点の検討を再開")),
+          numbered(0, { class: "choice", "data-key": "resume", disabled: !model.can.resume, onclick: () => actions.resume(model.resume) }, h("b", {}, "この論点の検討を再開")),
           numbered(1, { class: "choice", "data-key": "another", onclick: actions.another }, h("b", {}, "別の論点を検討"))),
       ];
     }
     if (!asked) return [];
-    return [title(asked.question), foldedRules(state, asked.topic, ui, actions, "now"), confirming ? confirmation(state, ui, actions) : choices(state, asked, model, actions)];
+    return [
+      title(asked.question),
+      foldedRules(state, asked.topic, ui, actions, "now"),
+      confirming ? confirmation(state, model, ui, actions) : choices(state, asked, model, actions),
+      !confirming && asked.posed ? h("div", { class: "actions" }, closing(asked, model, actions)) : null,
+    ];
   });
 }
 
 export function renderFocus(elements, state, model, ui, actions) {
-  elements.now.classList.toggle("waiting", model.busy && !ui.notified);
+  elements.now.classList.toggle("waiting", model.busy && !model.notice);
   renderTalk(elements.talk, state, model);
   renderFigure(elements.figure, model, ui, actions);
   renderQuestion(elements.question, state, model, ui, actions);
-  dockCard(elements.question, elements.now, elements.dock, model.mode === "resume" || Boolean(cardedOf(model, ui)));
+  dockCard(elements.question, elements.now, elements.dock, model.mode === "resume" || Boolean(cardedOf(model)));
 }
 
 let placed = "";

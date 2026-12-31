@@ -3,50 +3,128 @@ namespace maat.web
 // ソケットと常駐のタスクを持たない環境が、画面と API と対話を1回の呼び出しごとに動かすための入口
 
 @derive(std.Json)
-priv struct WireDesk {
-    words: str
-    asked: Option<str>
-    pending: Option<str>
-    busy: bool
-    draft: str
-    failure: str
+priv struct WireOutcome {
+    conversation: str
     reply: u64
+    failure: str
+}
+
+@derive(std.Json)
+priv struct WireSavedWords {
+    conversation: str
+    message: str
+}
+
+@derive(std.Json)
+priv struct WirePosed {
+    id: str
+    asked: str
+    words: str
+    said: Option<WireSavedWords>
+    recorded: Option<str>
+}
+
+@derive(std.Json)
+priv struct WireDesk {
+    posed: Option<WirePosed>
+    pending: Option<str>
+    answering: str
+    draft: str
+    replies: u64
     fragments: u64
     unrecorded: Vec<u64>
+    outcomes: Vec<WireOutcome>
 }
 
 priv fn packed_desk(state: ChatState) -> str {
-    let asked: Option<str> = .None
-    if state.posed.asked is .Some(found) { asked = .Some(maat.storage.pack_asked(found)) }
     let pending: Option<str> = .None
     if state.pending is .Some(prompt) { pending = .Some(maat.storage.pack_message(prompt)) }
+    let outcomes: Vec<WireOutcome> = [
+        WireOutcome { conversation: o.conversation.key().as_str().to_owned(), reply: o.reply, failure: o.failure.clone() }
+        for o in state.outcomes
+    ]
     std.json.encode(WireDesk {
-        words: state.posed.words.clone(),
-        asked,
+        posed: packed_posed(state.posed),
         pending,
-        busy: state.status.busy,
-        draft: state.status.draft.clone(),
-        failure: state.status.failure.clone(),
-        reply: state.status.reply,
-        fragments: state.status.fragments,
-        unrecorded: state.status.unrecorded.clone(),
+        answering: answering_word(state.responding),
+        draft: state.draft.clone(),
+        replies: state.replies,
+        fragments: state.fragments,
+        unrecorded: state.unrecorded.clone(),
+        outcomes,
     })
+}
+
+priv fn packed_posed(question: maat.workspace.PosedQuestion) -> Option<WirePosed> {
+    let .Some(content) = question.content() else { return .None }
+    let said: Option<WireSavedWords> = .None
+    if question is .Said { conversation, words, .. } {
+        said = .Some(WireSavedWords { conversation: conversation.key().as_str().to_owned(), message: words.key().as_str().to_owned() })
+    }
+    let recorded: Option<str> = .None
+    if question is .Recorded { conversation, .. } { recorded = .Some(conversation.key().as_str().to_owned()) }
+    .Some(WirePosed {
+        id: content.id().key().as_str().to_owned(),
+        asked: maat.storage.pack_asked(content.asked()),
+        words: content.words().as_str().to_owned(),
+        said,
+        recorded,
+    })
+}
+
+priv fn stored_conversation(raw: str) -> Option<maat.core.ConversationId> {
+    let parsed = try maat.core.Slug.parse(raw)
+    let .Some(key) = (move parsed).ok() else { return .None }
+    .Some(maat.core.ConversationId.of(move key))
+}
+
+priv fn stored_posed(raw: str) -> Option<maat.workspace.PosedId> {
+    let parsed = try maat.core.Slug.parse(raw)
+    let .Some(key) = (move parsed).ok() else { return .None }
+    .Some(maat.workspace.PosedId.of(move key))
+}
+
+priv fn saved_words(raw: str) -> Option<maat.workspace.SavedWords> {
+    let parsed = try maat.core.Slug.parse(raw)
+    let .Some(key) = (move parsed).ok() else { return .None }
+    .Some(maat.workspace.SavedWords.of(move key))
+}
+
+priv fn unpacked_posed(wire: Option<WirePosed>) -> maat.workspace.PosedQuestion {
+    let absent = maat.workspace.PosedQuestion.absent()
+    let .Some(found) = wire else { return absent }
+    let .Some(id) = stored_posed(found.id) else { return absent }
+    let .Some(asked) = maat.storage.unpack_asked(found.asked) else { return absent }
+    let parsed = try maat.core.Prose.parse(found.words)
+    let .Some(words) = (move parsed).ok() else { return absent }
+    let offered = absent.offer(id.clone(), asked.clone(), words.clone())
+    if found.said is .Some(kept) {
+        let .Some(conversation) = stored_conversation(kept.conversation) else { return absent }
+        let .Some(message) = saved_words(kept.message) else { return absent }
+        return offered.say(id, conversation.clone(), message.clone())
+    }
+    let .Some(raw) = found.recorded else { return offered }
+    let .Some(conversation) = stored_conversation(raw) else { return absent }
+    offered.record(id, conversation.clone())
 }
 
 priv fn unpacked_desk(saved: str) -> ChatState {
     let decoded = try std.json.decode<WireDesk>(saved)
     let .Some(wire) = (move decoded).ok() else { return empty_desk() }
     let state = empty_desk()
-    state.posed.words = wire.words.clone()
-    if wire.asked is .Some(line) { state.posed.asked = maat.storage.unpack_asked(line) }
+    state.posed = unpacked_posed(wire.posed)
     if wire.pending is .Some(line) { state.pending = maat.storage.unpack_message(line) }
-    state.status = ChatStatus {
-        busy: wire.busy,
-        draft: wire.draft.clone(),
-        failure: wire.failure.clone(),
-        reply: wire.reply,
-        fragments: wire.fragments,
-        unrecorded: wire.unrecorded.clone(),
+    if stored_conversation(wire.answering) is .Some(conversation) {
+        let claimed = try state.responding.clone().claim(conversation.clone())
+        if move claimed is .Ok(responding) { state.responding = responding.clone() }
+    }
+    state.draft = wire.draft.clone()
+    state.replies = wire.replies
+    state.fragments = wire.fragments
+    state.unrecorded = wire.unrecorded.clone()
+    for outcome in wire.outcomes {
+        let .Some(conversation) = stored_conversation(outcome.conversation) else { continue }
+        state.outcomes.push(Outcome { conversation: conversation.clone(), reply: outcome.reply, failure: outcome.failure.clone() })
     }
     state
 }
@@ -82,12 +160,13 @@ pub layer NoPause: maat.app.Backoff {
 pub fn answer_pending()
     needs { maat.app.Agent, maat.app.HostedAgent, maat.app.HostedTurns, maat.app.AgentDesk, maat.app.ConversationStore, maat.app.TurnStore, maat.app.ReplyFeed, maat.app.Backoff, maat.app.Identifiers, maat.app.Timekeeper, ChatDesk, http.SseHub }
 {
-    if ChatDesk.take() is .Some(prompt) { answer(prompt) }
+    if ChatDesk.take() is .Some(job) { answer(job.0, job.1) }
 }
 
 // 応答の途中で実行環境が止まった場合に、画面を応答待ちのままにしない
 pub fn abandon(reason: str) needs { ChatDesk, http.SseHub } {
+    let conversation = answering_word(ChatDesk.responding())
     let _ = ChatDesk.take()
     ChatDesk.settle(reason)
-    announce("done", "{}")
+    announce("done", std.json.encode(WireDone { conversation }))
 }

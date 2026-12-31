@@ -11,36 +11,47 @@ pub struct ChatStatus {
     reply: u64
     fragments: u64
     unrecorded: Vec<u64>
+    responding: maat.core.Responding
 }
 
-// 別のセッションが画面に示した論点は、利用者が答えるまでチャット履歴に残さない
-priv struct PosedQuestion {
-    words: str
-    asked: Option<maat.workspace.Asked>
+priv struct Outcome {
+    conversation: maat.core.ConversationId
+    reply: u64
+    failure: str
 }
 
 priv struct ChatState {
-    posed: PosedQuestion
+    // 別のセッションが画面に示した論点は、利用者が答えるまでチャット履歴に残さない
+    posed: maat.workspace.PosedQuestion
     pending: Option<maat.app.Message>
     closed: bool
-    status: ChatStatus
+    responding: maat.core.Responding
+    replies: u64
+    draft: str
+    fragments: u64
+    unrecorded: Vec<u64>
+    outcomes: Vec<Outcome>
 }
 
 pub shareable service ChatDesk {
-    fn claim() -> bool;
+    fn claim(conversation: maat.core.ConversationId) fails { maat.core.ResponderBusy };
     fn release();
     fn submit(prompt: maat.app.Message);
-    fn take() -> Option<maat.app.Message>;
+    fn take() -> Option<(maat.core.ConversationId, maat.app.Message)>;
     fn closed() -> bool;
     fn close();
-    fn worded(words: str);
-    fn posed(asked: maat.workspace.Asked);
-    fn take_posed() -> Option<(maat.core.Prose, maat.workspace.Asked)>;
+    fn offer(id: maat.workspace.PosedId, asked: maat.workspace.Asked, words: maat.core.Prose);
+    fn reception(answered: Option<maat.workspace.PosedId>, conversation: maat.core.ConversationId) -> maat.workspace.Reception fails { maat.workspace.AnswerRefusal };
+    fn said(id: maat.workspace.PosedId, conversation: maat.core.ConversationId, words: maat.workspace.SavedWords);
+    fn recorded(id: maat.workspace.PosedId, conversation: maat.core.ConversationId);
+    fn answered(id: maat.workspace.PosedId);
+    fn posed_question() -> maat.workspace.PosedQuestion;
     fn append(fragment: str) -> WireFragment;
     fn restate(text: str) -> WireFragment;
     fn applied(version: u64);
     fn settle(failure: str);
-    fn status() -> ChatStatus;
+    fn responding() -> maat.core.Responding;
+    fn status(conversation: maat.core.ConversationId) -> ChatStatus;
     fn saved() -> str;
     fn restore(saved: str);
 }
@@ -48,17 +59,17 @@ pub shareable service ChatDesk {
 pub layer LiveChatDesk: ChatDesk {
     let state: std.sync.Shared<std.sync.Mutex<ChatState>> = std.sync.Shared.new_mutex<ChatState>(empty_desk())
 
-    fn claim() -> bool {
-        std.sync.Shared.with_mutex(state, { mut s => claimed(mut s) })
+    fn claim(conversation: maat.core.ConversationId) fails { maat.core.ResponderBusy } {
+        std.sync.Shared.with_mutex(state, { mut s => claimed(mut s, conversation)? })
     }
     fn release() {
-        std.sync.Shared.with_mutex(state, { mut s => s.status.busy = false })
+        std.sync.Shared.with_mutex(state, { mut s => s.responding = s.responding.finished() })
     }
     fn submit(prompt: maat.app.Message) {
         std.sync.Shared.with_mutex(state, { mut s => s.pending = .Some(prompt.clone()) })
     }
-    fn take() -> Option<maat.app.Message> {
-        std.sync.Shared.with_mutex(state, { mut s => std.mem.replace(mut s.pending, .None) })
+    fn take() -> Option<(maat.core.ConversationId, maat.app.Message)> {
+        std.sync.Shared.with_mutex(state, { mut s => taken_prompt(mut s) })
     }
     fn closed() -> bool {
         std.sync.Shared.with_mutex(state, { mut s => s.closed })
@@ -66,14 +77,23 @@ pub layer LiveChatDesk: ChatDesk {
     fn close() {
         std.sync.Shared.with_mutex(state, { mut s => s.closed = true })
     }
-    fn worded(words: str) {
-        std.sync.Shared.with_mutex(state, { mut s => s.posed.words = words.clone() })
+    fn offer(id: maat.workspace.PosedId, asked: maat.workspace.Asked, words: maat.core.Prose) {
+        std.sync.Shared.with_mutex(state, { mut s => s.posed = s.posed.offer(id.clone(), asked.clone(), words.clone()) })
     }
-    fn posed(asked: maat.workspace.Asked) {
-        std.sync.Shared.with_mutex(state, { mut s => s.posed.asked = .Some(asked.clone()) })
+    fn reception(answered: Option<maat.workspace.PosedId>, conversation: maat.core.ConversationId) -> maat.workspace.Reception fails { maat.workspace.AnswerRefusal } {
+        std.sync.Shared.with_mutex(state, { mut s => s.posed.reception(answered, conversation)? })
     }
-    fn take_posed() -> Option<(maat.core.Prose, maat.workspace.Asked)> {
-        std.sync.Shared.with_mutex(state, { mut s => taken_question(mut s) })
+    fn said(id: maat.workspace.PosedId, conversation: maat.core.ConversationId, words: maat.workspace.SavedWords) {
+        std.sync.Shared.with_mutex(state, { mut s => s.posed = s.posed.clone().say(id, conversation.clone(), words.clone()) })
+    }
+    fn recorded(id: maat.workspace.PosedId, conversation: maat.core.ConversationId) {
+        std.sync.Shared.with_mutex(state, { mut s => s.posed = s.posed.clone().record(id, conversation.clone()) })
+    }
+    fn answered(id: maat.workspace.PosedId) {
+        std.sync.Shared.with_mutex(state, { mut s => s.posed = s.posed.clone().answer(id) })
+    }
+    fn posed_question() -> maat.workspace.PosedQuestion {
+        std.sync.Shared.with_mutex(state, { mut s => s.posed.clone() })
     }
     fn append(fragment: str) -> WireFragment {
         std.sync.Shared.with_mutex(state, { mut s => extend(mut s, fragment) })
@@ -82,20 +102,16 @@ pub layer LiveChatDesk: ChatDesk {
         std.sync.Shared.with_mutex(state, { mut s => replaced(mut s, text) })
     }
     fn applied(version: u64) {
-        std.sync.Shared.with_mutex(state, { mut s => s.status.unrecorded.push(version) })
+        std.sync.Shared.with_mutex(state, { mut s => s.unrecorded.push(version) })
     }
     fn settle(failure: str) {
         std.sync.Shared.with_mutex(state, { mut s => conclude(mut s, failure) })
     }
-    fn status() -> ChatStatus {
-        std.sync.Shared.with_mutex(state, { mut s => ChatStatus {
-            busy: s.status.busy,
-            draft: s.status.draft.clone(),
-            failure: s.status.failure.clone(),
-            reply: s.status.reply,
-            fragments: s.status.fragments,
-            unrecorded: s.status.unrecorded.clone(),
-        } })
+    fn responding() -> maat.core.Responding {
+        std.sync.Shared.with_mutex(state, { mut s => s.responding.clone() })
+    }
+    fn status(conversation: maat.core.ConversationId) -> ChatStatus {
+        std.sync.Shared.with_mutex(state, { mut s => status_of_conversation(s, conversation) })
     }
     fn saved() -> str {
         std.sync.Shared.with_mutex(state, { mut s => packed_desk(s) })
@@ -107,41 +123,92 @@ pub layer LiveChatDesk: ChatDesk {
 
 priv fn empty_desk() -> ChatState {
     ChatState {
-        posed: PosedQuestion { words: "", asked: .None },
+        posed: maat.workspace.PosedQuestion.absent(),
         pending: .None,
         closed: false,
-        status: ChatStatus { busy: false, draft: "", failure: "", reply: 0, fragments: 0, unrecorded: [] },
+        responding: maat.core.Responding.idle(),
+        replies: 0,
+        draft: "",
+        fragments: 0,
+        unrecorded: [],
+        outcomes: [],
     }
 }
 
-priv fn claimed(mut state: ChatState) -> bool {
-    if state.status.busy { return false }
-    state.status = ChatStatus { busy: true, draft: "", failure: "", reply: state.status.reply + 1, fragments: 0, unrecorded: [] }
-    true
+priv fn claimed(mut state: ChatState, conversation: maat.core.ConversationId) fails { maat.core.ResponderBusy } {
+    state.responding = state.responding.clone().claim(conversation.clone())?
+    state.replies += 1
+    state.draft = ""
+    state.fragments = 0
+    state.unrecorded = []
+}
+
+priv fn taken_prompt(mut state: ChatState) -> Option<(maat.core.ConversationId, maat.app.Message)> {
+    let taken = std.mem.replace(mut state.pending, .None)
+    let .Some(prompt) = move taken else { return .None }
+    let .Answering(conversation) = state.responding else { return .None }
+    .Some((conversation.clone(), prompt.clone()))
+}
+
+priv fn status_of_conversation(state: ChatState, conversation: maat.core.ConversationId) -> ChatStatus {
+    let unrecorded = state.unrecorded.clone()
+    if state.responding == .Answering(conversation.clone()) {
+        return ChatStatus {
+            busy: true,
+            draft: state.draft.clone(),
+            failure: "",
+            reply: state.replies,
+            fragments: state.fragments,
+            unrecorded,
+            responding: state.responding.clone(),
+        }
+    }
+    let failure = ""
+    let reply: u64 = 0
+    for outcome in state.outcomes {
+        if outcome.conversation != conversation { continue }
+        failure = outcome.failure.clone()
+        reply = outcome.reply
+    }
+    ChatStatus { busy: false, draft: "", failure, reply, fragments: 0, unrecorded, responding: state.responding.clone() }
+}
+
+priv fn answering_word(responding: maat.core.Responding) -> str {
+    if responding is .Answering(conversation) { return conversation.key().as_str().to_owned() }
+    ""
+}
+
+priv fn spoken_fragment(state: ChatState, fragment: str) -> WireFragment {
+    WireFragment {
+        fragment: fragment.clone(),
+        reply: state.replies,
+        seq: state.fragments,
+        conversation: answering_word(state.responding),
+    }
 }
 
 priv fn extend(mut state: ChatState, fragment: str) -> WireFragment {
-    state.status.draft.push(fragment)
-    state.status.fragments += 1
-    WireFragment { fragment: fragment.clone(), reply: state.status.reply, seq: state.status.fragments }
-}
-
-priv fn taken_question(mut state: ChatState) -> Option<(maat.core.Prose, maat.workspace.Asked)> {
-    let taken = std.mem.take(mut state.posed.asked)
-    let .Some(asked) = move taken else { return .None }
-    let parsed = try maat.core.Prose.parse(state.posed.words)
-    let .Some(words) = (move parsed).ok() else { return .None }
-    .Some((words, asked.clone()))
+    state.draft.push(fragment)
+    state.fragments += 1
+    spoken_fragment(state, fragment)
 }
 
 priv fn replaced(mut state: ChatState, text: str) -> WireFragment {
-    state.status.draft = text.clone()
-    state.status.fragments += 1
-    WireFragment { fragment: text.clone(), reply: state.status.reply, seq: state.status.fragments }
+    state.draft = text.clone()
+    state.fragments += 1
+    spoken_fragment(state, text)
 }
 
 priv fn conclude(mut state: ChatState, failure: str) {
-    state.status = ChatStatus { busy: false, draft: "", failure: failure.clone(), reply: state.status.reply, fragments: 0, unrecorded: [] }
+    if state.responding is .Answering(conversation) {
+        let finished = conversation.clone()
+        state.outcomes.retain { outcome => outcome.conversation != finished }
+        state.outcomes.push(Outcome { conversation: finished.clone(), reply: state.replies, failure: failure.clone() })
+    }
+    state.responding = state.responding.finished()
+    state.draft = ""
+    state.fragments = 0
+    state.unrecorded = []
 }
 
 @derive(std.Json)
@@ -149,10 +216,29 @@ pub struct WireFragment {
     fragment: str
     reply: u64
     seq: u64
+    conversation: str
 }
 
 @derive(Copy, std.Json)
 priv struct WireVersion { version: u64 }
+
+@derive(std.Json)
+priv struct WireApplied {
+    version: u64
+    conversation: str
+}
+
+@derive(std.Json)
+priv struct WireShown {
+    title: str
+    query: str
+    conversation: str
+}
+
+@derive(std.Json)
+priv struct WireDone {
+    @std.Json(omit_empty) conversation: str
+}
 
 priv fn announce(event: str, move data: str) needs { http.SseHub } {
     let _ = http.SseHub.publish(TOPIC, http.SseFrame { event: event.clone(), id: "", data })
@@ -164,27 +250,35 @@ pub layer HubFeed: maat.app.ReplyFeed needs { ChatDesk, http.SseHub } {
             .Text(fragment) => announce("text", std.json.encode(ChatDesk.append(fragment))),
             .Applied(version) => {
                 ChatDesk.applied(version.to_u64())
-                announce("applied", std.json.encode(WireVersion { version: version.to_u64() }))
+                let conversation = answering_word(ChatDesk.responding())
+                announce("applied", std.json.encode(WireApplied { version: version.to_u64(), conversation }))
             },
-            .Shown(request) => announce("shown", std.json.encode(WireLink { title: "", query: view_query(request) })),
-            .Asked(asked) => announce("asked", std.json.encode(shaped_asked(asked.prompt, "", false))),
+            .Shown(request) => {
+                let conversation = answering_word(ChatDesk.responding())
+                announce("shown", std.json.encode(WireShown { title: "", query: view_query(request), conversation }))
+            },
+            .Asked(asked) => {
+                let notice = shaped_asked(asked.prompt, "", false)
+                notice.conversation = answering_word(ChatDesk.responding())
+                announce("asked", std.json.encode(notice))
+            },
             .Restated(text) => announce("restated", std.json.encode(ChatDesk.restate(text))),
         }
     }
 }
 
-priv fn answer(prompt: maat.app.Message)
+priv fn answer(id: maat.core.ConversationId, prompt: maat.app.Message)
     needs { maat.app.Agent, maat.app.HostedAgent, maat.app.HostedTurns, maat.app.AgentDesk, maat.app.ConversationStore, maat.app.TurnStore, maat.app.ReplyFeed, maat.app.Backoff, maat.app.Identifiers, maat.app.Timekeeper, ChatDesk, http.SseHub }
 {
     let hosted = maat.app.HostedAgent.partner() is .ClaudeCode { .. }
     let outcome = try {
-        if hosted { maat.app.respond_hosted(prompt)? } else { maat.app.respond(prompt)? }
+        if hosted { maat.app.respond_hosted(id, prompt)? } else { maat.app.respond(id, prompt)? }
     }
     match move outcome {
         .Ok(result) => ChatDesk.settle(result_message(result)),
-        .Err(error) => ChatDesk.settle(unsaved_message(ChatDesk.status(), app_message(error))),
+        .Err(error) => ChatDesk.settle(unsaved_message(ChatDesk.status(id), app_message(error))),
     }
-    announce("done", "{}")
+    announce("done", std.json.encode(WireDone { conversation: id.key().as_str().to_owned() }))
 }
 
 priv fn result_message(result: maat.app.TurnResult) -> str {
@@ -214,8 +308,8 @@ priv fn serve_chat()
 {
     while !ChatDesk.closed() {
         let taken = ChatDesk.take()
-        if taken is .Some(prompt) {
-            answer(prompt)
+        if taken is .Some(job) {
+            answer(job.0, job.1)
         } else {
             std.sys.Clock.sleep(std.time.millis(50))
         }
