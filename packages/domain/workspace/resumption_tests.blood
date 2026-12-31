@@ -1,0 +1,67 @@
+namespace maat.spec.resumption
+
+priv const CORE: str = "requirement extend \"延長したい\" {\n}\n\nquestion scope \"延長を認めるか\" {\n  requirement extend\n  option once \"1回だけ認める\"\n}\n\nquestion notice \"知らせるか\" {\n  requirement extend\n  option mail \"知らせる\"\n}\n"
+
+priv fn workspace() -> maat.workspace.Workspace fails { maat.workspace.SourceFault } {
+    let sources = maat.history.Sources.new(
+        maat.dsl.lexer.Source.from_str(CORE),
+        maat.dsl.lexer.Source.from_str(""),
+        maat.dsl.lexer.Source.from_str(""),
+        maat.dsl.lexer.Source.from_str(""),
+    )
+    let manuscript = maat.workspace.Manuscript.read(sources)?
+    manuscript.workspace().to_owned()
+}
+
+priv fn question(id: str) -> maat.core.QuestionId fails { maat.core.InvalidId } { maat.core.QuestionId.parse(id)? }
+
+priv fn chat(key: str) -> maat.core.ConversationId fails { maat.core.InvalidSlug } {
+    maat.core.ConversationId.of(maat.core.Slug.parse(key)?)
+}
+
+priv fn asked_about(id: str) -> maat.workspace.Asked
+    fails { maat.core.BlankText, maat.core.InvalidId, maat.workspace.PromptViolation }
+{
+    let prompt = maat.workspace.Prompt.new(
+        .Definition,
+        maat.core.Prose.parse("どうしますか")?,
+        [maat.workspace.Choice { label: maat.core.DisplayName.parse("認める")?, draft: .None }],
+        .None,
+        .Some(question(id)?),
+        .None,
+    )?
+    maat.workspace.Asked { prompt, version: maat.history.Sequence.from_u64(1) }
+}
+
+test "the only conversation is offered any pending question" {
+    let only: Vec<maat.core.ConversationId> = [maat.core.ConversationId.first()]
+    assert workspace()?.resumable_in(only, []) == .Some(question("scope")?)
+    assert workspace()?.resumable_in(only, [asked_about("notice")?]) == .Some(question("scope")?)
+}
+
+test "with several conversations each is offered only the subjects it has asked about" {
+    let several: Vec<maat.core.ConversationId> = [maat.core.ConversationId.first(), chat("second")?]
+    assert workspace()?.resumable_in(several, []) == .None
+    assert workspace()?.resumable_in(several, [asked_about("notice")?]) == .Some(question("notice")?)
+    assert workspace()?.resumable_in(several, [asked_about("notice")?, asked_about("scope")?]) == .Some(question("scope")?)
+
+    let review = maat.workspace.Prompt.confirmation(
+        .Definition,
+        maat.core.Prose.parse("確認してください")?,
+        [question("scope")?],
+        .Design,
+    )?
+    let listed = maat.workspace.Asked { prompt: review, version: maat.history.Sequence.from_u64(1) }
+    assert workspace()?.resumable_in(several, [listed]) == .None
+}
+
+test "a subject that is decided is not offered again" {
+    let several: Vec<maat.core.ConversationId> = [maat.core.ConversationId.first(), chat("second")?]
+    let resolution = maat.core.Resolution.new(
+        maat.core.OptionId.parse("mail")?,
+        maat.core.Prose.parse("理由")?,
+        maat.core.Prose.parse("代償")?,
+    )
+    let (decided, _) = workspace()?.decide(question("notice")?, resolution, maat.core.Timestamp.from_millis(1))?
+    assert decided.resumable_in(several, [asked_about("notice")?]) == .None
+}

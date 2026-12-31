@@ -45,6 +45,18 @@ export class Shelf {
     this.#sql.exec("CREATE TABLE IF NOT EXISTS line_parts (line INTEGER NOT NULL, part INTEGER NOT NULL, body TEXT NOT NULL, PRIMARY KEY (line, part)) WITHOUT ROWID");
   }
 
+  identity() {
+    const stored = () => this.#sql.exec("SELECT body FROM files WHERE name = 'identity'").toArray()[0]?.body;
+    const found = stored();
+    if (found) return found;
+    try {
+      this.#sql.exec("INSERT OR IGNORE INTO files (name, body) VALUES ('identity', ?)", crypto.randomUUID());
+    } catch (error) {
+      if (!(StorageFull.of(error) instanceof StorageFull)) throw error;
+    }
+    return stored() ?? "";
+  }
+
   begin() {
     this.#staged = { files: new Map(), lines: [] };
   }

@@ -41,6 +41,18 @@ test("再起動しても、チャットの一覧と発言と題名が残る", as
   });
 });
 
+test("プロジェクトの識別子は、再起動しても同じで、保存先ごとに異なる", async () => {
+  const identityOn = async (storage) => {
+    const { request } = await openWorkshop(storage);
+    return (await (await request("GET", "/api/workspace")).json()).project_id;
+  };
+  const storage = openStorage();
+  const first = await identityOn(storage);
+  assert.match(first, /^[0-9a-f]{8}(-[0-9a-f]{4}){3}-[0-9a-f]{12}$/);
+  assert.equal(await identityOn(storage), first);
+  assert.notEqual(await identityOn(openStorage()), first);
+});
+
 test("応答中に Durable Object が失敗しても、応答していたチャットに理由を残して次を受け付ける", { skip: !JSPI }, async (t) => {
   t.mock.method(console, "error", () => {});
   const storage = openStorage();
