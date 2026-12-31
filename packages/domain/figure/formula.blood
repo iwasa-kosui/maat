@@ -167,13 +167,13 @@ pub fn Formula.validate(formula: Formula, ranges: [QuantityRange]) fails { Formu
             _ => (),
         }
     }
-    let bound = fraction_of(formula, magnitudes, .AsAddition)?
+    let bound = ratio_of(formula, magnitudes, .AsAddition)?
     let _ = exact_product(bound.denominator, 2)?
     let _ = exact_sum(exact_product(bound.numerator, 2)?, bound.denominator)?
 }
 
 pub fn Formula.evaluate(formula: Formula, values: [QuantityValue], rounding: Rounding) -> Quantity fails { FormulaFault } {
-    let exact = fraction_of(formula, values, .AsWritten)?
+    let exact = ratio_of(formula, values, .AsWritten)?
     match rounding {
         .Nearest => nearest(exact)?,
     }
@@ -198,8 +198,13 @@ priv enum Subtraction {
     AsAddition,
 }
 
-@derive(Copy)
 priv struct Fraction {
+    numerator: i64
+    divisors: Vec<QuantityName>
+}
+
+@derive(Copy)
+priv struct Ratio {
     numerator: i64
     denominator: i64
 }
@@ -340,56 +345,83 @@ priv fn exact_product(a: i64, b: i64) -> i64 fails { FormulaFault } {
     within_safe_integer(product)?
 }
 
-priv fn fraction_of(formula: Formula, values: [QuantityValue], subtraction: Subtraction) -> Fraction fails { FormulaFault } {
+priv fn ratio_of(formula: Formula, values: [QuantityValue], subtraction: Subtraction) -> Ratio fails { FormulaFault } {
     let stack: Vec<Fraction> = []
     for at in 0..formula.terms.len() {
         match formula.terms[at] {
-            .Load(name) => stack.push(Fraction { numerator: value_of(values, name)?, denominator: 1 }),
-            .Add => combine_sum(mut stack, .AsAddition)?,
-            .Sub => combine_sum(mut stack, subtraction)?,
+            .Load(name) => stack.push(Fraction { numerator: value_of(values, name)?, divisors: [] }),
+            .Add => combine_sum(mut stack, values, .AsAddition)?,
+            .Sub => combine_sum(mut stack, values, subtraction)?,
             .Mul => {
                 let right = take_fraction(mut stack)
                 let left = take_fraction(mut stack)
-                stack.push(Fraction {
-                    numerator: exact_product(left.numerator, right.numerator)?,
-                    denominator: exact_product(left.denominator, right.denominator)?,
-                })
+                let divisors: Vec<QuantityName> = [n.clone() for n in left.divisors]
+                for name in right.divisors { divisors.push(name.clone()) }
+                stack.push(Fraction { numerator: exact_product(left.numerator, right.numerator)?, divisors })
             },
             .Div => {
                 let right = take_fraction(mut stack)
                 let left = take_fraction(mut stack)
-                if right.numerator <= 0 {
-                    if formula.terms[at - 1] is .Load(divisor) { fail .NonPositiveDivisor(divisor.clone()) }
+                if formula.terms[at - 1] is .Load(divisor) {
+                    if right.numerator <= 0 { fail .NonPositiveDivisor(divisor.clone()) }
+                    let divisors: Vec<QuantityName> = [n.clone() for n in left.divisors]
+                    divisors.push(divisor.clone())
+                    stack.push(Fraction { numerator: left.numerator, divisors })
                 }
-                stack.push(Fraction {
-                    numerator: left.numerator,
-                    denominator: exact_product(left.denominator, right.numerator)?,
-                })
             },
         }
     }
-    take_fraction(mut stack)
+    let found = take_fraction(mut stack)
+    Ratio { numerator: found.numerator, denominator: product_of(found.divisors, values)? }
 }
 
 priv fn take_fraction(mut stack: Vec<Fraction>) -> Fraction {
-    let top = stack[stack.len() - 1]
+    let top = Fraction {
+        numerator: stack[stack.len() - 1].numerator,
+        divisors: [n.clone() for n in stack[stack.len() - 1].divisors],
+    }
     stack.truncate(stack.len() - 1)
     top
 }
 
-priv fn combine_sum(mut stack: Vec<Fraction>, subtraction: Subtraction) fails { FormulaFault } {
+priv fn occurrences(names: [QuantityName], name: QuantityName) -> u64 {
+    let count: u64 = 0
+    for found in names {
+        if found == name { count += 1 }
+    }
+    count
+}
+
+priv fn beyond(wanted: [QuantityName], held: [QuantityName]) -> Vec<QuantityName> {
+    let found: Vec<QuantityName> = []
+    for name in wanted {
+        if occurrences(found, name) + occurrences(held, name) < occurrences(wanted, name) { found.push(name.clone()) }
+    }
+    found
+}
+
+priv fn product_of(names: [QuantityName], values: [QuantityValue]) -> i64 fails { FormulaFault } {
+    let product: i64 = 1
+    for name in names { product = exact_product(product, value_of(values, name)?)? }
+    product
+}
+
+priv fn combine_sum(mut stack: Vec<Fraction>, values: [QuantityValue], subtraction: Subtraction) fails { FormulaFault } {
     let right = take_fraction(mut stack)
     let left = take_fraction(mut stack)
-    let first = exact_product(left.numerator, right.denominator)?
-    let second = exact_product(right.numerator, left.denominator)?
+    let missing = beyond(right.divisors, left.divisors)
+    let first = exact_product(left.numerator, product_of(missing, values)?)?
+    let second = exact_product(right.numerator, product_of(beyond(left.divisors, right.divisors), values)?)?
     let numerator = match subtraction {
         .AsWritten => exact_difference(first, second)?,
         .AsAddition => exact_sum(first, second)?,
     }
-    stack.push(Fraction { numerator, denominator: exact_product(left.denominator, right.denominator)? })
+    let divisors: Vec<QuantityName> = [n.clone() for n in left.divisors]
+    for name in missing { divisors.push(name.clone()) }
+    stack.push(Fraction { numerator, divisors })
 }
 
-priv fn nearest(exact: Fraction) -> Quantity fails { FormulaFault } {
+priv fn nearest(exact: Ratio) -> Quantity fails { FormulaFault } {
     let quotient = std.i64.checked_div(exact.numerator, exact.denominator) catch { _bad => fail FormulaFault.TooLarge }
     let remainder = std.i64.checked_rem(exact.numerator, exact.denominator) catch { _bad => fail FormulaFault.TooLarge }
     let part = remainder.abs()
