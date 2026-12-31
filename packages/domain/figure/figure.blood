@@ -11,6 +11,7 @@ pub struct Figure {
     priv elements: Vec<maat.core.ElementRef>
     priv requirements: Vec<maat.core.RequirementId>
     priv content: Content
+    priv comparison: Option<maat.core.QuestionId>
 }
 
 pub fn Figure.new(
@@ -21,7 +22,19 @@ pub fn Figure.new(
     move requirements: Vec<maat.core.RequirementId>,
     move content: Content,
 ) -> Figure fails { FigureViolation } {
-    let figure = Figure { id, title, focus, elements, requirements, content }
+    Figure.comparing(move id, move title, move focus, move elements, move requirements, move content, .None)?
+}
+
+pub fn Figure.comparing(
+    move id: FigureId,
+    move title: maat.core.DisplayName,
+    move focus: Vec<FigureItemId>,
+    move elements: Vec<maat.core.ElementRef>,
+    move requirements: Vec<maat.core.RequirementId>,
+    move content: Content,
+    move comparison: Option<maat.core.QuestionId>,
+) -> Figure fails { FigureViolation } {
+    let figure = Figure { id, title, focus, elements, requirements, content, comparison }
     require_valid(figure)?
     figure
 }
@@ -37,6 +50,8 @@ pub fn Figure.elements(figure: Figure) -> view Vec<maat.core.ElementRef> { figur
 pub fn Figure.requirements(figure: Figure) -> view Vec<maat.core.RequirementId> { figure.requirements }
 
 pub fn Figure.content(figure: Figure) -> view Content { figure.content }
+
+pub fn Figure.comparison(figure: Figure) -> view Option<maat.core.QuestionId> { figure.comparison }
 
 pub fn Figure.item_ids(figure: Figure) -> Vec<FigureItemId> { item_ids_of(figure.content) }
 
@@ -72,7 +87,13 @@ pub fn Figure.evidence_refs(figure: Figure) -> Vec<maat.core.EvidenceId> {
 priv fn groundings_of(content: Content) -> Vec<Grounding> {
     match content {
         .Journey(journey) => [s.grounding.clone() for s in journey.stages],
-        .Blueprint(blueprint) => [i.grounding.clone() for i in blueprint.items],
+        .Blueprint(blueprint) => {
+            let found = [i.grounding.clone() for i in blueprint.items]
+            for variant in blueprint.variants {
+                for item in variant.items { found.push(item.grounding.clone()) }
+            }
+            found
+        },
         .Table(table) => [r.grounding.clone() for r in table.rules],
         .Robustness(robustness) => [n.grounding.clone() for n in robustness.nodes],
         .Voices(voices) => [v.grounding.clone() for v in voices.voices],
@@ -85,6 +106,11 @@ priv fn item_ids_of(content: Content) -> Vec<FigureItemId> {
         .Blueprint(blueprint) => {
             let ids = [s.id.clone() for s in blueprint.stages]
             for item in blueprint.items { ids.push(item.id.clone()) }
+            for variant in blueprint.variants {
+                for item in variant.items {
+                    if !ids.contains(item.id) { ids.push(item.id.clone()) }
+                }
+            }
             ids
         },
         .Table(table) => {
@@ -119,6 +145,80 @@ priv fn require_valid(figure: Figure) fails { FigureViolation } {
         .Table(table) => require_table(owner, table)?,
         .Robustness(robustness) => require_robustness(owner, robustness)?,
         .Voices(voices) => require_voices(owner, voices)?,
+    }
+    require_variants(figure)?
+}
+
+priv fn require_variants(figure: Figure) fails { FigureViolation } {
+    let variants = variants_of(figure.content)
+    if figure.comparison.is_none() {
+        if !variants.is_empty() { fail .VariantWithoutComparison(figure.id.clone()) }
+        return
+    }
+    if variants.is_empty() { fail .ComparisonWithoutVariant(figure.id.clone()) }
+    let .Blueprint(blueprint) = figure.content else { return }
+    let body = [i.id.clone() for i in blueprint.items]
+    let seen: Vec<maat.core.OptionId> = []
+    for variant in variants {
+        if seen.contains(variant.option) {
+            fail .Duplicate(.Variant { figure: figure.id.clone(), option: variant.option.clone() })
+        }
+        seen.push(variant.option.clone())
+        let touched: Vec<FigureItemId> = []
+        for id in variant.drop {
+            require_untouched(figure.id, variant.option, touched, id)?
+            if !body.contains(id) {
+                fail .Unknown(.VariantItem { figure: figure.id.clone(), option: variant.option.clone(), item: id.clone() })
+            }
+            touched.push(id.clone())
+        }
+        for item in variant.items {
+            require_untouched(figure.id, variant.option, touched, item.id)?
+            touched.push(item.id.clone())
+        }
+        require_shown(figure.id, variant.option, applied(blueprint, .Some(variant.option.clone())))?
+    }
+}
+
+priv fn require_untouched(
+    figure: FigureId,
+    option: maat.core.OptionId,
+    touched: Vec<FigureItemId>,
+    id: FigureItemId,
+) fails { FigureViolation } {
+    if touched.contains(id) {
+        fail .Duplicate(.VariantItem { figure: figure.clone(), option: option.clone(), item: id.clone() })
+    }
+}
+
+priv fn require_shown(figure: FigureId, option: maat.core.OptionId, shown: Blueprint) fails { FigureViolation } {
+    let stages = [s.id.clone() for s in shown.stages]
+    let items = [i.id.clone() for i in shown.items]
+    for item in shown.items {
+        if stages.contains(item.id) {
+            fail .Duplicate(.VariantItem { figure: figure.clone(), option: option.clone(), item: item.id.clone() })
+        }
+        if !stages.contains(item.stage) {
+            fail .Unknown(.VariantItem { figure: figure.clone(), option: option.clone(), item: item.stage.clone() })
+        }
+        let linked: Vec<FigureItemId> = []
+        for next in item.next {
+            require_untouched(figure, option, linked, next)?
+            linked.push(next.clone())
+            if next == item.id {
+                fail .VariantSelfLink { figure: figure.clone(), option: option.clone(), item: item.id.clone() }
+            }
+            if !items.contains(next) {
+                fail .Unknown(.VariantItem { figure: figure.clone(), option: option.clone(), item: next.clone() })
+            }
+        }
+    }
+}
+
+priv fn variants_of(content: Content) -> Vec<BlueprintVariant> {
+    match content {
+        .Blueprint(blueprint) => blueprint.variants.clone(),
+        .Journey(_) | .Table(_) | .Robustness(_) | .Voices(_) => [],
     }
 }
 

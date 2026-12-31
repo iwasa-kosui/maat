@@ -105,7 +105,7 @@ priv fn picture(raw: str, room: u64) -> str
     fails { maat.workspace.SourceFault, maat.figure.InvalidFigureId, maat.diagram.DiagramError, ViewError }
 {
     let prefix = maat.diagram.IdPrefix.new("figure")?
-    let drawn = figure_drawing(figured()?, figure_id(raw)?, [], room, prefix)?
+    let drawn = figure_drawing(figured()?, figure_id(raw)?, [], .None, room, prefix)?
     drawn.svg.text().to_owned()
 }
 
@@ -149,7 +149,7 @@ test "a blueprint names the customer after the requirement source and keeps mark
     let .Blueprint(blueprint) = figure.content() else { assert false; return }
     let workspace = figured()?
     assert customer_of(workspace, figure) == "会員"
-    let map = service_blueprint(customer_of(workspace, figure), blueprint.clone(), figure.focus().to_owned())?
+    let map = service_blueprint(customer_of(workspace, figure), blueprint.clone(), figure.focus().to_owned(), [], [])?
     assert map.cards[0].basis == .Grounded
     assert map.cards[1].basis == .Guess
     assert map.cards[1].marks.len() == 2
@@ -199,7 +199,88 @@ test "a figure is drawn no wider than the room it is given" {
     assert picture("trip", 1070)?.contains("width=\"722\"")
     assert picture("conditions", 400)?.contains("width=")
     let prefix = maat.diagram.IdPrefix.new("figure")?
-    let missing = (try figure_drawing(figured()?, figure_id("nothing")?, [], 732, prefix)).err()
+    let missing = (try figure_drawing(figured()?, figure_id("nothing")?, [], .None, 732, prefix)).err()
     let .Some(error) = move missing else { assert false; return }
     assert error.message() == "図「nothing」がありません"
+}
+
+priv const COMPARED_CORE: str = "requirement extend \"延長したい\" {\n}\n\nquestion scope \"延長を認めるか\" {\n  requirement extend\n  option once \"1回だけ認める\"\n  option never \"認めない\"\n}\n"
+
+priv const COMPARED: str = "figures\nblueprint check \"受付\" {\n  compare scope\n  stage apply \"申し込む\"\n  stage result \"結果を見る\"\n  item auto \"自動で判定\" { stage apply layer support }\n  variant never {\n    drop auto\n    item look \"職員が目視\" { stage apply layer backstage }\n  }\n}\n"
+
+priv fn compared(option: Option<str>) -> FigureDrawing
+    fails { maat.workspace.SourceFault, maat.figure.InvalidFigureId, maat.core.InvalidId, maat.diagram.DiagramError, ViewError }
+{
+    let sources = maat.history.Sources.new(
+        maat.dsl.lexer.Source.from_str(COMPARED_CORE),
+        maat.dsl.lexer.Source.from_str(""),
+        maat.dsl.lexer.Source.from_str(""),
+        maat.dsl.lexer.Source.from_str(COMPARED),
+    )
+    let manuscript = maat.workspace.Manuscript.read(sources)?
+    let chosen: Option<maat.core.OptionId> = .None
+    if option is .Some(raw) { chosen = .Some(maat.core.OptionId.parse(raw)?) }
+    let prefix = maat.diagram.IdPrefix.new("figure")?
+    figure_drawing(manuscript.workspace().to_owned(), figure_id("check")?, [], chosen, 732, prefix)?
+}
+
+test "a comparison draws the chosen option and highlights what varies" {
+    let first = compared(.None)?
+    let .Some(comparison) = first.comparison else { assert false; return }
+    assert comparison.shown.as_str() == "once"
+    assert first.svg.text().contains("自動で判定")
+    assert !first.svg.text().contains("職員が目視")
+    assert first.absent == ["職員が目視"]
+    assert first.svg.text().contains("class=\"mt-changed-pane")
+    assert first.svg.text().contains("class=\"mt-fx-body mt-fx-accent mt-fx-mid\"")
+    assert first.svg.text().contains("（案によって変わる）")
+    assert first.svg.text().contains("案によって変わる箇所")
+    let second = compared(.Some("never"))?
+    assert second.svg.text().contains("職員が目視")
+    assert second.absent == ["自動で判定"]
+}
+
+priv const REROUTED: str = "figures\nblueprint check \"受付\" {\n  compare scope\n  stage apply \"申し込む\"\n  stage result \"結果を見る\"\n  item ask \"依頼する\" { stage apply layer customer next see }\n  item see \"結果を見る\" { stage result layer customer }\n  item note \"通知を受ける\" { stage result layer customer }\n  variant never {\n    item ask \"依頼する\" { stage apply layer customer next note }\n  }\n}\n"
+
+test "a comparison that only differs in links colours the arrows and not the cards" {
+    let sources = maat.history.Sources.new(
+        maat.dsl.lexer.Source.from_str(COMPARED_CORE),
+        maat.dsl.lexer.Source.from_str(""),
+        maat.dsl.lexer.Source.from_str(""),
+        maat.dsl.lexer.Source.from_str(REROUTED),
+    )
+    let manuscript = maat.workspace.Manuscript.read(sources)?
+    let prefix = maat.diagram.IdPrefix.new("figure")?
+    let found = figure_drawing(manuscript.workspace().to_owned(), figure_id("check")?, [], .None, 732, prefix)?
+    let svg = found.svg.text()
+    assert svg.contains("class=\"mt-changed-flow\"")
+    assert svg.contains("つながり: 依頼する から 結果を見る（案によって変わる）")
+    assert svg.contains("案によって変わる箇所")
+    assert !svg.contains("仮説）（案によって変わる）")
+}
+
+test "a focused item that also varies keeps both frames" {
+    let sources = maat.history.Sources.new(
+        maat.dsl.lexer.Source.from_str(COMPARED_CORE),
+        maat.dsl.lexer.Source.from_str(""),
+        maat.dsl.lexer.Source.from_str(""),
+        maat.dsl.lexer.Source.from_str(COMPARED),
+    )
+    let manuscript = maat.workspace.Manuscript.read(sources)?
+    let prefix = maat.diagram.IdPrefix.new("figure")?
+    let attended: Vec<maat.figure.FigureItemId> = [maat.figure.FigureItemId.parse("auto")?]
+    let plain = figure_drawing(manuscript.workspace().to_owned(), figure_id("check")?, [], .None, 732, prefix)?
+    assert !plain.svg.text().contains("class=\"mt-focus-ring\"")
+    let found = figure_drawing(manuscript.workspace().to_owned(), figure_id("check")?, attended, .None, 732, prefix)?
+    let svg = found.svg.text()
+    assert svg.contains("class=\"mt-changed-pane")
+    assert svg.contains("class=\"mt-focus-ring\"")
+    assert svg.contains("（注目）（案によって変わる）")
+}
+
+test "a figure without a comparison has no highlight of options" {
+    assert !picture("flow", 732)?.contains("class=\"mt-changed-pane")
+    assert !picture("flow", 732)?.contains("class=\"mt-changed-flow")
+    assert picture("flow", 732)?.contains("<g class=\"mt-stub\">")
+    assert !picture("flow", 732)?.contains("案によって変わる")
 }
