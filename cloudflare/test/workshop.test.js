@@ -121,7 +121,7 @@ test("再起動しても保存した内容が残る", async () => {
 });
 
 test("認証の設定がなければ公開しない", async () => {
-  const closed = await startWorker({ vars: { MAAT_LOCAL_WITHOUT_ACCESS: "" } });
+  const closed = await startWorker({ vars: { MAAT_LOCAL_WITHOUT_ACCESS: "", ACCESS_TEAM_DOMAIN: "", ACCESS_AUD: "" } });
   try {
     for (const path of ["/", "/api/workspace", "/api/sources", "/mcp"]) assert.equal((await closed.get(path)).status, 503);
   } finally {
