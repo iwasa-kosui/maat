@@ -1,18 +1,21 @@
 import assert from "node:assert/strict";
 import { after, before, test } from "node:test";
-import { librarySources, startWorker } from "./harness.js";
+import { cleanups, librarySources, startWorker } from "./harness.js";
 
+const cleanup = cleanups();
 let worker;
 let sources;
 before(async () => {
   const person = await startWorker();
+  cleanup.add(person.stop);
   sources = await librarySources();
   const taken = await person.put("/api/sources", sources);
   assert.equal(taken.status, 200, await taken.clone().text());
   await person.stop({ keep: true });
   worker = await startWorker({ state: person.state, vars: { MAAT_LOCAL_AS_SERVICE: "1" } });
+  cleanup.add(worker.stop);
 });
-after(() => worker.stop());
+after(cleanup.run);
 
 const claimed = { "X-Maat-Claims": encodeURIComponent(JSON.stringify({ email: "local@localhost", sub: "local" })) };
 

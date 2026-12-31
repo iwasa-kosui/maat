@@ -1,10 +1,14 @@
 import assert from "node:assert/strict";
 import { after, before, test } from "node:test";
-import { librarySources, startWorker } from "./harness.js";
+import { cleanups, librarySources, startWorker } from "./harness.js";
 
+const cleanup = cleanups();
 let worker;
-before(async () => { worker = await startWorker(); });
-after(() => worker.stop());
+before(async () => {
+  worker = await startWorker();
+  cleanup.add(worker.stop);
+});
+after(cleanup.run);
 
 function padded(source, bytes) {
   const line = `# ${"予約と受け取り📚".repeat(10)}a\n`;
@@ -33,6 +37,7 @@ test("700KB の4ファイルを取り込んで読み戻せ、再起動しても�
   const saved = await worker.json("/api/sources");
   await worker.stop({ keep: true });
   worker = await startWorker({ state: worker.state });
+  cleanup.add(worker.stop);
   assert.deepEqual(await worker.json("/api/sources"), saved);
   assert.equal((await worker.get("/api/workspace")).status, 200);
 });
