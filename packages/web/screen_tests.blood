@@ -8,6 +8,7 @@ const RELOADS = {
   reloaded: "closing", redismissed: "dismissing", redismissedUnset: "unset", chatReloaded: "chatLeaving",
   interruptedRecorded: "interrupted", interruptedLost: "interruptedAgain", interruptedBusy: "interruptedWhileBusy", listReloaded: "listRows",
   otherProject: "otherProjectLeft", unconfirmedElsewhere: "unconfirmedLeft", editingRecorded: "editingLeft", editingLost: "editingLeftLost",
+  unreadableKept: "unreadableLeft", unreadableOffline: "unreadableOfflineLeft", unreadableEditing: "unreadableEditingLeft",
 };
 const SESSION = `session-${RELOADS[NAME] || NAME}.json`;
 const stored = new Map(fs.existsSync(SESSION) ? Object.entries(JSON.parse(fs.readFileSync(SESSION, "utf8"))) : []);
@@ -170,7 +171,7 @@ globalThis.DOMParser = class {
     return { documentElement: root };
   }
 };
-globalThis.window = { matchMedia: () => ({ matches: NAME === "narrow" || NAME === "listNarrow", addEventListener() {} }) };
+globalThis.window = { matchMedia: () => ({ matches: NAME === "narrow" || NAME === "listNarrow" || NAME === "createRefusedNarrow", addEventListener() {} }) };
 globalThis.ResizeObserver = class { observe() {} };
 globalThis.location = { reload: () => { server.reloads++; } };
 globalThis.CSS = { escape: (text) => text };
@@ -212,8 +213,8 @@ const workspace = (id) => {
   const chat = chatOnServer(id);
   return {
     project: "図書館", project_id: server.identity, version: server.version, questions: server.questions, question: null, elements: [], inconsistencies: 0,
-    conversation: chat.conversation || [], conversation_id: id, changes: [], figures: [], constraints: [], rulings: [],
-    agent: { configured: server.configured, hint: "", busy: Boolean(chat.busy), draft: "", failure: "", reply: 0, fragments: 0, unrecorded: [], answering: server.answering, held: server.held_reason },
+    conversation: server.unreadable ? [] : chat.conversation || [], conversation_id: id, unreadable: Boolean(server.unreadable), changes: [], figures: [], constraints: [], rulings: [],
+    agent: { configured: server.configured, hint: "", busy: Boolean(chat.busy), draft: "", failure: chat.failure || "", reply: chat.reply || 0, fragments: 0, unrecorded: [], answering: server.answering, held: server.held_reason },
     focus: { phase: "", phases: [], held: [], asked: chat.asked || null, resume: chat.resume || null, drafts: server.drafts },
     posed: server.posed,
   };
@@ -239,6 +240,7 @@ globalThis.fetch = async (path, options) => {
     if (server.broken) return respond(500, server.broken);
     server.loads.push(path);
     const id = new URLSearchParams(path.split("?")[1]).get("conversation") || "main";
+    if (server.failing === id) return respond(503, { code: "store-busy", error: "読み取れません" });
     if (!chatOnServer(id)) return respond(404, { code: "conversation-not-found", error: "指定されたチャットが見つかりません" });
     const snapshot = workspace(id);
     if (server.holding) await new Promise((release) => server.held.push(release));
@@ -1153,6 +1155,249 @@ const scenarios = {
     check("the follow-up goes to the chat that confirmed", followUp()?.conversation === "main" && followUp()?.asked === "r1");
     check("the opened chat stays", openedChat() === "b" && shown().includes("b の論点ですか") && !waiting());
   },
+  async followUpBesideOperation() {
+    addChat({ asked: chatAsked("rb", "b の論点ですか", drafted) });
+    server.asked = chatAsked("r1", "どちらを優先しますか", drafted);
+    await emit("applied");
+    const { decided } = await decideHeld();
+    await choose("b");
+    server.holding = true;
+    decided.open();
+    await flush();
+    server.holding = false;
+    await emit("applied");
+    server.answers["/api/decide"] = [{ status: 200, data: {}, wait: gate().wait }];
+    if (await press("choice:0")) await press("confirm-decide");
+    server.held[0]();
+    await flush();
+    check("the follow-up survives an operation of another chat", posted().filter((one) => one.conversation === "main" && one.text.includes("を採用しました")).length === 1);
+    await emit("applied");
+    check("the other chat operates after the follow-up", byKey("choice:0")?.disabled !== true);
+  },
+  async followUpBesideUtterance() {
+    server.asked = chatAsked("r1", "どちらを優先しますか", drafted);
+    await emit("applied");
+    const { decided } = await decideHeld();
+    server.holding = true;
+    decided.open();
+    await flush();
+    server.holding = false;
+    await emit("applied");
+    server.answers["/api/messages"] = [{ status: 202, data: {}, wait: gate().wait }];
+    await type("適用の直後の発言");
+    await submit();
+    server.held[0]();
+    await flush();
+    check("the follow-up is not lost behind an utterance", posted().some((one) => one.text.includes("を採用しました")));
+    check("the unsent text stays in the composer or is sent", composed() === "適用の直後の発言" || posted().some((one) => one.text === "適用の直後の発言"));
+  },
+  async followUpOfReplacedQuestion() {
+    addChat();
+    server.asked = chatAsked("r1", "どちらを優先しますか", drafted);
+    await emit("applied");
+    const { decided } = await decideHeld();
+    await choose("b");
+    server.asked = chatAsked("r2", "適用の間に届いた論点ですか");
+    decided.open();
+    await flush();
+    check("the follow-up of a chat left behind names no replaced question", followUp()?.conversation === "main" && followUp()?.asked === "");
+  },
+  async confirmationOfReplacedQuestion() {
+    addChat();
+    server.drafts = [draft];
+    server.asked = chatAsked("r1", "決定案を確認しますか", reviewing);
+    await emit("applied");
+    const confirmed = gate();
+    server.answers["/api/confirm"] = [{ status: 200, data: {}, wait: confirmed.wait }];
+    await press("confirm-drafts");
+    await choose("b");
+    server.asked = chatAsked("r2", "適用の間に届いた論点ですか");
+    server.drafts = [];
+    confirmed.open();
+    await flush();
+    check("the confirmation of a chat left behind names no replaced question", followUp()?.conversation === "main" && followUp()?.asked === "");
+  },
+  async followUpUnfetched() {
+    addChat();
+    server.asked = chatAsked("r1", "どちらを優先しますか", drafted);
+    await emit("applied");
+    const { decided } = await decideHeld();
+    await choose("b");
+    server.failing = "main";
+    decided.open();
+    await flush();
+    server.failing = "";
+    check("nothing is sent without the latest question", posted().length === 0);
+    check("the reason stays out of another chat", panel() === "" && alerted() === "");
+    await choose("main");
+    check("the follow-up is kept as unsent", panel().includes("を採用しました") && panel().includes("読み取れません") && byKey("unsent-resend")?.disabled === false);
+  },
+  async refusalMarked() {
+    addChat();
+    server.asked = chatAsked("r1", "どちらを優先しますか", drafted);
+    await emit("applied");
+    await openList(chatRow("main"), chatRow("b"));
+    const { decided } = await decideHeld(fail503());
+    await choose("b");
+    decided.open();
+    await flush();
+    check("the refused chat is marked in the list", rowText("main").includes("操作に失敗しました") && !rowText("b").includes("操作に失敗しました"));
+    await choose("main");
+    check("the reason shows in its chat", alerted() === "保存できません");
+    check("the mark leaves once the reason is shown", !rowText("main").includes("操作に失敗しました"));
+    await choose("b");
+    check("a reason already shown is not marked again", !rowText("main").includes("操作に失敗しました"));
+  },
+  async refusalWhileReturning() {
+    addChat();
+    server.asked = chatAsked("r1", "どちらを優先しますか", drafted);
+    await emit("applied");
+    await openList(chatRow("main"), chatRow("b"));
+    const { decided } = await decideHeld(fail503());
+    await choose("b");
+    server.holding = true;
+    const opening = page.openChat("main");
+    await flush();
+    decided.open();
+    await flush();
+    server.holding = false;
+    await choose("b");
+    server.held.forEach((release) => release());
+    await opening;
+    await flush();
+    check("a reason never shown stays marked", rowText("main").includes("操作に失敗しました"));
+    await choose("main");
+    check("the reason shows when its chat is shown", alerted() === "保存できません");
+  },
+  async cancelRefusedAway() {
+    server.partner = "claude";
+    await emit("open");
+    addChat();
+    await openList(chatRow("main"), chatRow("b"));
+    server.busy = true;
+    await emit("applied");
+    const refused = gate();
+    server.answers["/api/agent/cancel"] = [{ ...fail503(), wait: refused.wait }];
+    $("send").fire("click");
+    await flush();
+    await choose("b");
+    refused.open();
+    await flush();
+    check("the refused cancel is marked", rowText("main").includes("操作に失敗しました") && alerted() === "");
+    server.busy = false;
+    await choose("main");
+    check("the refused cancel shows in its chat", alerted() === "保存できません");
+  },
+  async previewRefusedAway() {
+    addChat();
+    await openList(chatRow("main"), chatRow("b"));
+    const refused = gate();
+    server.answers["/api/constraint/preview"] = [{ ...fail503(), wait: refused.wait }];
+    await press("menu");
+    await press("menu:constraints");
+    await press("fold:import");
+    await press("constraint-preview");
+    await choose("b");
+    refused.open();
+    await flush();
+    check("the refused preview stays out of another chat", alerted() === "" && rowText("main").includes("操作に失敗しました"));
+  },
+  async newerReplyFailure() {
+    addChat();
+    server.asked = chatAsked("r1", "どちらを優先しますか", drafted);
+    await emit("applied");
+    server.answers["/api/decide"] = [fail503()];
+    await press("choice:0");
+    await press("confirm-decide");
+    check("the refusal shows", alerted() === "保存できません");
+    await choose("b");
+    server.failure = "応答を生成できませんでした";
+    server.reply = 2;
+    await emit("done", { conversation: "main" });
+    await choose("main");
+    check("the newer failure of the reply shows", alerted() === "応答を生成できませんでした");
+  },
+  async newerRefusal() {
+    addChat();
+    server.asked = chatAsked("r1", "どちらを優先しますか", drafted);
+    await emit("applied");
+    const { decided } = await decideHeld(fail503());
+    await choose("b");
+    server.failure = "応答を生成できませんでした";
+    server.reply = 2;
+    await emit("done", { conversation: "main" });
+    decided.open();
+    await flush();
+    await choose("main");
+    check("the newer refusal shows", alerted() === "保存できません");
+    await choose("b");
+    await choose("main");
+    check("the newer refusal stays after another visit", alerted() === "保存できません");
+  },
+  async replyWhileReturning() {
+    addChat();
+    server.asked = chatAsked("r1", "どちらを優先しますか", drafted);
+    await emit("applied");
+    server.answers["/api/decide"] = [fail503()];
+    await press("choice:0");
+    await press("confirm-decide");
+    await choose("b");
+    server.holding = true;
+    const opening = page.openChat("main");
+    await flush();
+    server.failure = "応答を生成できませんでした";
+    server.reply = 2;
+    const done = emit("done", { conversation: "main" });
+    await flush();
+    server.holding = false;
+    await choose("b");
+    server.held.forEach((release) => release());
+    await Promise.all([opening, done]);
+    await choose("main");
+    check("a reply that ended while returning is still the newer one", alerted() === "応答を生成できませんでした");
+  },
+  async createRefusedNarrow() {
+    await openList(chatRow("main"));
+    server.answers["/api/conversations"] = [refusedWith(503, "store-busy", "保存できません")];
+    await press("create");
+    check("the reason shows inside the list", !$("chats-fault").hidden && $("chats-fault").textContent === "保存できません" && opened());
+    await emit("applied");
+    await settled();
+    check("fetching the list keeps the reason", $("chats-fault").textContent === "保存できません");
+    addChat();
+    await press("create");
+    await press("toggle");
+    check("the reason leaves with the next creation", $("chats-fault").hidden);
+  },
+  async listAfterOperation() {
+    server.configured = false;
+    server.asked = chatAsked("r1", "どちらを優先しますか", drafted);
+    await emit("applied");
+    await openList(chatRow("main", { activity: "waiting", question: "どちらを優先しますか" }));
+    check("the row waits for an answer", rowText("main").includes("回答待ち"));
+    server.listing = [chatRow("main")];
+    await press("choice:0");
+    await press("confirm-decide");
+    await settled();
+    check("the row follows the decision", !rowText("main").includes("回答待ち"));
+  },
+  async movedWhileSelecting() {
+    addChat();
+    server.questions = [{ id: "scope", title: "延長の範囲", status: "considering", phase: "analysis" }];
+    await emit("applied");
+    await press("menu");
+    await press("menu:questions");
+    server.broken = { code: "question-not-found", error: "指定された論点が見つかりません" };
+    $("stage").querySelector('[data-key="question:scope"]').fire("click");
+    server.broken = null;
+    server.holding = true;
+    await flush();
+    server.holding = false;
+    await choose("b");
+    server.held[0]();
+    await flush();
+    check("the opened chat keeps its screen", $("screen").hidden);
+  },
   async followUpRefusedAway() {
     addChat();
     server.asked = chatAsked("r1", "どちらを優先しますか", drafted);
@@ -1196,6 +1441,36 @@ const scenarios = {
     check("the other chat's draft returns after a reload", composed() === "main の書きかけ" && panel() === "");
   },
   interrupted: leaveInterrupted,
+  unreadableLeft: leaveInterrupted,
+  async unreadableKept() {
+    check("an unconfirmed utterance stays visible", panel().includes("結果の分からない発言"));
+    check("it cannot be resent without the record", byKey("unsent-resend")?.disabled === true && byKey("unsent-edit")?.disabled === true);
+    check("nothing is sent again", posted().length === 0);
+    server.unreadable = false;
+    server.conversation = [person("p1", "結果の分からない発言")];
+    await emit("applied");
+    check("it is dropped once the record shows it", panel() === "");
+  },
+  async unreadableOfflineLeft() {
+    server.down = true;
+    await type("送れなかった発言");
+    await submit();
+  },
+  async unreadableOffline() {
+    check("it cannot be resent without the record", byKey("unsent-resend")?.disabled === true && byKey("unsent-edit")?.disabled === true);
+    server.unreadable = false;
+    await emit("applied");
+    check("it can be resent after the record is read", byKey("unsent-resend")?.disabled === false);
+  },
+  unreadableEditingLeft: leaveEditing,
+  async unreadableEditing() {
+    check("the edited utterance cannot be sent without the record", $("send").disabled === true);
+    await submit();
+    check("nothing is sent", posted().length === 0 && composed() === "直した文");
+    server.unreadable = false;
+    await emit("applied");
+    check("it can be sent after the record is read", $("send").disabled === false);
+  },
   async interruptedRecorded() {
     check("a recorded utterance is dropped", panel() === "" && $("send").disabled === false);
     check("nothing is sent again", posted().length === 0);
@@ -1750,6 +2025,14 @@ function addChat(extra = {}) {
   server.chats.b = { conversation: [], asked: null, busy: false, ...extra };
 }
 
+async function decideHeld(answer = { status: 200, data: {} }) {
+  const decided = gate();
+  server.answers["/api/decide"] = [{ ...answer, wait: decided.wait }];
+  await press("choice:0");
+  await press("confirm-decide");
+  return { decided };
+}
+
 async function leaveInterrupted() {
   server.answers["/api/messages"] = [{ status: 202, data: {}, wait: gate().wait }];
   await type("結果の分からない発言");
@@ -1812,6 +2095,9 @@ const PRESETS = {
   interruptedRecorded: () => { server.conversation = [person("p1", "結果の分からない発言")]; },
   interruptedBusy: () => { server.busy = true; },
   otherProject: () => { server.identity = "p2"; },
+  unreadableKept: () => { server.unreadable = true; },
+  unreadableOffline: () => { server.unreadable = true; },
+  unreadableEditing: () => { server.unreadable = true; },
   unconfirmedElsewhere: () => addChat(),
   editingRecorded: () => { server.conversation = [person("p1", "元の発言")]; },
   missingChat: () => stored.set("maat.chat:p1", "gone").set("maat.chats:p1", JSON.stringify({ gone: { draft: "消えたチャットの文" } })),
@@ -1879,6 +2165,30 @@ test "the screen keeps what belongs to each chat apart while the chats are switc
         defer std.r#test.TempDir.close_quiet(move temp)
         write_screen(root)?
         for scenario in ["chatRequests", "chatEvents", "chatDelivery", "chatSending", "chatScreen", "chatWhileFetching", "chatStaleFetch", "decidedAcrossChats", "confirmedAcrossChats", "followUpRefusedAway", "chatHalted", "chatLeaving", "chatReloaded", "interrupted", "interruptedRecorded", "interruptedAgain", "interruptedLost", "interruptedWhileBusy", "interruptedBusy", "missingChat"] {
+            assert screen_output(root, scenario)? == "$scenario: passed\n"
+        }
+    }
+}
+
+test "the screen keeps the results of an operation in the chat that started it" {
+    provide { std.sys.Host } {
+        let temp = std.r#test.TempDir.with_prefix("maat-screen-operations")?
+        let root = temp.path()
+        defer std.r#test.TempDir.close_quiet(move temp)
+        write_screen(root)?
+        for scenario in ["followUpBesideOperation", "followUpBesideUtterance", "followUpOfReplacedQuestion", "confirmationOfReplacedQuestion", "followUpUnfetched", "refusalMarked", "refusalWhileReturning", "cancelRefusedAway", "previewRefusedAway", "newerReplyFailure", "newerRefusal", "replyWhileReturning", "createRefusedNarrow", "listAfterOperation", "movedWhileSelecting"] {
+            assert screen_output(root, scenario)? == "$scenario: passed\n"
+        }
+    }
+}
+
+test "the screen allows no resend while the records of the chat cannot be read" {
+    provide { std.sys.Host } {
+        let temp = std.r#test.TempDir.with_prefix("maat-screen-unreadable")?
+        let root = temp.path()
+        defer std.r#test.TempDir.close_quiet(move temp)
+        write_screen(root)?
+        for scenario in ["unreadableLeft", "unreadableKept", "unreadableOfflineLeft", "unreadableOffline", "unreadableEditingLeft", "unreadableEditing"] {
             assert screen_output(root, scenario)? == "$scenario: passed\n"
         }
     }

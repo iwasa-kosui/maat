@@ -6,8 +6,8 @@ import { fit, highlight, renderHead, renderReview, renderStage } from "./center.
 import { renderCard, renderHistory, renderRecords } from "./chat.js";
 import { renderUnsent } from "./unsent.js";
 import { confirms, focusModel, holding, identityOf, INLINE, outsideOf, place, priorOf, renderDrafts, renderFocus, renderHeld, subjectOf, superseded, tracked, unplace } from "./focus.js";
-import { accept, addresseeOf, addresseeOfList, addresseeShown, addresseeTyped, baselineOf, canCancel, canDecide, canSend, canType, discard, dispatch, factsOf, finish, halt, idle, reconcile, reject, resend, startEdit, stillLatest, stopEdit } from "./delivery.js";
-import { chatOf, cleared, dropChat, enterChat, FIRST_CHAT, keepChat, kept, packBook, recall, recallOf, recovered, resumedConfirm, SENT, silent, stillDrafted, unpackBook } from "./chats.js";
+import { accept, addresseeOf, addresseeOfList, addresseeShown, addresseeTyped, baselineOf, canCancel, canDecide, canSend, canType, discard, dispatch, factsOf, finish, followOn, halt, idle, reconcile, reject, resend, startEdit, stillLatest, stopEdit } from "./delivery.js";
+import { chatOf, cleared, dropChat, enterChat, FIRST_CHAT, keepChat, kept, packBook, recall, recallOf, recovered, refusal, resumedConfirm, SENT, silent, stillDrafted, unpackBook, unreadIn } from "./chats.js";
 import { holdOf, listOf, markOf, noChats, refusedTitle, retitle, rowsOf, savingTitle, startRename, titleIn, unchangedTitle, unlisted, withTitle } from "./chatlist.js";
 import { renderChats, renderHold } from "./sidebar.js";
 import { heading, renderList, renderMenu, renderPhases } from "./menu.js";
@@ -39,7 +39,6 @@ let views = 0;
 let figures = 0;
 let poll = 0;
 let tick = 0;
-let repliedAt = 0;
 let told = "";
 let spoken = null;
 let width = 0;
@@ -104,6 +103,7 @@ const ui = {
   renaming: null,
   composing: false,
   creating: false,
+  createFault: "",
   questionId: "",
   view: { kind: "focus" },
   pick: null,
@@ -180,15 +180,21 @@ function followDraft(draft) {
 }
 
 // 再起動が必要な状態では、案内を消さずに操作を止める
-function fail(error, source = "operation") {
+function fail(error, source = "operation", at) {
   if (ui.delivery.halted) return;
   if (source === "load" && error && ui.delivery.kind === "failed" && ui.delivery.reason === error.message) return;
   if (error?.code === "restart") ui.working = true;
   const alert = $("alert");
   alert.textContent = error ? error.message : "";
   alert.hidden = !error;
-  alerted = { source: error ? source : null, at: ++tick };
+  alerted = { source: error ? source : null, at: at ?? ++tick };
   if (error?.code === "restart") deliver(halt(ui.delivery));
+}
+
+function refuse(chat, error) {
+  if (error.code === "restart" || (chat === ui.conversation && ready())) return fail(error);
+  memory = recall(memory, chat, refusal(error.message, ++tick));
+  paintList();
 }
 
 const live = () => ({ delivery: ui.delivery, draft: $("message").value, closedList: ui.closedList });
@@ -223,11 +229,12 @@ function paintList() {
   $("toggle").setAttribute("aria-expanded", String(ui.sidebar));
   $("chats").hidden = !ui.sidebar;
   $("create").disabled = ui.creating;
-  $("chats-fault").hidden = !ui.chats.fault;
-  $("chats-fault").textContent = ui.chats.fault;
+  const fault = ui.createFault || ui.chats.fault;
+  $("chats-fault").hidden = !fault;
+  $("chats-fault").textContent = fault;
   if (ui.composing) return;
   const scrolled = $("chats").scrollTop;
-  renderChats($("chat-list"), rowsOf(ui.chats, { current: ui.conversation, marks: marks(), now: Date.now() }), ui.renaming, actions);
+  renderChats($("chat-list"), rowsOf(ui.chats, { current: ui.conversation, marks: marks(), refused: unreadIn(memory), now: Date.now() }), ui.renaming, actions);
   $("chats").scrollTop = scrolled;
 }
 
@@ -256,6 +263,7 @@ async function fetchList() {
 
 function showSidebar(open) {
   ui.sidebar = open;
+  if (!open) ui.createFault = "";
   save(SIDEBAR, open ? "open" : "");
   paintList();
   if (open) refreshList();
@@ -271,7 +279,7 @@ const facts = () => factsOf(state.agent, ui.working);
 function report(agent) {
   if (!agent.failure) return;
   const notice = agent.reply + ":" + agent.failure;
-  if (notice === told || (alerted.source === "operation" && alerted.at > repliedAt)) return;
+  if (notice === told || (alerted.source === "operation" && alerted.at > recallOf(memory, ui.conversation).replied)) return;
   told = notice;
   fail(new Error(agent.failure), "reply");
 }
@@ -488,10 +496,8 @@ async function cancel(event) {
   try {
     await post("/api/agent/cancel", { conversation: chat });
   } catch (error) {
-    if (chat === ui.conversation) {
-      ui.stopping = false;
-      fail(error);
-    }
+    if (chat === ui.conversation) ui.stopping = false;
+    refuse(chat, error);
   }
   await load();
 }
@@ -679,9 +685,9 @@ async function load() {
   } else {
     followDraft(state.question?.draft);
   }
-  report(state.agent);
   if (entering) resumeScreen(chat);
-  const reconciled = reconcile(ui.delivery, state.conversation, state.agent.busy);
+  report(state.agent);
+  const reconciled = reconcile(ui.delivery, state.conversation, state.agent.busy, !state.unreadable);
   const drawn = deliver(finish(reconciled, state.agent.busy), refresh);
   schedule();
   await drawn;
@@ -708,19 +714,20 @@ function restoreProject(identity) {
 }
 
 function resumeScreen(chat) {
-  const { confirm, failure } = recallOf(memory, chat);
+  const { confirm, failure, failedAt } = recallOf(memory, chat);
   Object.assign(ui, stillDrafted(ui, state.focus.drafts));
-  if (failure) fail(new Error(failure));
+  if (failure) fail(new Error(failure), "operation", failedAt);
   if (confirm) {
     const asked = focusModel(state, ui).asked;
     ui.confirm = resumedConfirm(asked, identityOf(asked), confirm);
   }
-  memory = recall(memory, chat, { confirm: null, failure: "" });
+  memory = recall(memory, chat, { confirm: null, ...(ui.delivery.halted ? {} : { failure: "", unread: false }) });
 }
 
 function leave() {
   if (!ready()) return;
-  memory = recall(memory, ui.conversation, kept(ui, alerted.source === "operation" ? $("alert").textContent : ""));
+  const reason = alerted.source === "operation" ? $("alert").textContent : "";
+  memory = recall(memory, ui.conversation, kept(ui, reason, alerted.at));
 }
 
 function take(id) {
@@ -757,7 +764,7 @@ function enter(id) {
   figures++;
   told = "";
   spoken = null;
-  repliedAt = 0;
+  ui.createFault = "";
   clearTimeout(poll);
   if (!ui.delivery.halted) fail(null);
   vacate();
@@ -782,12 +789,15 @@ function abandon(chat, error) {
 }
 
 async function visit(id, view) {
+  const chat = ui.conversation;
   ui.drafts.clear();
   const before = { view: ui.view, content };
   ui.questionId = id;
   ui.view = view;
   content = { kind: "loading" };
-  if ((await load()) !== "missing") return true;
+  const missing = (await load()) === "missing";
+  if (chat !== ui.conversation) return false;
+  if (!missing) return true;
   if (id !== state.question?.id) {
     ui.view = before.view;
     content = before.content;
@@ -821,7 +831,7 @@ async function back() {
   ($("asked") || $("message")).focus({ preventScroll: true });
 }
 
-async function operate(path, body, settles = true, refused = () => {}) {
+async function operate(path, body, settles = true, refused = () => {}, proceed) {
   if (ui.working) return false;
   const chat = ui.conversation;
   let done = false;
@@ -832,30 +842,50 @@ async function operate(path, body, settles = true, refused = () => {}) {
     await post(path, { version: state.version, ...body });
     done = true;
     if (settles) resetForm();
+    refreshList();
   } catch (error) {
     refused(error);
-    if (chat === ui.conversation || error.code === "restart") fail(error);
-    else memory = recall(memory, chat, { failure: error.message });
+    refuse(chat, error);
   }
-  ui.working = ui.delivery.halted;
+  const resumes = done && Boolean(proceed);
+  if (!resumes) ui.working = ui.delivery.halted;
   await load();
+  if (!resumes) return done;
+  const carryOn = await proceed();
+  ui.working = ui.delivery.halted;
+  const sent = carryOn?.();
+  await refresh();
+  await sent;
   return done;
 }
 
-async function send(text, previous, { posed, addressee, chat = ui.conversation, after } = {}) {
-  if (!text.trim()) return false;
-  const here = chat === ui.conversation && ready();
+async function followUp(chat, message, addressed, shown) {
+  let asked = addressed;
+  let obstacle = "";
+  try {
+    asked = stillLatest(addressed, (await getState(chat, "")).focus.asked);
+  } catch (error) {
+    if (error.code === "restart") fail(error);
+    obstacle = error.message;
+  }
+  return () => {
+    const before = deliveryOf(chat);
+    const halted = before.halted ? $("alert").textContent : "";
+    return transmit(chat, before, followOn(before, { ...message, conversation: chat, asked }, shown, obstacle || halted));
+  };
+}
+
+async function send(text, previous) {
+  if (!text.trim() || !ready()) return false;
   const shown = previous === undefined ? focusModel(state, ui).asked : previous;
   const message = {
     body: text,
-    conversation: chat,
-    posed: posed ?? shown?.posed ?? (here ? ui.review?.posed : undefined) ?? "",
-    asked: addressee ?? (previous === undefined ? addresseeTyped(ui.addressee, ui.closedList, state.focus.asked) : addresseeOf(previous)),
-    after: after ?? (here ? baselineOf(state.conversation) : ""),
+    conversation: ui.conversation,
+    posed: shown?.posed ?? ui.review?.posed ?? "",
+    asked: previous === undefined ? addresseeTyped(ui.addressee, ui.closedList, state.focus.asked) : addresseeOf(previous),
+    after: baselineOf(state.conversation),
   };
-  const before = deliveryOf(chat);
-  const known = here ? facts() : factsOf({ configured: state.agent.configured, busy: false, held: "" }, ui.working);
-  return transmit(chat, before, dispatch(before, known, message, shown));
+  return transmit(ui.conversation, ui.delivery, dispatch(ui.delivery, facts(), message, shown));
 }
 
 async function transmit(chat, before, next) {
@@ -902,6 +932,7 @@ const actions = {
   async createChat() {
     if (ui.creating) return;
     ui.creating = true;
+    ui.createFault = "";
     paintList();
     const from = ui.conversation;
     try {
@@ -914,7 +945,8 @@ const actions = {
         await opening;
       }
     } catch (error) {
-      fail(error);
+      if (error.code !== "restart" && NARROW.matches && ui.sidebar) ui.createFault = error.message;
+      else fail(error);
     }
     ui.creating = false;
     paintList();
@@ -1128,6 +1160,7 @@ const actions = {
     paint();
   },
   async previewImport() {
+    const chat = ui.conversation;
     fail(null);
     ui.importForm.choices.clear();
     try {
@@ -1135,7 +1168,7 @@ const actions = {
       ui.importForm.preview = { ...(await post("/api/constraint/preview", { source })), source };
     } catch (error) {
       ui.importForm.preview = null;
-      fail(error);
+      refuse(chat, error);
     }
     paint();
   },
@@ -1175,18 +1208,16 @@ const actions = {
     const { asked, choice, reason, accepted } = confirming;
     const chat = ui.conversation;
     const addressed = addresseeOf(asked);
-    const after = baselineOf(state.conversation);
+    const body = `「${choice.label}」を採用しました。次に進んでください。`;
+    const message = { body, posed: asked.posed ?? "", after: baselineOf(state.conversation) };
     ui.heard = true;
     const deviations = deviationsOf(ui, state, asked.topic, choice.draft.option);
-    const done = await operate("/api/decide", { question: asked.topic, option: choice.draft.option, reason, accepted, deviations }, false);
-    if (!done) return;
-    forgetReasons(ui, asked.topic);
-    memory = recall(memory, chat, { confirm: null });
-    const here = chat === ui.conversation && ready();
-    if (here) ui.confirm = null;
-    const addressee = here ? stillLatest(addressed, state.focus.asked) : addressed;
-    if (state.agent.configured) await send(`「${choice.label}」を採用しました。次に進んでください。`, asked, { addressee, chat, after });
-    else await refresh();
+    await operate("/api/decide", { question: asked.topic, option: choice.draft.option, reason, accepted, deviations }, false, undefined, () => {
+      forgetReasons(ui, asked.topic);
+      memory = recall(memory, chat, { confirm: null });
+      if (chat === ui.conversation) ui.confirm = null;
+      return state.agent.configured ? followUp(chat, message, addressed, asked) : null;
+    });
   },
   openDrafts() {
     const asked = state.focus.asked?.open && state.focus.asked.review ? state.focus.asked : null;
@@ -1253,31 +1284,28 @@ const actions = {
     const after = baselineOf(state.conversation);
     ui.faults.clear();
     ui.heard = true;
+    const what = drafts.length <= 3 ? drafts.map((draft) => `「${draft.title}」`).join("") : `${drafts.length}件の論点`;
+    const next = review.next ? `次の工程の${review.next}に進んでください。` : "現在の工程を引き続き進めてください。";
+    const message = { body: `${what}の決定案を確定しました。${next}`, posed: review.posed || "", after };
     const done = await operate("/api/confirm", { items }, false, (error) => {
       const faults = (error.failures || []).map((failure) => [failure.question, failure.message]);
       if (chat !== ui.conversation) memory = recall(memory, chat, { faults: Object.freeze(faults) });
       else for (const [question, message] of faults) ui.faults.set(question, message);
+    }, () => {
+      for (const draft of drafts) {
+        ui.edits.delete(draft.question);
+        forgetReasons(ui, draft.question);
+      }
+      if (review.key) closeQuestion(review.key);
+      if (chat === ui.conversation) {
+        ui.review = null;
+        ui.later.clear();
+      } else {
+        memory = recall(memory, chat, { review: null, later: Object.freeze([]), faults: Object.freeze([]) });
+      }
+      return state.agent.configured ? followUp(chat, message, addressed, null) : null;
     });
-    if (!done) {
-      document.querySelector(".fault")?.scrollIntoView({ block: "center" });
-      return;
-    }
-    for (const draft of drafts) {
-      ui.edits.delete(draft.question);
-      forgetReasons(ui, draft.question);
-    }
-    if (review.key) closeQuestion(review.key);
-    if (chat === ui.conversation) {
-      ui.review = null;
-      ui.later.clear();
-    } else {
-      memory = recall(memory, chat, { review: null, later: Object.freeze([]), faults: Object.freeze([]) });
-    }
-    const what = drafts.length <= 3 ? drafts.map((draft) => `「${draft.title}」`).join("") : `${drafts.length}件の論点`;
-    const next = review.next ? `次の工程の${review.next}に進んでください。` : "現在の工程を引き続き進めてください。";
-    const addressee = chat === ui.conversation && ready() ? stillLatest(addressed, state.focus.asked) : addressed;
-    if (state.agent.configured) return send(`${what}の決定案を確定しました。${next}`, null, { posed: review.posed || "", addressee, chat, after });
-    await refresh();
+    if (!done && chat === ui.conversation) document.querySelector(".fault")?.scrollIntoView({ block: "center" });
   },
   resume(question) {
     if (question.status === "needs-review" || !state.agent.configured) return actions.selectQuestion(question.id);
@@ -1378,11 +1406,11 @@ function listen() {
   source.addEventListener("done", async (event) => {
     const data = JSON.parse(event.data);
     refreshList();
+    memory = recall(memory, data.conversation || ui.conversation, { replied: ++tick });
     if (elsewhere(data)) {
       memory = recall(memory, data.conversation, { heard: true });
       return load();
     }
-    repliedAt = ++tick;
     ui.announced = null;
     ui.heard = true;
     await load();
