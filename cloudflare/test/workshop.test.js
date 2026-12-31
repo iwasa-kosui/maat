@@ -75,6 +75,10 @@ test("他のサイトからの要求を断る", async () => {
 
 test("大きすぎる入力を断る", async () => {
   assert.equal((await worker.post("/api/messages", { text: "a".repeat(2_000_000) })).status, 413);
+  assert.equal((await worker.post("/api/decide", { reason: "a".repeat(65_537) })).status, 413);
+  const wide = { "rdra.maat": "あ".repeat(1_500_000) };
+  assert.ok(JSON.stringify(wide).length < 4 * 1024 * 1024);
+  assert.equal((await worker.put("/api/sources", wide)).status, 413);
 });
 
 test("モデルを指定していなければ、発言を受け付けない", async () => {

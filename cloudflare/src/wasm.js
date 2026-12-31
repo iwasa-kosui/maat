@@ -72,6 +72,7 @@ export function instantiate(module, host) {
 
   return {
     exchange: (setting, head, body) => call("maat_exchange", setting, head, body),
+    admit: (head) => call("maat_admit", head),
     abandon: (reason) => call("maat_abandon", reason),
     async converse(setting) {
       const { args, free } = lend([setting]);

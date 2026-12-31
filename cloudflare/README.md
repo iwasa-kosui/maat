@@ -47,20 +47,51 @@ Worker は、`ACCESS_TEAM_DOMAIN` か `ACCESS_AUD` が空の間は全ての要�
 
 API キーは変数に書かず、`pnpm exec wrangler secret put MAAT_LITELLM_API_KEY` で登録します。
 
+## 権限
+
+Worker は Cloudflare Access の検証済みのクレームから、操作の主体を判定します。クレームの `email` と `sub` が空でなく `common_name` がない場合だけ、Worker は主体を人とします。Worker は、それ以外の主体をサービスとして扱います。
+
+人は、全ての操作を実行できます。サービスが実行できる操作は、次のとおりです。
+
+- 閲覧
+- `POST /mcp` による MCP の接続
+- `GET /api/sources` による `.maat` の書き出し
+
+Worker は、サービスによる次の操作を 403 で拒否します。
+
+- 対話の発言
+- 決定の確定
+- 出典の確認
+- 適用外の判断
+- そのほかの画面の編集
+- `PUT /api/sources` による `.maat` の取り込み
+
+MCP に接続したサービスは、`propose_changes` で要件モデルの変更と決定案の作成を実行できます。サービスは、決定を確定できません。
+
+MCP の接続と書き出しには、引き続きサービストークンを使えます。利用者は、`CF-Access-Client-Id` と `CF-Access-Client-Secret` のヘッダーにサービストークンの値を指定します。
+
+認証を通った全員は、1つのモデルと1つのチャット履歴を共有します。maat は、決定した人を区別する情報を記録しません。
+
 ## モデルの取り込みと書き出し
 
 `GET /api/sources` は、4つの `.maat` のファイルを JSON で返します。
 `PUT /api/sources` は、渡されたファイルを手作業の編集として取り込みます。渡さなかったファイルは変わりません。
 読み取れない内容が1つでもあれば、maat は全てのファイルを元のままにします。
 
+取り込みを実行できる主体は、人だけです。利用者は `cloudflared` でログインして、自分の権限で取り込みます。
+
+次の例の `MAAT` は、Worker の URL です。利用者は、手元にないファイルの指定を例から外します。
+
 ```sh
-jq -n --rawfile d decisions.maat --rawfile r rdra.maat --rawfile p plan.maat \
-  '{"decisions.maat": $d, "rdra.maat": $r, "plan.maat": $p}' |
+cloudflared access login "$MAAT"
+export TOKEN=$(cloudflared access token -app="$MAAT")
+jq -n --rawfile d decisions.maat --rawfile r rdra.maat --rawfile p plan.maat --rawfile f figures.maat \
+  '{"decisions.maat": $d, "rdra.maat": $r, "plan.maat": $p, "figures.maat": $f}' |
   curl -X PUT --data-binary @- "$MAAT/api/sources" \
-    -H "CF-Access-Client-Id: $ID" -H "CF-Access-Client-Secret: $SECRET"
+    -H "cf-access-token: $TOKEN"
 ```
 
-コマンドや MCP から接続する場合は、Cloudflare Access のサービストークンを使います。
+この手順は、実際の Cloudflare では未確認です。
 
 ## 制限
 

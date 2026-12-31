@@ -1,5 +1,6 @@
 import { DurableObject } from "cloudflare:workers";
 import module from "../build/maat.wasm";
+import { CLAIMS_HEADER } from "./access.js";
 import { Feed } from "./feed.js";
 import { plain, SECURITY } from "./reply.js";
 import { Shelf, SOURCES } from "./shelf.js";
@@ -12,6 +13,7 @@ const KEEP_ALIVE_MS = 30_000;
 const FORWARDED = ["content-type", "authorization", "mcp-protocol-version"];
 const DROPPED = new Set(["connection", "content-length", "date", "keep-alive", "transfer-encoding"]);
 const BROKEN = "maat の内部でエラーが発生しました。もう一度操作してください";
+const FORBIDDEN = "この要求は受け付けられません";
 
 /** 1つのモデルを持つ。保存・画面・対話を1つの Durable Object にまとめ、書き込みを直列にする */
 export class Workshop extends DurableObject {
@@ -31,14 +33,19 @@ export class Workshop extends DurableObject {
   async fetch(request) {
     const url = new URL(request.url);
     const origin = request.headers.get("Origin");
-    if (origin !== null && origin !== url.origin) return plain("この要求は受け付けられません", 403);
-    if (url.pathname === "/api/events" && request.method === "GET") {
+    if (origin !== null && origin !== url.origin) return plain(FORBIDDEN, 403);
+    const claims = decodeURIComponent(request.headers.get(CLAIMS_HEADER) ?? "");
+    const events = url.pathname === "/api/events" && request.method === "GET";
+    if ((events || url.pathname === "/api/sources") && !this.#admits(request.method, url.pathname, claims)) {
+      return plain(FORBIDDEN, 403);
+    }
+    if (events) {
       return new Response(this.#feed.subscribe(), { headers: { ...SECURITY, "Content-Type": "text/event-stream; charset=utf-8" } });
     }
-    if (url.pathname === "/api/sources") return this.#sources(request);
+    if (url.pathname === "/api/sources") return this.#sources(request, claims);
     const body = new Uint8Array(await request.arrayBuffer());
     if (body.length > MAX_BODY_BYTES) return plain("入力が長すぎます", 413);
-    return this.#exchange(request.method, url.pathname + url.search, this.#headers(request, origin), body);
+    return this.#exchange(request.method, url.pathname + url.search, this.#headers(request, origin), claims, body);
   }
 
   // 応答を待つ間に画面が閉じても、Durable Object が止められないようにする
@@ -57,10 +64,22 @@ export class Workshop extends DurableObject {
     return headers;
   }
 
-  #exchange(method, target, headers, body = new Uint8Array(0)) {
+  #admits(method, target, claims) {
+    let status;
+    const host = { publish: () => {}, respond: (found) => { status = found; } };
+    try {
+      this.#requests(host).admit(JSON.stringify({ method, target, headers: [], claims }));
+    } catch (error) {
+      this.#desktop = null;
+      throw error;
+    }
+    return status === 204;
+  }
+
+  #exchange(method, target, headers, claims, body = new Uint8Array(0)) {
     let answered;
     try {
-      answered = this.#transact(method, target, headers, body);
+      answered = this.#transact(method, target, headers, claims, body);
     } catch (error) {
       console.error("maat: 要求の処理に失敗しました", error);
       return Response.json({ error: BROKEN, code: "internal" }, { status: 500, headers: SECURITY });
@@ -76,7 +95,7 @@ export class Workshop extends DurableObject {
   }
 
   // 途中で失敗したら、保存と対話の状態を要求の前に戻す
-  #transact(method, target, headers, body) {
+  #transact(method, target, headers, claims, body) {
     const events = [];
     const before = { desk: this.#desk, reserved: this.#reserved };
     let answered = null;
@@ -86,7 +105,7 @@ export class Workshop extends DurableObject {
     };
     try {
       return this.ctx.storage.transactionSync(() => {
-        this.#requests(host).exchange(this.#setting(), JSON.stringify({ method, target, headers }), body);
+        this.#requests(host).exchange(this.#setting(), JSON.stringify({ method, target, headers, claims }), body);
         if (!answered) throw new Error("wasm が応答を返しませんでした");
         return answered;
       });
@@ -163,22 +182,27 @@ export class Workshop extends DurableObject {
     } catch (error) {
       console.error("maat: 応答の生成に失敗しました", error);
       this.#reserved = false;
-      this.#desk = JSON.stringify({ ...JSON.parse(this.#desk), pending: null });
-      instantiate(module, this.#ports()).abandon(BROKEN);
+      try {
+        instantiate(module, this.#ports()).abandon(BROKEN);
+      } catch (failed) {
+        console.error("maat: 対話の状態を復旧できません", failed);
+        this.#desk = "";
+      }
     } finally {
       upstream.close();
       await this.ctx.storage.deleteAlarm();
     }
   }
 
-  async #sources(request) {
+  async #sources(request, claims) {
     if (request.method === "GET") {
       const found = SOURCES.map((name) => [name, this.#shelf.read(name)]).filter(([, body]) => body !== null);
       return Response.json(Object.fromEntries(found), { headers: SECURITY });
     }
     if (request.method !== "PUT") return plain("この方法では要求できません", 405);
-    const text = await request.text();
-    if (text.length > MAX_SOURCES_BYTES) return plain("入力が長すぎます", 413);
+    const bytes = await request.arrayBuffer();
+    if (bytes.byteLength > MAX_SOURCES_BYTES) return plain("入力が長すぎます", 413);
+    const text = new TextDecoder().decode(bytes);
     let given;
     try {
       given = JSON.parse(text);
@@ -189,17 +213,17 @@ export class Workshop extends DurableObject {
     if (!names.length || names.some((name) => !SOURCES.includes(name) || typeof given[name] !== "string")) {
       return plain(`指定できるファイルは ${SOURCES.join("・")} です`, 400);
     }
-    return this.#replaceSources(given);
+    return this.#replaceSources(given, claims);
   }
 
   // 手作業の編集として取り込ませ、読み取れない内容なら元に戻す
-  #replaceSources(given) {
+  #replaceSources(given, claims) {
     let checked;
     const undo = new Error("undo");
     try {
       this.ctx.storage.transactionSync(() => {
         for (const [name, body] of Object.entries(given)) this.#shelf.write(name, body);
-        checked = this.#exchange("GET", "/api/workspace", this.#headers(new Request("https://maat"), null));
+        checked = this.#exchange("GET", "/api/workspace", this.#headers(new Request("https://maat"), null), claims);
         if (!checked.ok) throw undo;
       });
     } catch (error) {

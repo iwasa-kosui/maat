@@ -1,6 +1,10 @@
 const CERTS_TTL_MS = 60 * 60 * 1000;
 const LEEWAY_S = 60;
 const LOCAL = new Set(["localhost", "127.0.0.1"]);
+const LOCAL_PERSON = { email: "local@localhost", sub: "local" };
+const LOCAL_SERVICE = { common_name: "local" };
+
+export const CLAIMS_HEADER = "X-Maat-Claims";
 
 const certs = new Map();
 
@@ -23,33 +27,38 @@ async function keyOf(team, kid, now) {
 
 async function verified(token, team, audience, now) {
   const parts = token.split(".");
-  if (parts.length !== 3) return false;
+  if (parts.length !== 3) return null;
   const [head, claims] = [parse(parts[0]), parse(parts[1])];
-  if (head.alg !== "RS256") return false;
+  if (head.alg !== "RS256") return null;
   const jwk = await keyOf(team, head.kid, now);
-  if (!jwk) return false;
+  if (!jwk) return null;
   const key = await crypto.subtle.importKey("jwk", jwk, { name: "RSASSA-PKCS1-v1_5", hash: "SHA-256" }, false, ["verify"]);
   const signed = new TextEncoder().encode(`${parts[0]}.${parts[1]}`);
-  if (!(await crypto.subtle.verify("RSASSA-PKCS1-v1_5", key, decode(parts[2]), signed))) return false;
+  if (!(await crypto.subtle.verify("RSASSA-PKCS1-v1_5", key, decode(parts[2]), signed))) return null;
   const seconds = now / 1000;
-  return claims.iss === `https://${team}`
+  const valid = claims.iss === `https://${team}`
     && [claims.aud].flat().includes(audience)
     && typeof claims.exp === "number" && claims.exp > seconds - LEEWAY_S
     && (claims.nbf === undefined || claims.nbf < seconds + LEEWAY_S);
+  return valid ? claims : null;
 }
 
-/** 通してよければ null、だめなら理由と状態を返す。設定がなければ誰も通さない */
-export async function refuse(request, env, now = Date.now()) {
-  if (env.MAAT_LOCAL_WITHOUT_ACCESS === "1" && LOCAL.has(new URL(request.url).hostname)) return null;
+/** 通してよければ claims、だめなら refused に理由と状態を返す。設定がなければ誰も通さない */
+export async function admit(request, env, now = Date.now()) {
+  if (env.MAAT_LOCAL_WITHOUT_ACCESS === "1" && LOCAL.has(new URL(request.url).hostname)) {
+    return { claims: env.MAAT_LOCAL_AS_SERVICE === "1" ? LOCAL_SERVICE : LOCAL_PERSON };
+  }
+  const refused = (status, message) => ({ refused: { status, message } });
   if (!env.ACCESS_TEAM_DOMAIN || !env.ACCESS_AUD) {
-    return { status: 503, message: "Cloudflare Access の設定がないため、maat を公開していません" };
+    return refused(503, "Cloudflare Access の設定がないため、maat を公開していません");
   }
   const token = request.headers.get("Cf-Access-Jwt-Assertion");
-  if (!token) return { status: 401, message: "Cloudflare Access でのログインが必要です" };
+  if (!token) return refused(401, "Cloudflare Access でのログインが必要です");
   try {
-    if (await verified(token, env.ACCESS_TEAM_DOMAIN, env.ACCESS_AUD, now)) return null;
+    const claims = await verified(token, env.ACCESS_TEAM_DOMAIN, env.ACCESS_AUD, now);
+    if (claims) return { claims };
   } catch (error) {
     console.error("maat: Access の検証に失敗しました", error);
   }
-  return { status: 403, message: "Cloudflare Access のログインを確認できません" };
+  return refused(403, "Cloudflare Access のログインを確認できません");
 }

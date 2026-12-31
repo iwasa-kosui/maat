@@ -19,6 +19,7 @@ priv struct WireRequest {
     method: str
     target: str
     headers: Vec<WireHeader>
+    claims: str
 }
 
 priv struct Setting {
@@ -39,18 +40,21 @@ priv fn setting_of(bytes: [u8]) -> Setting {
         .Err(error) => disabled(wire.project, "対話の設定に誤りがあります。${error.message()}"),
         .Ok(agent) => {
             let partner: maat.app.Partner = .Direct { model: agent.model().to_owned(), endpoint: agent.endpoint().to_owned() }
-            Setting { site: maat.web.Site { project: wire.project.clone(), configured: true, hint: "" }, agent: .Some(agent), partner }
+            Setting { site: maat.web.Site { project: wire.project.clone(), configured: true, hint: "", principal: .Service }, agent: .Some(agent), partner }
         },
     }
 }
 
 priv fn disabled(project: str, hint: str) -> Setting {
-    Setting { site: maat.web.Site { project: project.clone(), configured: false, hint: hint.clone() }, agent: .None, partner: .Disabled }
+    Setting { site: maat.web.Site { project: project.clone(), configured: false, hint: hint.clone(), principal: .Service }, agent: .None, partner: .Disabled }
 }
 
-priv fn request_of(head: [u8], body: [u8]) -> Option<http.TestReq> {
+priv fn wire_of(head: [u8]) -> Option<WireRequest> {
     let decoded = try std.json.decode<WireRequest>(std.bytes.to_str(head) ?? "")
-    let .Some(wire) = (move decoded).ok() else { return .None }
+    (move decoded).ok()
+}
+
+priv fn request_of(wire: WireRequest, body: [u8]) -> Option<http.TestReq> {
     let request = if wire.method == "GET" {
         http.TestReq.get(wire.target)
     } else if wire.method == "POST" {
@@ -71,11 +75,44 @@ priv fn send(response: http.TestRes) needs { Host } {
     Host.respond(response.status.to_u32(), std.bytes.of_str(headers), response.body.view_of())
 }
 
+priv fn answer_without_body(status: u32) needs { Host } {
+    Host.respond(status, std.bytes.of_str("[]"), std.bytes.of_str(""))
+}
+
+priv fn edge_operation(method: str, target: str) -> maat.core.OperationKind {
+    if method == "GET" && target == "/api/events" { return .View }
+    if method == "GET" && target == "/api/sources" { return .ExportFiles }
+    if method == "PUT" && target == "/api/sources" { return .ImportFiles }
+    .Judge
+}
+
+priv fn admitted(head: [u8]) -> bool {
+    let .Some(wire) = wire_of(head) else { return false }
+    let recognized = try maat.web.principal_of_claims(wire.claims)
+    let .Some(principal) = (move recognized).ok() else { return false }
+    let permitted = try principal.permit(edge_operation(wire.method, wire.target))
+    permitted.is_ok()
+}
+
+@export("maat_admit")
+pub fn maat_admit(head: [u8]) {
+    provide { Host } { answer_without_body(if admitted(head) { 204 } else { 403 }) }
+}
+
 @export("maat_exchange")
 pub fn maat_exchange(setting: [u8], head: [u8], body: [u8]) {
     let given = setting_of(setting)
-    let .Some(request) = request_of(head, body) else {
-        provide { Host } { Host.respond(405, std.bytes.of_str("[]"), std.bytes.of_str("")) }
+    let .Some(wire) = wire_of(head) else {
+        provide { Host } { answer_without_body(405) }
+        return
+    }
+    let recognized = try maat.web.principal_of_claims(wire.claims)
+    let .Some(principal) = (move recognized).ok() else {
+        provide { Host } { answer_without_body(403) }
+        return
+    }
+    let .Some(request) = request_of(wire, body) else {
+        provide { Host } { answer_without_body(405) }
         return
     }
     provide {
@@ -90,7 +127,7 @@ pub fn maat_exchange(setting: [u8], head: [u8], body: [u8]) {
         maat.app.AgentDesk.Live,
         maat.app.HostedAgent.None(given.partner.clone()),
         maat.app.HostedTurns.Live,
-        maat.web.MaatExchange(given.site)
+        maat.web.MaatExchange(given.site.serving(principal))
     } {
         resume_desk()
         send(http.call_exchange(request))

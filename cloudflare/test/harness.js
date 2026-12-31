@@ -65,7 +65,7 @@ export async function startWorker({ vars = {}, state } = {}) {
     get: (path) => fetch(base + path),
     json: async (path) => (await fetch(base + path)).json(),
     post,
-    put: (path, body) => fetch(base + path, { method: "PUT", headers: { Origin: base }, body: JSON.stringify(body) }),
+    put: (path, body, headers = {}) => fetch(base + path, { method: "PUT", headers: { Origin: base, ...headers }, body: JSON.stringify(body) }),
     async stop({ keep = false } = {}) {
       process.kill(-child.pid, "SIGTERM");
       await exited;
