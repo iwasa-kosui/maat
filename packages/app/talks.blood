@@ -1,0 +1,225 @@
+namespace maat.app
+
+@derive(std.Eq, std.Show)
+pub struct Unreadable {
+    pub file: str
+    pub cause: StoreError
+}
+
+@derive(std.Eq, std.Show)
+pub enum Links {
+    Known(Vec<maat.history.Sequence>),
+    Unknown,
+}
+
+@derive(std.Eq, std.Show)
+pub struct Digest {
+    pub began: Option<maat.core.Timestamp>
+    pub ended: Option<maat.core.Timestamp>
+    pub utterance: Option<maat.core.Prose>
+    pub topics: Vec<maat.core.QuestionId>
+    pub links: Links
+    pub asked: Option<maat.workspace.Asked>
+    pub awaited: Option<maat.workspace.Awaiting>
+}
+
+pub struct Reading {
+    pub messages: Vec<Message>
+    pub turns: Vec<TurnRecord>
+    pub digest: Digest
+    pub unreadable: Option<Unreadable>
+}
+
+@derive(std.Eq, std.Show)
+pub struct Ledger {
+    pub conversation: maat.core.Conversation
+    pub messages: Vec<Message>
+    pub turns: Vec<TurnRecord>
+    pub unreadable: Option<Unreadable>
+}
+
+pub fn talk_entries() -> Vec<maat.core.Conversation> needs { ConversationStore } fails { AppError } {
+    ConversationStore.index() catch {
+        error => fail AppError.Store(error.clone()),
+    }
+}
+
+priv fn entry_of(index: Vec<maat.core.Conversation>, id: maat.core.ConversationId) -> Option<maat.core.Conversation> {
+    for entry in index {
+        if entry.id() == id { return .Some(entry.clone()) }
+    }
+    .None
+}
+
+pub fn listed_ids(index: Vec<maat.core.Conversation>) -> Vec<maat.core.ConversationId> {
+    let first = maat.core.ConversationId.first()
+    let ids: Vec<maat.core.ConversationId> = [first.clone()]
+    for entry in index {
+        if entry.id() != first { ids.push(entry.id().to_owned()) }
+    }
+    ids
+}
+
+priv fn links_of(messages: Vec<Message>, turns: Vec<TurnRecord>, said: bool) -> Links {
+    let found: Vec<maat.history.Sequence> = []
+    for turn in turns {
+        if said && !messages.any({ m => m.id() == turn.reply() }) { continue }
+        for version in turn.applied() { found.push(version) }
+    }
+    .Known(found)
+}
+
+priv fn digest_of(messages: Vec<Message>, turns: Vec<TurnRecord>, said: bool, answered: bool) -> Digest {
+    let began: Option<maat.core.Timestamp> = .None
+    let ended: Option<maat.core.Timestamp> = .None
+    let utterance: Option<maat.core.Prose> = .None
+    for message in messages {
+        if began is .None { began = .Some(message.at()) }
+        ended = .Some(message.at())
+        if utterance is .None && message.speaker() == .Person { utterance = .Some(message.text().to_owned()) }
+    }
+    let topics: Vec<maat.core.QuestionId> = []
+    for turn in turns {
+        let .Some(asked) = turn.asked() else { continue }
+        let topic: Option<maat.core.QuestionId> = asked.prompt.topic().to_owned()
+        if topic is .Some(found) && !topics.contains(found) { topics.push(found.clone()) }
+    }
+    let links: Links = .Unknown
+    if answered { links = links_of(messages, turns, said) }
+    Digest {
+        began,
+        ended,
+        utterance,
+        topics,
+        links,
+        asked: latest_asked(turns),
+        awaited: awaiting_reply(turns, messages),
+    }
+}
+
+pub fn read_talk(id: maat.core.ConversationId) -> Reading needs { ConversationStore, TurnStore } fails { AppError } {
+    let unreadable: Option<Unreadable> = .None
+    let messages: Vec<Message> = []
+    let turns: Vec<TurnRecord> = []
+    let said = try ConversationStore.transcript(id)
+    match move said {
+        .Ok(found) => messages = found,
+        .Err(error) => {
+            if error == .ReopenRequired { fail AppError.Store(error.clone()) }
+            unreadable = .Some(Unreadable { file: transcript_file_name(id), cause: error.clone() })
+        },
+    }
+    let spoken = unreadable is .None
+    let answered = try TurnStore.turns(id)
+    let recorded = answered.is_ok()
+    match move answered {
+        .Ok(found) => turns = found,
+        .Err(error) => {
+            if error == .ReopenRequired { fail AppError.Store(error.clone()) }
+            if unreadable is .None { unreadable = .Some(Unreadable { file: turns_file_name(id), cause: error.clone() }) }
+        },
+    }
+    let digest = digest_of(messages, turns, spoken, recorded)
+    Reading { messages, turns, digest, unreadable }
+}
+
+priv fn topic_name(topic: maat.core.QuestionId, workspace: maat.workspace.Workspace) -> Option<maat.core.DisplayName> {
+    for entry in workspace.decisions().entries() {
+        if entry.question().id() == topic { return .Some(entry.question().title().to_owned()) }
+    }
+    .None
+}
+
+pub fn composed(
+    index: Vec<maat.core.Conversation>,
+    id: maat.core.ConversationId,
+    digest: Digest,
+    workspace: Option<maat.workspace.Workspace>,
+) -> maat.core.Conversation {
+    let next = maat.core.Conversation.undated(id.clone())
+    if entry_of(index, id) is .Some(entry) { next = entry.clone() }
+    if digest.began is .Some(at) {
+        next = next.replied(at)
+        if digest.utterance is .Some(words) { next = next.heard(words, at) }
+    }
+    if digest.ended is .Some(at) { next = next.replied(at) }
+    if workspace is .Some(found) {
+        for topic in digest.topics {
+            if topic_name(topic, found) is .Some(name) { next = next.discussed(name.clone()) }
+        }
+    }
+    next
+}
+
+pub fn ledgers(workspace: maat.workspace.Workspace) -> Vec<Ledger> needs { ConversationStore, TurnStore } fails { AppError } {
+    let index = talk_entries()?
+    let found: Vec<Ledger> = []
+    for id in listed_ids(index) {
+        let reading = read_talk(id)?
+        let conversation = composed(index, id, reading.digest, .Some(workspace.clone()))
+        found.push(Ledger {
+            conversation,
+            messages: reading.messages.clone(),
+            turns: reading.turns.clone(),
+            unreadable: reading.unreadable.clone(),
+        })
+    }
+    found
+}
+
+pub fn knows_conversation(id: maat.core.ConversationId) -> bool needs { ConversationStore } fails { AppError } {
+    if id == maat.core.ConversationId.first() { return true }
+    entry_of(talk_entries()?, id).is_some()
+}
+
+pub fn start_conversation() -> maat.core.Conversation needs { ConversationStore, Identifiers, Timekeeper } fails { AppError } {
+    let seed = Identifiers.next_message_id() catch {
+        error => fail AppError.Store(error.clone()),
+    }
+    let key = maat.core.Slug.parse(seed.as_str().to_owned()) catch {
+        _invalid => fail AppError.Store(.Unavailable { path: "random", detail: "the identifier is not usable" }),
+    }
+    let started = maat.core.Conversation.start(maat.core.ConversationId.of(move key), Timekeeper.now())
+    enter(started)?
+    started
+}
+
+pub fn rename_conversation(
+    id: maat.core.ConversationId,
+    name: maat.core.DisplayName,
+    workspace: maat.workspace.Workspace,
+) -> maat.core.Conversation needs { ConversationStore, TurnStore } fails { AppError, maat.core.TitleViolation } {
+    let index = talk_entries()?
+    let reading = read_talk(id)?
+    let renamed = composed(index, id, reading.digest, .Some(workspace.clone())).renamed(name.clone())?
+    enter(renamed)?
+    renamed
+}
+
+priv fn enter(entry: maat.core.Conversation) needs { ConversationStore } fails { AppError } {
+    ConversationStore.enter(entry) catch {
+        error => fail AppError.Store(error.clone()),
+    }
+}
+
+priv fn enter_title(
+    id: maat.core.ConversationId,
+    workspace: Option<maat.workspace.Workspace>,
+) needs { ConversationStore, TurnStore } {
+    let listed = try talk_entries()
+    let .Some(index) = (move listed).ok() else { return }
+    let read = try read_talk(id)
+    let .Some(reading) = (move read).ok() else { return }
+    let next = composed(index, id, reading.digest, workspace)
+    if entry_of(index, id) is .Some(before) && before.title() == next.title() { return }
+    let _written = try ConversationStore.enter(next)
+}
+
+priv fn enter_topic_title(
+    id: maat.core.ConversationId,
+    asked: maat.workspace.Asked,
+) needs { AgentDesk, ConversationStore, TurnStore, Backoff } {
+    if asked.prompt.topic() is .None { return }
+    let looked = try patient_look()
+    if move looked is .Ok(snapshot) { enter_title(id, .Some(snapshot.workspace().to_owned())) }
+}

@@ -1,0 +1,282 @@
+namespace maat.web
+
+priv layer Echo: maat.app.Agent {
+    fn respond(request: maat.app.AgentRequest, emit: maat.app.AgentEvent -> ()) {
+        emit(.Text("確認しました。"))
+        emit(.Finished)
+    }
+}
+
+priv fn answered_with(request: http.TestReq) -> (u32, str) needs { http.Exchange } {
+    let response = http.call_exchange(request)
+    (response.status.to_u32(), (std.bytes.to_str(response.body.view_of()) ?? "").clone())
+}
+
+priv fn body_of(path: str) -> str needs { http.Exchange } { answered_with(fetched(path)).1.clone() }
+
+priv fn started_talk() -> str needs { http.Exchange } fails { std.json.Bad } {
+    let (status, body) = answered_with(posted("/api/conversations", "{}"))
+    assert status == 201
+    std.json.decode<WireStarted>(body)?.conversation.clone()
+}
+
+priv fn talk_id(word: str) -> maat.core.ConversationId fails { maat.core.InvalidSlug } {
+    maat.core.ConversationId.of(maat.core.Slug.parse(word)?)
+}
+
+priv fn framed() -> str needs { Mailbag } {
+    let out = ""
+    for frame in Mailbag.collect() {
+        out.push("${frame.event} ${frame.data}\n")
+    }
+    out
+}
+
+priv fn said_in(conversation: str, text: str) -> http.TestReq {
+    posted("/api/messages", "{\"text\":\"$text\",\"conversation\":\"$conversation\"}")
+}
+
+priv fn retitled_to(conversation: str, title: str) -> http.TestReq {
+    posted("/api/conversations/title", "{\"conversation\":\"$conversation\",\"title\":\"$title\"}")
+}
+
+priv fn check_listing()
+    needs { http.Exchange, ChatDesk, Mailbag, maat.app.Agent, maat.app.HostedAgent, maat.app.HostedTurns, maat.app.AgentDesk, maat.app.ConversationStore, maat.app.TurnStore, maat.app.ReplyFeed, maat.app.Backoff, maat.app.Identifiers, maat.app.Timekeeper, http.SseHub }
+    fails { std.json.Bad, maat.core.InvalidSlug }
+{
+    assert body_of("/api/conversations").contains("{\"id\":\"main\",\"title\":\"\"")
+    let added = started_talk()?
+    assert added != "main"
+
+    assert answered_with(said_in(added, "督促を見直したい")).0 == 202
+    let (refused, reason) = answered_with(posted("/api/messages", "{\"text\":\"割り込み\"}"))
+    assert refused == 409
+    assert reason.contains("別のチャットで応答を生成中です")
+    assert reason.contains("\"conversation\":\"$added\"")
+    let (again, own) = answered_with(said_in(added, "もう一度"))
+    assert again == 409
+    assert !own.contains("別のチャット")
+
+    let during = body_of("/api/conversations")
+    assert during.contains("\"answering\":\"$added\"")
+    assert during.contains("\"activity\":\"answering\"")
+    assert body_of("/api/workspace?conversation=$added").contains("\"busy\":true")
+    assert body_of("/api/workspace").contains("\"busy\":false")
+    assert !body_of("/api/workspace").contains("督促を見直したい")
+
+    answer_pending()
+    let frames = framed()
+    assert frames.contains("text {\"fragment\":\"確認しました。\",\"reply\":1,\"seq\":1,\"conversation\":\"$added\"}")
+    assert frames.contains("done {\"conversation\":\"$added\"}")
+    assert body_of("/api/workspace?conversation=$added").contains("確認しました。")
+    assert !body_of("/api/workspace").contains("確認しました。")
+    assert body_of("/api/conversations").contains("\"title\":\"督促を見直したい\"")
+    assert body_of("/api/conversations").contains("\"answering\":\"\"")
+
+    assert answered_with(retitled_to(added, "督促の相談")).0 == 200
+    assert body_of("/api/conversations").contains("\"title\":\"督促の相談\"")
+    assert answered_with(retitled_to(added, "  ")).0 == 422
+    assert answered_with(retitled_to(added, std.text.repeat("あ", 61))).0 == 422
+    assert answered_with(retitled_to("nothing", "題名")).0 == 404
+    assert answered_with(retitled_to("Bad Id", "題名")).0 == 422
+    assert answered_with(said_in("nothing", "a")).0 == 404
+    assert answered_with(fetched("/api/workspace?conversation=nothing")).0 == 404
+
+    assert answered_with(said_in("main", "延長を見直したい")).0 == 202
+    abandon("応答に失敗しました")
+    assert framed().contains("done {\"conversation\":\"main\"}")
+    assert body_of("/api/workspace").contains("応答に失敗しました")
+    assert !body_of("/api/workspace?conversation=$added").contains("応答に失敗しました")
+    assert answered_with(said_in(added, "続けます")).0 == 202
+    assert ChatDesk.responding() == .Answering(talk_id(added)?)
+    let saved = ChatDesk.saved()
+    ChatDesk.restore(saved)
+    assert ChatDesk.responding() == .Answering(talk_id(added)?)
+    assert ChatDesk.status(maat.core.ConversationId.first()).failure == "応答に失敗しました"
+    let .Some(job) = ChatDesk.take() else { assert false; return }
+    assert job.0 == talk_id(added)?
+}
+
+test "conversations are listed, created and renamed, and only one answers at a time" {
+    provide { std.sys.Host } {
+        let temp = std.r#test.TempDir.with_prefix("maat-web-talks")?
+        let root = temp.path()
+        defer std.r#test.TempDir.close_quiet(move temp)
+        seed(root, LIBRARY_DECISIONS, LIBRARY_RDRA)?
+        provide { maat.storage.Directory(root) } {
+            provide { maat.storage.SystemTime, maat.storage.RandomIds, maat.storage.TurnLog(root), maat.storage.ShortPause } {
+                provide {
+                    Echo,
+                    maat.app.AgentDesk.Live,
+                    maat.app.HostedAgent.None(.Disabled),
+                    maat.app.HostedTurns.Live,
+                    LiveChatDesk,
+                    Outbox,
+                    HubFeed,
+                    MaatExchange(site_of(true))
+                } {
+                    check_listing()?
+                }
+            }
+        }
+    }
+}
+
+priv fn check_cancel() needs { http.Exchange, ChatDesk, maat.app.HostedTurns } fails { std.json.Bad, maat.core.InvalidSlug, maat.core.ResponderBusy } {
+    let added = started_talk()?
+    ChatDesk.claim(talk_id(added)?)?
+    let (status, body) = answered_with(posted("/api/agent/cancel", "{}"))
+    assert status == 409
+    assert body.contains("\"conversation\":\"$added\"")
+    assert !maat.app.HostedTurns.cancelled()
+    assert answered_with(posted("/api/agent/cancel", "{\"conversation\":\"$added\"}")).0 == 202
+    assert maat.app.HostedTurns.cancelled()
+}
+
+test "cancelling stops only the conversation that is answering" {
+    provide { std.sys.Host } {
+        let temp = std.r#test.TempDir.with_prefix("maat-web-cancel")?
+        let root = temp.path()
+        defer std.r#test.TempDir.close_quiet(move temp)
+        seed(root, LIBRARY_DECISIONS, LIBRARY_RDRA)?
+        provide { maat.storage.Directory(root) } {
+            provide { maat.storage.SystemTime, maat.storage.RandomIds, maat.storage.TurnLog(root), maat.storage.ShortPause } {
+                provide {
+                    maat.app.AgentDesk.Live,
+                    maat.app.HostedAgent.None(.ClaudeCode { model: .None, via: .None, ignored: [] }),
+                    maat.app.HostedTurns.Live,
+                    LiveChatDesk,
+                    Outbox,
+                    HubFeed,
+                    MaatExchange(site_of(true))
+                } {
+                    check_cancel()?
+                }
+            }
+        }
+    }
+}
+
+priv fn check_session_question()
+    needs { http.Exchange, ChatDesk, Mailbag }
+    fails { std.json.Bad }
+{
+    let added = started_talk()?
+    let asking = "{\"jsonrpc\":\"2.0\",\"id\":1,\"method\":\"tools/call\",\"params\":{\"name\":\"ask\",\"arguments\":{\"phase\":\"analysis\",\"question\":\"どちらを優先しますか\",\"reply\":\"待つ人が気になるのですね。\",\"choices\":[{\"label\":\"待つ会員\"}]}}}"
+    let (status, body) = answered_with(posted("/mcp", asking))
+    assert status == 200
+    assert body.contains("\"isError\":false")
+    let frames = framed()
+    assert frames.contains("asked {")
+    assert !frames.contains("\"conversation\"")
+    let posed = posed_in(frames)
+    assert !posed.is_empty()
+    let saved = ChatDesk.saved()
+    ChatDesk.restore(saved)
+
+    let outdated = answered_with(posted("/api/messages", "{\"text\":\"待つ会員\",\"posed\":\"other\",\"conversation\":\"$added\"}"))
+    assert outdated.0 == 409
+    assert outdated.1.contains("\"code\":\"question-changed\"")
+    assert ChatDesk.responding() == .Idle
+    assert !body_of("/api/workspace?conversation=$added").contains("\"text\":\"待つ会員\"")
+
+    assert answered_with(posted("/api/messages", "{\"text\":\"待つ会員\",\"posed\":\"$posed\",\"conversation\":\"$added\"}")).0 == 202
+    let recorded = body_of("/api/workspace?conversation=$added")
+    assert recorded.contains("待つ人が気になるのですね。")
+    assert recorded.contains("\"asked\":\"どちらを優先しますか\"")
+    assert recorded.contains("\"text\":\"待つ会員\"")
+    assert !body_of("/api/workspace").contains("待つ人が気になるのですね。")
+
+    ChatDesk.release()
+    let taken = answered_with(posted("/api/messages", "{\"text\":\"もう一度\",\"posed\":\"$posed\"}"))
+    assert taken.0 == 409
+    assert taken.1.contains("\"code\":\"question-closed\"")
+    assert answered_with(posted("/api/messages", "{\"text\":\"待つ会員\"}")).0 == 202
+}
+
+priv fn posed_in(frames: str) -> str {
+    let at = frames.find("\"posed\":\"") catch { std.NotFound { .. } => return "" }
+    let rest: view str = frames[at + 9..]
+    let end = rest.to_owned().find("\"") catch { std.NotFound { .. } => return "" }
+    let found: view str = rest[0..end]
+    found.to_owned()
+}
+
+test "a question of an outside session is shown to every conversation and recorded where it is answered" {
+    provide { std.sys.Host } {
+        let temp = std.r#test.TempDir.with_prefix("maat-web-session")?
+        let root = temp.path()
+        defer std.r#test.TempDir.close_quiet(move temp)
+        seed(root, LIBRARY_DECISIONS, LIBRARY_RDRA)?
+        provide { maat.storage.Directory(root) } {
+            provide { maat.storage.SystemTime, maat.storage.RandomIds, maat.storage.TurnLog(root), maat.storage.ShortPause } {
+                provide {
+                    maat.app.AgentDesk.Live,
+                    maat.app.HostedAgent.None(.Disabled),
+                    maat.app.HostedTurns.Live,
+                    LiveChatDesk,
+                    Outbox,
+                    HubFeed,
+                    MaatExchange(site_of(true))
+                } {
+                    check_session_question()?
+                }
+            }
+        }
+    }
+}
+
+priv fn check_broken(root: str)
+    needs { http.Exchange, maat.app.ModelStore, maat.app.HistoryStore, maat.app.ConversationStore, maat.app.TurnStore, maat.app.Identifiers, maat.app.Timekeeper, std.sys.Fs }
+    fails { std.json.Bad, std.sys.IoError, maat.app.AppError, maat.app.StoreError, maat.core.InvalidSlug, maat.core.InvalidId, maat.core.BlankText, maat.workspace.ChangeSetRefusal }
+{
+    let added = started_talk()?
+    let other = started_talk()?
+    let element = maat.rdra.Element.new(maat.core.ElementRef.parse("librarian")?, maat.core.DisplayName.parse("司書")?, .None, .Actor)
+    let change = maat.workspace.ChangeSet.new([.AddElement(element)], maat.core.Prose.parse("追加する")?, maat.core.Prose.parse("司書を足す")?)?
+    let _ = maat.app.apply_change_set(maat.history.Sequence.from_u64(1), change)?
+    assert body_of("/api/workspace").contains("\"unrecorded\":[{\"version\":2")
+
+    let message = maat.app.say(talk_id(added)?, .Agent, maat.core.Prose.parse("追加しました。")?)?
+    let turn = maat.app.TurnRecord.new(message.id().to_owned(), message.id().to_owned(), [maat.history.Sequence.from_u64(2)], [], .None)
+    maat.app.TurnStore.keep(talk_id(added)?, turn)?
+    assert body_of("/api/workspace").contains("\"unrecorded\":[]")
+    assert body_of("/api/workspace?conversation=$other").contains("\"unrecorded\":[]")
+
+    std.sys.write_text("$root/conversation-$added.jsonl", "{broken\n")?
+    let listed = body_of("/api/conversations")
+    assert listed.contains("conversation-$added.jsonl の 1 行目を読み取れません")
+    let (status, shown) = answered_with(fetched("/api/workspace?conversation=$added"))
+    assert status == 200
+    assert shown.contains("このチャットの記録を読み取れません。")
+    assert shown.contains("\"conversation\":[]")
+    assert shown.contains("\"unrecorded\":[]")
+    assert answered_with(fetched("/api/workspace")).0 == 200
+    assert answered_with(said_in(added, "a")).0 == 500
+    assert answered_with(said_in(other, "a")).0 == 202
+}
+
+test "a broken conversation leaves the others and the model open, and changes are counted over all of them" {
+    provide { std.sys.Host } {
+        let temp = std.r#test.TempDir.with_prefix("maat-web-broken")?
+        let root = temp.path()
+        defer std.r#test.TempDir.close_quiet(move temp)
+        seed(root, LIBRARY_DECISIONS, LIBRARY_RDRA)?
+        provide { maat.storage.Directory(root) } {
+            provide { maat.storage.SystemTime, maat.storage.RandomIds, maat.storage.TurnLog(root), maat.storage.ShortPause } {
+                check_data()?
+                provide {
+                    maat.app.AgentDesk.Live,
+                    maat.app.HostedAgent.None(.Disabled),
+                    maat.app.HostedTurns.Live,
+                    LiveChatDesk,
+                    Outbox,
+                    HubFeed,
+                    MaatExchange(site_of(true))
+                } {
+                    check_broken(root)?
+                }
+            }
+        }
+    }
+}

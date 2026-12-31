@@ -1,0 +1,143 @@
+namespace maat.web
+
+priv const DELIVERY_RUN: str = r##"
+import assert from "node:assert/strict";
+const d = await import("./delivery.js");
+
+const flags = [];
+for (const configured of [true, false])
+  for (const busy of [false, true])
+    for (const held of ["", "別のチャットが応答中です"])
+      for (const working of [false, true]) flags.push(d.factsOf({ configured, busy, held }, working));
+const code = (facts) => [facts.configured && "c", facts.busy && "b", facts.held && "h", facts.working && "w"].filter(Boolean).join("");
+const open = flags.find((facts) => code(facts) === "c");
+const unset = flags.find((facts) => code(facts) === "");
+const message = { body: "本文", conversation: "main", posed: "q1" };
+const asked = { posed: "q1" };
+
+const idle = d.idle();
+const sending = d.dispatch(idle, open, message, asked);
+const accepted = d.accept(sending);
+const offline = d.reject(sending, new Error("サーバーに接続できません"));
+const refused = d.reject(sending, Object.assign(new Error("論点が変わりました"), { code: "question-changed" }));
+const editing = d.startEdit(offline, open, false);
+const states = { idle, sending, accepted, offline, refused, editing };
+for (const [name, state] of Object.entries(states)) states["halted-" + name] = d.halt(state);
+
+assert.deepEqual({ ...idle }, { kind: "idle", halted: false });
+assert.deepEqual({ ...sending }, { kind: "sending", halted: false, ...message, shown: asked, accepted: false });
+assert.equal(accepted.accepted, true);
+assert.deepEqual({ ...offline }, { kind: "failed", halted: false, ...message, reason: "サーバーに接続できません", resendable: true });
+assert.equal(refused.resendable, false);
+assert.equal(refused.reason, "論点が変わりました");
+for (const [status, resendable] of [["question-closed", false], ["question-changed", false], ["busy", true], ["store-busy", true], ["restart", true]]) {
+  const found = d.reject(sending, Object.assign(new Error(status), { code: status }));
+  assert.deepEqual([found.kind, found.resendable, found.reason], ["failed", resendable, status]);
+}
+for (const state of Object.values(states)) assert.ok(Object.isFrozen(state));
+assert.ok(Object.isFrozen(open));
+
+const held = d.dispatch(idle, flags.find((facts) => code(facts) === "ch"), message, asked);
+assert.deepEqual([held.kind, held.reason, held.resendable, held.posed], ["failed", "別のチャットが応答中です", true, "q1"]);
+for (const facts of flags.filter((facts) => !["c", "ch"].includes(code(facts)))) assert.equal(d.dispatch(idle, facts, message, asked), idle);
+for (const state of [sending, accepted, offline, refused, states["halted-idle"]]) assert.equal(d.dispatch(state, open, message, asked), state);
+
+const resent = d.resend(offline, open, asked);
+assert.deepEqual([resent.kind, resent.body, resent.conversation, resent.posed, resent.accepted], ["sending", "本文", "main", "q1", false]);
+for (const state of [idle, sending, refused, editing, states["halted-offline"]]) assert.equal(d.resend(state, open, asked), state);
+
+assert.equal(editing.kind, "editing");
+assert.equal(editing.posed, "q1");
+const plain = d.startEdit(refused, open, false);
+assert.equal(plain.posed, "");
+assert.equal(d.dispatch(plain, open, message, null).posed, "");
+assert.equal(d.dispatch(editing, open, { ...message, posed: "q9" }, null).posed, "q1");
+assert.equal(d.startEdit(offline, open, true), offline);
+for (const state of [idle, sending, editing, states["halted-offline"]]) assert.equal(d.startEdit(state, open, false), state);
+assert.deepEqual(d.stopEdit(plain), refused);
+assert.equal(d.stopEdit(offline), offline);
+assert.equal(d.stopEdit(states["halted-editing"]).halted, true);
+
+assert.equal(d.accept(offline), offline);
+assert.equal(d.reject(idle, new Error("x")), idle);
+assert.equal(d.finish(accepted, false).kind, "idle");
+assert.equal(d.finish(accepted, true), accepted);
+assert.equal(d.finish(sending, false), sending);
+assert.equal(d.finish(offline, false), offline);
+for (const state of [offline, refused, editing]) assert.equal(d.discard(state).kind, "idle");
+for (const state of [idle, sending, accepted]) assert.equal(d.discard(state), state);
+for (const [name, state] of Object.entries({ idle, sending, accepted, offline, refused, editing })) {
+  assert.deepEqual({ ...states["halted-" + name] }, { ...state, halted: true });
+}
+assert.equal(d.discard(states["halted-offline"]).halted, true);
+assert.equal(d.accept(states["halted-sending"]).halted, true);
+assert.equal(d.reject(states["halted-sending"], new Error("x")).halted, true);
+assert.equal(d.finish(states["halted-accepted"], false).halted, true);
+
+assert.equal(d.answering(sending, "q1"), true);
+assert.equal(d.answering(sending, "q2"), false);
+assert.equal(d.answering(d.dispatch(idle, open, { ...message, posed: "" }, null), ""), false);
+assert.equal(d.answering(offline, "q1"), false);
+
+const names = Object.keys(states);
+const running = names.filter((name) => !name.startsWith("halted-"));
+const every = flags.map(code);
+const configured = every.filter((facts) => facts.startsWith("c"));
+const unconfigured = every.filter((facts) => !facts.startsWith("c"));
+const grid = (allowed) => {
+  const expected = {};
+  for (const [list, facts] of allowed) for (const name of list) expected[name] = [...(expected[name] || []), ...facts];
+  for (const name in expected) expected[name].sort();
+  return expected;
+};
+const table = (can) => {
+  const found = {};
+  for (const name of names) {
+    const facts = flags.filter((one) => can(states[name], one)).map(code).sort();
+    if (facts.length) found[name] = facts;
+  }
+  return found;
+};
+const failures = ["offline", "refused"];
+const discardable = ["offline", "refused", "editing", "halted-offline", "halted-refused", "halted-editing"];
+
+assert.deepEqual(table(d.canType), grid([[running, configured]]));
+assert.deepEqual(table(d.canCancel), grid([[running, every]]));
+assert.deepEqual(table(d.canSend), grid([[["idle", "editing"], ["c"]]]));
+assert.deepEqual(table(d.canResend), grid([[["offline"], ["c"]]]));
+assert.deepEqual(table((state, facts) => d.canEdit(state, facts, false)), grid([[failures, configured]]));
+assert.deepEqual(table((state, facts) => d.canEdit(state, facts, true)), {});
+assert.deepEqual(table(d.canDiscard), grid([[discardable, every]]));
+assert.deepEqual(table(d.canDecide), grid([[["idle"], ["c", ""]]]));
+assert.deepEqual(table((state, facts) => d.canChoose(state, facts, true)), grid([[["idle"], ["c", ""]]]));
+assert.deepEqual(table((state, facts) => d.canChoose(state, facts, false)), grid([[["idle"], ["c"]]]));
+assert.deepEqual(table((state, facts) => d.canResume(state, facts, "needs-review")), grid([[running, every]]));
+assert.deepEqual(table((state, facts) => d.canResume(state, facts, "drafted")), grid([[running, unconfigured], [["idle"], ["c"]]]));
+assert.equal(d.canResume(idle, unset, undefined), true);
+assert.deepEqual(table(d.canClose), grid([[["idle", "offline", "refused", "editing"], every.filter((facts) => !facts.includes("w"))]]));
+
+console.log("passed");
+"##
+
+priv fn delivery_output(root: str) -> str
+    needs { std.sys.Fs, std.sys.Process }
+    fails { std.sys.IoError, std.sys.Nonzero }
+{
+    std.sys.write_text("$root/package.json", "{\"type\":\"module\"}")?
+    std.sys.write_text("$root/delivery.js", DELIVERY_JS)?
+    std.sys.write_text("$root/run.js", DELIVERY_RUN)?
+    let command = std.sys.command("node")
+    std.sys.arg(mut command, "run.js")
+    std.sys.in_dir(mut command, root)
+    let output = std.sys.Process.run(command)?
+    output.stdout.clone()
+}
+
+test "every transition of a delivery returns a new value, and each operation is allowed only in its states" {
+    provide { std.sys.Host } {
+        let temp = std.r#test.TempDir.with_prefix("maat-delivery")?
+        let root = temp.path()
+        defer std.r#test.TempDir.close_quiet(move temp)
+        assert delivery_output(root)? == "passed\n"
+    }
+}

@@ -1,0 +1,150 @@
+namespace maat.storage.spec
+
+priv const LEGACY_MESSAGE: str = "{\"format\":1,\"id\":\"p0\",\"at\":5,\"speaker\":\"person\",\"text\":\"延長を見直したい\"}\n"
+
+priv const LEGACY_TURN: str = "{\"format\":1,\"prompt\":\"p0\",\"reply\":\"r0\",\"applied\":[],\"views\":[],\"failure\":\"\"}\n"
+
+priv fn listed() -> Vec<maat.app.Ledger> needs { maat.app.ConversationStore, maat.app.TurnStore } fails { maat.app.AppError, maat.workspace.SourceFault } {
+    let manuscript = maat.workspace.Manuscript.read(maat.history.Sources.empty())?
+    maat.app.ledgers(manuscript.workspace().to_owned())?
+}
+
+priv fn talk_in(id: maat.core.ConversationId, text: str)
+    needs { maat.app.ConversationStore, maat.app.TurnStore, maat.app.Identifiers, maat.app.Timekeeper }
+    fails { maat.app.AppError, maat.core.BlankText, maat.app.StoreError }
+{
+    let message = maat.app.hear(id, prose(text)?)?
+    let turn = maat.app.TurnRecord.new(message.id().to_owned(), message.id().to_owned(), [], [], .None)
+    maat.app.TurnStore.keep(id, turn)?
+}
+
+priv fn renamed_to(id: maat.core.ConversationId, name: str)
+    needs { maat.app.ConversationStore, maat.app.TurnStore }
+    fails { maat.app.AppError, maat.core.BlankText, maat.core.TitleViolation, maat.workspace.SourceFault }
+{
+    let manuscript = maat.workspace.Manuscript.read(maat.history.Sources.empty())?
+    let _ = maat.app.rename_conversation(id, label(name)?, manuscript.workspace().to_owned())?
+}
+
+priv fn title_of(ledger: maat.app.Ledger) -> str {
+    if ledger.conversation.title() is .Titled { name, .. } { return name.as_str().to_owned() }
+    ""
+}
+
+test "the existing records stay as they are, and each conversation is kept in its own files" {
+    provide { std.sys.Host } {
+        let dir = std.r#test.TempDir.with_prefix("maat-talks")?
+        defer dir.close()?
+        let root = dir.path()
+        put("$root/conversation.jsonl", LEGACY_MESSAGE)?
+        put("$root/turns.jsonl", LEGACY_TURN)?
+        let added = ""
+        provide { maat.storage.Directory(root), maat.storage.SystemTime, maat.storage.RandomIds, maat.storage.TurnLog(root) } {
+            let found = listed()?
+            assert found.len() == 1
+            assert found[0].conversation.id() == main_talk()
+            assert found[0].conversation.created_at() == .Some(maat.core.Timestamp.from_millis(5))
+            assert title_of(found[0]) == "延長を見直したい"
+            assert !std.sys.Fs.exists("$root/conversation-index.jsonl")?
+            let second = maat.app.start_conversation()?.id().to_owned()
+            added = second.key().as_str().to_owned()
+            talk_in(second, "督促を見直したい")?
+            renamed_to(main_talk(), "延長の相談")?
+        }
+        assert text_of("$root/conversation.jsonl")? == LEGACY_MESSAGE
+        assert text_of("$root/turns.jsonl")? == LEGACY_TURN
+        assert text_of("$root/conversation-$added.jsonl")?.contains("督促を見直したい")
+        assert text_of("$root/turns-$added.jsonl")?.contains("\"format\":1")
+        assert text_of("$root/conversation-index.jsonl")?.contains("\"titled_by\":\"chosen\"")
+
+        provide { maat.storage.Directory(root), maat.storage.SystemTime, maat.storage.RandomIds, maat.storage.TurnLog(root) } {
+            let found = listed()?
+            assert found.len() == 2
+            assert title_of(found[0]) == "延長の相談"
+            assert title_of(found[1]) == "督促を見直したい"
+            assert found[0].messages.len() == 1
+            assert found[1].messages.len() == 1
+            assert found[1].turns.len() == 1
+        }
+
+        put("$root/conversation-$added.jsonl", "{broken\n")?
+        provide { maat.storage.Directory(root), maat.storage.SystemTime, maat.storage.RandomIds, maat.storage.TurnLog(root) } {
+            let found = listed()?
+            assert found.len() == 2
+            assert found[0].unreadable.is_none()
+            assert found[0].messages.len() == 1
+            let .Some(broken) = found[1].unreadable else { assert false; return }
+            assert broken.file == "conversation-$added.jsonl"
+            assert broken.cause == .CorruptConversation { line: 1 }
+            assert title_of(found[1]) == "督促を見直したい"
+            assert maat.app.open()?.version() == at_version(0)
+        }
+
+        put("$root/conversation-$added.jsonl", "")?
+        put("$root/turns.jsonl", "{broken\n")?
+        provide { maat.storage.Directory(root), maat.storage.SystemTime, maat.storage.RandomIds, maat.storage.TurnLog(root) } {
+            let found = listed()?
+            let .Some(broken) = found[0].unreadable else { assert false; return }
+            assert broken.file == "turns.jsonl"
+            assert found[1].unreadable.is_none()
+        }
+    }
+}
+
+test "a cabinet keeps conversations under the same names as a directory" {
+    provide { std.sys.Host } {
+        provide { MemoryShelf, maat.storage.Cabinet, maat.storage.SystemTime, maat.storage.RandomIds } {
+            talk_in(main_talk(), "延長を見直したい")?
+            let second = maat.app.start_conversation()?.id().to_owned()
+            talk_in(second, "督促を見直したい")?
+            renamed_to(second, "督促の相談")?
+            let added = second.key().as_str().to_owned()
+            assert shelved("conversation.jsonl").contains("延長を見直したい")
+            assert !shelved("conversation.jsonl").contains("督促")
+            assert shelved("conversation-$added.jsonl").contains("督促を見直したい")
+            assert shelved("turns.jsonl").contains("\"format\":1")
+            assert shelved("turns-$added.jsonl").contains("\"format\":1")
+            assert shelved("conversation-index.jsonl").contains("督促の相談")
+            let found = listed()?
+            assert found.len() == 2
+            assert title_of(found[1]) == "督促の相談"
+        }
+    }
+}
+
+test "an unreadable line of the index is not overwritten" {
+    provide { std.sys.Host } {
+        let dir = std.r#test.TempDir.with_prefix("maat-talks-index")?
+        defer dir.close()?
+        let root = dir.path()
+        put("$root/conversation-index.jsonl", "{broken\n")?
+        provide { maat.storage.Directory(root), maat.storage.SystemTime, maat.storage.RandomIds } {
+            let read = try maat.app.ConversationStore.index()
+            let .Err(error) = move read else { assert false; return }
+            assert error == .CorruptConversation { line: 1 }
+            assert (try maat.app.start_conversation()).is_err()
+        }
+        assert text_of("$root/conversation-index.jsonl")? == "{broken\n"
+    }
+}
+
+test "no date is written while the first conversation cannot be read, and the records give it later" {
+    provide { std.sys.Host } {
+        let dir = std.r#test.TempDir.with_prefix("maat-talks-broken")?
+        defer dir.close()?
+        let root = dir.path()
+        put("$root/conversation.jsonl", "{broken\n")?
+        provide { maat.storage.Directory(root), maat.storage.SystemTime, maat.storage.RandomIds, maat.storage.TurnLog(root) } {
+            let _ = maat.app.start_conversation()?
+            assert !text_of("$root/conversation-index.jsonl")?.contains("\"id\":\"main\"")
+            renamed_to(main_talk(), "延長の相談")?
+            assert text_of("$root/conversation-index.jsonl")?.contains("\"titled_by\":\"chosen\",\"created_at\":null")
+        }
+        put("$root/conversation.jsonl", LEGACY_MESSAGE)?
+        provide { maat.storage.Directory(root), maat.storage.SystemTime, maat.storage.RandomIds, maat.storage.TurnLog(root) } {
+            let found = listed()?
+            assert found[0].conversation.created_at() == .Some(maat.core.Timestamp.from_millis(5))
+            assert title_of(found[0]) == "延長の相談"
+        }
+    }
+}

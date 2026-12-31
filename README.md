@@ -71,7 +71,9 @@ maat は、起動時に指定されたディレクトリへ次のファイルを
 
 - `decisions.maat` と `rdra.maat` と `plan.maat` と `figures.maat`: モデルと計画と図の内容の正本です。利用者はこの4つを git に含めます。maat は、図がない間は `figures.maat` を作りません。
 - `history.jsonl`: 変更履歴の正本です。
-- `conversation.jsonl` と `turns.jsonl`: チャット履歴です。
+- `conversation.jsonl` と `turns.jsonl`: 最初のチャットの履歴です。
+- `conversation-<識別子>.jsonl` と `turns-<識別子>.jsonl`: 追加したチャットの履歴です。
+- `conversation-index.jsonl`: チャットの一覧です。
 - `applied` と `.maat.lock`: maat が手元の状態の管理に使います。
 
 変更履歴とチャット履歴は、公開前の計画を含みます。
@@ -80,7 +82,9 @@ maat は、起動時に指定されたディレクトリへ次のファイルを
 ```
 history.jsonl
 conversation.jsonl
+conversation-*.jsonl
 turns.jsonl
+turns-*.jsonl
 applied
 .maat.lock
 *.torn

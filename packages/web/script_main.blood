@@ -4,7 +4,9 @@ priv const MAIN_JS: str = r##"import { getAgent, getPlan, getState, getView, pos
 import { icon, render } from "./dom.js";
 import { fit, highlight, renderHead, renderReview, renderStage } from "./center.js";
 import { renderCard, renderHistory, renderRecords } from "./chat.js";
-import { focusModel, holding, INLINE, place, priorOf, renderDrafts, renderFocus, renderHeld, unplace } from "./focus.js";
+import { renderUnsent } from "./unsent.js";
+import { confirms, focusModel, holding, identityOf, INLINE, outsideOf, place, priorOf, renderDrafts, renderFocus, renderHeld, subjectOf, superseded, tracked, unplace } from "./focus.js";
+import { accept, canCancel, canDecide, canSend, canType, discard, dispatch, factsOf, finish, halt, idle, reject, resend, startEdit, stopEdit } from "./delivery.js";
 import { heading, renderList, renderMenu, renderPhases } from "./menu.js";
 import { editOf, reviewDrafts } from "./review.js";
 import { deviationsOf, forgetReasons, importRequest, renderConstraints } from "./constraints.js";
@@ -12,6 +14,8 @@ import { planActions, renderPlanHead, renderPlanNotices, renderPlanStage, startP
 
 const $ = (id) => document.getElementById(id);
 const PAGES = ["questions", "constraints", "models", "phase", "records", "history"];
+const CLOSED_QUESTIONS = "maat.closedQuestions";
+const CLOSED_LIMIT = 50;
 let state = null;
 let plan = null;
 let content = { kind: "loading" };
@@ -29,6 +33,27 @@ let alerted = { source: null, at: 0 };
 
 const silent = (reply = 0) => ({ reply, seq: 0, text: "", held: new Map() });
 
+function storedClosed() {
+  try {
+    const found = JSON.parse(sessionStorage.getItem(CLOSED_QUESTIONS));
+    return new Set(found.filter((key) => typeof key === "string").slice(-CLOSED_LIMIT));
+  } catch {
+    return new Set();
+  }
+}
+
+function closeQuestion(key) {
+  ui.closedQuestions.delete(key);
+  ui.closedQuestions.add(key);
+  const kept = [...ui.closedQuestions].slice(-CLOSED_LIMIT);
+  ui.closedQuestions = new Set(kept);
+  try {
+    sessionStorage.setItem(CLOSED_QUESTIONS, JSON.stringify(kept));
+  } catch {
+    return;
+  }
+}
+
 const ui = {
   questionId: "",
   view: { kind: "focus" },
@@ -38,10 +63,9 @@ const ui = {
   withdrawing: false,
   withdrawReason: "",
   stream: silent(),
-  sending: false,
-  sent: "",
+  delivery: idle(),
+  announced: null,
   working: false,
-  halted: false,
   navOpen: false,
   menu: null,
   editing: null,
@@ -53,12 +77,9 @@ const ui = {
   stopping: false,
   heard: false,
   dismissed: false,
-  notified: null,
-  said: "",
-  previous: undefined,
   confirm: null,
   review: null,
-  closedReview: "",
+  closedQuestions: storedClosed(),
   emptied: false,
   taken: null,
   redrafted: null,
@@ -108,14 +129,22 @@ function followDraft(draft) {
 
 // 再起動が必要な状態では、案内を消さずに操作を止める
 function fail(error, source = "operation") {
-  if (ui.halted) return;
-  if (error?.code === "restart") ui.halted = ui.working = true;
+  if (ui.delivery.halted) return;
+  if (source === "load" && error && ui.delivery.kind === "failed" && ui.delivery.reason === error.message) return;
+  if (error?.code === "restart") ui.working = true;
   const alert = $("alert");
   alert.textContent = error ? error.message : "";
   alert.hidden = !error;
   alerted = { source: error ? source : null, at: ++tick };
-  if (ui.halted) paint();
+  if (error?.code === "restart") deliver(halt(ui.delivery));
 }
+
+function deliver(next, draw = paint) {
+  ui.delivery = next;
+  return draw();
+}
+
+const facts = () => factsOf(state.agent, ui.working);
 
 // 失敗は応答ごとに1回だけ示し、応答の完了より後に出た操作の失敗は上書きしない
 function report(agent) {
@@ -170,21 +199,29 @@ function adopt(agent) {
 
 // 案を1件破棄すると確認の論点は答えられなくなるので、開いた確認は画面の側で保持する
 function focused() {
-  const session = ui.notified?.said ? ui.notified : null;
-  // 別のセッションからの確認はチャット履歴にないので、届いた通知から一覧を開く
-  if (!state.agent.busy && !ui.sending && session?.review) {
-    ui.review = { origin: "session", key: "", said: session.said, headline: session.question, ids: session.review.drafts, next: session.review.next };
-    ui.notified = null;
+  const outside = outsideOf(state, ui);
+  if (ui.review && superseded(ui.review, outside, state.focus.asked)) {
+    ui.review = null;
+    ui.discarding = null;
+    ui.later.clear();
+    ui.faults.clear();
   }
-  const asked = state.focus.asked;
-  if (!state.agent.busy && !ui.sending && !ui.review && asked?.open && asked.review && asked.key !== ui.closedReview) {
-    ui.review = { origin: "asked", key: asked.key, headline: asked.question, ids: asked.review.drafts, next: asked.review.next };
+  if (ui.review) ui.review = tracked(ui.review, outside, state.focus.asked);
+  const asked = outside || state.focus.asked;
+  const rested = !state.agent.busy && ui.delivery.kind !== "sending";
+  // 別のセッションからの確認はチャット履歴にないので、外部の論点から一覧を開く
+  if (rested && !ui.review && asked?.review && (outside || asked.open) && !ui.closedQuestions.has(identityOf(asked))) {
+    const key = identityOf(asked);
+    ui.review = { origin: outside ? "session" : "asked", key, subject: key, said: outside?.said, outside: outside?.posed, chat: identityOf(state.focus.asked), posed: outside?.posed, headline: asked.question, ids: asked.review.drafts, next: asked.review.next };
   }
   if (ui.review && !reviewDrafts(state, ui.review).length) {
+    if (ui.review.origin === "session") closeQuestion(ui.review.key);
     ui.review = null;
     ui.emptied = true;
   }
-  return focusModel(state, ui);
+  const model = focusModel(state, ui);
+  if (ui.confirm && ui.confirm.id !== identityOf(model.asked)) ui.confirm = null;
+  return model;
 }
 
 function paint() {
@@ -224,7 +261,7 @@ function beyond() {
   const main = $("main");
   const question = $("question");
   const inline = main.contains(question);
-  const bar = inline ? question.querySelector(".review-actions") : null;
+  const bar = inline ? question.querySelector(".review-actions") || question.querySelector(".confirm > .actions") : null;
   const content = bar ? bar.previousElementSibling : inline && question.firstElementChild ? question : $("figure").firstElementChild ? $("figure") : $("talk");
   const floor = main.getBoundingClientRect().bottom;
   const limit = bar ? Math.min(bar.getBoundingClientRect().top, floor) : floor;
@@ -241,7 +278,7 @@ function signalBeyond() {
 }
 
 function renderMove(model, away) {
-  const shown = !away && (model.mode === "asked" || ui.notified);
+  const shown = !away && (model.mode === "asked" || model.notice);
   const reason = shown ? model.asked?.reason || "" : "";
   $("move").hidden = !reason;
   if ($("move").textContent !== reason) $("move").textContent = reason;
@@ -290,10 +327,10 @@ function paintScreen() {
 
 function paintComposer() {
   const configured = state.agent.configured;
-  const busy = state.agent.busy || ui.sending;
-  $("message").disabled = !configured || ui.halted;
-  paintSend(configured, busy);
-  const notice = ui.agent?.notice || "";
+  $("message").disabled = !canType(ui.delivery, facts());
+  paintSend();
+  renderUnsent($("unsent"), ui.delivery, facts(), Boolean($("message").value), actions);
+  const notice = state.agent.held || ui.agent?.notice || "";
   $("hint").hidden = configured && !notice;
   $("hint").textContent = configured ? notice : state.agent.hint;
   $("partner").hidden = !configured || !ui.agent;
@@ -301,7 +338,7 @@ function paintComposer() {
 }
 
 // 中止に対応する相手の応答中は、送信のボタンを中止のボタンにする
-function paintSend(configured, busy) {
+function paintSend() {
   const button = $("send");
   const stops = state.agent.busy && ui.agent?.partner === "claude";
   const mode = stops ? "stop" : "up";
@@ -312,7 +349,7 @@ function paintSend(configured, busy) {
     button.setAttribute("aria-label", stops ? "中止" : "送信");
     button.title = stops ? "中止" : "";
   }
-  button.disabled = ui.halted || (stops ? ui.stopping : !configured || busy);
+  button.disabled = stops ? !canCancel(ui.delivery) || ui.stopping : !canSend(ui.delivery, facts());
 }
 
 async function cancel(event) {
@@ -458,7 +495,7 @@ async function loadView() {
 function schedule() {
   clearTimeout(poll);
   // 完了の通知は未送信の上限を超えると失われるため、応答中は定期的にも取得する
-  if (state?.agent.busy || ui.sending) poll = setTimeout(load, 5000);
+  if (state?.agent.busy || state?.agent.held || ui.delivery.kind === "sending") poll = setTimeout(load, 5000);
 }
 
 async function load() {
@@ -473,6 +510,7 @@ async function load() {
     if (error.code === "question-not-found") return forget(asked, error);
     fail(error, "load");
     schedule();
+    paint();
     return;
   }
   if (ticket !== loads) return;
@@ -483,11 +521,7 @@ async function load() {
   state = next;
   plan = planned;
   adopt(state.agent);
-  if (!state.agent.busy) {
-    ui.sending = false;
-    ui.sent = "";
-    ui.previous = undefined;
-  }
+  if (!state.agent.busy) ui.announced = null;
   if (state.question?.id !== previous) {
     if (previous) forgetReasons(ui, previous);
     resetForm();
@@ -498,8 +532,9 @@ async function load() {
     followDraft(state.question?.draft);
   }
   report(state.agent);
+  const drawn = deliver(finish(ui.delivery, state.agent.busy), refresh);
   schedule();
-  await refresh();
+  await drawn;
   await loadView();
 }
 
@@ -565,28 +600,37 @@ async function operate(path, body, settles = true, refused = () => {}) {
     refused(error);
     fail(error);
   }
-  ui.working = ui.halted;
+  ui.working = ui.delivery.halted;
   await load();
   return done;
 }
 
-async function send(text, previous, answering = false) {
-  if (!text.trim() || ui.sending || state.agent.busy) return false;
-  fail(null);
+async function send(text, previous, posed) {
+  if (!text.trim()) return false;
   const shown = previous === undefined ? focusModel(state, ui).asked : previous;
-  // 別のセッションの論点に答える場合は、サーバーが論点をチャット履歴に残す
-  const session = answering || Boolean(shown?.said || ui.review?.said);
-  Object.assign(ui, { previous: shown, sending: true, sent: text, heard: true, dismissed: false, emptied: false, notified: null, confirm: null, review: null, discarding: null, refocus: true, navOpen: false, view: { kind: "focus" } });
+  const message = { body: text, conversation: state.conversation_id, posed: posed ?? shown?.posed ?? ui.review?.posed ?? "" };
+  return transmit(dispatch(ui.delivery, facts(), message, shown));
+}
+
+async function transmit(next) {
+  if (next === ui.delivery) return false;
+  if (next.kind !== "sending") {
+    deliver(next);
+    return false;
+  }
+  fail(null);
+  Object.assign(ui, { announced: null, heard: true, dismissed: false, emptied: false, confirm: null, review: null, discarding: null, refocus: true, navOpen: false, view: { kind: "focus" } });
   ui.stream = silent(ui.stream.reply);
-  paint();
+  deliver(next);
   let accepted = false;
   try {
-    await post("/api/messages", { text, session });
+    await post("/api/messages", { text: next.body, conversation: next.conversation, posed: next.posed || null });
     accepted = true;
+    deliver(accept(ui.delivery));
   } catch (error) {
-    ui.sending = false;
-    ui.sent = "";
-    fail(error);
+    deliver(reject(ui.delivery, error));
+    if (error.code === "restart") fail(error);
+    else if ($("alert").textContent === error.message) fail(null);
   }
   await load();
   return accepted;
@@ -771,9 +815,10 @@ const actions = {
   reopen: () => operate("/api/reopen", { question: state.question.id }),
   undo: (target) => operate("/api/undo", { target }, false),
   choose(asked, choice) {
-    if (!choice.draft || !asked.topic) return send(choice.label);
-    ui.confirm = { asked, choice, reason: choice.draft.reason, accepted: choice.draft.accepted };
+    if (!confirms(asked, choice)) return send(choice.label, asked);
+    ui.confirm = { id: identityOf(asked), asked, choice, reason: choice.draft.reason, accepted: choice.draft.accepted };
     paint();
+    if (!ui.confirm) return;
     const field = choice.draft.reason ? "decide" : "reason";
     document.querySelector(`[data-key="confirm-${field}"]`)?.focus({ preventScroll: true });
     if (!$("question").contains(document.activeElement)) $("asked")?.focus({ preventScroll: true });
@@ -786,29 +831,37 @@ const actions = {
     $("asked")?.focus({ preventScroll: true });
   },
   async confirm() {
-    const { asked, choice, reason, accepted } = ui.confirm;
+    const confirming = ui.confirm;
+    focused();
+    if (!confirming || ui.confirm !== confirming || !canDecide(ui.delivery, facts())) return paint();
+    const { asked, choice, reason, accepted } = confirming;
     ui.heard = true;
     const deviations = deviationsOf(ui, state, asked.topic, choice.draft.option);
     const done = await operate("/api/decide", { question: asked.topic, option: choice.draft.option, reason, accepted, deviations }, false);
     if (!done) return;
     forgetReasons(ui, asked.topic);
     ui.confirm = null;
-    ui.notified = null;
     if (state.agent.configured) await send(`「${choice.label}」を採用しました。次に進んでください。`, asked);
     else await refresh();
   },
   openDrafts() {
     const asked = state.focus.asked?.open && state.focus.asked.review ? state.focus.asked : null;
-    ui.review = { origin: "footer", key: asked?.key || "", headline: "決定案の確認", ids: null, next: asked?.review.next || "" };
+    const shown = outsideOf(state, ui);
+    ui.review = { origin: "footer", key: asked?.key || "", subject: subjectOf(state, ui), outside: shown?.posed, chat: identityOf(state.focus.asked), posed: shown?.review ? shown.posed : undefined, headline: "決定案の確認", ids: null, next: asked?.review.next || "" };
     ui.confirm = null;
     refresh().then(() => $("asked")?.focus({ preventScroll: true }));
   },
   async closeReview() {
-    if (ui.review?.key) ui.closedReview = ui.review.key;
+    if (ui.review?.key) closeQuestion(ui.review.key);
     ui.review = null;
     ui.discarding = null;
     ui.later.clear();
     ui.faults.clear();
+    await refresh();
+    ($("asked") || $("message")).focus({ preventScroll: true });
+  },
+  async closeOutside(posed) {
+    closeQuestion(posed);
     await refresh();
     ($("asked") || $("message")).focus({ preventScroll: true });
   },
@@ -838,6 +891,8 @@ const actions = {
   },
   async confirmDrafts() {
     const review = ui.review;
+    focused();
+    if (!review || ui.review !== review || !canDecide(ui.delivery, facts())) return paint();
     const drafts = reviewDrafts(state, review).filter((draft) => !ui.later.has(draft.question));
     const items = drafts.map((draft) => {
       const edit = editOf(ui, draft);
@@ -859,18 +914,34 @@ const actions = {
       ui.edits.delete(draft.question);
       forgetReasons(ui, draft.question);
     }
-    if (review.key) ui.closedReview = review.key;
+    if (review.key) closeQuestion(review.key);
     ui.review = null;
-    ui.notified = null;
     ui.later.clear();
     const what = drafts.length <= 3 ? drafts.map((draft) => `「${draft.title}」`).join("") : `${drafts.length}件の論点`;
     const next = review.next ? `次の工程の${review.next}に進んでください。` : "現在の工程を引き続き進めてください。";
-    if (state.agent.configured) return send(`${what}の決定案を確定しました。${next}`, null, Boolean(review.said));
+    if (state.agent.configured) return send(`${what}の決定案を確定しました。${next}`, null, review.posed || "");
     await refresh();
   },
   resume(question) {
     if (question.status === "needs-review" || !state.agent.configured) return actions.selectQuestion(question.id);
     return send(`「${question.title}」の検討を再開します。`, null);
+  },
+  resendUnsent() {
+    return transmit(resend(ui.delivery, facts(), focusModel(state, ui).asked));
+  },
+  editUnsent() {
+    const box = $("message");
+    const next = startEdit(ui.delivery, facts(), Boolean(box.value));
+    if (next === ui.delivery) return;
+    box.value = next.body;
+    deliver(next);
+    box.focus();
+  },
+  discardUnsent() {
+    fail(null);
+    if (ui.delivery.kind === "editing") $("message").value = "";
+    deliver(discard(ui.delivery));
+    $("message").focus({ preventScroll: true });
   },
   async another() {
     ui.dismissed = true;
@@ -883,9 +954,9 @@ async function submit(event) {
   event.preventDefault();
   const box = $("message");
   const text = box.value;
-  if (!text.trim() || ui.sending || state.agent.busy) return;
+  if (!text.trim() || !canSend(ui.delivery, facts())) return;
   box.value = "";
-  if (!(await send(text)) && !box.value) box.value = text;
+  await send(text);
 }
 
 // 再起動で対話の相手が変わることがあるので、接続のたびに取得する
@@ -904,38 +975,47 @@ function listen() {
   // 再起動したサーバーは応答の番号を数え直すので、接続のたびに忘れる
   source.addEventListener("open", () => {
     ui.stream = silent();
+    ui.announced = null;
     loadAgent();
     load();
   });
+  const elsewhere = (data) => data.conversation && data.conversation !== "main";
   source.addEventListener("text", (event) => {
-    receive(JSON.parse(event.data));
+    const data = JSON.parse(event.data);
+    if (elsewhere(data)) return;
+    receive(data);
     paint();
   });
   source.addEventListener("restated", (event) => {
-    restate(JSON.parse(event.data));
+    const data = JSON.parse(event.data);
+    if (elsewhere(data)) return;
+    restate(data);
     paint();
   });
-  source.addEventListener("said", (event) => {
-    ui.said = JSON.parse(event.data).text;
-  });
   source.addEventListener("asked", async (event) => {
-    const asked = { ...JSON.parse(event.data), said: ui.said };
-    ui.said = "";
-    // 別のセッションの確認は、案の一覧を取得してから開く
-    if (asked.said) await load();
-    ui.notified = asked;
-    ui.heard = true;
-    refresh();
+    const data = JSON.parse(event.data);
+    if (elsewhere(data)) return;
+    if (data.conversation) {
+      ui.announced = data;
+      ui.heard = true;
+      return refresh();
+    }
+    await load();
   });
   source.addEventListener("applied", load);
+  source.addEventListener("started", (event) => {
+    if (elsewhere(JSON.parse(event.data))) load();
+  });
   // 利用者が求めた図は応答の中に出すので、応答中は画面を移さない
   source.addEventListener("shown", (event) => {
-    if (!ui.sending && !state?.agent.busy) actions.showView(JSON.parse(event.data).query);
+    const data = JSON.parse(event.data);
+    if (!elsewhere(data) && ui.delivery.kind !== "sending" && !state?.agent.busy) actions.showView(data.query);
   });
-  source.addEventListener("done", async () => {
+  source.addEventListener("done", async (event) => {
+    if (elsewhere(JSON.parse(event.data))) return load();
     repliedAt = ++tick;
-    ui.sending = false;
-    ui.notified = null;
+    ui.announced = null;
+    ui.heard = true;
     await load();
   });
 }
@@ -959,6 +1039,10 @@ INLINE.addEventListener("change", () => {
   paint();
 });
 $("return").addEventListener("click", back);
+$("message").addEventListener("input", () => {
+  if (ui.delivery.kind === "editing" && !$("message").value) deliver(stopEdit(ui.delivery));
+  else if (ui.delivery.kind === "failed") paint();
+});
 $("composer").addEventListener("submit", submit);
 $("message").addEventListener("keydown", (event) => {
   // Safari は変換を確定する Enter を isComposing ではなく keyCode 229 で通知する

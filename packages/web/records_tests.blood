@@ -1,0 +1,186 @@
+namespace maat.web
+
+priv layer RecordReads: ReadCount {
+    let total: std.sync.Shared<std.sync.Mutex<u64>> = std.sync.Shared.new_mutex<u64>(0)
+
+    fn counted() {
+        std.sync.Shared.with_mutex(total, { mut count => count += 1 })
+    }
+    fn taken() -> u64 {
+        std.sync.Shared.with_mutex(total, { mut count => std.mem.replace(mut count, 0) })
+    }
+}
+
+priv shareable service ReadCount {
+    fn counted();
+    fn taken() -> u64;
+}
+
+priv layer CountingReads: std.sys.Fs needs { std.sys.Fs, ReadCount } {
+    fn read(path: str) -> Vec<u8> fails { std.sys.IoError } {
+        if is_record_file(path) { ReadCount.counted() }
+        std.sys.Fs.read(path)?
+    }
+    ..
+}
+
+priv fn is_record_file(path: str) -> bool {
+    if path.ends_with("conversation-index.jsonl") || !path.ends_with(".jsonl") { return false }
+    path.contains("/conversation") || path.contains("/turns")
+}
+
+priv fn talk_with_records()
+    needs { maat.app.ConversationStore, maat.app.TurnStore, maat.app.Identifiers, maat.app.Timekeeper }
+    fails { maat.app.AppError, maat.core.BlankText, maat.app.StoreError }
+{
+    let id = maat.app.start_conversation()?.id().to_owned()
+    let message = maat.app.say(id, .Person, maat.core.Prose.parse("延長を見直したい")?)?
+    maat.app.TurnStore.keep(id, maat.app.TurnRecord.new(message.id().to_owned(), message.id().to_owned(), [], [], .None))?
+}
+
+priv fn check_reads()
+    needs { http.Exchange, ReadCount, maat.app.ConversationStore, maat.app.TurnStore, maat.app.Identifiers, maat.app.Timekeeper }
+    fails { maat.app.AppError, maat.core.BlankText, maat.app.StoreError }
+{
+    for _ in 0..50 { talk_with_records()? }
+    let message = maat.app.say(maat.core.ConversationId.first(), .Person, maat.core.Prose.parse("督促を見直したい")?)?
+    maat.app.TurnStore.keep(
+        maat.core.ConversationId.first(),
+        maat.app.TurnRecord.new(message.id().to_owned(), message.id().to_owned(), [], [], .None),
+    )?
+    let _ = ReadCount.taken()
+    assert answered_with(fetched("/api/workspace")).0 == 200
+    assert ReadCount.taken() == 102
+    for _ in 0..3 {
+        assert answered_with(fetched("/api/workspace")).0 == 200
+        assert ReadCount.taken() == 2
+    }
+    assert answered_with(fetched("/api/conversations")).0 == 200
+    assert ReadCount.taken() == 2
+    assert answered_with(fetched("/api/conversations")).0 == 200
+    assert ReadCount.taken() == 0
+
+    let other = maat.app.talk_entries()?[0].id().to_owned()
+    let _ = maat.app.say(other, .Person, maat.core.Prose.parse("続けます")?)?
+    let _ = ReadCount.taken()
+    let (status, body) = answered_with(fetched("/api/workspace"))
+    assert status == 200
+    assert body.contains("\"conversation_id\":\"main\"")
+    assert ReadCount.taken() == 4
+}
+
+test "the screen reads the records of the shown conversation and of the changed ones only" {
+    provide { std.sys.Host } {
+        let temp = std.r#test.TempDir.with_prefix("maat-web-records")?
+        let root = temp.path()
+        defer std.r#test.TempDir.close_quiet(move temp)
+        seed(root, LIBRARY_DECISIONS, LIBRARY_RDRA)?
+        provide { RecordReads, CountingReads } {
+            provide { maat.storage.Directory(root) } {
+                provide { maat.storage.SystemTime, maat.storage.RandomIds, maat.storage.TurnLog(root), maat.storage.ShortPause } {
+                    provide {
+                        maat.app.AgentDesk.Live,
+                        maat.app.HostedAgent.None(.Disabled),
+                        maat.app.HostedTurns.Live,
+                        LiveChatDesk,
+                        Outbox,
+                        HubFeed,
+                        MaatExchange(site_of(true))
+                    } {
+                        check_reads()?
+                    }
+                }
+            }
+        }
+    }
+}
+
+priv fn change_adding(id: str) -> maat.workspace.ChangeSet fails { maat.core.InvalidId, maat.core.BlankText, maat.workspace.ChangeSetRefusal } {
+    let element = maat.rdra.Element.new(maat.core.ElementRef.parse(id)?, maat.core.DisplayName.parse(id)?, .None, .Actor)
+    maat.workspace.ChangeSet.new([.AddElement(element)], maat.core.Prose.parse("追加する")?, maat.core.Prose.parse("足す")?)?
+}
+
+priv fn recording(id: maat.core.ConversationId, version: u64)
+    needs { maat.app.ConversationStore, maat.app.TurnStore, maat.app.Identifiers, maat.app.Timekeeper }
+    fails { maat.app.AppError, maat.core.BlankText, maat.app.StoreError }
+{
+    let message = maat.app.say(id, .Agent, maat.core.Prose.parse("追加しました。")?)?
+    let applied: Vec<maat.history.Sequence> = [maat.history.Sequence.from_u64(version)]
+    maat.app.TurnStore.keep(id, maat.app.TurnRecord.new(message.id().to_owned(), message.id().to_owned(), applied, [], .None))?
+}
+
+priv fn check_history(root: str)
+    needs { http.Exchange, ChatDesk, Mailbag, maat.app.ModelStore, maat.app.HistoryStore, maat.app.ConversationStore, maat.app.TurnStore, maat.app.Identifiers, maat.app.Timekeeper, std.sys.Fs }
+    fails { std.json.Bad, std.sys.IoError, maat.app.AppError, maat.app.StoreError, maat.core.InvalidSlug, maat.core.InvalidId, maat.core.BlankText, maat.workspace.ChangeSetRefusal, maat.core.ResponderBusy }
+{
+    assert body_of("/api/conversations").contains("{\"id\":\"main\",\"title\":\"\",\"created_at\":null,\"updated_at\":null")
+    let other = started_talk()?
+    let _ = maat.app.apply_change_set(maat.history.Sequence.from_u64(1), change_adding("librarian")?)?
+    recording(maat.core.ConversationId.first(), 2)?
+    let _ = maat.app.apply_change_set(maat.history.Sequence.from_u64(2), change_adding("guest")?)?
+    recording(talk_id(other)?, 3)?
+    assert answered_with(retitled_to(other, "督促の相談")).0 == 200
+
+    let shown = body_of("/api/workspace")
+    assert shown.contains("\"unrecorded\":[]")
+    let .Some(history) = history_of(shown) else { assert false; return }
+    assert history.contains("\"version\":2,")
+    assert history.contains("\"version\":3,")
+    assert history.contains("\"origin\":\"チャット「督促の相談」\"")
+    assert history.contains("\"conversation\":\"$other\",\"source\":\"chat\"")
+    assert history.contains("\"undoable\":true")
+    assert history.contains("\"undoable\":false")
+
+    ChatDesk.claim(talk_id(other)?)?
+    let waiting = body_of("/api/workspace")
+    assert waiting.contains("\"answering\":\"$other\",\"held\":\"別のチャットで応答を生成中です。完了してから送信してください\"")
+    assert body_of("/api/workspace?conversation=$other").contains("\"answering\":\"$other\",\"held\":\"\"")
+    ChatDesk.release()
+    assert body_of("/api/workspace").contains("\"answering\":\"\",\"held\":\"\"")
+
+    std.sys.write_text("$root/turns-$other.jsonl", "{broken\n")?
+    let broken = body_of("/api/workspace")
+    assert broken.contains("\"unrecorded\":[]")
+    let .Some(partial) = history_of(broken) else { assert false; return }
+    assert partial.contains("\"origin\":\"適用したチャットを判定できません\"")
+    assert partial.contains("\"source\":\"undetermined\"")
+    assert !partial.contains("\"source\":\"unrecorded\"")
+    assert partial.contains("\"conversation\":\"main\",\"source\":\"chat\"")
+
+    assert answered_with(said_in("main", "延長を見直したい")).0 == 202
+    assert framed().contains("started {\"conversation\":\"main\"}")
+}
+
+priv fn history_of(body: str) -> Option<str> {
+    let at = body.find("\"changes\":[{\"version\"") catch { std.NotFound { .. } => return .None }
+    let last = at
+    loop {
+        last = body.find_from("\"changes\":[{\"version\"", last + 1) catch { std.NotFound { .. } => break }
+    }
+    let rest: view str = body[last..]
+    .Some(rest.to_owned())
+}
+
+test "the history lists the changes of every conversation, and says which one it cannot tell" {
+    provide { std.sys.Host } {
+        let temp = std.r#test.TempDir.with_prefix("maat-web-history")?
+        let root = temp.path()
+        defer std.r#test.TempDir.close_quiet(move temp)
+        seed(root, LIBRARY_DECISIONS, LIBRARY_RDRA)?
+        provide { maat.storage.Directory(root) } {
+            provide { maat.storage.SystemTime, maat.storage.RandomIds, maat.storage.TurnLog(root), maat.storage.ShortPause } {
+                provide {
+                    maat.app.AgentDesk.Live,
+                    maat.app.HostedAgent.None(.Disabled),
+                    maat.app.HostedTurns.Live,
+                    LiveChatDesk,
+                    Outbox,
+                    HubFeed,
+                    MaatExchange(site_of(true))
+                } {
+                    check_history(root)?
+                }
+            }
+        }
+    }
+}

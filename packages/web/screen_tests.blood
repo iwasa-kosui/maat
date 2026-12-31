@@ -1,0 +1,873 @@
+namespace maat.web
+
+priv const SCREEN_STUB: str = r##"
+import fs from "node:fs";
+
+const NAME = process.argv[2];
+const RELOADS = { reloaded: "closing", redismissed: "dismissing", redismissedUnset: "unset" };
+const SESSION = `session-${RELOADS[NAME] || NAME}.json`;
+const stored = new Map(fs.existsSync(SESSION) ? Object.entries(JSON.parse(fs.readFileSync(SESSION, "utf8"))) : []);
+if (NAME === "unreadable") stored.set("maat.closedQuestions", "{");
+if (NAME === "overflowing") stored.set("maat.closedQuestions", JSON.stringify(Array.from({ length: 100 }, (_, i) => "old" + i)));
+const storage = {
+  getItem: (key) => stored.get(key) ?? null,
+  setItem: (key, value) => { stored.set(key, String(value)); fs.writeFileSync(SESSION, JSON.stringify(Object.fromEntries(stored))); },
+};
+Object.defineProperty(globalThis, "sessionStorage", {
+  configurable: true,
+  get: () => { if (NAME === "unstored") throw new Error("SecurityError"); return storage; },
+});
+
+const HTML = "svg";
+let focused = null;
+
+const textOf = (node) => (typeof node === "string" ? node : node.children.map(textOf).join(""));
+
+function matchesOne(node, selector) {
+  const parts = selector.match(/^[a-z0-9]+|\.[\w-]+|#[\w-]+|\[[^\]]+\]|:[\w-]+/g) || [];
+  return parts.every((part) => {
+    if (part.startsWith(".")) return node.classList.contains(part.slice(1));
+    if (part.startsWith("#")) return node.id === part.slice(1);
+    if (part.startsWith(":")) return true;
+    if (part.startsWith("[")) {
+      const [, name, op, value] = part.match(/^\[([\w-]+)(?:(\^?=)"?([^"\]]*)"?)?\]$/);
+      const found = node.getAttribute(name);
+      if (found === null) return false;
+      if (!op) return true;
+      return op === "=" ? found === value : found.startsWith(value);
+    }
+    return node.tag === part;
+  });
+}
+
+class Element {
+  constructor(tag, id) {
+    Object.assign(this, { tag, id: id || "", children: [], attributes: {}, listeners: {}, parentElement: null, dataset: {}, style: {}, value: "" });
+    Object.assign(this, { hidden: false, open: false, scrollTop: 0, scrollLeft: 0, clientWidth: 800, clientHeight: 600, scrollWidth: 800, scrollHeight: 600, offsetHeight: 100, offsetTop: 0 });
+    const names = () => (this.attributes.class || "").split(" ").filter(Boolean);
+    const write = (list) => { this.attributes.class = list.join(" "); };
+    this.classList = {
+      contains: (name) => names().includes(name),
+      add: (...added) => write([...new Set([...names(), ...added])]),
+      remove: (...gone) => write(names().filter((name) => !gone.includes(name))),
+      toggle: (name, on) => (on ?? !names().includes(name) ? this.classList.add(name) : this.classList.remove(name)),
+    };
+  }
+  get disabled() { return "disabled" in this.attributes; }
+  set disabled(on) { if (on) this.attributes.disabled = ""; else delete this.attributes.disabled; }
+  get textContent() { return textOf(this); }
+  set textContent(text) { this.replaceChildren(...(text ? [String(text)] : [])); }
+  get elements() { return this.children.filter((child) => typeof child !== "string"); }
+  get firstElementChild() { return this.elements[0] || null; }
+  get previousElementSibling() { const all = this.parentElement?.elements || []; return all[all.indexOf(this) - 1] || null; }
+  get isConnected() { return this === document.body || Boolean(this.parentElement?.isConnected); }
+  setAttribute(name, value) { this.attributes[name] = String(value); }
+  getAttribute(name) { return name in this.attributes ? this.attributes[name] : name.startsWith("data-") ? this.dataset[name.slice(5)] ?? null : null; }
+  removeAttribute(name) { delete this.attributes[name]; }
+  toggleAttribute(name, on) { if (on) this.attributes[name] = ""; else delete this.attributes[name]; }
+  addEventListener(name, listener) { (this.listeners[name] ||= []).push(listener); }
+  fire(name, event = {}) {
+    for (const listener of this.listeners[name] || []) listener({ preventDefault() {}, target: this, currentTarget: this, ...event });
+  }
+  append(...children) {
+    for (const child of children) {
+      if (typeof child !== "string") { child.remove(); child.parentElement = this; }
+      this.children.push(child);
+    }
+  }
+  replaceChildren(...children) {
+    for (const child of this.elements) child.parentElement = null;
+    this.children = [];
+    this.append(...children);
+  }
+  remove() {
+    const parent = this.parentElement;
+    if (!parent) return;
+    parent.children.splice(parent.children.indexOf(this), 1);
+    this.parentElement = null;
+  }
+  contains(node) { return node === this || this.elements.some((child) => child.contains(node)); }
+  matches(selector) { return selector.split(",").some((one) => matchesOne(this, one.trim())); }
+  closest(selector) { return this.matches(selector) ? this : this.parentElement?.closest(selector) || null; }
+  querySelectorAll(selector) {
+    const chain = selector.trim().split(/\s+/);
+    const found = [];
+    const fits = (node) => {
+      let at = chain.length - 1;
+      if (!matchesOne(node, chain[at])) return false;
+      let current = node.parentElement;
+      for (at--; at >= 0; at--) {
+        const direct = chain[at] === ">";
+        if (direct) at--;
+        while (current && !matchesOne(current, chain[at])) {
+          if (direct) return false;
+          current = current.parentElement;
+        }
+        if (!current) return false;
+        current = current.parentElement;
+      }
+      return true;
+    };
+    const walk = (node) => { for (const child of node.elements) { if (fits(child)) found.push(child); walk(child); } };
+    walk(this);
+    return found;
+  }
+  querySelector(selector) { return this.querySelectorAll(selector)[0] || null; }
+  getBoundingClientRect() { return { top: 0, bottom: 0, left: 0, right: 0, width: 0, height: 0 }; }
+  focus() { focused = this; }
+  scrollIntoView() {}
+  scrollBy() {}
+  setSelectionRange() {}
+  showModal() { this.open = true; }
+  close() { this.open = false; }
+  requestSubmit() { this.fire("submit"); }
+}
+
+const body = new Element("body");
+const make = (parent, id, tag = "div") => { const node = new Element(tag, id); parent.append(node); return node; };
+const app = make(body, "app");
+for (const id of ["phases", "menu", "move", "beyond", "announce", "zoom"]) make(app, id);
+const main = make(app, "main", "main");
+const focusPane = make(main, "focus");
+make(focusPane, "past");
+const now = make(focusPane, "now");
+for (const id of ["talk", "figure", "question"]) make(now, id);
+const screen = make(main, "screen");
+for (const id of ["title", "tabs", "return", "review", "stage", "card"]) make(screen, id);
+for (const id of ["alert", "dock", "more", "held", "unsent", "hint"]) make(app, id);
+const composer = make(app, "composer", "form");
+make(composer, "message", "textarea");
+for (const id of ["drafts", "send"]) make(composer, id);
+make(app, "partner");
+
+const documentListeners = new Element("document");
+globalThis.document = {
+  body,
+  get activeElement() { return focused || body; },
+  createElement: (tag) => new Element(tag),
+  createTextNode: (text) => String(text),
+  getElementById: (id) => body.querySelector("#" + id),
+  querySelector: (selector) => body.querySelector(selector),
+  importNode: (node) => node,
+  addEventListener: (name, listener) => documentListeners.addEventListener(name, listener),
+};
+globalThis.DOMParser = class {
+  parseFromString() {
+    const root = new Element(HTML);
+    root.setAttribute("viewBox", "0 0 100 100");
+    return { documentElement: root };
+  }
+};
+globalThis.window = { matchMedia: () => ({ matches: NAME === "narrow", addEventListener() {} }) };
+globalThis.ResizeObserver = class { observe() {} };
+globalThis.CSS = { escape: (text) => text };
+globalThis.requestAnimationFrame = (run) => run();
+
+const server = {
+  down: false,
+  broken: null,
+  posts: [],
+  views: [],
+  answers: {},
+  held: [],
+  holding: false,
+  posed: null,
+  asked: null,
+  drafts: [],
+  busy: false,
+  configured: true,
+  questions: [],
+  resume: null,
+  conversation: [],
+  version: 1,
+};
+
+const workspace = () => ({
+  project: "図書館", version: server.version, questions: server.questions, question: null, elements: [], inconsistencies: 0,
+  conversation: server.conversation, conversation_id: "main", changes: [], figures: [], constraints: [], rulings: [],
+  agent: { configured: server.configured, hint: "", busy: server.busy, draft: "", failure: "", reply: 0, fragments: 0, unrecorded: [], answering: "", held: "" },
+  focus: { phase: "", phases: [], held: [], asked: server.asked, resume: server.resume, drafts: server.drafts },
+  posed: server.posed,
+});
+
+const respond = (status, data) => ({ ok: status < 400, status, json: async () => data });
+
+globalThis.fetch = async (path, options) => {
+  if (server.down) throw new TypeError("offline");
+  const route = path.split("?")[0];
+  if (options?.method === "POST") {
+    server.posts.push({ route, body: JSON.parse(options.body) });
+    const answer = server.answers[route]?.shift() || { status: route === "/api/messages" ? 202 : 200, data: {} };
+    if (answer.wait) await answer.wait;
+    return respond(answer.status, answer.data);
+  }
+  if (route === "/api/workspace") {
+    if (server.broken) return respond(500, server.broken);
+    const snapshot = workspace();
+    if (server.holding) await new Promise((release) => server.held.push(release));
+    return respond(200, snapshot);
+  }
+  if (route === "/api/plan") return respond(200, { notices: [], work: [], tasks: [], epics: [] });
+  if (route === "/api/agent") return respond(200, { partner: "litellm", label: "", destination: "", notice: "", hint: "" });
+  server.views.push(path);
+  const option = new URLSearchParams(path.split("?")[1]).get("option") || "a";
+  return respond(200, { kind: "drawing", title: "図", svg: "<svg/>", option, options: [{ id: "a", label: "案A" }, { id: "b", label: "案B" }] });
+};
+
+let source = null;
+globalThis.EventSource = class {
+  constructor() { this.listeners = {}; source = this; }
+  addEventListener(name, listener) { this.listeners[name] = listener; }
+};
+
+const notify = (name) => { source.listeners[name]({ data: "{}" }); };
+const flush = async () => { for (let i = 0; i < 20; i++) await new Promise((done) => setTimeout(done, 0)); };
+const emit = async (name, data = {}) => { await source.listeners[name]?.({ data: JSON.stringify(data) }); await flush(); };
+const $ = (id) => document.getElementById(id);
+const byKey = (key) => body.querySelector(`[data-key="${key}"]`);
+const press = async (key) => {
+  const button = byKey(key);
+  if (!button) throw new Error("no button " + key);
+  if (button.disabled) return false;
+  if (button.getAttribute("type") === "submit") button.closest("form").fire("submit");
+  else button.fire("click");
+  await flush();
+  return true;
+};
+const type = async (text) => { $("message").value = text; $("message").fire("input"); await flush(); };
+const submit = async () => { $("composer").fire("submit"); await flush(); };
+const refusedWith = (status, code, error) => ({ status, data: { code, error } });
+const gate = () => { let open; const wait = new Promise((done) => { open = done; }); return { wait, open }; };
+
+const question = (posed, asking, extra = {}) => ({
+  key: "", open: false, phase: "analysis", question: asking, reason: "", topic: "", choices: [{ label: "待つ会員", note: "", draft: null }],
+  doubts: [], figure: "", highlight: [], review: null, emptied: false, posed, said: asking + "の説明", ...extra,
+});
+const drafted = { topic: "scope", choices: [{ label: "待つ会員", note: "", draft: { option: "a", reason: "理由", accepted: "代償" } }] };
+const reviewing = { choices: [], review: { drafts: ["scope"], next: "要件定義" } };
+const draft = { question: "scope", title: "延長の範囲", option: "a", label: "案A", change: "", reason: "理由", accepted: "代償", previous: "", cause: "", said: "発言" };
+
+async function offer(notice) {
+  server.posed = notice;
+  const { said, ...sent } = notice;
+  await emit("said", { text: said });
+  await emit("asked", sent);
+}
+
+const unposed = (extra) => ({ ...extra, said: undefined, posed: undefined, key: "r1", open: true });
+const drafts = [draft, { ...draft, question: "other", title: "別の論点" }, { ...draft, question: "third", title: "残す論点" }];
+const listed = () => drafts.map((one) => one.question).filter((id) => byKey("later:" + id)).join();
+const followUp = () => server.posts.find((post) => post.route === "/api/messages")?.body;
+
+async function keptList(origin, how) {
+  server.drafts = drafts;
+  if (origin === "review") {
+    await offer(question("q1", "決定案を確認しますか", { choices: [], review: { drafts: ["scope", "other", "third"], next: "設計" } }));
+  } else {
+    server.asked = unposed(question("", "確認しますか", { choices: [], review: { drafts: ["scope"], next: "設計" } }));
+    await offer(question("q1", "どちらを優先しますか"));
+    await press("drafts");
+  }
+  await press("later:third");
+  server.drafts = [drafts[0], drafts[2]];
+  server.posed = null;
+  if (how === "discard") {
+    await press("discard-ask:other");
+    await press("discard:other");
+  } else {
+    await emit("applied");
+  }
+  check("the list stays", Boolean(byKey("confirm-drafts")) && listed() === "scope,third");
+  check("the postponed draft stays postponed", byKey("later:third")?.textContent === "今回の対象にする");
+  if (!byKey("confirm-drafts")) return;
+  await press("confirm-drafts");
+  const confirmed = server.posts.find((post) => post.route === "/api/confirm")?.body.items.map((item) => item.question).join();
+  check("only the draft that is not postponed is confirmed", confirmed === "scope");
+  check("the follow-up answers only the review of the outside session", followUp()?.posed === (origin === "review" ? "q1" : null));
+  check("the follow-up keeps the next phase", Boolean(followUp()?.text.includes("次の工程の設計に進んでください。")));
+}
+
+async function replacedList(origin) {
+  server.drafts = drafts;
+  if (origin === "review") {
+    await offer(question("q1", "決定案を確認しますか", { choices: [], review: { drafts: ["scope", "other"], next: "設計" } }));
+  } else {
+    await offer(question("q1", "どちらを優先しますか"));
+    await press("drafts");
+  }
+  server.drafts = [drafts[0]];
+  server.posed = null;
+  await emit("applied");
+  check("the list stays without the outside question", Boolean(byKey("confirm-drafts")));
+  await offer(question("q2", "別の論点ですか"));
+  check("another outside question closes the list", !byKey("confirm-drafts") && shown().includes("別の論点ですか"));
+}
+
+async function emptiedList(origin) {
+  server.drafts = [draft];
+  if (origin === "review") {
+    await offer(question("q1", "決定案を確認しますか", reviewing));
+  } else {
+    await offer(question("q1", "どちらを優先しますか"));
+    await press("drafts");
+  }
+  server.drafts = [];
+  server.posed = null;
+  await emit("applied");
+  check("a list without drafts closes", !byKey("confirm-drafts"));
+  check("the screen asks for the next subject", shown().includes("検討する内容を入力してください。"));
+}
+
+async function besideList(origin, chat) {
+  server.drafts = [drafts[0], drafts[2]];
+  server.asked = chat;
+  if (origin === "review") {
+    await offer(question("q1", "決定案を確認しますか", { choices: [], review: { drafts: ["scope", "third"], next: "設計" } }));
+  } else {
+    await offer(question("q1", "どちらを優先しますか"));
+    await press("drafts");
+  }
+  server.posed = null;
+}
+
+async function answeredElsewhere(origin) {
+  await besideList(origin, origin === "review" ? null : unposed(question("", "以前の論点ですか")));
+  await emit("applied");
+  check("the list stays while the chat has no new question", Boolean(byKey("confirm-drafts")));
+  server.asked = { ...unposed(question("", "新しい論点ですか")), key: "r2" };
+  await emit("done", { conversation: "main" });
+  check("a new question of the chat closes the list", !byKey("confirm-drafts"));
+  check("the new question of the chat shows", shown().includes("新しい論点ですか"));
+}
+
+async function decidedBoth(origin) {
+  const chat = unposed(question("", "以前の論点ですか"));
+  await besideList(origin, chat);
+  server.drafts = [drafts[0]];
+  server.asked = { ...chat, open: false };
+  await emit("applied");
+  check("the list stays when the decision closes both questions", Boolean(byKey("confirm-drafts")));
+  server.asked = null;
+  await emit("applied");
+  check("the list stays without a question of the chat", Boolean(byKey("confirm-drafts")));
+}
+
+async function resumedAfterClosing() {
+  server.questions = [{ id: "scope", title: "延長の範囲", status: "considering", phase: "analysis" }];
+  server.resume = { id: "scope", title: "延長の範囲", status: "considering" };
+  await emit("applied");
+  check("the first screen offers to resume", Boolean(byKey("resume")));
+  await offer(question("q1", "どちらを優先しますか"));
+  check("the outside question shows instead of the resumption", shown().includes("どちらを優先しますか") && !byKey("resume"));
+  await press("close-outside");
+  check("closing returns to the first screen", Boolean(byKey("resume")));
+  server.drafts = [draft];
+  await offer(question("q2", "決定案を確認しますか", reviewing));
+  check("the outside review shows instead of the resumption", Boolean(byKey("confirm-drafts")) && !byKey("resume"));
+  await press("close-review");
+  check("closing the outside review returns to the first screen", Boolean(byKey("resume")));
+}
+
+async function changedChat(origin) {
+  server.drafts = drafts;
+  server.asked = unposed(question("", "以前の論点ですか"));
+  if (origin === "review") {
+    await offer(question("q1", "決定案を確認しますか", { choices: [], review: { drafts: ["scope", "other", "third"], next: "設計" } }));
+  } else {
+    await offer(question("q1", "どちらを優先しますか"));
+    await press("drafts");
+  }
+  await press("later:third");
+  server.asked = { ...unposed(question("", "替わった論点ですか")), key: "r2" };
+  await emit("applied");
+  check("the list stays while the outside question remains", Boolean(byKey("confirm-drafts")));
+  server.drafts = [drafts[0], drafts[2]];
+  server.posed = null;
+  await press("discard-ask:other");
+  await press("discard:other");
+  check("an earlier change of the chat does not close the list", Boolean(byKey("confirm-drafts")) && listed() === "scope,third");
+  check("the postponed draft stays postponed after the change", byKey("later:third")?.textContent === "今回の対象にする");
+}
+
+async function changedChatThenNew(origin) {
+  await changedChat(origin);
+  server.asked = { ...unposed(question("", "新しい論点ですか")), key: "r3" };
+  await emit("applied");
+  check("a later question of the chat closes the list", !byKey("confirm-drafts") && shown().includes("新しい論点ですか"));
+}
+
+const resumable = () => {
+  server.questions = [{ id: "scope", title: "延長の範囲", status: "considering", phase: "analysis" }];
+  server.resume = { id: "scope", title: "延長の範囲", status: "considering" };
+};
+
+async function closedAfterHeard() {
+  server.posed = null;
+  await offer(question("q2", "次の論点ですか"));
+  await press("close-outside");
+  check("an empty chat returns to the first screen after closing", Boolean(byKey("resume")));
+}
+
+const shown = () => $("question").textContent;
+const panel = () => ($("unsent").hidden ? "" : $("unsent").textContent);
+const waiting = () => Boolean($("talk").querySelector(".typing"));
+const alerted = () => ($("alert").hidden ? "" : $("alert").textContent);
+
+let failures = 0;
+function check(name, held) {
+  if (held) return;
+  console.log("failed: " + name);
+  failures++;
+}
+"##
+
+priv const SCREEN_RUN: str = r##"
+const OFFLINE = "サーバーに接続できません";
+
+const scenarios = {
+  async offline() {
+    server.down = true;
+    await type("こんにちは");
+    await submit();
+    check("panel keeps the utterance", panel().includes("こんにちは"));
+    check("panel states the reason", panel().includes(OFFLINE));
+    check("nothing looks like generating", !waiting());
+    check("the reason is not repeated outside the panel", alerted() === "");
+    check("the utterance can be resent", byKey("unsent-resend")?.disabled === false);
+  },
+  async resend() {
+    await offer(question("q1", "どちらを優先しますか"));
+    server.answers["/api/messages"] = [refusedWith(503, "store-busy", "保存できません")];
+    await type("待つ会員");
+    await submit();
+    await offer(question("q2", "別の論点ですか"));
+    server.answers["/api/messages"] = [refusedWith(409, "question-changed", "回答先の論点が変わったため、送信していません")];
+    await press("unsent-resend");
+    check("the later question stays after a resend", shown().includes("別の論点ですか"));
+    check("the changed reason is shown", panel().includes("回答先の論点が変わったため"));
+    check("a changed question cannot be resent", byKey("unsent-resend")?.disabled === true);
+    await emit("done", { conversation: "main" });
+    check("the later question stays after done", shown().includes("別の論点ですか"));
+  },
+  async done() {
+    await offer(question("q1", "どちらを優先しますか"));
+    await emit("done", { conversation: "main" });
+    check("an outside question stays after done", shown().includes("どちらを優先しますか"));
+  },
+  async confirming() {
+    await offer(question("q1", "どちらを優先しますか", drafted));
+    await press("choice:0");
+    check("the confirmation opens", Boolean($("question").querySelector(".confirm")));
+    await offer(question("q2", "どちらを優先しますか", drafted));
+    check("a new identifier closes the confirmation", !$("question").querySelector(".confirm"));
+    check("nothing is decided", server.posts.length === 0);
+    await press("choice:0");
+    await press("confirm-decide");
+    const sent = server.posts.find((post) => post.route === "/api/messages");
+    check("the decision is applied", server.posts[0]?.route === "/api/decide");
+    check("the follow-up answers the new identifier", sent?.body.posed === "q2");
+  },
+  async reviewing() {
+    server.drafts = [draft];
+    await offer(question("q1", "決定案を確認しますか", reviewing));
+    check("the outside review opens", Boolean(byKey("confirm-drafts")));
+    await offer(question("q2", "別の論点ですか"));
+    check("a new identifier closes the outside review", !byKey("confirm-drafts"));
+    check("the new question is shown", shown().includes("別の論点ですか"));
+  },
+  async footer() {
+    server.drafts = [draft];
+    await emit("applied");
+    byKey("drafts").fire("click");
+    $("drafts").querySelector("button").fire("click");
+    await flush();
+    check("the review opens", Boolean(byKey("confirm-drafts")));
+    await offer(question("q2", "別の論点ですか"));
+    check("a new question closes the review", !byKey("confirm-drafts"));
+  },
+  async bulk() {
+    server.drafts = [draft];
+    await offer(question("q1", "決定案を確認しますか", reviewing));
+    await press("confirm-drafts");
+    const sent = server.posts.find((post) => post.route === "/api/messages");
+    check("the drafts are confirmed", server.posts[0]?.route === "/api/confirm");
+    check("the follow-up answers the reviewed identifier", sent?.body.posed === "q1");
+  },
+  async closing() {
+    server.drafts = [draft];
+    await offer(question("q1", "決定案を確認しますか", reviewing));
+    await press("close-review");
+    await emit("applied");
+    check("a closed outside review stays closed", !byKey("confirm-drafts") && !shown().includes("決定案を確認しますか"));
+    await type("別の話です");
+    await submit();
+    check("the next utterance names no question", server.posts.at(-1).body.posed === null);
+  },
+  async reloaded() {
+    server.drafts = [draft];
+    await offer(question("q1", "決定案を確認しますか", reviewing));
+    check("a closed outside review stays closed after a reload", !byKey("confirm-drafts") && !shown().includes("決定案を確認しますか"));
+    await offer(question("q2", "決定案を確認しますか", reviewing));
+    check("another review still opens after a reload", Boolean(byKey("confirm-drafts")));
+  },
+  async unstored() {
+    server.drafts = [draft];
+    await offer(question("q1", "決定案を確認しますか", reviewing));
+    await press("close-review");
+    await emit("applied");
+    check("closing works without storage", !byKey("confirm-drafts"));
+  },
+  async unreadable() {
+    server.drafts = [draft];
+    await offer(question("q1", "決定案を確認しますか", reviewing));
+    check("a broken stored value is ignored", Boolean(byKey("confirm-drafts")));
+    await press("close-review");
+    check("a broken stored value is replaced", stored.get("maat.closedQuestions") === '["q1"]');
+  },
+  async overflowing() {
+    server.drafts = [draft];
+    await offer(question("q1", "決定案を確認しますか", reviewing));
+    await press("close-review");
+    const kept = JSON.parse(stored.get("maat.closedQuestions"));
+    check("the stored identifiers are limited", kept.length === 50);
+    check("the oldest identifiers are dropped", kept[0] === "old51" && kept[49] === "q1");
+  },
+  async narrow() {
+    await offer(question("q1", "どちらを優先しますか", drafted));
+    await press("choice:0");
+    const box = (top, bottom) => () => ({ top, bottom, left: 0, right: 0, width: 0, height: bottom - top });
+    const bar = $("question").querySelector(".confirm > .actions");
+    $("main").getBoundingClientRect = box(0, 600);
+    bar.getBoundingClientRect = box(550, 610);
+    bar.previousElementSibling.getBoundingClientRect = box(540, 590);
+    $("main").fire("scroll");
+    check("the notice of more content shows", !$("beyond").hidden);
+    check("the notice stays above the actions of the confirmation", $("beyond").style.marginBottom === "58px");
+  },
+  async discarding() {
+    server.drafts = [draft, { ...draft, question: "other", title: "別の論点" }];
+    server.asked = { ...question("", "決定案を確認しますか", reviewing), said: undefined, posed: undefined, key: "r1", open: true, review: { drafts: ["scope", "other"], next: "要件定義" } };
+    await emit("applied");
+    server.drafts = [draft];
+    server.asked = { ...server.asked, open: false };
+    await press("discard-ask:other");
+    await press("discard:other");
+    check("discarding a draft keeps the review", Boolean(byKey("confirm-drafts")));
+  },
+  async restart() {
+    await offer(question("q1", "どちらを優先しますか"));
+    server.posed = null;
+    await emit("open");
+    check("a lost question leaves the screen", !shown().includes("どちらを優先しますか"));
+  },
+  async reasons() {
+    for (const [code, reason] of [["busy", "別のチャットが応答しています"], ["question-changed", "回答先の論点が変わったため、送信していません"]]) {
+      server.answers["/api/messages"] = [refusedWith(409, code, reason)];
+      await type("発言");
+      await submit();
+      check("the reason of " + code + " is shown", panel().includes(reason));
+      check("the reason of " + code + " is shown once", alerted() === "");
+      await press("unsent-discard");
+      check("discard closes the panel", panel() === "");
+    }
+  },
+  async halted() {
+    server.answers["/api/messages"] = [refusedWith(503, "store-busy", "保存できません")];
+    await type("発言");
+    await submit();
+    server.broken = { code: "restart", error: "maat を再起動してください" };
+    await emit("applied");
+    check("the stop notice is shown", alerted() === "maat を再起動してください");
+    check("resend is stopped", byKey("unsent-resend")?.disabled === true);
+    check("edit is stopped", byKey("unsent-edit")?.disabled === true);
+    check("discard remains", byKey("unsent-discard")?.disabled === false);
+    await press("unsent-discard");
+    check("discard works while stopped", panel() === "");
+    check("sending is stopped", $("send").disabled);
+  },
+  async closed() {
+    await offer(question("q1", "どちらを優先しますか"));
+    server.posed = null;
+    server.answers["/api/messages"] = [refusedWith(409, "question-closed", "この論点は回答済みか、再起動により失われたため、回答できません")];
+    await type("待つ会員");
+    await submit();
+    check("a closed question cannot be resent", byKey("unsent-resend")?.disabled === true);
+    await press("unsent-edit");
+    check("the utterance moves to the composer", $("message").value === "待つ会員");
+    check("the panel shows editing", panel().includes("編集中"));
+    await submit();
+    check("the edited utterance names no question", server.posts.at(-1).body.posed === null);
+    check("the panel closes", panel() === "");
+  },
+  async order() {
+    server.holding = true;
+    server.posed = question("q1", "古い論点ですか");
+    notify("applied");
+    await flush();
+    server.posed = question("q2", "新しい論点ですか");
+    notify("applied");
+    await flush();
+    server.held[1]();
+    await flush();
+    server.held[0]();
+    await flush();
+    check("an older answer does not replace the newer question", shown().includes("新しい論点ですか") && !shown().includes("古い論点ですか"));
+    server.holding = false;
+    server.broken = { code: "storage", error: "読み取れません" };
+    await emit("applied");
+    check("a failed fetch keeps the screen", shown().includes("新しい論点ですか"));
+  },
+  async waiting() {
+    await offer(question("q1", "どちらを優先しますか"));
+    const accepted = gate();
+    server.answers["/api/messages"] = [{ status: 202, data: {}, wait: accepted.wait }];
+    await type("待つ会員");
+    await submit();
+    await emit("applied");
+    check("a fetch before acceptance keeps waiting", waiting());
+    check("the answered question has no card while waiting", !shown().includes("どちらを優先しますか"));
+    await offer(question("q2", "別の論点ですか"));
+    check("another question arrives while waiting", shown().includes("別の論点ですか"));
+    server.busy = true;
+    accepted.open();
+    await flush();
+    check("the response is generating", waiting());
+    server.busy = false;
+    await emit("done", { conversation: "main" });
+    check("the response ends", !waiting());
+    check("the other question remains", shown().includes("別の論点ですか"));
+  },
+  async announced() {
+    server.busy = true;
+    await emit("applied");
+    await emit("asked", { ...question("", "応答中の論点ですか"), said: undefined, posed: undefined, conversation: "main" });
+    check("the chat's question shows while generating", shown().includes("応答中の論点ですか"));
+    check("its choices wait", byKey("choice:0")?.disabled === true);
+    server.busy = false;
+    server.asked = { ...question("", "応答中の論点ですか"), said: undefined, posed: undefined, key: "r1", open: true };
+    await emit("done", { conversation: "main" });
+    check("its choices open after the response", byKey("choice:0")?.disabled === false);
+    await offer(question("q1", "外部の論点ですか"));
+    check("only the outside question shows", shown().includes("外部の論点ですか") && !shown().includes("応答中の論点ですか"));
+  },
+  async figure() {
+    const choices = [{ label: "案Bを採用", note: "", draft: { option: "b", reason: "理由", accepted: "代償" } }];
+    server.asked = { ...question("", "案を選びますか"), said: undefined, posed: undefined, key: "r1", open: true, topic: "scope", choices, figure: "view=figure&id=f", highlight: [] };
+    await emit("applied");
+    byKey("choice:0").fire("pointermove", { pointerType: "mouse" });
+    await flush();
+    check("pointing at a choice switches the figure", byKey("option:b")?.getAttribute("aria-pressed") === "true");
+    byKey("option:a").fire("click");
+    await flush();
+    byKey("choice:0").matches = () => true;
+    byKey("choice:0").fire("focus");
+    await flush();
+    check("focusing a choice switches the figure", byKey("option:b")?.getAttribute("aria-pressed") === "true");
+  },
+  discardedReview: () => keptList("review", "discard"),
+  decidedReview: () => keptList("review", "decide"),
+  discardedFooter: () => keptList("footer", "discard"),
+  decidedFooter: () => keptList("footer", "decide"),
+  replacedReview: () => replacedList("review"),
+  replacedFooter: () => replacedList("footer"),
+  emptiedReview: () => emptiedList("review"),
+  emptiedFooter: () => emptiedList("footer"),
+  async footerAside() {
+    server.drafts = [draft];
+    await offer(question("q1", "どちらを優先しますか"));
+    await press("drafts");
+    server.drafts = [];
+    await press("confirm-drafts");
+    check("the confirmation names no unrelated question", followUp()?.posed === null);
+    check("the unrelated question stays unanswered", shown().includes("どちらを優先しますか") && Boolean(byKey("close-outside")));
+  },
+  async footerTyping() {
+    server.drafts = [draft];
+    await offer(question("q1", "どちらを優先しますか"));
+    await press("drafts");
+    await type("別の話です");
+    await submit();
+    check("an utterance beside the list names no unrelated question", followUp()?.posed === null);
+    check("the unrelated question stays unanswered", shown().includes("どちらを優先しますか") && Boolean(byKey("close-outside")));
+  },
+  async footerOverReview() {
+    server.drafts = [draft];
+    await offer(question("q1", "決定案を確認しますか", reviewing));
+    await press("drafts");
+    await press("confirm-drafts");
+    check("the confirmation answers the outside review", followUp()?.posed === "q1");
+  },
+  vacant: resumedAfterClosing,
+  async recorded() {
+    server.conversation = [{ speaker: "person", text: "前の発言", views: [] }, { speaker: "agent", text: "前の返事", views: [] }];
+    await resumedAfterClosing();
+  },
+  answeredElsewhereReview: () => answeredElsewhere("review"),
+  answeredElsewhereFooter: () => answeredElsewhere("footer"),
+  decidedBothReview: () => decidedBoth("review"),
+  decidedBothFooter: () => decidedBoth("footer"),
+  changedChatReview: () => changedChatThenNew("review"),
+  changedChatFooter: () => changedChatThenNew("footer"),
+  async confirmedAfterChange() {
+    await changedChat("review");
+    await press("confirm-drafts");
+    check("the list confirms after a change of the chat", server.posts.some((post) => post.route === "/api/confirm"));
+    check("the follow-up still answers the reviewed question", followUp()?.posed === "q1");
+  },
+  async decidedInEmptyChat() {
+    server.configured = false;
+    resumable();
+    await offer(question("q1", "どちらを優先しますか", drafted));
+    await press("choice:0");
+    server.posed = null;
+    await press("confirm-decide");
+    check("the question is decided", server.posts[0]?.route === "/api/decide");
+    await closedAfterHeard();
+  },
+  async discardedInEmptyChat() {
+    resumable();
+    server.answers["/api/messages"] = [refusedWith(503, "store-busy", "保存できません")];
+    await type("最初の発言");
+    await submit();
+    await press("unsent-discard");
+    await closedAfterHeard();
+  },
+  async answeredInAnotherTab() {
+    resumable();
+    server.conversation = [{ speaker: "person", text: "前の発言", views: [] }, { speaker: "agent", text: "前の返事", views: [] }];
+    await emit("applied");
+    await offer(question("q1", "どちらを優先しますか"));
+    server.posed = null;
+    server.busy = true;
+    await emit("started", { conversation: "main" });
+    server.busy = false;
+    server.conversation = [...server.conversation, { speaker: "person", text: "別のタブの回答", views: [] }, { speaker: "agent", text: "回答を受け取った返事", views: [] }];
+    await emit("done", { conversation: "main" });
+    check("the reply of another tab shows", $("talk").textContent.includes("回答を受け取った返事"));
+    check("the resumption does not replace the reply", !byKey("resume"));
+  },
+  async dismissing() {
+    await offer(question("q1", "どちらを優先しますか"));
+    check("an outside question can be closed", byKey("close-outside")?.disabled === false);
+    check("closing has no number key", byKey("close-outside")?.getAttribute("aria-keyshortcuts") === null);
+    await press("close-outside");
+    await emit("applied");
+    check("a closed outside question leaves the screen", !shown().includes("どちらを優先しますか"));
+    check("the closed identifier is stored", stored.get("maat.closedQuestions") === '["q1"]');
+    await type("別の話です");
+    await submit();
+    check("the next utterance names no question", server.posts.at(-1).body.posed === null);
+    await offer(question("q2", "別の論点ですか"));
+    check("the next outside question shows", shown().includes("別の論点ですか"));
+  },
+  async redismissed() {
+    await offer(question("q1", "どちらを優先しますか"));
+    check("a closed question stays closed after a reload", !shown().includes("どちらを優先しますか"));
+    await offer(question("q2", "別の論点ですか"));
+    check("another question shows after a reload", shown().includes("別の論点ですか"));
+  },
+  async unset() {
+    server.configured = false;
+    await offer(question("q1", "どちらを優先しますか"));
+    check("no choice can answer", byKey("choice:0")?.disabled === true);
+    check("the question can be closed without a partner", byKey("close-outside")?.disabled === false);
+    await press("close-outside");
+    check("the question leaves the screen", !shown().includes("どちらを優先しますか"));
+  },
+  async redismissedUnset() {
+    server.configured = false;
+    await offer(question("q1", "どちらを優先しますか"));
+    check("a closed question stays closed after a reload", !shown().includes("どちらを優先しますか"));
+    await offer(question("q2", "別の論点ですか"));
+    check("another question shows after a reload", shown().includes("別の論点ですか"));
+  },
+  async uncovering() {
+    server.asked = unposed(question("", "チャットの論点ですか"));
+    await emit("applied");
+    check("the chat's question has no closing", !byKey("close-outside"));
+    await offer(question("q1", "外部の論点ですか"));
+    await press("close-outside");
+    check("the hidden question of the chat shows", shown().includes("チャットの論点ですか") && !shown().includes("外部の論点ですか"));
+    check("its choices can be chosen", byKey("choice:0")?.disabled === false);
+    server.drafts = [draft];
+    server.asked = unposed(question("", "決定案を確認しますか", reviewing));
+    await offer(question("q2", "別の論点ですか"));
+    await press("close-outside");
+    check("the hidden review of the chat opens", Boolean(byKey("confirm-drafts")));
+  },
+  async locked() {
+    const accepted = gate();
+    server.answers["/api/messages"] = [{ status: 202, data: {}, wait: accepted.wait }];
+    await type("発言");
+    await submit();
+    await offer(question("q1", "どちらを優先しますか"));
+    check("closing waits while sending", byKey("close-outside")?.disabled === true);
+    accepted.open();
+    await flush();
+    await emit("done", { conversation: "main" });
+    check("closing opens after sending", byKey("close-outside")?.disabled === false);
+    await offer(question("q2", "どちらを優先しますか", drafted));
+    await press("choice:0");
+    check("the confirmation can be closed", byKey("close-outside")?.disabled === false);
+    const decided = gate();
+    server.answers["/api/decide"] = [{ status: 200, data: {}, wait: decided.wait }];
+    await press("confirm-decide");
+    check("closing waits while an operation runs", byKey("close-outside")?.disabled === true);
+    decided.open();
+    await flush();
+    check("closing opens after the operation", byKey("close-outside")?.disabled === false);
+    server.broken = { code: "restart", error: "maat を再起動してください" };
+    await emit("applied");
+    check("closing is stopped", byKey("close-outside")?.disabled === true);
+  },
+};
+
+await import("./main.js");
+await flush();
+const name = process.argv[2];
+await scenarios[name]();
+if (!failures) console.log(name + ": passed");
+process.exit();
+"##
+
+priv fn write_screen(root: str) needs { std.sys.Fs } fails { std.sys.IoError } {
+    std.sys.write_text("$root/package.json", "{\"type\":\"module\"}")?
+    std.sys.write_text("$root/api.js", API_JS)?
+    std.sys.write_text("$root/dom.js", DOM_JS)?
+    std.sys.write_text("$root/main.js", MAIN_JS)?
+    std.sys.write_text("$root/delivery.js", DELIVERY_JS)?
+    std.sys.write_text("$root/unsent.js", UNSENT_JS)?
+    std.sys.write_text("$root/focus.js", FOCUS_JS)?
+    std.sys.write_text("$root/review.js", REVIEW_JS)?
+    std.sys.write_text("$root/center.js", CENTER_JS)?
+    std.sys.write_text("$root/chat.js", CHAT_JS)?
+    std.sys.write_text("$root/markdown.js", MARKDOWN_JS)?
+    std.sys.write_text("$root/menu.js", MENU_JS)?
+    std.sys.write_text("$root/constraints.js", CONSTRAINTS_JS)?
+    std.sys.write_text("$root/plan.js", PLAN_JS)?
+    std.sys.write_text("$root/run.js", "$SCREEN_STUB$SCREEN_RUN")?
+}
+
+priv fn screen_output(root: str, scenario: str) -> str
+    needs { std.sys.Process }
+    fails { std.sys.IoError, std.sys.Nonzero }
+{
+    let command = std.sys.command("node")
+    std.sys.arg(mut command, "run.js")
+    std.sys.arg(mut command, scenario)
+    std.sys.in_dir(mut command, root)
+    let output = std.sys.Process.run(command)?
+    output.stdout.clone()
+}
+
+test "the screen keeps unsent utterances and follows the outside question the server reports" {
+    provide { std.sys.Host } {
+        let temp = std.r#test.TempDir.with_prefix("maat-screen")?
+        let root = temp.path()
+        defer std.r#test.TempDir.close_quiet(move temp)
+        write_screen(root)?
+        for scenario in ["offline", "resend", "done", "confirming", "reviewing", "footer", "bulk", "closing", "reloaded", "unstored", "unreadable", "overflowing", "narrow", "discarding", "restart", "reasons", "halted", "closed", "order", "waiting", "announced", "figure", "discardedReview", "decidedReview", "discardedFooter", "decidedFooter", "replacedReview", "replacedFooter", "emptiedReview", "emptiedFooter", "dismissing", "redismissed", "unset", "redismissedUnset", "uncovering", "locked", "footerAside", "footerTyping", "footerOverReview", "vacant", "recorded", "answeredElsewhereReview", "answeredElsewhereFooter", "decidedBothReview", "decidedBothFooter", "changedChatReview", "changedChatFooter", "confirmedAfterChange", "decidedInEmptyChat", "discardedInEmptyChat", "answeredInAnotherTab"] {
+            assert screen_output(root, scenario)? == "$scenario: passed\n"
+        }
+    }
+}
