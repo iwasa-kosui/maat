@@ -153,6 +153,7 @@ const composer = make(app, "composer", "form");
 make(composer, "message", "textarea");
 for (const id of ["drafts", "send"]) make(composer, id);
 make(app, "partner");
+make(app, "project");
 
 const documentListeners = new Element("document");
 globalThis.document = {
@@ -174,7 +175,7 @@ globalThis.DOMParser = class {
 };
 globalThis.window = { matchMedia: () => ({ matches: NAME === "narrow" || NAME === "listNarrow" || NAME === "createRefusedNarrow", addEventListener() {} }) };
 globalThis.ResizeObserver = class { observe() {} };
-globalThis.location = { reload: () => { server.reloads++; } };
+globalThis.location = { pathname: NAME.startsWith("prefixed") ? "/p/paytiv/" : "/", reload: () => { server.reloads++; } };
 globalThis.CSS = { escape: (text) => text };
 globalThis.requestAnimationFrame = (run) => run();
 
@@ -206,6 +207,9 @@ const server = {
   answering: "",
   identity: "p1",
   reloads: 0,
+  requested: [],
+  events: "",
+  projects: { status: 200, data: { projects: [{ id: "paytiv", name: "図書館" }, { id: "saniwa", name: "貸出" }] } },
 };
 
 const chatOnServer = (id) => (id === "main" ? server : server.chats[id]);
@@ -223,8 +227,11 @@ const workspace = (id) => {
 
 const respond = (status, data) => ({ ok: status < 400, status, json: async () => data });
 
-globalThis.fetch = async (path, options) => {
+globalThis.fetch = async (url, options) => {
   if (server.down) throw new TypeError("offline");
+  server.requested.push(url);
+  if (url === "/api/projects") return respond(server.projects.status, server.projects.data);
+  const path = url.replace(/^\/p\/paytiv(?=\/)/, "");
   const route = path.split("?")[0];
   if (options?.method === "POST") {
     server.posts.push({ route, body: JSON.parse(options.body) });
@@ -263,7 +270,7 @@ globalThis.fetch = async (path, options) => {
 
 let source = null;
 globalThis.EventSource = class {
-  constructor() { this.listeners = {}; source = this; }
+  constructor(url) { this.listeners = {}; source = this; server.events = url; }
   addEventListener(name, listener) { this.listeners[name] = listener; }
 };
 
@@ -480,6 +487,42 @@ priv const SCREEN_RUN: str = r##"
 const OFFLINE = "サーバーに接続できません";
 
 const scenarios = {
+  async prefixed() {
+    await press("toggle");
+    check("the list of chats is stored for this project only", stored.get("maat.sidebar/p/paytiv") === "open" && !stored.has("maat.sidebar"));
+    server.drafts = [draft];
+    await offer(question("q1", "決定案を確認しますか", reviewing));
+    await press("close-review");
+    check("closed questions are stored for this project only", stored.has("maat.closedQuestions/p/paytiv") && !stored.has("maat.closedQuestions"));
+    await type("こんにちは");
+    await submit();
+    check("the utterance is sent", posted("/api/messages").length === 1);
+    check("every API call carries the path of the project", server.requested.length > 3 && server.requested.every((url) => url.startsWith("/p/paytiv/api/")));
+    check("the events carry the path of the project", server.events === "/p/paytiv/api/events");
+  },
+  async prefixedMenu() {
+    check("the current project is named", $("project").textContent === "図書館");
+    check("the other projects are not fetched before the menu opens", !server.requested.includes("/api/projects"));
+    await press("project");
+    check("the list is fetched without the path of the project", server.requested.includes("/api/projects"));
+    check("each project links to its own screen", byKey("project:saniwa")?.getAttribute("href") === "/p/saniwa/" && byKey("projects")?.getAttribute("href") === "/");
+    check("the current project is marked", byKey("project:paytiv")?.getAttribute("aria-current") === "page" && byKey("project:saniwa")?.getAttribute("aria-current") === null);
+    await onDocument("keydown", { key: "Escape" });
+    check("Escape closes the menu", !byKey("project:saniwa"));
+    await press("project");
+    await onDocument("click", { target: $("talk") });
+    check("a click outside closes the menu", !byKey("project:saniwa"));
+    server.projects = { status: 500, data: { error: "一覧を取得できません" } };
+    await press("project");
+    check("a failure shows the reason and keeps the list", $("project").textContent.includes("一覧を取得できません") && Boolean(byKey("project:saniwa")));
+  },
+  async unprefixed() {
+    check("the project is named", $("project").textContent === "図書館");
+    check("there is no menu to switch projects", !byKey("project"));
+    await type("こんにちは");
+    await submit();
+    check("the API is called without a path of a project", server.requested.every((url) => url.startsWith("/api/") && url !== "/api/projects") && server.events === "/api/events");
+  },
   async offline() {
     server.down = true;
     await type("こんにちは");
@@ -2292,6 +2335,18 @@ test "the screen lists the chats and restores what was left in them" {
         defer std.r#test.TempDir.close_quiet(move temp)
         write_screen(root)?
         for scenario in ["listRows", "listReloaded", "listSwitch", "listNarrow", "listCreate", "listRename", "listUnsent", "listOrder", "listHold", "confirmKept", "heardKept", "unaskedChat", "otherProjectLeft", "otherProject", "projectReplaced", "keptReview", "keptFooterList", "keptDismissal", "keptComparison", "missedDone", "unconfirmedLeft", "unconfirmedElsewhere", "decideRefusedAway", "confirmRefusedAway", "markedRow", "renameWhileSaving", "editingLeft", "editingLeftLost", "editingRecorded", "editingLost", "typedEarlyLeft", "typedEarly", "typedEarlyEditingLeft", "typedEarlyEditing", "typedBeforeSwitchLeft", "typedBeforeSwitch"] {
+            assert screen_output(root, scenario)? == "$scenario: passed\n"
+        }
+    }
+}
+
+test "the screen calls the API under the path of the project and switches projects from the header" {
+    provide { std.sys.Host } {
+        let temp = std.r#test.TempDir.with_prefix("maat-screen-projects")?
+        let root = temp.path()
+        defer std.r#test.TempDir.close_quiet(move temp)
+        write_screen(root)?
+        for scenario in ["prefixed", "prefixedMenu", "unprefixed"] {
             assert screen_output(root, scenario)? == "$scenario: passed\n"
         }
     }

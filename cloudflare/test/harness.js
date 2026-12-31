@@ -57,8 +57,14 @@ export async function librarySources() {
   return Object.fromEntries(await Promise.all(names.map(async (name) => [name, await readFile(new URL(name, library), "utf8")])));
 }
 
+async function register(origin, id) {
+  const response = await fetch(`${origin}/api/projects`, { method: "POST", headers: { "Content-Type": "application/json", Origin: origin }, body: JSON.stringify({ id, name: id }) });
+  if (![201, 403, 409, 503].includes(response.status)) throw new Error(`プロジェクトを作成できません: ${response.status}`);
+  await response.body?.cancel();
+}
+
 /** 本番と同じ workerd で動かす */
-export async function startWorker({ vars = {}, state } = {}) {
+export async function startWorker({ vars = {}, state, project = "library" } = {}) {
   const own = state ?? (await mkdtemp(join(tmpdir(), "maat-worker-")));
   const settings = Object.entries({ MAAT_LOCAL_WITHOUT_ACCESS: "1", ...vars }).flatMap(([name, value]) => ["--var", `${name}:${value}`]);
   const child = spawn("node_modules/.bin/wrangler", ["dev", "--ip", "127.0.0.1", "--port", "0", "--inspector-port", "0", "--persist-to", own, "--show-interactive-dev-session=false", ...settings], {
@@ -107,6 +113,7 @@ export async function startWorker({ vars = {}, state } = {}) {
       if (child.exitCode !== null || child.signalCode !== null) throw new Error("wrangler が終了しました");
       return base && fetch(base + "/robots.txt").then(() => true, () => false);
     }, 40_000);
+    if (project !== null) await register(base, project);
   } catch (error) {
     error.message = `${error.message}\n${tail()}`;
     const cleanup = cleanups();
@@ -115,16 +122,19 @@ export async function startWorker({ vars = {}, state } = {}) {
     await cleanup.run().catch((failure) => { error.cleanupError = failure; });
     throw error;
   }
+  const origin = base;
+  const scope = project === null ? origin : `${origin}/p/${project}`;
   const post = (path, body, headers = {}) =>
-    fetch(base + path, { method: "POST", headers: { "Content-Type": "application/json", Origin: base, ...headers }, body: JSON.stringify(body) });
+    fetch(scope + path, { method: "POST", headers: { "Content-Type": "application/json", Origin: origin, ...headers }, body: JSON.stringify(body) });
   return {
-    base,
+    base: scope,
+    origin,
     state: own,
     log: () => log,
-    get: (path) => fetch(base + path),
-    json: async (path) => (await fetch(base + path)).json(),
+    get: (path) => fetch(scope + path),
+    json: async (path) => (await fetch(scope + path)).json(),
     post,
-    put: (path, body, headers = {}) => fetch(base + path, { method: "PUT", headers: { Origin: base, ...headers }, body: JSON.stringify(body) }),
+    put: (path, body, headers = {}) => fetch(scope + path, { method: "PUT", headers: { Origin: origin, ...headers }, body: JSON.stringify(body) }),
     async stop({ keep = false } = {}) {
       await halt();
       if (!keep) await remove(own);

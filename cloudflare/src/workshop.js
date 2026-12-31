@@ -3,6 +3,7 @@ import module from "../build/maat.wasm";
 import revision from "../build/revision.js";
 import { CLAIMS_HEADER } from "./access.js";
 import { Feed } from "./feed.js";
+import { PROJECT_HEADER } from "./project.js";
 import { plain, SECURITY } from "./reply.js";
 import { Shelf, SOURCES, StorageFull } from "./shelf.js";
 import { Upstream } from "./upstream.js";
@@ -20,7 +21,7 @@ const scoped = (name) => (name.startsWith("unreadable/") ? `notes/${revision}/${
 
 const full = (error) => Response.json({ error: error.message, code: "storage-full" }, { status: 507, headers: SECURITY });
 
-/** 1つのモデルを持つ。保存・画面・対話を1つの Durable Object にまとめ、書き込みを直列にする */
+/** 1つのプロジェクトのモデルを持つ。保存・画面・対話を1つの Durable Object にまとめ、書き込みを直列にする */
 export class Workshop extends DurableObject {
   #shelf;
   #feed = new Feed();
@@ -29,6 +30,7 @@ export class Workshop extends DurableObject {
   #reserved = false;
   #answering = false;
   #desktop = null;
+  #name = "";
 
   constructor(ctx, env) {
     super(ctx, env);
@@ -40,6 +42,7 @@ export class Workshop extends DurableObject {
     const origin = request.headers.get("Origin");
     if (origin !== null && origin !== url.origin) return plain(FORBIDDEN, 403);
     const claims = decodeURIComponent(request.headers.get(CLAIMS_HEADER) ?? "");
+    this.#name = decodeURIComponent(request.headers.get(PROJECT_HEADER) ?? "");
     const events = url.pathname === "/api/events" && request.method === "GET";
     if ((events || url.pathname === "/api/sources") && !this.#admits(request.method, url.pathname, claims)) {
       return plain(FORBIDDEN, 403);
@@ -164,9 +167,9 @@ export class Workshop extends DurableObject {
   }
 
   #setting() {
-    const { MAAT_PROJECT, MAAT_LITELLM_MODEL, MAAT_LITELLM_URL, MAAT_LITELLM_API_KEY } = this.env;
+    const { MAAT_LITELLM_MODEL, MAAT_LITELLM_URL, MAAT_LITELLM_API_KEY } = this.env;
     return JSON.stringify({
-      project: MAAT_PROJECT || "maat",
+      project: this.#name || "maat",
       identity: this.#shelf.identity(),
       model: MAAT_LITELLM_MODEL || "",
       url: MAAT_LITELLM_URL || "",

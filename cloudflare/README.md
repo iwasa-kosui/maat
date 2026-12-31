@@ -2,13 +2,20 @@
 
 この Worker は、手元で動かす maat と同じ画面と API を Cloudflare で提供します。
 図の閲覧・決定の操作・エージェントとの対話・MCP サーバーを利用できます。
+利用者は、複数のプロジェクトを別々に管理できます。
 Claude Code を子プロセスとして起動する対話だけは利用できません。
 
 ## 構成
 
 - [packages/worker](../packages/worker): wasm の入口です。HTTP の処理と対話の処理は、手元で動かす maat と同じ `maat.web` と `maat.app` を呼び出します。
-- `src/index.js`: Cloudflare Access の認証を確認し、要求を Durable Object に渡します。
-- `src/workshop.js`: 1つのモデルを持つ Durable Object です。
+- `src/index.js`: Cloudflare Access の認証を確認し、要求を経路に応じて渡します。
+- `src/routes.js`: 要求の経路を判定します。
+- `src/project.js`: プロジェクトの ID と名称の検証・作成・名称の変更です。
+- `src/projects.js`: プロジェクトの一覧・作成・名称の変更の API です。
+- `src/permit.js`: 操作の権限を wasm に確認します。
+- `src/registry.js`: プロジェクトの登録簿を持つ Durable Object です。
+- `src/home.js`: プロジェクトの一覧と作成の画面です。
+- `src/workshop.js`: 1つのプロジェクトのモデルを持つ Durable Object です。
 - `src/shelf.js`: SQLite への保存です。
 - `src/upstream.js`: 接続先のAIへの接続です。
 - `src/feed.js`: 画面への通知です。
@@ -27,6 +34,27 @@ pnpm dev
 
 `pnpm dev` は、認証を省略します。省略は、URL のホスト名が `localhost` か `127.0.0.1` の場合にだけ有効です。
 
+## プロジェクト
+
+`/` は、プロジェクトの一覧・作成・名称の変更の画面です。各プロジェクトの画面の URL は `/p/<ID>/` です。画面の左上のプロジェクト名から、別のプロジェクトに切り替えられます。
+
+ID は、英小文字・数字・ハイフンの1〜40文字で、先頭は英字です。名称は1〜80文字です。ID は作成後に変更できません。プロジェクトの削除は提供しません。
+
+| 経路 | 内容 |
+| --- | --- |
+| `GET /` | 一覧・作成・名称の変更の画面 |
+| `GET /api/projects` | 一覧の取得 |
+| `POST /api/projects` | 作成 |
+| `PATCH /api/projects/<ID>` | 名称の変更 |
+| `/p/<ID>/` | プロジェクトの画面 |
+| `/p/<ID>/api/...` | プロジェクトの API |
+| `POST /p/<ID>/mcp` | MCP の接続 |
+| `GET`・`PUT /p/<ID>/api/sources` | `.maat` の書き出しと取り込み |
+
+作成の要求の本文は `{"id": "...", "name": "..."}` です。名称の変更の要求の本文は `{"name": "..."}` です。一覧の画面では、行の「名称を変更」から名称を編集します。Enter で保存し、Escape で取り消します。
+
+以前の版で使っていた `/mcp` と `/api/...` は 404 を返します。以前の版の内容は、引き継ぎません。
+
 ## デプロイ
 
 1. 利用者は、`wrangler.jsonc` の `vars` を設定します。
@@ -38,7 +66,6 @@ Worker は、`ACCESS_TEAM_DOMAIN` か `ACCESS_AUD` が空の間は全ての要�
 
 | 変数 | 内容 |
 | --- | --- |
-| `MAAT_PROJECT` | 画面に表示する名前です。 |
 | `MAAT_TIME_ZONE` | 今日の日付を決めるタイムゾーンです。 |
 | `MAAT_LITELLM_URL` | OpenAI 互換の API の URL です。maat が末尾に `/v1/chat/completions` を付けます。 |
 | `MAAT_LITELLM_MODEL` | 対話に使うモデル名です。空の場合、対話は無効です。 |
@@ -54,40 +81,42 @@ Worker は Cloudflare Access の検証済みのクレームから、操作の主
 人は、全ての操作を実行できます。サービスが実行できる操作は、次のとおりです。
 
 - 閲覧
-- `POST /mcp` による MCP の接続
-- `GET /api/sources` による `.maat` の書き出し
+- プロジェクトの一覧の取得
+- `POST /p/<ID>/mcp` による MCP の接続
+- `GET /p/<ID>/api/sources` による `.maat` の書き出し
 
 Worker は、サービスによる次の操作を 403 で拒否します。
 
+- プロジェクトの作成と名称の変更
 - 対話の発言
 - 決定の確定
 - 出典の確認
 - 適用外の判断
 - そのほかの画面の編集
-- `PUT /api/sources` による `.maat` の取り込み
+- `PUT /p/<ID>/api/sources` による `.maat` の取り込み
 
 MCP に接続したサービスは、`propose_changes` で要件モデルの変更と決定案の作成を実行できます。サービスは、決定を確定できません。
 
 MCP の接続と書き出しには、引き続きサービストークンを使えます。利用者は、`CF-Access-Client-Id` と `CF-Access-Client-Secret` のヘッダーにサービストークンの値を指定します。
 
-認証を通った全員は、1つのモデルとすべてのチャット履歴を共有します。maat は、決定した人を区別する情報を記録しません。
+認証を通った全員は、すべてのプロジェクトとそのチャット履歴を共有します。maat は、決定した人を区別する情報を記録しません。
 
 ## モデルの取り込みと書き出し
 
-`GET /api/sources` は、4つの `.maat` のファイルを JSON で返します。
-`PUT /api/sources` は、渡されたファイルを手作業の編集として取り込みます。渡さなかったファイルは変わりません。
+`GET /p/<ID>/api/sources` は、4つの `.maat` のファイルを JSON で返します。
+`PUT /p/<ID>/api/sources` は、渡されたファイルを手作業の編集として取り込みます。渡さなかったファイルは変わりません。
 読み取れない内容が1つでもあれば、maat は全てのファイルを元のままにします。
 
 取り込みを実行できる主体は、人だけです。利用者は `cloudflared` でログインして、自分の権限で取り込みます。
 
-次の例の `MAAT` は、Worker の URL です。利用者は、手元にないファイルの指定を例から外します。
+次の例の `MAAT` は Worker の URL で、`PROJECT` はプロジェクトの ID です。利用者は、手元にないファイルの指定を例から外します。
 
 ```sh
 cloudflared access login "$MAAT"
 export TOKEN=$(cloudflared access token -app="$MAAT")
 jq -n --rawfile d decisions.maat --rawfile r rdra.maat --rawfile p plan.maat --rawfile f figures.maat \
   '{"decisions.maat": $d, "rdra.maat": $r, "plan.maat": $p, "figures.maat": $f}' |
-  curl -X PUT --data-binary @- "$MAAT/api/sources" \
+  curl -X PUT --data-binary @- "$MAAT/p/$PROJECT/api/sources" \
     -H "cf-access-token: $TOKEN"
 ```
 
@@ -95,6 +124,6 @@ jq -n --rawfile d decisions.maat --rawfile r rdra.maat --rawfile p plan.maat --r
 
 ## 制限
 
-- 1つのデプロイが持つモデルは1つです。
+- 1つのプロジェクトが持つモデルは1つです。
 - 対話の途中で Durable Object が再起動すると、その応答は失われます。適用済みの変更と発言は残ります。
 - デプロイも Durable Object を再起動します。
