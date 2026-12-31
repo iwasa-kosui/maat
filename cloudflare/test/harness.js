@@ -39,6 +39,19 @@ export function cleanups() {
   };
 }
 
+export async function withCleanup(run) {
+  const cleanup = cleanups();
+  try {
+    await run(cleanup);
+  } catch (error) {
+    await cleanup.run().catch((failure) => { error.cleanupError = failure; });
+    throw error;
+  }
+  await cleanup.run();
+}
+
+const remove = (path) => rm(path, { recursive: true, force: true, maxRetries: 10, retryDelay: 100 });
+
 export async function librarySources() {
   const names = ["decisions.maat", "rdra.maat", "plan.maat", "figures.maat"];
   return Object.fromEntries(await Promise.all(names.map(async (name) => [name, await readFile(new URL(name, library), "utf8")])));
@@ -57,30 +70,36 @@ export async function startWorker({ vars = {}, state } = {}) {
   let log = "";
   for (const stream of [child.stdout, child.stderr]) stream.on("data", (data) => { log += data; });
   let spawnFailure;
-  const exited = new Promise((resolve) => {
-    child.once("exit", resolve);
-    child.once("error", (error) => {
-      spawnFailure = error;
-      resolve();
-    });
-  });
+  child.once("error", (error) => { spawnFailure = error; });
+  const closed = new Promise((resolve) => child.once("close", () => resolve()));
   let base;
   child.on("message", (message) => {
     const { event, port } = JSON.parse(message);
     if (event === "DEV_SERVER_READY") base = `http://127.0.0.1:${port}`;
   });
-  const terminate = async () => {
-    if (child.pid === undefined) return;
+  const signal = (name) => {
     try {
-      process.kill(-child.pid, "SIGTERM");
+      process.kill(-child.pid, name);
     } catch (error) {
       if (error.code !== "ESRCH") throw error;
     }
-    await exited;
+  };
+  const terminate = async () => {
+    if (child.pid === undefined) return;
+    signal("SIGTERM");
+    let timer;
+    const late = new Promise((resolve) => { timer = setTimeout(resolve, 5_000, true); });
+    const stuck = await Promise.race([closed, late]);
+    clearTimeout(timer);
+    if (stuck) {
+      signal("SIGKILL");
+      await closed;
+    }
   };
   let terminated;
   const halt = () => (terminated ??= terminate());
-  const secrets = [...Object.values(vars), ...Object.entries(process.env).filter(([name]) => /KEY|TOKEN|SECRET|PASSWORD|CREDENTIAL/i.test(name)).map(([, value]) => value)].map(String).filter((value) => value.length >= 4);
+  const sensitive = [...Object.values(vars), ...Object.entries(process.env).filter(([name]) => /KEY|TOKEN|SECRET|PASSWORD|CREDENTIAL/i.test(name)).map(([, value]) => value)].map(String).filter((value) => value.length >= 4);
+  const secrets = [...new Set(sensitive)].sort((a, b) => b.length - a.length);
   const tail = () => secrets.reduce((text, value) => text.replaceAll(value, "(hidden)"), log).slice(-4_000);
   try {
     await until(async () => {
@@ -89,9 +108,11 @@ export async function startWorker({ vars = {}, state } = {}) {
       return base && fetch(base + "/robots.txt").then(() => true, () => false);
     }, 40_000);
   } catch (error) {
-    await halt();
-    if (state === undefined) await rm(own, { recursive: true, force: true });
     error.message = `${error.message}\n${tail()}`;
+    const cleanup = cleanups();
+    if (state === undefined) cleanup.add(() => remove(own));
+    cleanup.add(halt);
+    await cleanup.run().catch((failure) => { error.cleanupError = failure; });
     throw error;
   }
   const post = (path, body, headers = {}) =>
@@ -106,7 +127,7 @@ export async function startWorker({ vars = {}, state } = {}) {
     put: (path, body, headers = {}) => fetch(base + path, { method: "PUT", headers: { Origin: base, ...headers }, body: JSON.stringify(body) }),
     async stop({ keep = false } = {}) {
       await halt();
-      if (!keep) await rm(own, { recursive: true, force: true });
+      if (!keep) await remove(own);
     },
   };
 }

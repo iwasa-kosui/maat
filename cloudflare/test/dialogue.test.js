@@ -1,12 +1,11 @@
 import assert from "node:assert/strict";
 import { test } from "node:test";
-import { cleanups, listen, startModel, startWorker, until } from "./harness.js";
+import { listen, startModel, startWorker, until, withCleanup } from "./harness.js";
 
 const KEY = "sk-test-secret";
 
 async function stage(script, run) {
-  const cleanup = cleanups();
-  try {
+  await withCleanup(async (cleanup) => {
     const model = await startModel(script);
     cleanup.add(model.stop);
     const worker = await startWorker({ vars: { MAAT_LITELLM_URL: model.url, MAAT_LITELLM_MODEL: "test-model", MAAT_LITELLM_API_KEY: KEY } });
@@ -14,9 +13,7 @@ async function stage(script, run) {
     const feed = await listen(worker);
     cleanup.add(feed.close);
     await run({ model, worker, feed });
-  } finally {
-    await cleanup.run();
-  }
+  });
 }
 
 const say = async (worker, text) => {
