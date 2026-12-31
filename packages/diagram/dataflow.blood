@@ -64,7 +64,7 @@ priv struct Wired {
     from: u64
     to: u64
     seen: Vec<bool>
-    data: Vec<str>
+    names: Vec<str>
     course: Course
     from_y: i64
     to_y: i64
@@ -205,12 +205,10 @@ priv fn dataflow_lines(diagram: DataflowDiagram, nodes: Vec<Placed>) -> Vec<Wire
                 } else {
                     .RightSide
                 }
-                found.push(Wired { key: line.id.value.clone(), from, to, seen, data: [], course, from_y: 0, to_y: 0, track: 0 })
+                found.push(Wired { key: line.id.value.clone(), from, to, seen, names: [], course, from_y: 0, to_y: 0, track: 0 })
             }
             found[at].seen[c] = true
-            if text_width(line.data.value, 12) > text_width(std.text.join(found[at].data, ""), 12) {
-                found[at].data = [line.data.value.clone()]
-            }
+            found[at].names.push(line.data.value.clone())
         }
     }
     found
@@ -355,7 +353,7 @@ priv fn dataflow_ports(lines: Vec<Wired>, nodes: Vec<Placed>) -> Vec<DataflowPor
     sorted
 }
 
-priv fn rows_of(ports: Vec<DataflowPort>, labels: Vec<Vec<str>>, slot: u64, rightward: bool) -> Vec<i64> {
+priv fn rows_of(ports: Vec<DataflowPort>, talls: Vec<i64>, slot: u64, rightward: bool) -> Vec<i64> {
     let count: u64 = 0
     for port in ports {
         if port.slot == slot && port.rightward == rightward { count = std.num.max(count, port.row + 1) }
@@ -363,7 +361,7 @@ priv fn rows_of(ports: Vec<DataflowPort>, labels: Vec<Vec<str>>, slot: u64, righ
     let heights: Vec<i64> = Vec.filled(count, 20)
     for port in ports {
         if port.slot != slot || port.rightward != rightward { continue }
-        let tall = if port.labelled { std.num.max(30, lines_height(labels[port.line], .Small) + 14) } else { 20 }
+        let tall = if port.labelled { std.num.max(30, talls[port.line] + 14) } else { 20 }
         heights[port.row] = std.num.max(heights[port.row], tall)
     }
     heights
@@ -397,7 +395,7 @@ priv fn side_ends(lines: Vec<Wired>, node: u64) -> Vec<(u64, bool)> {
 
 priv fn partner_y(lines: Vec<Wired>, end: (u64, bool)) -> i64 { if end.1 { lines[end.0].to_y } else { lines[end.0].from_y } }
 
-priv fn stand_sides(mut nodes: Vec<Placed>, lines: Vec<Wired>, column: u64, header: i64) {
+priv fn stand_sides(mut nodes: Vec<Placed>, mut lines: Vec<Wired>, column: u64, header: i64) {
     let wanted: Vec<i64> = Vec.filled(nodes.len(), header)
     let members: Vec<u64> = []
     for i in 0..nodes.len() {
@@ -440,6 +438,7 @@ priv fn stand_sides(mut nodes: Vec<Placed>, lines: Vec<Wired>, column: u64, head
             if coexist(nodes[other].seen, nodes[i].seen) { top = std.num.max(top, nodes[other].y + nodes[other].height + 16) }
         }
         nodes[i].y = top
+        join_side(mut lines, mut nodes, i)
     }
 }
 
@@ -456,38 +455,86 @@ priv fn side_port_free(lines: Vec<Wired>, done: Vec<(u64, i64)>, rows: Vec<(u64,
     true
 }
 
-priv fn join_sides(mut lines: Vec<Wired>, nodes: Vec<Placed>) {
-    for n in 0..nodes.len() {
-        if nodes[n].column == 1 { continue }
-        let rows: Vec<(u64, i64)> = []
-        for i in 0..lines.len() {
-            let course = lines[i].course
-            if course == .Bracket {
-                rows.push((i, lines[i].from_y))
-                rows.push((i, lines[i].to_y))
-            }
-            if course != .LeftSide && course != .RightSide { continue }
-            let y = if nodes[lines[i].from].column == 1 { lines[i].from_y } else { lines[i].to_y }
-            rows.push((i, y))
+priv fn process_rows(lines: Vec<Wired>, nodes: Vec<Placed>) -> Vec<(u64, i64)> {
+    let rows: Vec<(u64, i64)> = []
+    for i in 0..lines.len() {
+        let course = lines[i].course
+        if course == .Bracket {
+            rows.push((i, lines[i].from_y))
+            rows.push((i, lines[i].to_y))
         }
-        let done: Vec<(u64, i64)> = []
-        let top = nodes[n].y + 8
-        let bottom = nodes[n].y + nodes[n].height - 8
-        for end in side_ends(lines, n) {
-            let target = std.num.clamp(partner_y(lines, end), top, bottom)
-            let chosen = target
-            for step in 0..24i64 {
-                let shift = if step % 2 == 0 { step / 2 * 6 } else { 0 - (step + 1) / 2 * 6 }
-                let y = target + shift
-                if y < top || y > bottom { continue }
-                if side_port_free(lines, done, rows, end.0, y) {
-                    chosen = y
-                    break
-                }
+        if course != .LeftSide && course != .RightSide { continue }
+        let y = if nodes[lines[i].from].column == 1 { lines[i].from_y } else { lines[i].to_y }
+        rows.push((i, y))
+    }
+    rows
+}
+
+priv fn free_ports(lines: Vec<Wired>, rows: Vec<(u64, i64)>, ends: Vec<(u64, bool)>, top: i64, bottom: i64) -> Option<Vec<i64>> {
+    let done: Vec<(u64, i64)> = []
+    for end in ends {
+        let target = std.num.clamp(partner_y(lines, end), top, bottom)
+        let chosen: Option<i64> = .None
+        for step in 0..24i64 {
+            let shift = if step % 2 == 0 { step / 2 * 6 } else { 0 - (step + 1) / 2 * 6 }
+            let y = target + shift
+            if y < top || y > bottom { continue }
+            if side_port_free(lines, done, rows, end.0, y) {
+                chosen = .Some(y)
+                break
             }
-            done.push((end.0, chosen))
-            if end.1 { lines[end.0].from_y = chosen } else { lines[end.0].to_y = chosen }
         }
+        let .Some(y) = chosen else { return .None }
+        done.push((end.0, y))
+    }
+    .Some([d.1 for d in done])
+}
+
+priv fn spaced_ports(lines: Vec<Wired>, rows: Vec<(u64, i64)>, ends: Vec<(u64, bool)>, top: i64, bottom: i64) -> Vec<i64> {
+    let order: Vec<u64> = []
+    for i in 0..ends.len() {
+        let at = order.len()
+        while at > 0 && partner_y(lines, ends[order[at - 1]]) > partner_y(lines, ends[i]) {
+            at -= 1
+        }
+        order.push(i)
+        let k = order.len() - 1
+        while k > at {
+            order[k] = order[k - 1]
+            k -= 1
+        }
+        order[at] = i
+    }
+    let found: Vec<i64> = Vec.filled(ends.len(), top)
+    let done: Vec<(u64, i64)> = []
+    let gaps = std.num.max(1, ends.len().to_i64() - 1)
+    let next = top
+    for n in 0..order.len() {
+        let end = ends[order[n]]
+        let y = std.num.max(next, top + (bottom - top) * n.to_i64() / gaps)
+        while !side_port_free(lines, done, rows, end.0, y) {
+            y += 1
+        }
+        found[order[n]] = y
+        done.push((end.0, y))
+        next = y + 12
+    }
+    found
+}
+
+priv fn join_side(mut lines: Vec<Wired>, mut nodes: Vec<Placed>, n: u64) {
+    let rows = process_rows(lines, nodes)
+    let ends = side_ends(lines, n)
+    let top = nodes[n].y + 8
+    let bottom = nodes[n].y + nodes[n].height - 8
+    let ports = match free_ports(lines, rows, ends, top, bottom) {
+        .Some(found) => found,
+        .None => spaced_ports(lines, rows, ends, top, bottom),
+    }
+    for i in 0..ends.len() {
+        let end = ends[i]
+        nodes[n].height = std.num.max(nodes[n].height, ports[i] + 8 - nodes[n].y)
+        if end.1 { lines[end.0].from_y = ports[i] } else { lines[end.0].to_y = ports[i] }
     }
 }
 
@@ -523,7 +570,7 @@ priv fn label_zone(lines: Vec<Wired>, nodes: Vec<Placed>, course: Course) -> i64
     for line in lines {
         if line.course != course && !(course == .LeftSide && line.course == .Bracket) { continue }
         any = true
-        for text in line.data {
+        for text in line.names {
             widest_found = std.num.max(widest_found, text_width(text, 12) + 16)
         }
     }
@@ -585,7 +632,7 @@ priv fn put_data_name(mut sheet: Sheet, key: str, lines: Vec<str>, centre: i64, 
     let _ = put_text(mut sheet, key, .Small, tone, lines, centre, top, true, .None)
 }
 
-priv fn speak_dataflow(case: DataflowCase, focus: Set<str>, changed: Set<str>) -> str {
+priv fn speak_dataflow(case: DataflowCase, focus: Set<str>, changed: Set<str>, bypassing: Set<str>) -> str {
     let out: str = "データフロー図。"
     let names: Map<str, str> = Map.new()
     for node in case.nodes {
@@ -602,6 +649,7 @@ priv fn speak_dataflow(case: DataflowCase, focus: Set<str>, changed: Set<str>) -
         let from = names.lookup(line.from.value) ?? ""
         let to = names.lookup(line.to.value) ?? ""
         out.push("$from から $to へ「${one_line(line.data)}」")
+        if bypassing.contains(line.id.value) { out.push("（処理を通らない）") }
         out.push(told(line.basis, focus.contains(line.id.value), changed.contains(line.id.value)))
     }
     if !case.lines.is_empty() { out.push("。") }
@@ -637,6 +685,30 @@ priv fn put_dataflow_legend(mut sheet: Sheet, case: DataflowCase, changed: Set<s
     top + 18
 }
 
+priv fn name_room(line: Wired, left_label: i64, right_label: i64) -> i64 {
+    match line.course {
+        .LeftSide | .Bracket => left_label - 12,
+        .RightSide => right_label - 12,
+        .Drop => drop_label_width(line.track),
+        .Around => DATAFLOW_WIDEST_LABEL,
+    }
+}
+
+priv fn tallest_name(line: Wired, room: i64) -> i64 {
+    let tallest: i64 = 0
+    for name in line.names {
+        tallest = std.num.max(tallest, lines_height(folded(name, .Small, room), .Small))
+    }
+    tallest
+}
+
+priv fn written_name(case: DataflowCase, key: str, room: i64) -> Vec<str> {
+    for line in case.lines {
+        if line.id.value == key { return folded(line.data.value, .Small, room) }
+    }
+    []
+}
+
 pub fn DataflowDiagram.layout(diagram: DataflowDiagram, width: FigureWidth) -> FigureLayout fails { DiagramError } {
     let focus = check_dataflow(diagram)?
     let changed: Set<str> = Set.new()
@@ -653,17 +725,9 @@ pub fn DataflowDiagram.layout(diagram: DataflowDiagram, width: FigureWidth) -> F
 
     let left_label = label_zone(lines, nodes, .LeftSide)
     let right_label = label_zone(lines, nodes, .RightSide)
-    for i in 0..lines.len() {
-        let room = match lines[i].course {
-            .LeftSide | .Bracket => left_label - 12,
-            .RightSide => right_label - 12,
-            .Drop => drop_label_width(lines[i].track),
-            .Around => DATAFLOW_WIDEST_LABEL,
-        }
-        let text = std.text.join(lines[i].data, "")
-        lines[i].data = folded(text, .Small, room)
-    }
-    let labels: Vec<Vec<str>> = [l.data.clone() for l in lines]
+    let case = diagram.cases[diagram.shown]
+    let talls: Vec<i64> = [tallest_name(l, name_room(l, left_label, right_label)) for l in lines]
+    let written: Vec<Vec<str>> = [written_name(case, l.key, name_room(l, left_label, right_label)) for l in lines]
     let ports = dataflow_ports(lines, nodes)
 
     let header = CAPTION_ROOM + 8
@@ -671,8 +735,8 @@ pub fn DataflowDiagram.layout(diagram: DataflowDiagram, width: FigureWidth) -> F
     let tops: Vec<i64> = []
     let sizes: Vec<i64> = []
     for s in 0..slots.len() {
-        let left = rows_of(ports, labels, s, false)
-        let right = rows_of(ports, labels, s, true)
+        let left = rows_of(ports, talls, s, false)
+        let right = rows_of(ports, talls, s, true)
         let tall = std.num.max(summed(left), summed(right)) + 12
         for i in slots[s] {
             tall = std.num.max(tall, nodes[i].name_height)
@@ -694,17 +758,17 @@ pub fn DataflowDiagram.layout(diagram: DataflowDiagram, width: FigureWidth) -> F
         tops.push(y)
         sizes.push(tall)
         let gap: i64 = 20
-        for line in lines {
+        for i in 0..lines.len() {
+            let line = lines[i]
             if line.course != .Drop { continue }
             if std.num.min(nodes[line.from].slot, nodes[line.to].slot) != s { continue }
-            gap = std.num.max(gap, lines_height(line.data, .Small) + 24)
+            gap = std.num.max(gap, talls[i] + 24)
         }
         y += tall + gap
     }
 
-    stand_sides(mut nodes, lines, 0, header)
-    stand_sides(mut nodes, lines, 2, header)
-    join_sides(mut lines, nodes)
+    stand_sides(mut nodes, mut lines, 0, header)
+    stand_sides(mut nodes, mut lines, 2, header)
     let left_tracks = assign_flow_tracks(mut lines, .LeftSide, true)
     let right_tracks = assign_flow_tracks(mut lines, .RightSide, false)
 
@@ -755,12 +819,13 @@ pub fn DataflowDiagram.layout(diagram: DataflowDiagram, width: FigureWidth) -> F
     let passed: u64 = 0
     let below = bottom + 24
     let outer: Vec<u64> = Vec.filled(nodes.len(), 0)
-    for line in lines {
+    for i in 0..lines.len() {
+        let line = lines[i]
         let a = nodes[line.from]
         let b = nodes[line.to]
         let points: Vec<Point> = []
         let spot: (i64, i64) = (0, 0)
-        let tall = lines_height(line.data, .Small)
+        let tall = lines_height(written[i], .Small)
         match line.course {
             .LeftSide | .RightSide => {
                 let rightward = line.course == .RightSide
@@ -793,7 +858,7 @@ pub fn DataflowDiagram.layout(diagram: DataflowDiagram, width: FigureWidth) -> F
                 let start = if down { a.y + a.height } else { a.y }
                 let end = if down { b.y } else { b.y + b.height }
                 points = [point_of(x, start), point_of(x, end)]
-                let reach = widest(line.data, 12) / 2 + 6
+                let reach = widest(written[i], 12) / 2 + 6
                 let centre = if line.track == 0 { x - reach } else { x + reach }
                 spot = (centre, std.num.min(start, end) + (dist(start, end) - tall) / 2)
             }
@@ -812,7 +877,7 @@ pub fn DataflowDiagram.layout(diagram: DataflowDiagram, width: FigureWidth) -> F
                 if a.column == b.column {
                     to_track = if b.column == 0 { near - 5 } else { far + 5 }
                 }
-                let row = below + tall
+                let row = below + talls[i]
                 points = [
                     point_of(from_x, from_y),
                     point_of(from_track, from_y),
@@ -822,7 +887,7 @@ pub fn DataflowDiagram.layout(diagram: DataflowDiagram, width: FigureWidth) -> F
                     point_of(to_x, to_y),
                 ]
                 let centre = if a.column == b.column {
-                    let reach = widest(line.data, 12) / 2 + 12
+                    let reach = widest(written[i], 12) / 2 + 12
                     if a.column == 0 { near + reach } else { far - reach }
                 } else {
                     total / 2
@@ -839,7 +904,6 @@ pub fn DataflowDiagram.layout(diagram: DataflowDiagram, width: FigureWidth) -> F
 
     let sheet = sheet_new()
     put_caption(mut sheet, "データフロー図")
-    let case = diagram.cases[diagram.shown]
     for i in 0..nodes.len() {
         let placed = nodes[i]
         if !placed.seen[diagram.shown] { continue }
@@ -877,13 +941,7 @@ pub fn DataflowDiagram.layout(diagram: DataflowDiagram, width: FigureWidth) -> F
                 if line.basis == .Guess { class.push(" mt-dash") }
                 put_path(mut sheet, class, d)
                 arrow_head(mut sheet, if emphasised { "mt-changed-tip" } else { "mt-flow-tip" }, points)
-                let room: i64 = match wired.course {
-                    .LeftSide | .Bracket => left_label - 12,
-                    .RightSide => right_label - 12,
-                    .Drop => drop_label_width(wired.track),
-                    .Around => DATAFLOW_WIDEST_LABEL,
-                }
-                put_data_name(mut sheet, wired.key, folded(line.data.value, .Small, room), spots[i].0, spots[i].1, chosen, emphasised)
+                put_data_name(mut sheet, wired.key, written[i], spots[i].0, spots[i].1, chosen, emphasised)
                 put_close(mut sheet)
                 sheet.strokes.push(FigureStroke { key: wired.key.clone(), points: points.clone() })
             }
@@ -891,7 +949,7 @@ pub fn DataflowDiagram.layout(diagram: DataflowDiagram, width: FigureWidth) -> F
     }
 
     let height = put_dataflow_legend(mut sheet, case, changed, bypassing, bottom + 8, room)
-    sheet.spoken = speak_dataflow(case, focus, changed)
+    sheet.spoken = speak_dataflow(case, focus, changed, bypassing)
     sheet_finish(move sheet, total, height)
 }
 
