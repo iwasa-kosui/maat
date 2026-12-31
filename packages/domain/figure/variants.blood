@@ -13,17 +13,25 @@ pub struct Link {
 }
 
 @derive(std.Eq, std.Show)
+pub struct AttributeRow {
+    pub entity: FigureItemId
+    pub name: maat.core.DisplayName
+}
+
+@derive(std.Eq, std.Show)
 pub struct Resolved {
     pub figure: Figure
     pub changed: Vec<FigureItemId>
     pub rerouted: Vec<Link>
     pub absent: Vec<Absent>
+    pub rows: Vec<AttributeRow>
 }
 
 pub fn Figure.resolve(figure: Figure, option: Option<maat.core.OptionId>, offered: Vec<maat.core.OptionId>) -> Resolved {
-    let untouched = Resolved { figure: figure.clone(), changed: [], rerouted: [], absent: [] }
+    let untouched = Resolved { figure: figure.clone(), changed: [], rerouted: [], absent: [], rows: [] }
     if figure.comparison.is_none() { return untouched }
     if figure.content is .Dfd(dfd) { return resolved_dfd(figure, dfd, option, offered) }
+    if figure.content is .Er(er) { return resolved_er(figure, er, option, offered) }
     let .Blueprint(blueprint) = figure.content else { return untouched }
     let shown = applied(blueprint, option)
     let compared: Vec<Blueprint> = [applied(blueprint, .Some(other.clone())) for other in offered]
@@ -47,7 +55,7 @@ pub fn Figure.resolve(figure: Figure, option: Option<maat.core.OptionId>, offere
             absent.push(Absent { id: item.id.clone(), name: item.name.clone() })
         }
     }
-    Resolved { figure: narrowed(figure, ids, .Blueprint(shown)), changed, rerouted, absent }
+    Resolved { figure: narrowed(figure, ids, .Blueprint(shown)), changed, rerouted, absent, rows: [] }
 }
 
 priv fn narrowed(figure: Figure, shown: Vec<FigureItemId>, move content: Content) -> Figure {
@@ -96,7 +104,7 @@ priv fn resolved_dfd(figure: Figure, dfd: Dfd, option: Option<maat.core.OptionId
             absent.push(Absent { id: flow.id.clone(), name: flow.data.clone() })
         }
     }
-    Resolved { figure: narrowed(figure, ids, .Dfd(shown)), changed, rerouted: [], absent }
+    Resolved { figure: narrowed(figure, ids, .Dfd(shown)), changed, rerouted: [], absent, rows: [] }
 }
 
 priv fn applied_dfd(dfd: Dfd, option: Option<maat.core.OptionId>) -> Dfd {
@@ -136,6 +144,127 @@ priv fn applied_dfd(dfd: Dfd, option: Option<maat.core.OptionId>) -> Dfd {
         if !dfd.flows.any({ f => f.id == flow.id }) { flows.push(flow.clone()) }
     }
     Dfd { nodes, flows, variants: [] }
+}
+
+priv fn resolved_er(figure: Figure, er: Er, option: Option<maat.core.OptionId>, offered: Vec<maat.core.OptionId>) -> Resolved {
+    let shown = applied_er(er, option)
+    let compared: Vec<Er> = [applied_er(er, .Some(other.clone())) for other in offered]
+    let changed: Vec<FigureItemId> = []
+    let rows: Vec<AttributeRow> = []
+    for entity in shown.entities {
+        if compared.any({ other => !other.entities.any({ e => e.id == entity.id && e.name == entity.name }) }) {
+            changed.push(entity.id.clone())
+        }
+        for attribute in entity.attributes {
+            let row = AttributeRow { entity: entity.id.clone(), name: attribute.name.clone() }
+            let differs = compared.any({ other =>
+                other.entities.any({ e => e.id == entity.id && !e.attributes.contains(attribute) })
+            })
+            if differs && !rows.contains(row) { rows.push(row) }
+        }
+    }
+    for relation in shown.relations {
+        if compared.any({ other => !other.relations.any({ r => r.id == relation.id && same_ends(r, relation) }) }) {
+            changed.push(relation.id.clone())
+        }
+    }
+    let absent = absent_from_er(shown, compared)
+    let ids = er_item_ids(shown)
+    Resolved { figure: narrowed(figure, ids, .Er(shown)), changed, rerouted: [], absent, rows }
+}
+
+priv fn same_ends(first: ErRelation, second: ErRelation) -> bool {
+    (first.first == second.first && first.second == second.second)
+        || (first.first == second.second && first.second == second.first)
+}
+
+priv fn absent_from_er(shown: Er, compared: Vec<Er>) -> Vec<Absent> {
+    let listed = er_item_ids(shown)
+    let named: Vec<AttributeRow> = []
+    for entity in shown.entities {
+        for attribute in entity.attributes { named.push(AttributeRow { entity: entity.id.clone(), name: attribute.name.clone() }) }
+    }
+    let absent: Vec<Absent> = []
+    for other in compared {
+        for entity in other.entities {
+            if listed.contains(entity.id) { continue }
+            listed.push(entity.id.clone())
+            absent.push(Absent { id: entity.id.clone(), name: entity.name.clone() })
+        }
+        for relation in other.relations {
+            if listed.contains(relation.id) { continue }
+            listed.push(relation.id.clone())
+            if relation_name(other, relation) is .Some(name) { absent.push(Absent { id: relation.id.clone(), name: name.clone() }) }
+        }
+        for entity in shown.entities {
+            for elsewhere in other.entities {
+                if elsewhere.id != entity.id { continue }
+                for attribute in elsewhere.attributes {
+                    let row = AttributeRow { entity: entity.id.clone(), name: attribute.name.clone() }
+                    if named.contains(row) { continue }
+                    named.push(row)
+                    if attribute_name(entity, attribute) is .Some(name) { absent.push(Absent { id: entity.id.clone(), name: name.clone() }) }
+                }
+            }
+        }
+    }
+    absent
+}
+
+priv fn relation_name(er: Er, relation: ErRelation) -> Option<maat.core.DisplayName> {
+    let first = entity_name(er, relation.first.entity)
+    let second = entity_name(er, relation.second.entity)
+    (try maat.core.DisplayName.parse("${first}と${second}の関連")).ok()
+}
+
+priv fn entity_name(er: Er, id: FigureItemId) -> str {
+    for entity in er.entities {
+        if entity.id == id { return entity.name.as_str().to_owned() }
+    }
+    id.as_str().to_owned()
+}
+
+priv fn attribute_name(entity: ErEntity, attribute: Attribute) -> Option<maat.core.DisplayName> {
+    (try maat.core.DisplayName.parse("${entity.name.as_str()}の${attribute.name.as_str()}")).ok()
+}
+
+priv fn applied_er(er: Er, option: Option<maat.core.OptionId>) -> Er {
+    let drop: Vec<FigureItemId> = []
+    let entities_written: Vec<ErEntity> = []
+    let relations_written: Vec<ErRelation> = []
+    for variant in er.variants {
+        if option != .Some(variant.option.clone()) { continue }
+        for id in variant.drop { drop.push(id.clone()) }
+        for entity in variant.entities { entities_written.push(entity.clone()) }
+        for relation in variant.relations { relations_written.push(relation.clone()) }
+    }
+    let entities: Vec<ErEntity> = []
+    for entity in er.entities {
+        if drop.contains(entity.id) { continue }
+        let kept = entity.clone()
+        for other in entities_written {
+            if other.id == entity.id { kept = other.clone() }
+        }
+        entities.push(kept)
+    }
+    for entity in entities_written {
+        if !er.entities.any({ e => e.id == entity.id }) { entities.push(entity.clone()) }
+    }
+    let relations: Vec<ErRelation> = []
+    for relation in er.relations {
+        if drop.contains(relation.id) { continue }
+        if relations_written.any({ r => r.id == relation.id }) {
+            for other in relations_written {
+                if other.id == relation.id { relations.push(other.clone()) }
+            }
+        } else if !drop.contains(relation.first.entity) && !drop.contains(relation.second.entity) {
+            relations.push(relation.clone())
+        }
+    }
+    for relation in relations_written {
+        if !er.relations.any({ r => r.id == relation.id }) { relations.push(relation.clone()) }
+    }
+    Er { entities, relations, variants: [] }
 }
 
 priv fn shows_alike(blueprint: Blueprint, item: BlueprintItem) -> bool {

@@ -1,0 +1,1213 @@
+namespace maat.diagram
+
+pub const MAX_ER_ENTITIES: u64 = 12
+pub const MAX_ER_RELATIONS: u64 = 20
+pub const MAX_ER_ATTRIBUTES: u64 = 20
+
+const ER_NARROWEST: i64 = 136
+const ER_WIDEST: i64 = 196
+const ER_SPREAD: i64 = 32
+const ER_PORT_INSET: i64 = 10
+const ER_PORT_GAP: i64 = 16
+const ER_PORT_CLEAR: i64 = 6
+const ER_SIDE_FIRST: i64 = 16
+const ER_SIDE_STEP: i64 = 20
+const ER_END_LENGTH: i64 = 20
+const ER_END_HALF: i64 = 7
+const ER_END_ROOM: i64 = 24
+const ER_TRACK: i64 = 8
+const ER_TIGHT_TRACK: i64 = 6
+const ER_CHANNEL_TRACK: i64 = 9
+
+@derive(Copy, std.Eq, std.Show)
+pub enum ErKey {
+    Primary
+    Foreign
+    Unique
+}
+
+@derive(Copy, std.Eq, std.Show)
+pub enum ErMultiplicity {
+    One
+    ZeroOne
+    OneMany
+    ZeroMany
+}
+
+pub struct ErAttribute {
+    pub name: Label
+    pub keys: Vec<ErKey>
+}
+
+pub struct ErEntity {
+    pub id: NodeId
+    pub label: Label
+    pub attributes: Vec<ErAttribute>
+    pub basis: Basis
+}
+
+pub struct ErEnd {
+    pub entity: NodeId
+    pub multiplicity: ErMultiplicity
+}
+
+pub struct ErRelation {
+    pub id: EdgeId
+    pub first: ErEnd
+    pub second: ErEnd
+    pub basis: Basis
+}
+
+pub struct ErCase {
+    pub entities: Vec<ErEntity>
+    pub relations: Vec<ErRelation>
+}
+
+pub struct ErRow {
+    pub entity: NodeId
+    pub name: Label
+}
+
+pub struct ErDiagram {
+    pub cases: Vec<ErCase>
+    pub shown: u64
+    pub focus: Vec<NodeId>
+    pub changed: Vec<NodeId> = []
+    pub rows: Vec<ErRow> = []
+}
+
+priv struct ErNode {
+    key: str
+    seen: Vec<bool>
+    row: u64
+    column: u64
+    x: i64
+    y: i64
+    height: i64
+}
+
+@derive(Copy, std.Eq)
+priv enum ErSide {
+    Top
+    Bottom
+    Left
+    Right
+}
+
+@derive(Copy)
+priv struct ErPort {
+    node: u64
+    side: ErSide
+    offset: i64
+}
+
+@derive(Copy)
+priv struct ErLeg {
+    upright: bool
+    at: u64
+    track: u64
+}
+
+priv struct ErWire {
+    key: str
+    ports: Vec<ErPort>
+    seen: Vec<bool>
+    legs: Vec<ErLeg>
+}
+
+@derive(Copy, std.Eq, std.Ord)
+priv struct ErQueued {
+    group: i64
+    order: i64
+    wire: u64
+    part: u64
+}
+
+@derive(Copy)
+priv struct ErRun {
+    channel: u64
+    wire: u64
+    track: u64
+    low: i64
+    high: i64
+}
+
+@derive(Copy)
+priv struct ErFrame {
+    width: i64
+    step: i64
+}
+
+priv fn check_er(diagram: ErDiagram) -> Set<str> fails { DiagramError } {
+    let known: Set<str> = Set.new()
+    for i in 0..diagram.cases.len() {
+        let case = diagram.cases[i]
+        check_count(case.entities.len(), .Element, MAX_ER_ENTITIES)?
+        check_count(case.relations.len(), .Association, MAX_ER_RELATIONS)?
+        let seen: Set<str> = Set.new()
+        let entities: Set<str> = Set.new()
+        for entity in case.entities {
+            check_count(entity.attributes.len(), .Attribute, MAX_ER_ATTRIBUTES)?
+            claim(mut seen, entity.id)?
+            let _ = entities.insert(entity.id.value.clone())
+            let _ = known.insert(entity.id.value.clone())
+        }
+        for relation in case.relations {
+            if !seen.insert(relation.id.value.clone()) { fail .DuplicateEdge { id: relation.id.clone() } }
+            if !entities.contains(relation.first.entity.value) {
+                fail .UnknownEnd { edge: relation.id.clone(), node: relation.first.entity.clone() }
+            }
+            if !entities.contains(relation.second.entity.value) {
+                fail .UnknownEnd { edge: relation.id.clone(), node: relation.second.entity.clone() }
+            }
+            let _ = known.insert(relation.id.value.clone())
+        }
+    }
+    focus_set(diagram.focus, known)?
+}
+
+priv fn er_nodes(cases: Vec<ErCase>) -> Vec<ErNode> {
+    let found: Vec<ErNode> = []
+    let index: Map<str, u64> = Map.new()
+    for c in 0..cases.len() {
+        for entity in cases[c].entities {
+            if !index.contains(entity.id.value) {
+                index.insert(entity.id.value.clone(), found.len())
+                let seen: Vec<bool> = Vec.filled(cases.len(), false)
+                found.push(ErNode { key: entity.id.value.clone(), seen, row: 0, column: 0, x: 0, y: 0, height: 0 })
+            }
+            let at = index.lookup(entity.id.value) ?? 0
+            found[at].seen[c] = true
+        }
+    }
+    found
+}
+
+priv fn er_index(nodes: Vec<ErNode>, key: str) -> u64 {
+    for i in 0..nodes.len() {
+        if nodes[i].key == key { return i }
+    }
+    0
+}
+
+priv fn er_wires(cases: Vec<ErCase>, nodes: Vec<ErNode>) -> Vec<ErWire> {
+    let found: Vec<ErWire> = []
+    for c in 0..cases.len() {
+        for relation in cases[c].relations {
+            let a = er_index(nodes, relation.first.entity.value)
+            let b = er_index(nodes, relation.second.entity.value)
+            let at = found.len()
+            for i in 0..found.len() {
+                let first = found[i].ports[0].node
+                let second = found[i].ports[1].node
+                if found[i].key == relation.id.value && ((first == a && second == b) || (first == b && second == a)) { at = i }
+            }
+            if at == found.len() {
+                let seen: Vec<bool> = Vec.filled(cases.len(), false)
+                let ports: Vec<ErPort> = [ErPort { node: a, side: .Bottom, offset: 0 }, ErPort { node: b, side: .Bottom, offset: 0 }]
+                found.push(ErWire { key: relation.id.value.clone(), ports, seen, legs: [] })
+            }
+            found[at].seen[c] = true
+        }
+    }
+    found
+}
+
+priv fn er_weights(wires: Vec<ErWire>, count: u64, cases: u64) -> Vec<i64> {
+    let weights: Vec<i64> = Vec.filled(count * count, 0i64)
+    for c in 0..cases {
+        let tally: Vec<i64> = Vec.filled(count * count, 0i64)
+        for wire in wires {
+            let a = wire.ports[0].node
+            let b = wire.ports[1].node
+            if !wire.seen[c] || a == b { continue }
+            tally[a * count + b] += 1
+            tally[b * count + a] += 1
+        }
+        for i in 0..weights.len() {
+            weights[i] = std.num.max(weights[i], tally[i])
+        }
+    }
+    weights
+}
+
+priv fn er_outermost(weights: Vec<i64>, count: u64, first: u64) -> u64 {
+    let members: Vec<u64> = [first]
+    let at: u64 = 0
+    while at < members.len() {
+        for next in 0..count {
+            if weights[members[at] * count + next] > 0 && !members.contains(next) { members.push(next) }
+        }
+        at += 1
+    }
+    members.sort()
+    let chosen = first
+    let fewest: u64 = count + 1
+    for member in members {
+        let neighbours: u64 = 0
+        for next in 0..count {
+            if weights[member * count + next] > 0 { neighbours += 1 }
+        }
+        if neighbours < fewest {
+            fewest = neighbours
+            chosen = member
+        }
+    }
+    chosen
+}
+
+priv fn er_order(weights: Vec<i64>, count: u64) -> Vec<u64> {
+    let order: Vec<u64> = []
+    let visited: Vec<bool> = Vec.filled(count, false)
+    for first in 0..count {
+        if visited[first] { continue }
+        let stack: Vec<u64> = [er_outermost(weights, count, first)]
+        while !stack.is_empty() {
+            let at = stack[stack.len() - 1]
+            stack.truncate(stack.len() - 1)
+            if visited[at] { continue }
+            visited[at] = true
+            order.push(at)
+            for k in 0..count {
+                let next = count - 1 - k
+                if weights[at * count + next] > 0 && !visited[next] { stack.push(next) }
+            }
+        }
+    }
+    order
+}
+
+priv fn er_cell(index: u64, columns: u64) -> (u64, u64) {
+    let row = index / columns
+    let column = index % columns
+    (row, if row % 2 == 1 { columns - 1 - column } else { column })
+}
+
+priv fn er_cell_cost(a: (u64, u64), b: (u64, u64)) -> i64 {
+    let rows = dist(a.0.to_i64(), b.0.to_i64())
+    let columns = dist(a.1.to_i64(), b.1.to_i64())
+    if rows == 0 && columns == 1 {
+        10
+    } else if rows == 1 && columns == 0 {
+        11
+    } else if rows == 1 && columns == 1 {
+        20
+    } else {
+        10 * (rows + columns) + 10
+    }
+}
+
+priv fn er_cost(holder: Vec<u64>, weights: Vec<i64>, columns: u64) -> i64 {
+    let count = holder.len()
+    let total: i64 = 0
+    for i in 0..count {
+        for j in i + 1..count {
+            let weight = weights[holder[i] * count + holder[j]]
+            if weight > 0 { total += weight * er_cell_cost(er_cell(i, columns), er_cell(j, columns)) }
+        }
+    }
+    total
+}
+
+priv fn er_place(mut nodes: Vec<ErNode>, weights: Vec<i64>, columns: u64) {
+    let holder = er_order(weights, nodes.len())
+    let best = er_cost(holder, weights, columns)
+    for _ in 0..8u64 {
+        let moved = false
+        for i in 0..holder.len() {
+            for j in i + 1..holder.len() {
+                let first = holder[i]
+                let second = holder[j]
+                holder[i] = second
+                holder[j] = first
+                let cost = er_cost(holder, weights, columns)
+                if cost < best {
+                    best = cost
+                    moved = true
+                } else {
+                    holder[i] = first
+                    holder[j] = second
+                }
+            }
+        }
+        if !moved { break }
+    }
+    for cell in 0..holder.len() {
+        let spot = er_cell(cell, columns)
+        nodes[holder[cell]].row = spot.0
+        nodes[holder[cell]].column = spot.1
+    }
+}
+
+priv fn er_beside(nodes: Vec<ErNode>, a: u64, b: u64) -> bool {
+    a != b && nodes[a].row == nodes[b].row && dist(nodes[a].column.to_i64(), nodes[b].column.to_i64()) == 1
+}
+
+priv fn er_toward(nodes: Vec<ErNode>, own: u64, partner: u64) -> ErSide {
+    if nodes[partner].column > nodes[own].column {
+        .Right
+    } else if nodes[partner].column < nodes[own].column || nodes[own].column == 0 {
+        .Left
+    } else {
+        .Right
+    }
+}
+
+priv fn er_load(wires: Vec<ErWire>, placed: Vec<(u64, u64)>, node: u64, side: ErSide, wire: u64) -> u64 {
+    let most: u64 = 0
+    for c in 0..wires[wire].seen.len() {
+        if !wires[wire].seen[c] { continue }
+        let count: u64 = 0
+        for end in placed {
+            let port = wires[end.0].ports[end.1]
+            if port.node == node && port.side == side && wires[end.0].seen[c] { count += 1 }
+        }
+        most = std.num.max(most, count)
+    }
+    most
+}
+
+priv fn er_first_fit(
+    wires: Vec<ErWire>,
+    placed: Vec<(u64, u64)>,
+    node: u64,
+    wire: u64,
+    first: ErSide,
+    second: ErSide,
+    otherwise: ErSide,
+) -> ErSide {
+    let room = ((ER_NARROWEST - 2 * ER_PORT_INSET) / ER_PORT_GAP + 1).to_u64()
+    if er_load(wires, placed, node, first, wire) < room {
+        first
+    } else if er_load(wires, placed, node, second, wire) < room {
+        second
+    } else {
+        otherwise
+    }
+}
+
+priv fn er_sides(mut wires: Vec<ErWire>, nodes: Vec<ErNode>) {
+    let room = ((ER_NARROWEST - 2 * ER_PORT_INSET) / ER_PORT_GAP + 1).to_u64()
+    let placed: Vec<(u64, u64)> = []
+    for beside in [true, false] {
+        for i in 0..wires.len() {
+            let a = wires[i].ports[0].node
+            let b = wires[i].ports[1].node
+            if er_beside(nodes, a, b) != beside { continue }
+            let from: ErSide = .Bottom
+            let to: ErSide = .Bottom
+            if beside {
+                from = if nodes[a].column < nodes[b].column { .Right } else { .Left }
+                to = if nodes[a].column < nodes[b].column { .Left } else { .Right }
+            } else if a == b {
+                if er_load(wires, placed, a, .Bottom, i) + 2 > room {
+                    from = if er_load(wires, placed, a, .Top, i) + 2 <= room {
+                        .Top
+                    } else if nodes[a].column == 0 {
+                        .Left
+                    } else {
+                        .Right
+                    }
+                    to = from
+                }
+            } else if nodes[a].row == nodes[b].row {
+                let below = er_load(wires, placed, a, .Bottom, i) < room && er_load(wires, placed, b, .Bottom, i) < room
+                let above = er_load(wires, placed, a, .Top, i) < room && er_load(wires, placed, b, .Top, i) < room
+                if !below {
+                    from = if above { .Top } else { er_toward(nodes, a, b) }
+                    to = if above { .Top } else { er_toward(nodes, b, a) }
+                }
+            } else {
+                let a_upper = nodes[a].row < nodes[b].row
+                from = er_first_fit(wires, placed, a, i, if a_upper { .Bottom } else { .Top }, if a_upper { .Top } else { .Bottom }, er_toward(nodes, a, b))
+                to = er_first_fit(wires, placed, b, i, if a_upper { .Top } else { .Bottom }, if a_upper { .Bottom } else { .Top }, er_toward(nodes, b, a))
+            }
+            wires[i].ports[0].side = from
+            wires[i].ports[1].side = to
+            placed.push((i, 0))
+            placed.push((i, 1))
+        }
+    }
+}
+
+priv fn er_flat(side: ErSide) -> bool { side == .Left || side == .Right }
+
+priv fn er_lane(nodes: Vec<ErNode>, port: ErPort) -> u64 {
+    let node = nodes[port.node]
+    match port.side {
+        .Top => node.row,
+        .Bottom => node.row + 1,
+        .Left => node.column,
+        .Right => node.column + 1,
+    }
+}
+
+priv fn er_free(wires: Vec<ErWire>, nodes: Vec<ErNode>, done: Vec<(u64, u64)>, wire: u64, port: ErPort, offset: i64) -> bool {
+    let lane = er_lane(nodes, port)
+    let node = nodes[port.node]
+    for end in done {
+        let other = wires[end.0].ports[end.1]
+        if !coexist(wires[end.0].seen, wires[wire].seen) { continue }
+        if other.node == port.node && other.side == port.side {
+            if dist(other.offset, offset) < ER_PORT_GAP { return false }
+            continue
+        }
+        if end.0 == wire || er_flat(other.side) != er_flat(port.side) || er_lane(nodes, other) != lane { continue }
+        let shares = if er_flat(port.side) { nodes[other.node].row == node.row } else { nodes[other.node].column == node.column }
+        if shares && dist(other.offset, offset) < ER_PORT_CLEAR { return false }
+    }
+    true
+}
+
+priv fn er_nearest(
+    wires: Vec<ErWire>,
+    nodes: Vec<ErNode>,
+    done: Vec<(u64, u64)>,
+    wire: u64,
+    ends: Vec<u64>,
+    wanted: i64,
+) -> Option<i64> {
+    for step in 0..256i64 {
+        let offset = wanted + if step % 2 == 0 { step } else { 0 - step - 1 }
+        if offset < ER_PORT_INSET || offset > ER_NARROWEST - ER_PORT_INSET { continue }
+        if ends.all({ k => er_free(wires, nodes, done, wire, wires[wire].ports[k], offset) }) { return .Some(offset) }
+    }
+    .None
+}
+
+priv fn er_side_offset(wires: Vec<ErWire>, nodes: Vec<ErNode>, done: Vec<(u64, u64)>, wire: u64, ends: Vec<u64>) -> i64 {
+    let offset = ER_SIDE_FIRST
+    while !ends.all({ k => er_free(wires, nodes, done, wire, wires[wire].ports[k], offset) }) {
+        offset += ER_SIDE_STEP
+    }
+    offset
+}
+
+priv fn er_port_order(wires: Vec<ErWire>, nodes: Vec<ErNode>, wire: u64, end: u64) -> i64 {
+    let port = wires[wire].ports[end]
+    let other = wires[wire].ports[1 - end]
+    let own = nodes[port.node]
+    let partner = nodes[other.node]
+    let index = wire.to_i64()
+    if port.node == other.node { return 1000000 + if end == 0 { index } else { 1000 - index } }
+    let direction: i64 = if partner.column < own.column { 0 } else if partner.column == own.column { 1 } else { 2 }
+    let turns_back = port.side == other.side && partner.column < own.column
+    direction * 1000000 + (100 - partner.column.to_i64()) * 2000 + if turns_back { 1000 - index } else { index }
+}
+
+priv fn er_wanted(wires: Vec<ErWire>, nodes: Vec<ErNode>, wire: u64, end: u64) -> i64 {
+    let port = wires[wire].ports[end]
+    let order = er_port_order(wires, nodes, wire, end)
+    let before: i64 = 0
+    let count: i64 = 0
+    for i in 0..wires.len() {
+        if !coexist(wires[i].seen, wires[wire].seen) { continue }
+        for k in 0..2u64 {
+            let other = wires[i].ports[k]
+            if other.node != port.node || other.side != port.side { continue }
+            count += 1
+            if er_port_order(wires, nodes, i, k) < order { before += 1 }
+        }
+    }
+    if ER_NARROWEST / (count + 1) >= ER_PORT_GAP {
+        ER_NARROWEST * (before + 1) / (count + 1)
+    } else {
+        ER_PORT_INSET + ER_PORT_GAP * before
+    }
+}
+
+priv fn er_offsets(mut wires: Vec<ErWire>, nodes: Vec<ErNode>) {
+    let done: Vec<(u64, u64)> = []
+    let settled: Vec<bool> = Vec.filled(wires.len() * 2, false)
+
+    for i in 0..wires.len() {
+        let a = wires[i].ports[0]
+        let b = wires[i].ports[1]
+        if !er_beside(nodes, a.node, b.node) || !er_flat(a.side) { continue }
+        let offset = er_side_offset(wires, nodes, done, i, [0, 1])
+        for k in 0..2u64 {
+            wires[i].ports[k].offset = offset
+            settled[i * 2 + k] = true
+            done.push((i, k))
+        }
+    }
+
+    for i in 0..wires.len() {
+        let a = wires[i].ports[0]
+        let b = wires[i].ports[1]
+        if er_flat(a.side) || er_flat(b.side) || a.node == b.node { continue }
+        if nodes[a.node].column != nodes[b.node].column || er_lane(nodes, a) != er_lane(nodes, b) { continue }
+        if a.side == b.side { continue }
+        let wanted = (er_wanted(wires, nodes, i, 0) + er_wanted(wires, nodes, i, 1)) / 2
+        let .Some(offset) = er_nearest(wires, nodes, done, i, [0, 1], wanted) else { continue }
+        for k in 0..2u64 {
+            wires[i].ports[k].offset = offset
+            settled[i * 2 + k] = true
+            done.push((i, k))
+        }
+    }
+
+    let queue: Vec<ErQueued> = []
+    for i in 0..wires.len() {
+        for k in 0..2u64 {
+            if settled[i * 2 + k] { continue }
+            queue.push(ErQueued { group: 0, order: er_wanted(wires, nodes, i, k), wire: i, part: k })
+        }
+    }
+    queue.sort_by { a, b => a.cmp(b) }
+    for next in queue {
+        let i = next.wire
+        let k = next.part
+        if !er_flat(wires[i].ports[k].side) {
+            if er_nearest(wires, nodes, done, i, [k], next.order) is .Some(offset) {
+                wires[i].ports[k].offset = offset
+                done.push((i, k))
+                continue
+            }
+            wires[i].ports[k].side = er_toward(nodes, wires[i].ports[k].node, wires[i].ports[1 - k].node)
+        }
+        wires[i].ports[k].offset = er_side_offset(wires, nodes, done, i, [k])
+        done.push((i, k))
+    }
+}
+
+priv fn er_height_of(wire: ErWire, nodes: Vec<ErNode>, part: u64) -> u64 {
+    if part == 0 { return 2 * nodes[wire.ports[0].node].row + 1 }
+    if part > wire.legs.len() { return 2 * nodes[wire.ports[1].node].row + 1 }
+    2 * wire.legs[part - 1].at
+}
+
+priv fn er_span(wire: ErWire, nodes: Vec<ErNode>, leg: u64) -> (u64, u64) {
+    let before = er_height_of(wire, nodes, leg)
+    let after = er_height_of(wire, nodes, leg + 2)
+    (std.num.min(before, after), std.num.max(before, after))
+}
+
+priv fn er_crowding(wires: Vec<ErWire>, nodes: Vec<ErNode>, upto: u64, gutter: u64, low: u64, high: u64) -> i64 {
+    let count: i64 = 0
+    for k in 0..upto {
+        if !coexist(wires[k].seen, wires[upto].seen) { continue }
+        for n in 0..wires[k].legs.len() {
+            let leg = wires[k].legs[n]
+            if !leg.upright || leg.at != gutter { continue }
+            let span = er_span(wires[k], nodes, n)
+            if span.0 <= high && low <= span.1 { count += 1 }
+        }
+    }
+    count
+}
+
+priv fn er_gutter(wires: Vec<ErWire>, nodes: Vec<ErNode>, wire: u64, columns: u64, low: u64, high: u64) -> u64 {
+    let first = 2 * nodes[wires[wire].ports[0].node].column.to_i64() + 1
+    let second = 2 * nodes[wires[wire].ports[1].node].column.to_i64() + 1
+    let chosen: u64 = 0
+    let cheapest: i64 = 1000000
+    for j in 0..=columns {
+        let at = 2 * j.to_i64()
+        let outer: i64 = if j == 0 || j == columns { 1 } else { 0 }
+        let cost = dist(at, first) + dist(at, second) + 3 * er_crowding(wires, nodes, wire, j, low, high) + outer
+        if cost < cheapest {
+            cheapest = cost
+            chosen = j
+        }
+    }
+    chosen
+}
+
+priv fn er_upright_leg(at: u64) -> ErLeg { ErLeg { upright: true, at, track: 0 } }
+
+priv fn er_flat_leg(at: u64) -> ErLeg { ErLeg { upright: false, at, track: 0 } }
+
+priv fn er_route(mut wires: Vec<ErWire>, nodes: Vec<ErNode>, columns: u64) {
+    for i in 0..wires.len() {
+        let p = wires[i].ports[0]
+        let q = wires[i].ports[1]
+        let a = er_lane(nodes, p)
+        let b = er_lane(nodes, q)
+        let from = nodes[p.node]
+        let to = nodes[q.node]
+        let legs: Vec<ErLeg> = []
+        if er_flat(p.side) && er_flat(q.side) {
+            if a != b {
+                let channel = if from.row < to.row { from.row + 1 } else { from.row }
+                legs = [er_upright_leg(a), er_flat_leg(channel), er_upright_leg(b)]
+            } else if p.node == q.node || from.row != to.row || p.offset != q.offset {
+                legs = [er_upright_leg(a)]
+            }
+        } else if er_flat(p.side) {
+            legs = [er_upright_leg(a), er_flat_leg(b)]
+        } else if er_flat(q.side) {
+            legs = [er_flat_leg(a), er_upright_leg(b)]
+        } else if a != b {
+            let gutter = er_gutter(wires, nodes, i, columns, 2 * std.num.min(a, b), 2 * std.num.max(a, b))
+            legs = [er_flat_leg(a), er_upright_leg(gutter), er_flat_leg(b)]
+        } else if p.node == q.node || from.column != to.column || p.offset != q.offset {
+            legs = [er_flat_leg(a)]
+        }
+        wires[i].legs = move legs
+    }
+}
+
+priv fn er_upright_taken(wires: Vec<ErWire>, nodes: Vec<ErNode>, wire: u64, leg: u64, track: u64) -> bool {
+    let gutter = wires[wire].legs[leg].at
+    let span = er_span(wires[wire], nodes, leg)
+    for k in 0..wire {
+        if !coexist(wires[k].seen, wires[wire].seen) { continue }
+        for n in 0..wires[k].legs.len() {
+            let other = wires[k].legs[n]
+            if !other.upright || other.at != gutter || other.track != track { continue }
+            let range = er_span(wires[k], nodes, n)
+            if range.0 <= span.1 && span.0 <= range.1 { return true }
+        }
+    }
+    false
+}
+
+priv fn er_upright_tracks(mut wires: Vec<ErWire>, nodes: Vec<ErNode>, columns: u64) -> Vec<u64> {
+    let used: Vec<u64> = Vec.filled(columns + 1, 0u64)
+    for i in 0..wires.len() {
+        for n in 0..wires[i].legs.len() {
+            if !wires[i].legs[n].upright { continue }
+            let track: u64 = 0
+            while er_upright_taken(wires, nodes, i, n, track) {
+                track += 1
+            }
+            wires[i].legs[n].track = track
+            let gutter = wires[i].legs[n].at
+            used[gutter] = std.num.max(used[gutter], track + 1)
+        }
+    }
+    used
+}
+
+priv fn er_ported(wires: Vec<ErWire>, nodes: Vec<ErNode>, column: u64, side: ErSide) -> bool {
+    for wire in wires {
+        for port in wire.ports {
+            if port.side == side && nodes[port.node].column == column { return true }
+        }
+    }
+    false
+}
+
+priv fn er_clearance(wires: Vec<ErWire>, nodes: Vec<ErNode>, gutter: u64, columns: u64) -> (i64, i64) {
+    let left: i64 = if gutter == 0 {
+        2
+    } else if er_ported(wires, nodes, gutter - 1, .Right) {
+        ER_END_ROOM
+    } else {
+        12
+    }
+    let right: i64 = if gutter == columns {
+        2
+    } else if er_ported(wires, nodes, gutter, .Left) {
+        ER_END_ROOM
+    } else {
+        12
+    }
+    (left, right)
+}
+
+priv fn er_gutter_widths(wires: Vec<ErWire>, nodes: Vec<ErNode>, used: Vec<u64>, columns: u64, step: i64) -> Vec<i64> {
+    let widths: Vec<i64> = []
+    for j in 0..=columns {
+        let inner = j > 0 && j < columns
+        let room = er_clearance(wires, nodes, j, columns)
+        let symbols = room.0 == ER_END_ROOM || room.1 == ER_END_ROOM
+        let tracks = used[j].to_i64()
+        if tracks == 0 && !symbols {
+            widths.push(if inner { 32 } else { 0 })
+            continue
+        }
+        let width = room.0 + room.1 + std.num.max(0, tracks - 1) * step
+        widths.push(if !inner { width } else if symbols { std.num.max(56, width) } else { std.num.max(32, width) })
+    }
+    widths
+}
+
+priv fn er_port_x(nodes: Vec<ErNode>, port: ErPort, frame: ErFrame) -> i64 {
+    let node = nodes[port.node]
+    match port.side {
+        .Top | .Bottom => node.x + port.offset * frame.width / ER_NARROWEST,
+        .Left => node.x,
+        .Right => node.x + frame.width,
+    }
+}
+
+priv fn er_anchor(nodes: Vec<ErNode>, port: ErPort, frame: ErFrame) -> Point {
+    let node = nodes[port.node]
+    let y = match port.side {
+        .Top => node.y,
+        .Bottom => node.y + node.height,
+        .Left | .Right => node.y + port.offset,
+    }
+    point_of(er_port_x(nodes, port, frame), y)
+}
+
+priv fn er_upright_x(leg: ErLeg, firsts: Vec<i64>, frame: ErFrame) -> i64 { firsts[leg.at] + leg.track.to_i64() * frame.step }
+
+priv fn er_end_x(wire: ErWire, nodes: Vec<ErNode>, part: u64, firsts: Vec<i64>, frame: ErFrame) -> i64 {
+    if part == 0 { return er_port_x(nodes, wire.ports[0], frame) }
+    if part > wire.legs.len() { return er_port_x(nodes, wire.ports[1], frame) }
+    er_upright_x(wire.legs[part - 1], firsts, frame)
+}
+
+priv fn er_comes_from(wire: ErWire, nodes: Vec<ErNode>, part: u64, beyond: u64, channel: u64) -> i64 {
+    if part == 0 || part > wire.legs.len() {
+        let port = if part == 0 { wire.ports[0] } else { wire.ports[1] }
+        return if port.side == .Bottom { -1 } else { 1 }
+    }
+    if er_height_of(wire, nodes, beyond) < 2 * channel { -1 } else { 1 }
+}
+
+priv fn er_channel_tracks(mut wires: Vec<ErWire>, nodes: Vec<ErNode>, rows: u64, firsts: Vec<i64>, frame: ErFrame) -> Vec<u64> {
+    let used: Vec<u64> = Vec.filled(rows + 1, 0u64)
+    for channel in 0..=rows {
+        let queue: Vec<ErQueued> = []
+        for i in 0..wires.len() {
+            let wire = wires[i]
+            for n in 0..wire.legs.len() {
+                if wire.legs[n].upright || wire.legs[n].at != channel { continue }
+                let a = er_end_x(wire, nodes, n, firsts, frame)
+                let b = er_end_x(wire, nodes, n + 2, firsts, frame)
+                let before = er_comes_from(wire, nodes, n, if n == 0 { 0 } else { n - 1 }, channel)
+                let after = er_comes_from(wire, nodes, n + 2, n + 3, channel)
+                let group = (before + after + 2) / 2
+                let length = dist(a, b)
+                let order = if group == 0 { length } else if group == 2 { 0 - length } else { std.num.min(a, b) }
+                queue.push(ErQueued { group, order, wire: i, part: n })
+            }
+        }
+        queue.sort_by { a, b => a.cmp(b) }
+        let runs: Vec<ErRun> = []
+        let base: u64 = 0
+        let group: i64 = -1
+        for next in queue {
+            if next.group != group {
+                group = next.group
+                base = used[channel]
+            }
+            let a = er_end_x(wires[next.wire], nodes, next.part, firsts, frame)
+            let b = er_end_x(wires[next.wire], nodes, next.part + 2, firsts, frame)
+            let low = std.num.min(a, b)
+            let high = std.num.max(a, b)
+            let track = base
+            while runs.any({ r => r.track == track && low <= r.high + 8 && r.low <= high + 8 && coexist(wires[r.wire].seen, wires[next.wire].seen) }) {
+                track += 1
+            }
+            runs.push(ErRun { channel, wire: next.wire, track, low, high })
+            wires[next.wire].legs[next.part].track = track
+            used[channel] = std.num.max(used[channel], track + 1)
+        }
+    }
+    used
+}
+
+priv fn er_path(wire: ErWire, nodes: Vec<ErNode>, firsts: Vec<i64>, channels: Vec<i64>, frame: ErFrame) -> Vec<Point> {
+    let start = er_anchor(nodes, wire.ports[0], frame)
+    let end = er_anchor(nodes, wire.ports[1], frame)
+    if wire.legs.is_empty() { return [start, end] }
+    let lines: Vec<(bool, i64)> = []
+    let flat_start = er_flat(wire.ports[0].side)
+    lines.push((!flat_start, if flat_start { start.y.value } else { start.x.value }))
+    for leg in wire.legs {
+        let at = if leg.upright {
+            er_upright_x(leg, firsts, frame)
+        } else {
+            channels[leg.at] + leg.track.to_i64() * ER_CHANNEL_TRACK
+        }
+        lines.push((leg.upright, at))
+    }
+    let flat_end = er_flat(wire.ports[1].side)
+    lines.push((!flat_end, if flat_end { end.y.value } else { end.x.value }))
+    let points: Vec<Point> = [start]
+    for n in 1..lines.len() {
+        let a = lines[n - 1]
+        let b = lines[n]
+        points.push(point_of(if a.0 { a.1 } else { b.1 }, if a.0 { b.1 } else { a.1 }))
+    }
+    points.push(end)
+    points
+}
+
+priv fn er_marks(keys: Vec<ErKey>) -> str {
+    let found: Vec<str> = []
+    if keys.contains(.Primary) { found.push("PK") }
+    if keys.contains(.Foreign) { found.push("FK") }
+    if keys.contains(.Unique) { found.push("一意") }
+    std.text.join(found, " ")
+}
+
+priv fn er_key_words(keys: Vec<ErKey>) -> str {
+    let found: Vec<str> = []
+    if keys.contains(.Primary) { found.push("主キー") }
+    if keys.contains(.Foreign) { found.push("外部キー") }
+    if keys.contains(.Unique) { found.push("一意") }
+    std.text.join(found, "、")
+}
+
+priv fn er_multiplicity_word(multiplicity: ErMultiplicity) -> view str {
+    match multiplicity {
+        .One => "1",
+        .ZeroOne => "0または1",
+        .OneMany => "1以上",
+        .ZeroMany => "0以上",
+    }
+}
+
+priv fn er_name_lines(attribute: ErAttribute, width: i64) -> Vec<str> {
+    let marks = er_marks(attribute.keys)
+    let taken: i64 = if marks.is_empty() { 0 } else { text_width(marks, 12) + 8 }
+    folded(attribute.name.value, .Body, width - 16 - taken)
+}
+
+priv fn er_row_height(attribute: ErAttribute, width: i64) -> i64 {
+    std.num.max(face_line(.Body), lines_height(er_name_lines(attribute, width), .Body)) + 4
+}
+
+priv fn er_head_height(entity: ErEntity, width: i64) -> i64 {
+    let height = lines_height(folded(entity.label.value, .Head, width - 16), .Head) + 12
+    if entity.basis == .Guess { height += GUESS_HEIGHT + 2 }
+    height
+}
+
+priv fn er_content_height(entity: ErEntity, width: i64) -> i64 {
+    let height = er_head_height(entity, width)
+    if entity.attributes.is_empty() { return height }
+    for attribute in entity.attributes {
+        height += er_row_height(attribute, width)
+    }
+    height + 8
+}
+
+priv fn er_box_height(cases: Vec<ErCase>, wires: Vec<ErWire>, index: u64, key: str, width: i64) -> i64 {
+    let height: i64 = 0
+    for case in cases {
+        for entity in case.entities {
+            if entity.id.value == key { height = std.num.max(height, er_content_height(entity, width)) }
+        }
+    }
+    for wire in wires {
+        for port in wire.ports {
+            if port.node == index && er_flat(port.side) { height = std.num.max(height, port.offset + 14) }
+        }
+    }
+    height
+}
+
+priv fn er_channel_height(channel: u64, rows: u64, tracks: u64, crossed: bool) -> i64 {
+    let inner = channel > 0 && channel < rows
+    if tracks == 0 {
+        return if !inner { 0 } else if crossed { 56 } else { 28 }
+    }
+    let span = (tracks - 1).to_i64() * ER_CHANNEL_TRACK
+    if inner {
+        2 * ER_END_ROOM + span
+    } else {
+        ER_END_ROOM + span + 4
+    }
+}
+
+priv fn er_marked(rows: Vec<ErRow>, entity: NodeId, name: Label) -> bool {
+    rows.any({ r => r.entity == entity && r.name == name })
+}
+
+priv fn er_spoken_attributes(entity: ErEntity, rows: Vec<ErRow>) -> str {
+    if entity.attributes.is_empty() { return "属性なし" }
+    let found: Vec<str> = []
+    for attribute in entity.attributes {
+        let out = one_line(attribute.name)
+        if !attribute.keys.is_empty() { out.push("（${er_key_words(attribute.keys)}）") }
+        if er_marked(rows, entity.id, attribute.name) { out.push("（案によって変わる）") }
+        found.push(move out)
+    }
+    "属性: ${std.text.join(found, "、")}"
+}
+
+priv fn er_spoken_relation(relation: ErRelation, names: Map<str, str>) -> str {
+    let first = names.lookup(relation.first.entity.value) ?? ""
+    let second = names.lookup(relation.second.entity.value) ?? ""
+    let one = er_multiplicity_word(relation.first.multiplicity)
+    let other = er_multiplicity_word(relation.second.multiplicity)
+    "「$first」（多重度 $one）と「$second」（多重度 $other）の関連"
+}
+
+priv fn speak_er(case: ErCase, focus: Set<str>, changed: Set<str>, rows: Vec<ErRow>) -> str {
+    let out: str = "ER図。"
+    let names: Map<str, str> = Map.new()
+    for entity in case.entities {
+        let name = one_line(entity.label)
+        out.push("エンティティ「$name」")
+        out.push(told(entity.basis, focus.contains(entity.id.value), changed.contains(entity.id.value)))
+        out.push("、${er_spoken_attributes(entity, rows)}。")
+        names.insert(entity.id.value.clone(), move name)
+    }
+    for relation in case.relations {
+        out.push(er_spoken_relation(relation, names))
+        out.push(told(relation.basis, focus.contains(relation.id.value), changed.contains(relation.id.value)))
+        out.push("。")
+    }
+    out
+}
+
+priv fn put_er_entity(mut sheet: Sheet, entity: ErEntity, rows: Vec<ErRow>, frame: Frame, chosen: bool, varies: bool) {
+    let key: str = entity.id.value.clone()
+    let holder = put_box(mut sheet, key, .Card, frame)
+    let dashed = if entity.basis == .Guess { " mt-dash" } else { "" }
+    let x = frame.x.value
+    let y = frame.y.value
+    let w = frame.width.value
+    let base: str = if varies { "mt-changed-pane" } else if chosen { "mt-focus-pane" } else { "mt-pane" }
+    put_rect(mut sheet, "$base$dashed", frame, 8)
+    if varies && chosen { put_rect(mut sheet, "mt-focus-ring", inset(frame, 3), 5) }
+    let tone: str = if varies { " mt-fx-accent" } else { "" }
+    let lines = folded(entity.label.value, .Head, w - 16)
+    let named = put_text(mut sheet, key, .Head, tone, lines, x + w / 2, y + 6, true, .Some(holder))
+    if entity.basis == .Guess { put_guess(mut sheet, key, x + (w - GUESS_WIDTH) / 2, y + 8 + named) }
+    if entity.attributes.is_empty() { return }
+    let head = er_head_height(entity, w)
+    put_path(mut sheet, "mt-hair", "M$x ${y + head}h$w")
+    let at = y + head + 4
+    for attribute in entity.attributes {
+        let height = er_row_height(attribute, w)
+        let marked = er_marked(rows, entity.id, attribute.name)
+        if marked { put_rect(mut sheet, "mt-changed-pane", frame_of(x + 4, at + 1, w - 8, height - 2), 4) }
+        let accent: str = if marked { " mt-fx-accent" } else { "" }
+        let _ = put_text(mut sheet, key, .Body, accent, er_name_lines(attribute, w), x + 8, at + 2, false, .Some(holder))
+        let marks = er_marks(attribute.keys)
+        if !marks.is_empty() {
+            let left = x + w - 8 - text_width(marks, 12)
+            let _ = put_text(mut sheet, key, .Small, accent, [move marks], left, at + 3, false, .Some(holder))
+        }
+        at += height
+    }
+}
+
+priv fn er_outward(side: ErSide) -> (i64, i64) {
+    match side {
+        .Top => (0, -1),
+        .Bottom => (0, 1),
+        .Left => (-1, 0),
+        .Right => (1, 0),
+    }
+}
+
+priv fn er_end_frame(anchor: Point, side: ErSide) -> Frame {
+    let x = anchor.x.value
+    let y = anchor.y.value
+    let half = ER_END_HALF
+    let length = ER_END_LENGTH
+    match side {
+        .Top => frame_of(x - half, y - length, 2 * half, length),
+        .Bottom => frame_of(x - half, y, 2 * half, length),
+        .Left => frame_of(x - length, y - half, length, 2 * half),
+        .Right => frame_of(x, y - half, length, 2 * half),
+    }
+}
+
+priv fn put_er_end(mut sheet: Sheet, class: str, disc: str, anchor: Point, side: ErSide, multiplicity: ErMultiplicity) {
+    let out = er_outward(side)
+    let x = anchor.x.value
+    let y = anchor.y.value
+    let ex = dist(out.1, 0) * ER_END_HALF
+    let ey = dist(out.0, 0) * ER_END_HALF
+    let many = multiplicity == .OneMany || multiplicity == .ZeroMany
+    let optional = multiplicity == .ZeroOne || multiplicity == .ZeroMany
+    if many {
+        put_path(mut sheet, class, "M${x - ex} ${y - ey}L${x + out.0 * 11} ${y + out.1 * 11}L${x + ex} ${y + ey}")
+    } else {
+        put_er_tick(mut sheet, class, x + out.0 * 7, y + out.1 * 7, ex, ey)
+    }
+    if optional {
+        put_circle(mut sheet, disc, x + out.0 * 16, y + out.1 * 16, 4)
+    } else {
+        let at: i64 = if many { 15 } else { 12 }
+        put_er_tick(mut sheet, class, x + out.0 * at, y + out.1 * at, ex, ey)
+    }
+}
+
+priv fn put_er_tick(mut sheet: Sheet, class: str, x: i64, y: i64, ex: i64, ey: i64) {
+    put_path(mut sheet, class, "M${x - ex} ${y - ey}L${x + ex} ${y + ey}")
+}
+
+priv fn put_er_relation(
+    mut sheet: Sheet,
+    wire: ErWire,
+    nodes: Vec<ErNode>,
+    relation: ErRelation,
+    points: Vec<Point>,
+    name: str,
+    chosen: bool,
+    varies: bool,
+) {
+    put_open(mut sheet, wire.key, "mt-arrow mt-er-relation", name)
+    let class: str = if varies { "mt-changed-flow" } else { "mt-flow" }
+    let disc: str = if varies { "mt-symbol-focus" } else if chosen { "mt-face-focus" } else { "mt-face" }
+    let d: str = "M${points[0].x.value} ${points[0].y.value}"
+    for k in 1..points.len() {
+        d.push("L${points[k].x.value} ${points[k].y.value}")
+    }
+    if chosen { put_path(mut sheet, "mt-focus-halo", d) }
+    let dashed = if relation.basis == .Guess { " mt-dash" } else { "" }
+    put_path(mut sheet, "$class$dashed", d)
+    let ordered = relation.first.entity.value == nodes[wire.ports[0].node].key
+    for k in 0..2u64 {
+        let port = wire.ports[k]
+        let multiplicity = if (k == 0) == ordered { relation.first.multiplicity } else { relation.second.multiplicity }
+        let anchor = if k == 0 { points[0] } else { points[points.len() - 1] }
+        put_er_end(mut sheet, class, disc, anchor, port.side, multiplicity)
+        let _ = put_box(mut sheet, wire.key, .Mark, er_end_frame(anchor, port.side))
+    }
+    put_close(mut sheet)
+    sheet.strokes.push(FigureStroke { key: wire.key.clone(), points: points.clone() })
+}
+
+priv fn put_er_legend(mut sheet: Sheet, case: ErCase, varying: bool, y: i64, right: i64) -> i64 {
+    let entries: Vec<(u64, str, i64)> = []
+    if !case.relations.is_empty() {
+        let kinds: [ErMultiplicity; 4] = [.One, .ZeroOne, .OneMany, .ZeroMany]
+        for n in 0..4 {
+            entries.push((n, er_multiplicity_word(kinds[n]).to_owned(), 36))
+        }
+    }
+    if case.entities.any({ e => e.basis == .Guess }) || case.relations.any({ r => r.basis == .Guess }) {
+        entries.push((4, legend_word(.Guessed).to_owned(), legend_sign_width(.Guessed)))
+    }
+    if varying { entries.push((5, legend_word(.Varying).to_owned(), legend_sign_width(.Varying))) }
+    if entries.is_empty() { return y }
+    let kinds: [ErMultiplicity; 4] = [.One, .ZeroOne, .OneMany, .ZeroMany]
+    let x: i64 = 0
+    let top = y + 6
+    for entry in entries {
+        let width = entry.2 + text_width(entry.1, 12)
+        if x > 0 && x + width > right {
+            x = 0
+            top += 24
+        }
+        if entry.0 < 4 {
+            put_path(mut sheet, "mt-flow", "M$x ${top + 9}h28")
+            put_er_end(mut sheet, "mt-flow", "mt-face", point_of(x + 28, top + 9), .Left, kinds[entry.0])
+        } else if entry.0 == 4 {
+            put_guess(mut sheet, "", x, top)
+        } else {
+            put_rect(mut sheet, "mt-changed-pane", frame_of(x, top + 2, 18, 14), 4)
+        }
+        let _ = put_text(mut sheet, "", .Small, "", [entry.1.clone()], x + entry.2, top, false, .None)
+        x += width + 20
+    }
+    top + 18
+}
+
+priv fn er_columns(room: i64, count: u64) -> u64 {
+    let fitting: u64 = if room >= 600 { 3 } else if room >= 360 { 2 } else { 1 }
+    std.num.max(1, std.num.min(fitting, count))
+}
+
+pub fn ErDiagram.layout(diagram: ErDiagram, width: FigureWidth) -> FigureLayout fails { DiagramError } {
+    let focus = check_er(diagram)?
+    let changed: Set<str> = Set.new()
+    for id in diagram.changed { let _ = changed.insert(id.value.clone()) }
+    let cases = diagram.cases.len()
+    let room = room_of(width)
+
+    let nodes = er_nodes(diagram.cases)
+    let wires = er_wires(diagram.cases, nodes)
+    let columns = er_columns(room, nodes.len())
+    let rows = (nodes.len() + columns - 1) / columns
+    er_place(mut nodes, er_weights(wires, nodes.len(), cases), columns)
+    er_sides(mut wires, nodes)
+    er_offsets(mut wires, nodes)
+    er_route(mut wires, nodes, columns)
+    let gutter_tracks = er_upright_tracks(mut wires, nodes, columns)
+
+    let step = ER_TRACK
+    let gutters = er_gutter_widths(wires, nodes, gutter_tracks, columns, step)
+    if summed(gutters) + columns.to_i64() * ER_NARROWEST > room {
+        step = ER_TIGHT_TRACK
+        gutters = er_gutter_widths(wires, nodes, gutter_tracks, columns, step)
+    }
+    let box_width = std.num.clamp((room - summed(gutters)) / columns.to_i64(), ER_NARROWEST, ER_WIDEST)
+    let drawn = summed(gutters) + columns.to_i64() * box_width
+    if drawn < room && columns > 1 {
+        let spread = std.num.min(ER_SPREAD, (room - drawn) / (columns - 1).to_i64())
+        for j in 1..columns {
+            gutters[j] += spread
+            drawn += spread
+        }
+    }
+    let total = std.num.max(room, drawn)
+    let frame = ErFrame { width: box_width, step }
+
+    let firsts: Vec<i64> = []
+    let lefts: Vec<i64> = []
+    let x = (total - drawn) / 2
+    for j in 0..=columns {
+        let clear = er_clearance(wires, nodes, j, columns)
+        let spare = gutters[j] - clear.0 - clear.1 - std.num.max(0, gutter_tracks[j].to_i64() - 1) * step
+        firsts.push(x + clear.0 + std.num.max(0, spare) / 2)
+        x += gutters[j]
+        lefts.push(x)
+        x += box_width
+    }
+    for i in 0..nodes.len() {
+        nodes[i].x = lefts[nodes[i].column]
+        nodes[i].height = er_box_height(diagram.cases, wires, i, nodes[i].key, box_width)
+    }
+
+    let channel_tracks = er_channel_tracks(mut wires, nodes, rows, firsts, frame)
+    let channels: Vec<i64> = []
+    let y = CAPTION_ROOM
+    for k in 0..=rows {
+        let crossed = wires.any({ w => w.legs.is_empty() && !er_flat(w.ports[0].side) && er_lane(nodes, w.ports[0]) == k })
+        let height = er_channel_height(k, rows, channel_tracks[k], crossed)
+        channels.push(y + if k == 0 { 4 } else { ER_END_ROOM })
+        y += height
+        if k == rows { break }
+        let tall: i64 = 0
+        for i in 0..nodes.len() {
+            if nodes[i].row != k { continue }
+            nodes[i].y = y
+            tall = std.num.max(tall, nodes[i].height)
+        }
+        y += tall
+    }
+
+    let case = diagram.cases[diagram.shown]
+    let sheet = sheet_new()
+    put_caption(mut sheet, "ER図")
+    for i in 0..nodes.len() {
+        let node = nodes[i]
+        if !node.seen[diagram.shown] { continue }
+        for entity in case.entities {
+            if entity.id.value != node.key { continue }
+            let chosen = focus.contains(node.key)
+            let varies = changed.contains(node.key)
+            let name = "エンティティ: ${one_line(entity.label)}${told(entity.basis, chosen, varies)}。${er_spoken_attributes(entity, diagram.rows)}"
+            put_open(mut sheet, node.key, "mt-card-item mt-er-entity", name)
+            put_er_entity(mut sheet, entity, diagram.rows, frame_of(node.x, node.y, box_width, node.height), chosen, varies)
+            put_close(mut sheet)
+        }
+    }
+    let names: Map<str, str> = Map.new()
+    for entity in case.entities { names.insert(entity.id.value.clone(), one_line(entity.label)) }
+    for emphasised in [false, true] {
+        for wire in wires {
+            if !wire.seen[diagram.shown] || changed.contains(wire.key) != emphasised { continue }
+            for relation in case.relations {
+                if relation.id.value != wire.key { continue }
+                let chosen = focus.contains(wire.key)
+                let name = "${er_spoken_relation(relation, names)}${told(relation.basis, chosen, emphasised)}"
+                let points = er_path(wire, nodes, firsts, channels, frame)
+                put_er_relation(mut sheet, wire, nodes, relation, points, name, chosen, emphasised)
+            }
+        }
+    }
+
+    let varying = !changed.is_empty() || !diagram.rows.is_empty()
+    let height = put_er_legend(mut sheet, case, varying, y + 8, room)
+    sheet.spoken = speak_er(case, focus, changed, diagram.rows)
+    sheet_finish(move sheet, total, height)
+}
+
+pub fn ErDiagram.render(diagram: ErDiagram, width: FigureWidth, options: RenderOptions) -> Svg fails { DiagramError } {
+    ErDiagram.layout(diagram, width)?.to_svg(options)
+}

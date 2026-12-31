@@ -1,0 +1,507 @@
+namespace maat.diagram
+
+priv fn fx_narrow() -> FigureWidth fails { DiagramError } { FigureWidth.new(722)? }
+
+priv fn fx_er_attribute(name: str, keys: Vec<ErKey>) -> ErAttribute fails { DiagramError } {
+    ErAttribute { name: Label.new(name)?, keys: keys.clone() }
+}
+
+priv fn fx_er_entity(id: str, name: str, move attributes: Vec<ErAttribute>) -> ErEntity fails { DiagramError } {
+    ErEntity { id: NodeId.new(id)?, label: Label.new(name)?, attributes, basis: .Grounded }
+}
+
+priv fn fx_er_relation(id: str, first: str, one: ErMultiplicity, second: str, other: ErMultiplicity) -> ErRelation fails { DiagramError } {
+    ErRelation {
+        id: EdgeId.new(id)?,
+        first: ErEnd { entity: NodeId.new(first)?, multiplicity: one },
+        second: ErEnd { entity: NodeId.new(second)?, multiplicity: other },
+        basis: .Grounded,
+    }
+}
+
+priv fn fx_er_row(entity: str, name: str) -> ErRow fails { DiagramError } {
+    ErRow { entity: NodeId.new(entity)?, name: Label.new(name)? }
+}
+
+priv fn fx_receipt_case(many: bool) -> ErCase fails { DiagramError } {
+    let link: Vec<ErKey> = if many { [.Foreign] } else { [.Foreign, .Unique] }
+    let image = fx_er_entity("image", "領収書画像", [
+        fx_er_attribute("画像ID", [.Primary])?,
+        fx_er_attribute("明細ID", link)?,
+        fx_er_attribute("登録日時", [])?,
+    ])?
+    if many { image.attributes.push(fx_er_attribute("表示順", [])?) }
+    let most: ErMultiplicity = if many { .ZeroMany } else { .ZeroOne }
+    ErCase {
+        entities: [
+            fx_er_entity("employee", "社員", [
+                fx_er_attribute("社員ID", [.Primary])?,
+                fx_er_attribute("氏名", [])?,
+                fx_er_attribute("部署", [])?,
+            ])?,
+            fx_er_entity("claim", "経費申請", [
+                fx_er_attribute("申請ID", [.Primary])?,
+                fx_er_attribute("社員ID", [.Foreign])?,
+                fx_er_attribute("申請日", [])?,
+                fx_er_attribute("状態", [])?,
+            ])?,
+            fx_er_entity("line", "明細", [
+                fx_er_attribute("明細ID", [.Primary])?,
+                fx_er_attribute("申請ID", [.Foreign])?,
+                fx_er_attribute("利用日", [])?,
+                fx_er_attribute("金額", [])?,
+            ])?,
+            image,
+        ],
+        relations: [
+            fx_er_relation("r1", "employee", .One, "claim", .ZeroMany)?,
+            fx_er_relation("r2", "claim", .One, "line", .OneMany)?,
+            fx_er_relation("r3", "line", .One, "image", most)?,
+        ],
+    }
+}
+
+priv fn fx_receipts(shown: u64) -> ErDiagram fails { DiagramError } {
+    let rows: Vec<ErRow> = [fx_er_row("image", "明細ID")?]
+    if shown == 1 { rows.push(fx_er_row("image", "表示順")?) }
+    ErDiagram {
+        cases: [fx_receipt_case(false)?, fx_receipt_case(true)?],
+        shown,
+        focus: [],
+        changed: [NodeId.new("r3")?],
+        rows,
+    }
+}
+
+priv fn group_of(svg: str, key: str) -> str {
+    let parts = svg.split("data-id=\"$key\"")
+    if parts.len() < 2 { return "" }
+    parts[1].split("</g>")[0].clone()
+}
+
+priv fn occurrences(value: str, part: str) -> u64 { value.split(part).len() - 1 }
+
+priv fn on_border(frame: Frame, point: Point) -> bool {
+    let x = point.x.value
+    let y = point.y.value
+    let across = x >= frame.x.value && x <= frame.right().value
+    let down = y >= frame.y.value && y <= frame.bottom().value
+    (across && (y == frame.y.value || y == frame.bottom().value)) || (down && (x == frame.x.value || x == frame.right().value))
+}
+
+priv fn leg_length(a: Point, b: Point) -> i64 { dist(a.x.value, b.x.value) + dist(a.y.value, b.y.value) }
+
+priv fn er_lines_sound(layout: FigureLayout) -> bool {
+    for stroke in layout.strokes {
+        let points = stroke.points.clone()
+        for k in 1..points.len() {
+            if points[k - 1].x != points[k].x && points[k - 1].y != points[k].y { return false }
+        }
+        if leg_length(points[0], points[1]) < 24 { return false }
+        if leg_length(points[points.len() - 2], points[points.len() - 1]) < 24 { return false }
+    }
+    runs_apart(layout)
+}
+
+priv fn er_ends_sound(layout: FigureLayout) -> bool {
+    let marks = boxes_of(layout, .Mark)
+    if marks.len() != 2 * layout.strokes.len() { return false }
+    let cards = boxes_of(layout, .Card)
+    for i in 0..marks.len() {
+        let mark = marks[i].frame
+        if !layout.canvas.encloses(mark) { return false }
+        for j in i + 1..marks.len() {
+            if mark.overlaps(marks[j].frame) { return false }
+        }
+        for card in cards {
+            if mark.overlaps(card.frame) { return false }
+        }
+        for text in layout.texts {
+            if mark.overlaps(text.frame) { return false }
+        }
+        for stroke in layout.strokes {
+            if stroke.key == marks[i].key { continue }
+            for k in 1..stroke.points.len() {
+                if segment_hits(stroke.points[k - 1], stroke.points[k], mark) { return false }
+            }
+        }
+    }
+    true
+}
+
+priv fn er_clean(layout: FigureLayout) -> bool { figure_clean(layout) && er_lines_sound(layout) && er_ends_sound(layout) }
+
+priv fn joins_its_entities(layout: FigureLayout, case: ErCase) -> bool {
+    for relation in case.relations {
+        let points = line_of(layout, relation.id.text().to_owned())
+        if points.len() < 2 { return false }
+        let first = box_of(layout, .Card, relation.first.entity.text().to_owned())
+        let second = box_of(layout, .Card, relation.second.entity.text().to_owned())
+        let start = points[0]
+        let end = points[points.len() - 1]
+        let forward = on_border(first, start) && on_border(second, end)
+        let backward = on_border(second, start) && on_border(first, end)
+        if !forward && !backward { return false }
+    }
+    true
+}
+
+test "switching the option of an ER diagram keeps every entity and line in place" {
+    for width in [320u64, 500, 722, 1080] {
+        let single = ErDiagram.layout(fx_receipts(0)?, FigureWidth.new(width)?)?
+        let many = ErDiagram.layout(fx_receipts(1)?, FigureWidth.new(width)?)?
+        assert er_clean(single)
+        assert er_clean(many)
+        for key in ["employee", "claim", "line", "image"] {
+            assert box_of(single, .Card, key) == box_of(many, .Card, key)
+        }
+        for key in ["r1", "r2", "r3"] {
+            assert line_of(single, key) == line_of(many, key)
+            assert line_of(single, key).len() >= 2
+        }
+        assert single.canvas.width == many.canvas.width
+        assert joins_its_entities(single, fx_receipt_case(false)?)
+    }
+}
+
+test "related entities sit next to each other and the rest moves to the next row" {
+    let layout = ErDiagram.layout(fx_receipts(0)?, fx_narrow()?)?
+    let employee = box_of(layout, .Card, "employee")
+    let claim = box_of(layout, .Card, "claim")
+    let line = box_of(layout, .Card, "line")
+    let image = box_of(layout, .Card, "image")
+    assert employee.y == claim.y && claim.y == line.y
+    assert employee.x < claim.x && claim.x < line.x
+    assert image.x == line.x && image.y > line.bottom()
+    for key in ["r1", "r2", "r3"] {
+        assert line_of(layout, key).len() == 2
+    }
+}
+
+priv fn fx_er_pair(multiplicity: ErMultiplicity) -> ErDiagram fails { DiagramError } {
+    let case = ErCase {
+        entities: [fx_er_entity("a", "左", [])?, fx_er_entity("b", "右", [])?],
+        relations: [fx_er_relation("r", "a", multiplicity, "b", multiplicity)?],
+    }
+    ErDiagram { cases: [case], shown: 0, focus: [] }
+}
+
+priv fn tick_at(x: i64, y: i64) -> str { "d=\"M$x ${y - 7}L$x ${y + 7}\"" }
+
+priv fn foot_at(edge: i64, apex: i64, y: i64) -> str { "d=\"M$edge ${y - 7}L$apex ${y}L$edge ${y + 7}\"" }
+
+priv fn disc_at(x: i64, y: i64) -> str { "cx=\"$x\" cy=\"$y\" r=\"4\"" }
+
+test "the four multiplicities draw their marks with the minimum farther from the entity" {
+    let multiplicities: Vec<ErMultiplicity> = [.One, .ZeroOne, .OneMany, .ZeroMany]
+    for multiplicity in multiplicities {
+        let layout = ErDiagram.layout(fx_er_pair(multiplicity)?, fx_narrow()?)?
+        assert er_clean(layout)
+        let left = box_of(layout, .Card, "a").right().value
+        let right = box_of(layout, .Card, "b").x.value
+        let y = line_of(layout, "r")[0].y.value
+        let drawn = group_of(drawn_svg(layout)?, "r")
+        let many = multiplicity == .OneMany || multiplicity == .ZeroMany
+        let optional = multiplicity == .ZeroOne || multiplicity == .ZeroMany
+        assert occurrences(drawn, "<circle") == if optional { 2 } else { 0 }
+        assert drawn.contains(disc_at(left + 16, y)) == optional
+        assert drawn.contains(disc_at(right - 16, y)) == optional
+        assert drawn.contains(foot_at(left, left + 11, y)) == many
+        assert drawn.contains(foot_at(right, right - 11, y)) == many
+        assert drawn.contains(tick_at(left + 7, y)) == !many
+        assert drawn.contains(tick_at(right - 7, y)) == !many
+        assert drawn.contains(tick_at(left + 12, y)) == (multiplicity == .One)
+        assert drawn.contains(tick_at(left + 15, y)) == (multiplicity == .OneMany)
+        assert drawn.contains(tick_at(right - 15, y)) == (multiplicity == .OneMany)
+    }
+}
+
+test "each end of a relation keeps its own multiplicity when a variant swaps the ends" {
+    let case = fx_er_pair(.One)?.cases[0].relations[0].id.clone()
+    let entities: Vec<ErEntity> = [fx_er_entity("a", "左", [])?, fx_er_entity("b", "右", [])?]
+    let first = ErCase { entities, relations: [fx_er_relation("r", "a", .One, "b", .ZeroMany)?] }
+    let others: Vec<ErEntity> = [fx_er_entity("a", "左", [])?, fx_er_entity("b", "右", [])?]
+    let swapped = ErCase { entities: others, relations: [fx_er_relation("r", "b", .ZeroMany, "a", .One)?] }
+    let diagram = ErDiagram { cases: [first, swapped], shown: 1, focus: [] }
+    let layout = ErDiagram.layout(diagram, fx_narrow()?)?
+    let right = box_of(layout, .Card, "b").x.value
+    let left = box_of(layout, .Card, "a").right().value
+    let y = line_of(layout, "r")[0].y.value
+    let drawn = group_of(drawn_svg(layout)?, case.text().to_owned())
+    assert drawn.contains(foot_at(right, right - 11, y))
+    assert drawn.contains(tick_at(left + 7, y))
+}
+
+test "only the highlighted attribute rows take the accent inside their entity" {
+    let diagram = fx_receipts(1)?
+    diagram.changed = []
+    let svg = drawn_svg(ErDiagram.layout(diagram, fx_narrow()?)?)?
+    let image = group_of(svg, "image")
+    assert occurrences(image, "class=\"mt-changed-pane\"") == 2
+    assert image.contains("class=\"mt-fx-body mt-fx-accent\"")
+    assert image.contains("mt-fx-accent\" x=")
+    assert image.contains("class=\"mt-pane\"")
+    let line = group_of(svg, "line")
+    assert !line.contains("mt-changed-pane")
+    assert !line.contains("mt-fx-accent")
+    let plain = fx_receipts(1)?
+    plain.changed = []
+    plain.rows = []
+    let quiet = drawn_svg(ErDiagram.layout(plain, fx_narrow()?)?)?
+    assert !quiet.contains("class=\"mt-changed-pane")
+    assert !quiet.contains("案によって変わる")
+}
+
+test "a varying or focused entity and relation are marked" {
+    let diagram = fx_receipts(0)?
+    diagram.changed = [NodeId.new("image")?, NodeId.new("r3")?]
+    diagram.focus = [NodeId.new("claim")?, NodeId.new("r1")?, NodeId.new("r3")?]
+    let layout = ErDiagram.layout(diagram, fx_narrow()?)?
+    assert er_clean(layout)
+    let svg = drawn_svg(layout)?
+    assert group_of(svg, "image").contains("class=\"mt-changed-pane\"")
+    assert group_of(svg, "claim").contains("class=\"mt-focus-pane\"")
+    assert group_of(svg, "r1").contains("class=\"mt-focus-halo\"")
+    assert group_of(svg, "r1").contains("class=\"mt-flow\"")
+    assert !group_of(svg, "r2").contains("mt-focus-halo")
+    assert group_of(svg, "r3").contains("class=\"mt-changed-flow\"")
+    assert group_of(svg, "r3").contains("class=\"mt-symbol-focus\"")
+    assert group_of(svg, "r3").contains("class=\"mt-focus-halo\"")
+    assert svg.contains("#t1 .mt-focus-halo{")
+    assert shows(layout, "案によって変わる箇所")
+}
+
+test "a guessed entity and relation are dashed and explained" {
+    let diagram = fx_receipts(0)?
+    diagram.cases[0].entities[1].basis = .Guess
+    diagram.cases[0].relations[0].basis = .Guess
+    let layout = ErDiagram.layout(diagram, fx_narrow()?)?
+    assert er_clean(layout)
+    let svg = drawn_svg(layout)?
+    assert group_of(svg, "claim").contains("class=\"mt-pane mt-dash\"")
+    assert group_of(svg, "claim").contains("class=\"mt-guess\"")
+    assert group_of(svg, "r1").contains("class=\"mt-flow mt-dash\"")
+    assert shows(layout, "未検証の内容（破線）")
+    assert svg.contains("エンティティ「経費申請」（仮説）")
+}
+
+test "the spoken text of an ER diagram names entities, attributes, keys and both ends" {
+    let diagram = fx_receipts(1)?
+    diagram.focus = [NodeId.new("line")?]
+    let svg = drawn_svg(ErDiagram.layout(diagram, fx_narrow()?)?)?
+    assert svg.contains("ER図。エンティティ「社員」、属性: 社員ID（主キー）、氏名、部署。")
+    assert svg.contains("エンティティ「明細」（注目）、属性: 明細ID（主キー）、申請ID（外部キー）、利用日、金額。")
+    assert svg.contains("明細ID（外部キー）（案によって変わる）、登録日時、表示順（案によって変わる）")
+    assert svg.contains("「社員」（多重度 1）と「経費申請」（多重度 0以上）の関連。")
+    assert svg.contains("「明細」（多重度 1）と「領収書画像」（多重度 0以上）の関連（案によって変わる）。")
+    assert svg.contains("aria-label=\"「経費申請」（多重度 1）と「明細」（多重度 1以上）の関連\"")
+    let single = drawn_svg(ErDiagram.layout(fx_receipts(0)?, fx_narrow()?)?)?
+    assert single.contains("明細ID（外部キー、一意）（案によって変わる）")
+    assert single.contains("「明細」（多重度 1）と「領収書画像」（多重度 0または1）の関連")
+}
+
+test "long names and attribute names fold inside their entity" {
+    let title = "経理が確認を終えた経費申請の明細にひもづく領収書の画像"
+    let name = "紙の領収書を廃棄してよいかを経理が判断した日時と担当者"
+    let latin = "receipt_image_original_file_name_before_upload"
+    let case = ErCase {
+        entities: [
+            fx_er_entity("a", title, [fx_er_attribute(name, [.Primary, .Foreign, .Unique])?, fx_er_attribute(latin, [.Foreign])?])?,
+            fx_er_entity("b", "社員", [])?,
+        ],
+        relations: [fx_er_relation("r", "a", .ZeroMany, "b", .One)?],
+    }
+    let diagram = ErDiagram { cases: [case], shown: 0, focus: [], rows: [fx_er_row("a", name)?] }
+    for width in [320u64, 722] {
+        let layout = ErDiagram.layout(diagram, FigureWidth.new(width)?)?
+        assert er_clean(layout)
+        let card = box_of(layout, .Card, "a")
+        let folded_texts: u64 = 0
+        for text in layout.texts {
+            if text.key != "a" { continue }
+            assert card.encloses(text.frame)
+            if text.lines.len() > 1 { folded_texts += 1 }
+        }
+        assert folded_texts == 3
+        assert shows(layout, name)
+        assert shows(layout, "PK FK 一意")
+    }
+}
+
+test "self references and several relations between two entities stay apart" {
+    let case = ErCase {
+        entities: [fx_er_entity("staff", "社員", [fx_er_attribute("社員ID", [.Primary])?])?, fx_er_entity("claim", "経費申請", [])?],
+        relations: [
+            fx_er_relation("boss", "staff", .ZeroOne, "staff", .ZeroMany)?,
+            fx_er_relation("deputy", "staff", .ZeroOne, "staff", .ZeroOne)?,
+            fx_er_relation("applies", "staff", .One, "claim", .ZeroMany)?,
+            fx_er_relation("approves", "staff", .ZeroOne, "claim", .ZeroMany)?,
+            fx_er_relation("checks", "claim", .ZeroMany, "staff", .One)?,
+            fx_er_relation("revises", "claim", .ZeroOne, "claim", .OneMany)?,
+        ],
+    }
+    let diagram = ErDiagram { cases: [case], shown: 0, focus: [] }
+    for width in [320u64, 722, 1080] {
+        let layout = ErDiagram.layout(diagram, FigureWidth.new(width)?)?
+        assert er_clean(layout)
+        assert joins_its_entities(layout, diagram.cases[0])
+        assert layout.strokes.len() == 6
+    }
+}
+
+priv fn fx_er_crowd(entities: u64, attributes: u64, relations: u64, shape: u64) -> ErDiagram fails { DiagramError } {
+    let case = ErCase { entities: [], relations: [] }
+    for i in 0..entities {
+        let found: Vec<ErAttribute> = []
+        for k in 0..attributes {
+            found.push(fx_er_attribute("項目$k", if k == 0 { [.Primary] } else { [] })?)
+        }
+        case.entities.push(fx_er_entity("e$i", "対象$i", move found)?)
+    }
+    for i in 0..relations {
+        let first: str = if shape == 0 { "e0" } else if shape == 1 { "e${i % entities}" } else { "e${entities / 2}" }
+        let second: str = if shape == 0 {
+            "e${1 + i % (entities - 1)}"
+        } else if shape == 1 {
+            "e${i % entities}"
+        } else if shape == 2 {
+            "e${entities / 2}"
+        } else {
+            "e${(i * 5 + 1) % entities}"
+        }
+        case.relations.push(fx_er_relation("r$i", first, .ZeroOne, second, .ZeroMany)?)
+    }
+    ErDiagram { cases: [case], shown: 0, focus: [] }
+}
+
+test "the largest ER diagrams fit the figure width and keep lines and marks apart" {
+    for shape in 0..4u64 {
+        let diagram = fx_er_crowd(MAX_ER_ENTITIES, MAX_ER_ATTRIBUTES, MAX_ER_RELATIONS, shape)?
+        let layout = ErDiagram.layout(diagram, fx_narrow()?)?
+        assert er_clean(layout)
+        assert layout.canvas.width.value == 722
+        assert joins_its_entities(layout, diagram.cases[0])
+    }
+}
+
+test "twenty relations on two entities keep their marks apart" {
+    for shape in 0..3u64 {
+        let diagram = fx_er_crowd(2, 0, MAX_ER_RELATIONS, shape)?
+        let layout = ErDiagram.layout(diagram, fx_narrow()?)?
+        assert er_clean(layout)
+        assert layout.canvas.width.value == 722
+        assert joins_its_entities(layout, diagram.cases[0])
+    }
+}
+
+priv fn shuffled_er(seed: u64, entities: u64, relations: u64, cases: u64) -> ErDiagram fails { DiagramError } {
+    let multiplicities: [ErMultiplicity; 4] = [.One, .ZeroOne, .OneMany, .ZeroMany]
+    let state = (seed * 2654435761 + 12345) % 2147483648
+    let drawn: Vec<ErCase> = []
+    let changed: Vec<NodeId> = []
+    let rows: Vec<ErRow> = []
+    for c in 0..cases {
+        let case = ErCase { entities: [], relations: [] }
+        for i in 0..entities {
+            state = (state * 1103515245 + 12345) % 2147483648
+            if cases > 1 && i % 7 == c + 2 { continue }
+            let title = if state % 5 == 0 { "経理が確認を終えた経費申請の控え" } else { "明細" }
+            let attributes: Vec<ErAttribute> = []
+            for k in 0..(state / 65536) % 6 {
+                state = (state * 1103515245 + 12345) % 2147483648
+                let name: str = if state % 4 == 0 { "紙の領収書を廃棄した日時$k" } else { "項目$k" }
+                let keys: Vec<ErKey> = []
+                if state / 8 % 3 == 0 { keys.push(.Primary) }
+                if state / 32 % 3 == 0 { keys.push(.Foreign) }
+                if state / 128 % 4 == 0 { keys.push(.Unique) }
+                if state / 512 % 5 == 0 { rows.push(fx_er_row("n$i", name)?) }
+                attributes.push(fx_er_attribute(name, keys)?)
+            }
+            let entity = fx_er_entity("n$i", title, move attributes)?
+            if state / 1024 % 6 == 0 { entity.basis = .Guess }
+            case.entities.push(entity)
+        }
+        let count = case.entities.len()
+        for i in 0..relations {
+            state = (state * 1103515245 + 12345) % 2147483648
+            let from = (state / 65536) % count
+            state = (state * 1103515245 + 12345) % 2147483648
+            let to = (state / 65536) % count
+            let id: str = if i % 2 == 0 { "r$i" } else { "r${c}x$i" }
+            let relation = fx_er_relation(
+                id,
+                case.entities[from].id.text().to_owned(),
+                multiplicities[state / 16 % 4],
+                case.entities[to].id.text().to_owned(),
+                multiplicities[state / 64 % 4],
+            )?
+            if state / 256 % 5 == 0 { changed.push(NodeId.new(relation.id.text().to_owned())?) }
+            case.relations.push(relation)
+        }
+        drawn.push(case)
+    }
+    let focus: Vec<NodeId> = [NodeId.new("n0")?]
+    ErDiagram { cases: drawn, shown: seed % cases, focus: if seed % 3 == 0 { [] } else { focus }, changed, rows }
+}
+
+test "shuffled ER diagrams keep names, lines and marks apart within the figure width" {
+    for seed in 0..120u64 {
+        let entities = 1 + seed % MAX_ER_ENTITIES
+        let diagram = shuffled_er(seed * 3 + 1, entities, seed * 7 % (MAX_ER_RELATIONS + 1), 1)?
+        diagram.focus = []
+        let layout = ErDiagram.layout(diagram, fx_narrow()?)?
+        assert er_clean(layout)
+        assert layout.canvas.width.value == 722
+        assert joins_its_entities(layout, diagram.cases[0])
+    }
+}
+
+test "shuffled ER diagrams with several options stay clean at every width" {
+    for seed in 0..40u64 {
+        let cases = 2 + seed % 2
+        let diagram = shuffled_er(seed, 6 + seed % 6, 4 + seed % 12, cases)?
+        diagram.focus = []
+        for width in [320u64, 500, 722, 1080] {
+            let layout = ErDiagram.layout(diagram, FigureWidth.new(width)?)?
+            assert er_clean(layout)
+            assert joins_its_entities(layout, diagram.cases[diagram.shown])
+            if width == 722 { assert layout.canvas.width.value == 722 }
+        }
+    }
+}
+
+test "an ER diagram is deterministic" {
+    let diagram = shuffled_er(11, 12, 20, 3)?
+    diagram.focus = []
+    assert drawn_svg(ErDiagram.layout(diagram, fx_narrow()?)?)? == drawn_svg(ErDiagram.layout(diagram, fx_narrow()?)?)?
+}
+
+priv fn er_refusal(diagram: ErDiagram) -> Option<DiagramError> fails { DiagramError } {
+    (try ErDiagram.layout(diagram, fx_narrow()?)).err()
+}
+
+test "an ER diagram refuses broken references and too many elements" {
+    let lost = fx_er_pair(.One)?
+    lost.cases[0].relations.push(fx_er_relation("s", "a", .One, "nowhere", .One)?)
+    assert er_refusal(lost)? is .Some(.UnknownEnd { .. })
+    let twice = fx_er_pair(.One)?
+    twice.cases[0].entities.push(fx_er_entity("a", "重複", [])?)
+    assert er_refusal(twice)? is .Some(.DuplicateNode { .. })
+    let shared = fx_er_pair(.One)?
+    shared.cases[0].relations.push(fx_er_relation("a", "a", .One, "b", .One)?)
+    assert er_refusal(shared)? is .Some(.DuplicateEdge { .. })
+    let unfocused = fx_er_pair(.One)?
+    unfocused.focus = [NodeId.new("nowhere")?]
+    assert er_refusal(unfocused)? is .Some(.UnknownFocus { .. })
+    assert er_refusal(fx_er_crowd(MAX_ER_ENTITIES + 1, 0, 0, 1)?)? is .Some(.TooMany { .. })
+    assert er_refusal(fx_er_crowd(2, 0, MAX_ER_RELATIONS + 1, 1)?)? is .Some(.TooMany { .. })
+    assert er_refusal(fx_er_crowd(1, MAX_ER_ATTRIBUTES + 1, 0, 1)?)? is .Some(.TooMany { .. })
+}
+
+test "an empty ER diagram and lone entities are drawn" {
+    let empty = ErDiagram { cases: [ErCase { entities: [], relations: [] }], shown: 0, focus: [] }
+    assert figure_clean(ErDiagram.layout(empty, fx_narrow()?)?)
+    let lone = ErDiagram.layout(fx_er_crowd(7, 0, 0, 1)?, fx_narrow()?)?
+    assert er_clean(lone)
+    assert lone.canvas.width.value == 722
+}

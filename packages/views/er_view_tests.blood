@@ -1,0 +1,90 @@
+namespace maat.views
+
+priv const ER_CORE: str = "requirement close \"経費を会計に反映したい\" {\n}\n\nquestion link \"連携方法をどれにするか\" {\n  requirement close\n  option csv \"CSVの手渡し\"\n  option api \"API連携\"\n}\n"
+
+priv const ER_FIGURE: str = "figures\ner claims \"経費のデータ\" {\n  compare link\n  focus employee\n  entity employee \"社員\" {\n    attribute \"社員ID\" pk\n  }\n  entity claim \"経費申請\" {\n    attribute \"申請ID\" pk\n    attribute \"社員ID\" fk\n  }\n  relation files employee one claim zero-many\n  variant csv {\n    entity claim \"経費申請\" {\n      attribute \"申請ID\" pk\n      attribute \"社員ID\" fk\n      attribute \"出力日\"\n    }\n    entity export \"出力履歴\" {\n      attribute \"履歴ID\" pk\n    }\n    relation exported claim one export zero-many\n  }\n  variant api {\n    entity claim \"経費申請\" {\n      attribute \"申請ID\" pk\n      attribute \"社員ID\" fk\n      attribute \"連携状態\"\n    }\n    entity sync \"連携記録\" {\n      attribute \"記録ID\" pk\n    }\n    relation synced claim one sync one-many\n  }\n}\n"
+
+priv fn er_workspace(figures: str) -> maat.workspace.Workspace fails { maat.workspace.SourceFault } {
+    let sources = maat.history.Sources.new(
+        maat.dsl.lexer.Source.from_str(ER_CORE),
+        maat.dsl.lexer.Source.from_str(""),
+        maat.dsl.lexer.Source.from_str(""),
+        maat.dsl.lexer.Source.from_str(figures),
+    )
+    let manuscript = maat.workspace.Manuscript.read(sources)?
+    manuscript.workspace().to_owned()
+}
+
+priv fn er_drawn(option: Option<str>) -> FigureDrawing
+    fails { maat.workspace.SourceFault, maat.figure.InvalidFigureId, maat.core.InvalidId, maat.diagram.DiagramError, ViewError }
+{
+    let wanted: Option<maat.core.OptionId> = .None
+    if option is .Some(raw) { wanted = .Some(maat.core.OptionId.parse(raw)?) }
+    let prefix = maat.diagram.IdPrefix.new("figure")?
+    figure_drawing(er_workspace(ER_FIGURE)?, maat.figure.FigureId.parse("claims")?, [], wanted, 732, prefix)?
+}
+
+priv fn er_group_has(svg: str, id: str, part: str) -> bool {
+    let parts = svg.split("data-id=\"$id\"")
+    parts.len() > 1 && parts[1].split("</g>")[0].contains(part)
+}
+
+test "an ER diagram draws the chosen option and highlights the entities, relations and rows that vary" {
+    let csv = er_drawn(.None)?
+    let .Some(comparison) = csv.comparison else { assert false; return }
+    assert comparison.shown.as_str() == "csv"
+    let svg = csv.svg.text()
+    assert svg.contains("ER図")
+    assert svg.contains("エンティティ: 社員（仮説）（注目）。属性: 社員ID（主キー）")
+    assert svg.contains("エンティティ: 経費申請（仮説）。属性: 申請ID（主キー）、社員ID（外部キー）、出力日（案によって変わる）")
+    assert svg.contains("エンティティ: 出力履歴（仮説）（案によって変わる）")
+    assert svg.contains("「経費申請」（多重度 1）と「出力履歴」（多重度 0以上）の関連（仮説）（案によって変わる）")
+    assert svg.contains("class=\"mt-card-item mt-er-entity\" data-id=\"claim\"")
+    assert er_group_has(csv.svg.text(), "claim", "class=\"mt-changed-pane\"")
+    assert !er_group_has(csv.svg.text(), "employee", "mt-changed-pane")
+    assert svg.contains("class=\"mt-changed-flow")
+    assert !svg.contains("連携記録")
+    assert csv.absent == ["連携記録", "経費申請と連携記録の関連", "経費申請の連携状態"]
+    let api = er_drawn(.Some("api"))?
+    assert api.svg.text().contains("連携記録")
+    assert api.absent == ["出力履歴", "経費申請と出力履歴の関連", "経費申請の出力日"]
+}
+
+test "the sizes the domain accepts match what an ER diagram can draw" {
+    let limits: [(u64, u64, u64); 6] = [
+        (maat.diagram.MAX_ER_ENTITIES, 0, 0),
+        (maat.diagram.MAX_ER_ENTITIES + 1, 0, 0),
+        (2, maat.diagram.MAX_ER_RELATIONS, 0),
+        (2, maat.diagram.MAX_ER_RELATIONS + 1, 0),
+        (1, 0, maat.diagram.MAX_ER_ATTRIBUTES),
+        (1, 0, maat.diagram.MAX_ER_ATTRIBUTES + 1),
+    ]
+    for i in 0..6 {
+        let (entities, relations, attributes) = limits[i]
+        let drawable = i % 2 == 0
+        let text = "figures\ner wide \"多い\" {\n"
+        for n in 0..entities {
+            text.push("  entity e$n \"対象\" {\n")
+            for a in 0..attributes { text.push("    attribute \"項目$a\" pk\n") }
+            text.push("  }\n")
+        }
+        for n in 0..relations { text.push("  relation r$n e0 one e1 zero-many\n") }
+        text.push("}\n")
+        let workspace = er_workspace(text)?
+        assert workspace.inconsistencies().is_empty() == drawable
+        let prefix = maat.diagram.IdPrefix.new("figure")?
+        let drawn = try figure_drawing(workspace, maat.figure.FigureId.parse("wide")?, [], .None, 732, prefix)
+        assert drawn.is_ok() == drawable
+    }
+}
+
+test "the list of inconsistencies names repeated attributes and entities without their keys" {
+    let figures = "figures\ner claims \"経費のデータ\" {\n  entity claim \"経費申請\" {\n    attribute \"社員ID\" fk\n    attribute \"社員ID\"\n  }\n}\n"
+    let .Listing(entries) = (inconsistencies(er_workspace(figures)?)?) else { assert false; return }
+    let details: Vec<str> = [e.detail.clone() for e in entries if e.title == "エンティティの定義に不整合がある図: 経費のデータ"]
+    assert details == [
+        "エンティティ claim の属性名「社員ID」が重複しています。属性名を変更してください",
+        "エンティティ「経費申請」（claim）に主キーがありません。主キーの属性を指定してください",
+        "エンティティ「経費申請」（claim）に外部キーがありますが、関連がありません。参照先との関連を追加してください",
+    ]
+}

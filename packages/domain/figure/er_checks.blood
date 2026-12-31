@@ -1,0 +1,176 @@
+namespace maat.figure
+
+@derive(std.Eq, std.Show)
+pub enum ErFault {
+    RepeatedAttribute { entity: FigureItemId, name: maat.core.DisplayName },
+    NoPrimaryKey { entity: FigureItemId, name: maat.core.DisplayName },
+    UnrelatedForeignKey { entity: FigureItemId, name: maat.core.DisplayName },
+}
+
+@derive(std.Eq, std.Show)
+pub struct DataModel {
+    pub figure: FigureId
+    pub title: maat.core.DisplayName
+    pub options: Vec<maat.core.OptionId>
+    pub fault: ErFault
+}
+
+priv struct ErCase {
+    option: Option<maat.core.OptionId>
+    er: Er
+}
+
+pub fn Figure.require_distinct_attributes(figure: Figure) fails { FigureViolation } {
+    let .Er(er) = figure.content else { return }
+    for found in er_written_cases(er) {
+        for fault in repeated_attributes(found.er) {
+            let .RepeatedAttribute { entity, name } = fault else { continue }
+            fail .DataModel {
+                figure: figure.id.clone(),
+                option: found.option.clone(),
+                defect: .RepeatedAttribute { entity: entity.clone(), name: name.clone() },
+            }
+        }
+    }
+}
+
+pub fn Figure.data_model_faults(figure: Figure, offered: Vec<maat.core.OptionId>) -> Vec<DataModel> {
+    let .Er(er) = figure.content else { return [] }
+    let found: Vec<DataModel> = []
+    for written in er_written_cases(er) {
+        for fault in repeated_attributes(written.er) { er_noted(mut found, figure, written.option, fault) }
+    }
+    let shown: Vec<ErCase> = [ErCase { option: .Some(o.clone()), er: applied_er(er, .Some(o.clone())) } for o in offered]
+    if shown.is_empty() { shown.push(ErCase { option: .None, er: applied_er(er, .None) }) }
+    for case in shown {
+        for fault in unkeyed(case.er) { er_noted(mut found, figure, case.option, fault) }
+    }
+    found
+}
+
+priv fn er_written_cases(er: Er) -> Vec<ErCase> {
+    let found: Vec<ErCase> = [ErCase { option: .None, er: applied_er(er, .None) }]
+    for variant in er.variants {
+        found.push(ErCase { option: .Some(variant.option.clone()), er: applied_er(er, .Some(variant.option.clone())) })
+    }
+    found
+}
+
+priv fn er_noted(mut found: Vec<DataModel>, figure: Figure, option: Option<maat.core.OptionId>, fault: ErFault) {
+    for i in 0..found.len() {
+        if found[i].fault != fault { continue }
+        if option is .Some(chosen) && !found[i].options.is_empty() { found[i].options.push(chosen.clone()) }
+        return
+    }
+    let options: Vec<maat.core.OptionId> = []
+    if option is .Some(chosen) { options.push(chosen.clone()) }
+    found.push(DataModel { figure: figure.id.clone(), title: figure.title.clone(), options, fault: fault.clone() })
+}
+
+priv fn repeated_attributes(er: Er) -> Vec<ErFault> {
+    let found: Vec<ErFault> = []
+    for entity in er.entities {
+        let seen: Vec<maat.core.DisplayName> = []
+        for attribute in entity.attributes {
+            if seen.contains(attribute.name) {
+                let fault: ErFault = .RepeatedAttribute { entity: entity.id.clone(), name: attribute.name.clone() }
+                if !found.contains(fault) { found.push(fault) }
+            }
+            seen.push(attribute.name.clone())
+        }
+    }
+    found
+}
+
+priv fn unkeyed(er: Er) -> Vec<ErFault> {
+    let found: Vec<ErFault> = []
+    for entity in er.entities {
+        if !entity.attributes.is_empty() && !entity.attributes.any({ a => a.marks.contains(.Primary) }) {
+            found.push(.NoPrimaryKey { entity: entity.id.clone(), name: entity.name.clone() })
+        }
+        let related = er.relations.any({ r => r.first.entity == entity.id || r.second.entity == entity.id })
+        if !related && entity.attributes.any({ a => a.marks.contains(.Foreign) }) {
+            found.push(.UnrelatedForeignKey { entity: entity.id.clone(), name: entity.name.clone() })
+        }
+    }
+    found
+}
+
+priv fn er_item_ids(er: Er) -> Vec<FigureItemId> {
+    let ids: Vec<FigureItemId> = [e.id.clone() for e in er.entities]
+    for relation in er.relations { ids.push(relation.id.clone()) }
+    let added: Vec<FigureItemId> = []
+    for variant in er.variants {
+        for entity in variant.entities {
+            if !ids.contains(entity.id) && !added.contains(entity.id) { added.push(entity.id.clone()) }
+        }
+        for relation in variant.relations {
+            if !ids.contains(relation.id) && !added.contains(relation.id) { added.push(relation.id.clone()) }
+        }
+    }
+    for id in added { ids.push(id.clone()) }
+    ids
+}
+
+priv fn require_er(figure: FigureId, er: Er) fails { FigureViolation } {
+    require_er_ends(figure, .None, er.entities, er.relations)?
+}
+
+priv fn require_er_ends(
+    figure: FigureId,
+    option: Option<maat.core.OptionId>,
+    entities: Vec<ErEntity>,
+    relations: Vec<ErRelation>,
+) fails { FigureViolation } {
+    for relation in relations {
+        for end in [relation.first.entity.clone(), relation.second.entity.clone()] {
+            if !entities.any({ e => e.id == end }) {
+                fail .DataModel {
+                    figure: figure.clone(),
+                    option: option.clone(),
+                    defect: .UnknownEnd { relation: relation.id.clone(), end: end.clone() },
+                }
+            }
+        }
+    }
+}
+
+priv fn require_er_variants(figure: FigureId, er: Er) fails { FigureViolation } {
+    require_er_unmixed(figure, er)?
+    let body: Vec<FigureItemId> = [e.id.clone() for e in er.entities]
+    for relation in er.relations { body.push(relation.id.clone()) }
+    for variant in er.variants {
+        let touched: Vec<FigureItemId> = []
+        for id in variant.drop {
+            require_untouched(figure, variant.option, touched, id)?
+            if !body.contains(id) {
+                fail .DataModel { figure: figure.clone(), option: .Some(variant.option.clone()), defect: .UnknownDrop(id.clone()) }
+            }
+            touched.push(id.clone())
+        }
+        for entity in variant.entities {
+            require_untouched(figure, variant.option, touched, entity.id)?
+            touched.push(entity.id.clone())
+        }
+        for relation in variant.relations {
+            require_untouched(figure, variant.option, touched, relation.id)?
+            touched.push(relation.id.clone())
+        }
+        let shown = applied_er(er, .Some(variant.option.clone()))
+        require_er_ends(figure, .Some(variant.option.clone()), shown.entities, shown.relations)?
+    }
+}
+
+priv fn require_er_unmixed(figure: FigureId, er: Er) fails { FigureViolation } {
+    let entities: Vec<FigureItemId> = [e.id.clone() for e in er.entities]
+    for variant in er.variants {
+        for entity in variant.entities { entities.push(entity.id.clone()) }
+    }
+    let relations: Vec<FigureItemId> = [r.id.clone() for r in er.relations]
+    for variant in er.variants {
+        for relation in variant.relations { relations.push(relation.id.clone()) }
+    }
+    for id in relations {
+        if entities.contains(id) { fail .DataModel { figure: figure.clone(), option: .None, defect: .MixedId(id.clone()) } }
+    }
+}

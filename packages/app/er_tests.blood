@@ -1,0 +1,117 @@
+namespace maat.app
+
+priv const ER_CORE: str = "requirement lend \"貸出を記録したい\" {\n}\n\nquestion record \"延長の記録方法をどれにするか\" {\n  requirement lend\n  option column \"貸出に回数を持つ\"\n  option table \"延長を別に記録\"\n  evidence log \"窓口の聞き取り\"\n}\n"
+
+priv const ER_HEAD: str = "figures\n\ner library \"貸出のデータ\" {\n  compare record\n"
+
+priv const ER_BODY: str = "  entity member \"会員\" {\n    attribute \"会員番号\" pk\n    guess\n  }\n  entity loan \"貸出\" {\n    attribute \"貸出番号\" pk\n    attribute \"会員番号\" fk\n    evidence log\n  }\n  relation borrows member one loan zero-many {\n    guess\n  }\n"
+
+priv const ER_VARIANTS: str = "  variant column {\n    entity loan \"貸出\" {\n      attribute \"貸出番号\" pk\n      attribute \"会員番号\" fk\n      attribute \"延長回数\"\n      guess\n    }\n  }\n  variant table {\n    entity extension \"延長\" {\n      attribute \"延長番号\" pk\n      attribute \"貸出番号\" fk\n      guess\n    }\n    relation extends loan one extension zero-many {\n      guess\n    }\n  }\n}\n"
+
+priv fn er_read(figures: str) -> maat.workspace.Manuscript fails { maat.workspace.SourceFault } {
+    let sources = maat.history.Sources.new(
+        maat.dsl.lexer.Source.from_str(ER_CORE),
+        maat.dsl.lexer.Source.from_str(""),
+        maat.dsl.lexer.Source.from_str(""),
+        maat.dsl.lexer.Source.from_str(figures),
+    )
+    maat.workspace.Manuscript.read(sources)?
+}
+
+priv fn er_workspace(figures: str) -> maat.workspace.Workspace fails { maat.workspace.SourceFault } {
+    let manuscript = er_read(figures)?
+    manuscript.workspace().to_owned()
+}
+
+priv fn er_figure(figures: str) -> maat.figure.Figure fails { maat.workspace.SourceFault, maat.figure.InvalidFigureId, NotFound } {
+    let workspace = er_workspace(figures)?
+    let .Some(found) = workspace.figures().figure(maat.figure.FigureId.parse("library")?) else { fail NotFound {} }
+    found.clone()
+}
+
+priv fn er_added(figures: str) -> Option<str>
+    fails { maat.workspace.SourceFault, maat.figure.InvalidFigureId, maat.workspace.ChangeSetRefusal, maat.core.BlankText, NotFound }
+{
+    let figure = er_figure(figures)?
+    let reason = maat.core.Prose.parse("追加する")?
+    let change = maat.workspace.ChangeSet.new([.AddFigure(figure)], reason.clone(), reason)?
+    let empty = er_workspace("")?
+    let refusal = (try empty.apply(change, maat.core.Timestamp.from_millis(1))).err()
+    let .Some(found) = refusal else { return .None }
+    let .Figures(violation) = found.fault else { fail NotFound {} }
+    .Some(figure_violation_text(violation))
+}
+
+priv fn er_refused_text(figures: str) -> str fails { NotFound } {
+    let outcome = try er_read(figures)
+    let .Some(fault) = outcome.err() else { fail NotFound {} }
+    let .Figures(violation) = fault.reason else { fail NotFound {} }
+    figure_violation_text(violation)
+}
+
+test "a repeated attribute name is refused when added and listed for a saved file" {
+    let repeated = ER_VARIANTS.replace("attribute \"延長回数\"", "attribute \"貸出番号\"")
+    let body = "figures\ner library \"貸出のデータ\" {\n${ER_BODY.replace("attribute \"会員番号\" fk", "attribute \"貸出番号\" fk")}}\n"
+    let message = "エンティティ loan の属性名「貸出番号」が重複しています。属性名は同じエンティティの中で重複させないでください"
+    let .Some(in_body) = er_added(body)? else { assert false; return }
+    assert in_body == "図 library では、$message"
+    let text = "$ER_HEAD$ER_BODY$repeated"
+    let .Some(in_variant) = er_added(text)? else { assert false; return }
+    assert in_variant == "図 library の選択肢 column の差分では、$message"
+    let found = [inconsistency_text(i) for i in er_workspace(text)?.inconsistencies()]
+    assert found == ["図 library の選択肢 column では、$message"]
+    assert er_added("$ER_HEAD$ER_BODY$ER_VARIANTS")?.is_none()
+}
+
+test "an entity without a primary key and an unrelated foreign key are listed without refusing the diagram" {
+    let text = "figures\ner library \"貸出\" {\n  entity loan \"貸出\" {\n    attribute \"会員番号\" fk\n  }\n}\n"
+    let found = [inconsistency_text(i) for i in er_workspace(text)?.inconsistencies()]
+    assert found == [
+        "図 library では、エンティティ loan に主キーがありません。主キーの属性に pk を指定してください",
+        "図 library では、エンティティ loan には外部キーがありますが、関連がありません。参照先のエンティティとの関連を追加してください",
+    ]
+    assert er_added(text)?.is_none()
+}
+
+test "a relation to a missing entity and a mismatched difference are explained" {
+    let body = er_refused_text("$ER_HEAD$ER_BODY  relation r9 member one ghost one\n$ER_VARIANTS")?
+    assert body == "図 library では、関連 r9 の端 ghost がありません。関連の両端には表示するエンティティの識別子を指定してください"
+    let variant = er_refused_text("$ER_HEAD$ER_BODY${ER_VARIANTS.replace("loan one extension", "ghost one extension")}")?
+    assert variant.contains("図 library の選択肢 table の差分では、関連 extends の端 ghost がありません")
+    let dropped = er_refused_text("$ER_HEAD$ER_BODY${ER_VARIANTS.replace("  variant table {\n", "  variant table {\n    drop ghost\n")}")?
+    assert dropped.contains("drop の ghost が本体にありません")
+    let mixed = er_refused_text("$ER_HEAD$ER_BODY${ER_VARIANTS.replace("relation extends", "relation loan")}")?
+    assert mixed.contains("識別子 loan がエンティティと関連の両方に使われています")
+}
+
+test "an ER diagram over the limits is reported" {
+    let text = "figures\ner library \"貸出\" {\n"
+    for i in 0..13 { text.push("  entity e$i \"項目\"\n") }
+    text.push("}\n")
+    let figure = er_figure(text)?
+    assert (try figure.require_drawable()).is_err()
+    assert range_fault_text(figure.range_faults()[0]) == "エンティティは12件までです"
+    let wide = "figures\ner library \"貸出\" {\n  entity loan \"貸出\" {\n"
+    for i in 0..21 { wide.push("    attribute \"属性$i\" pk\n") }
+    wide.push("  }\n}\n")
+    let crowded = er_figure(wide)?
+    assert range_fault_text(crowded.range_faults()[0]) == "1つのエンティティの属性は20件までです"
+}
+
+test "an option that an ER diagram compares cannot be removed" {
+    let workspace = er_workspace("$ER_HEAD$ER_BODY$ER_VARIANTS")?
+    let question = maat.core.QuestionId.parse("record")?
+    let reason = maat.core.Prose.parse("整理")?
+    let remove: maat.workspace.Operation = .RemoveAlternative { question, alternative: maat.core.OptionId.parse("table")? }
+    let change = maat.workspace.ChangeSet.new([remove], reason.clone(), reason.clone())?
+    let .Some(refusal) = (try workspace.apply(change, maat.core.Timestamp.from_millis(1))).err() else { assert false; return }
+    let .Figures(violation) = refusal.fault else { assert false; return }
+    assert figure_violation_text(violation).contains("選択肢 table は図 library が参照しているため削除できません")
+}
+
+test "the instructions tell when to choose an ER diagram and how to write it" {
+    let text = instructions()
+    for expected in ["データの項目と関連や多重度を決める論点は ER図にします", "compare を指定できるのは blueprint と dfd と er と scenario だけです", "replace_er", "本体と同じ id のエンティティは、エンティティ全体を置き換えます。変わらない属性と根拠も含めて全て書きます。"] {
+        assert text.contains(expected)
+    }
+}

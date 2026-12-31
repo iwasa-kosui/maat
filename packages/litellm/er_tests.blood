@@ -1,0 +1,58 @@
+namespace maat.litellm
+
+priv const PROPOSED_ER: str = r#"{"reason":"r","operations":[{"op":"add_er","er":{"id":"library","title":"貸出のデータ","compare":"record","entities":[{"id":"member","name":"会員","attributes":[{"name":"会員番号","pk":true,"fk":false},{"name":"氏名"}]},{"id":"loan","name":"貸出","attributes":[{"name":"会員番号","unique":true,"fk":true,"pk":true}],"source":"窓口の聞き取り"}],"relations":[{"id":"borrows","first":"member","first_multiplicity":"one","second":"loan","second_multiplicity":"zero-many"}],"variants":[{"option_id":"column","entities":[{"id":"loan","name":"貸出記録"}]},{"option_id":"table","drop":["member"],"entities":[{"id":"extension","name":"延長"}],"relations":[{"id":"extends","first":"loan","first_multiplicity":"zero-one","second":"extension","second_multiplicity":"one-many"}]}]}}]}"#
+
+priv fn er_explained(arguments: str) -> str fails { NotFound } {
+    let .Unreadable { detail, .. } = request_of("propose_changes", arguments) else { fail NotFound {} }
+    detail.clone()
+}
+
+test "an ER diagram is converted with its entities, relations and differences" {
+    let .Propose { operations, .. } = request_of("propose_changes", PROPOSED_ER) else { assert false; return }
+    let .AddFigure(figure) = operations[0] else { assert false; return }
+    assert figure.comparison().to_owned() == .Some(maat.core.QuestionId.parse("record")?)
+    let .Er(er) = figure.content() else { assert false; return }
+    assert er.entities[0].attributes[0].marks == [.Primary]
+    assert er.entities[0].attributes[1].marks.is_empty()
+    assert er.entities[1].attributes[0].marks == [.Primary, .Foreign, .Unique]
+    assert er.entities[0].grounding == .Guess
+    assert er.entities[1].grounding == .Source(maat.core.Prose.parse("窓口の聞き取り")?)
+    assert er.relations[0].first.entity.as_str() == "member"
+    assert er.relations[0].first.multiplicity == .One
+    assert er.relations[0].second.multiplicity == .ZeroMany
+    assert er.variants.len() == 2
+    assert er.variants[1].drop[0].as_str() == "member"
+    assert er.variants[1].relations[0].first.multiplicity == .ZeroOne
+    assert er.variants[1].relations[0].second.multiplicity == .OneMany
+    let replaced = request_of("propose_changes", PROPOSED_ER.replace("add_er", "replace_er"))
+    let .Unreadable { detail, .. } = replaced else { assert false; return }
+    assert detail.contains("focus, elements, requirements")
+}
+
+test "an ER diagram that cannot be converted is explained" {
+    for (from, to, expected) in [
+        ("\"first_multiplicity\":\"one\"", "\"first_multiplicity\":\"many\"", "first_multiplicity が不正です"),
+        ("\"second_multiplicity\":\"zero-many\"", "\"second_multiplicity\":\"n\"", "second_multiplicity が不正です"),
+        ("\"second\":\"loan\"", "\"second\":\"ghost\"", "図 library では、関連 borrows の端 ghost がありません"),
+        ("\"drop\":[\"member\"]", "\"drop\":[\"ghost\"]", "drop の ghost が本体にありません"),
+        ("\"id\":\"extends\"", "\"id\":\"loan\"", "識別子 loan がエンティティと関連の両方に使われています"),
+        ("\"compare\":\"record\",", "", "図 library には差分がありますが、compare がありません"),
+    ] {
+        let detail = er_explained(PROPOSED_ER.replace(from, to))?
+        assert detail.contains(expected)
+    }
+}
+
+test "the schema of an ER diagram offers the multiplicities, the key marks and the differences" {
+    let added = operation_schema(.AddEr)
+    assert added.contains("\"enum\":[\"one\",\"zero-one\",\"one-many\",\"zero-many\"]")
+    assert added.contains("\"required\":[\"id\",\"title\",\"entities\",\"relations\"]")
+    assert added.contains("\"pk\":{\"type\":\"boolean\"")
+    assert added.contains("\"variants\":{\"type\":\"array\"")
+    assert operation_schema(.ReplaceEr).contains("replace_er")
+    for schema in [added, operation_schema(.ReplaceEr)] {
+        assert schema.contains("本体と同じ id のエンティティはエンティティ全体を置き換えるので、変わらない属性と根拠も含めて全て書く")
+        assert schema.contains("選択肢ごとの差分。変わるエンティティと関連だけを書く。")
+    }
+    assert tools_json(maat.app.ToolKind.all()).contains("add_er")
+}
