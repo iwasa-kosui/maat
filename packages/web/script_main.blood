@@ -5,7 +5,7 @@ import { icon, render } from "./dom.js";
 import { fit, highlight, renderHead, renderReview, renderStage } from "./center.js";
 import { renderCard, renderHistory, renderRecords } from "./chat.js";
 import { renderUnsent } from "./unsent.js";
-import { confirms, focusModel, holding, identityOf, INLINE, outsideOf, place, priorOf, renderDrafts, renderFocus, renderHeld, subjectOf, unplace } from "./focus.js";
+import { confirms, focusModel, holding, identityOf, INLINE, outsideOf, place, priorOf, renderDrafts, renderFocus, renderHeld, subjectOf, superseded, unplace } from "./focus.js";
 import { accept, canCancel, canDecide, canSend, canType, discard, dispatch, factsOf, finish, halt, idle, reject, resend, startEdit, stopEdit } from "./delivery.js";
 import { heading, renderList, renderMenu, renderPhases } from "./menu.js";
 import { editOf, reviewDrafts } from "./review.js";
@@ -14,7 +14,7 @@ import { planActions, renderPlanHead, renderPlanNotices, renderPlanStage, startP
 
 const $ = (id) => document.getElementById(id);
 const PAGES = ["questions", "constraints", "models", "phase", "records", "history"];
-const CLOSED_REVIEWS = "maat.closedReviews";
+const CLOSED_QUESTIONS = "maat.closedQuestions";
 const CLOSED_LIMIT = 50;
 let state = null;
 let plan = null;
@@ -33,25 +33,30 @@ let alerted = { source: null, at: 0 };
 
 const silent = (reply = 0) => ({ reply, seq: 0, text: "", held: new Map() });
 
-function storedReviews() {
+function storedClosed() {
   try {
-    const found = JSON.parse(sessionStorage.getItem(CLOSED_REVIEWS));
+    const found = JSON.parse(sessionStorage.getItem(CLOSED_QUESTIONS));
     return new Set(found.filter((key) => typeof key === "string").slice(-CLOSED_LIMIT));
   } catch {
     return new Set();
   }
 }
 
-function closeReviewOf(key) {
-  ui.closedReviews.delete(key);
-  ui.closedReviews.add(key);
-  const kept = [...ui.closedReviews].slice(-CLOSED_LIMIT);
-  ui.closedReviews = new Set(kept);
+function closeQuestion(key) {
+  ui.closedQuestions.delete(key);
+  ui.closedQuestions.add(key);
+  const kept = [...ui.closedQuestions].slice(-CLOSED_LIMIT);
+  ui.closedQuestions = new Set(kept);
   try {
-    sessionStorage.setItem(CLOSED_REVIEWS, JSON.stringify(kept));
+    sessionStorage.setItem(CLOSED_QUESTIONS, JSON.stringify(kept));
   } catch {
     return;
   }
+}
+
+function closeOutsideQuestion(posed) {
+  closeQuestion(posed);
+  if (!state.conversation.length) ui.heard = false;
 }
 
 const ui = {
@@ -79,7 +84,7 @@ const ui = {
   dismissed: false,
   confirm: null,
   review: null,
-  closedReviews: storedReviews(),
+  closedQuestions: storedClosed(),
   emptied: false,
   taken: null,
   redrafted: null,
@@ -199,22 +204,22 @@ function adopt(agent) {
 
 // 案を1件破棄すると確認の論点は答えられなくなるので、開いた確認は画面の側で保持する
 function focused() {
-  if (ui.review && ui.review.subject !== subjectOf(state, ui)) {
+  const outside = outsideOf(state, ui);
+  if (ui.review && superseded(ui.review, outside, state.focus.asked)) {
     ui.review = null;
     ui.discarding = null;
     ui.later.clear();
     ui.faults.clear();
   }
-  const outside = outsideOf(state, ui);
   const asked = outside || state.focus.asked;
   const rested = !state.agent.busy && ui.delivery.kind !== "sending";
   // 別のセッションからの確認はチャット履歴にないので、外部の論点から一覧を開く
-  if (rested && !ui.review && asked?.review && (outside || asked.open) && !ui.closedReviews.has(identityOf(asked))) {
+  if (rested && !ui.review && asked?.review && (outside || asked.open) && !ui.closedQuestions.has(identityOf(asked))) {
     const key = identityOf(asked);
-    ui.review = { origin: outside ? "session" : "asked", key, subject: key, said: outside?.said, posed: outside?.posed, headline: asked.question, ids: asked.review.drafts, next: asked.review.next };
+    ui.review = { origin: outside ? "session" : "asked", key, subject: key, said: outside?.said, outside: outside?.posed, posed: outside?.posed, headline: asked.question, ids: asked.review.drafts, next: asked.review.next };
   }
   if (ui.review && !reviewDrafts(state, ui.review).length) {
-    if (ui.review.origin === "session") closeReviewOf(ui.review.key);
+    if (ui.review.origin === "session") closeQuestion(ui.review.key);
     ui.review = null;
     ui.emptied = true;
   }
@@ -607,7 +612,6 @@ async function operate(path, body, settles = true, refused = () => {}) {
 async function send(text, previous, posed) {
   if (!text.trim()) return false;
   const shown = previous === undefined ? focusModel(state, ui).asked : previous;
-  // 別のセッションの論点に答える場合は、サーバーが論点をチャット履歴に残す
   const message = { body: text, conversation: state.conversation_id, posed: posed ?? shown?.posed ?? ui.review?.posed ?? "" };
   return transmit(dispatch(ui.delivery, facts(), message, shown));
 }
@@ -846,16 +850,23 @@ const actions = {
   },
   openDrafts() {
     const asked = state.focus.asked?.open && state.focus.asked.review ? state.focus.asked : null;
-    ui.review = { origin: "footer", key: asked?.key || "", subject: subjectOf(state, ui), headline: "決定案の確認", ids: null, next: asked?.review.next || "" };
+    const shown = outsideOf(state, ui);
+    ui.review = { origin: "footer", key: asked?.key || "", subject: subjectOf(state, ui), outside: shown?.posed, posed: shown?.review ? shown.posed : undefined, headline: "決定案の確認", ids: null, next: asked?.review.next || "" };
     ui.confirm = null;
     refresh().then(() => $("asked")?.focus({ preventScroll: true }));
   },
   async closeReview() {
-    if (ui.review?.key) closeReviewOf(ui.review.key);
+    if (ui.review?.origin === "session") closeOutsideQuestion(ui.review.key);
+    else if (ui.review?.key) closeQuestion(ui.review.key);
     ui.review = null;
     ui.discarding = null;
     ui.later.clear();
     ui.faults.clear();
+    await refresh();
+    ($("asked") || $("message")).focus({ preventScroll: true });
+  },
+  async closeOutside(posed) {
+    closeOutsideQuestion(posed);
     await refresh();
     ($("asked") || $("message")).focus({ preventScroll: true });
   },
@@ -908,7 +919,7 @@ const actions = {
       ui.edits.delete(draft.question);
       forgetReasons(ui, draft.question);
     }
-    if (review.key) closeReviewOf(review.key);
+    if (review.key) closeQuestion(review.key);
     ui.review = null;
     ui.later.clear();
     const what = drafts.length <= 3 ? drafts.map((draft) => `「${draft.title}」`).join("") : `${drafts.length}件の論点`;

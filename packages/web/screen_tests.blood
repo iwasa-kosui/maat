@@ -4,10 +4,11 @@ priv const SCREEN_STUB: str = r##"
 import fs from "node:fs";
 
 const NAME = process.argv[2];
-const SESSION = `session-${NAME === "reloaded" ? "closing" : NAME}.json`;
+const RELOADS = { reloaded: "closing", redismissed: "dismissing", redismissedUnset: "unset" };
+const SESSION = `session-${RELOADS[NAME] || NAME}.json`;
 const stored = new Map(fs.existsSync(SESSION) ? Object.entries(JSON.parse(fs.readFileSync(SESSION, "utf8"))) : []);
-if (NAME === "unreadable") stored.set("maat.closedReviews", "{");
-if (NAME === "overflowing") stored.set("maat.closedReviews", JSON.stringify(Array.from({ length: 100 }, (_, i) => "old" + i)));
+if (NAME === "unreadable") stored.set("maat.closedQuestions", "{");
+if (NAME === "overflowing") stored.set("maat.closedQuestions", JSON.stringify(Array.from({ length: 100 }, (_, i) => "old" + i)));
 const storage = {
   getItem: (key) => stored.get(key) ?? null,
   setItem: (key, value) => { stored.set(key, String(value)); fs.writeFileSync(SESSION, JSON.stringify(Object.fromEntries(stored))); },
@@ -174,14 +175,17 @@ const server = {
   asked: null,
   drafts: [],
   busy: false,
+  configured: true,
+  questions: [],
+  resume: null,
   version: 1,
 };
 
 const workspace = () => ({
-  project: "図書館", version: server.version, questions: [], question: null, elements: [], inconsistencies: 0,
+  project: "図書館", version: server.version, questions: server.questions, question: null, elements: [], inconsistencies: 0,
   conversation: [], conversation_id: "main", changes: [], figures: [], constraints: [], rulings: [],
-  agent: { configured: true, hint: "", busy: server.busy, draft: "", failure: "", reply: 0, fragments: 0, unrecorded: [], answering: "", held: "" },
-  focus: { phase: "", phases: [], held: [], asked: server.asked, resume: null, drafts: server.drafts },
+  agent: { configured: server.configured, hint: "", busy: server.busy, draft: "", failure: "", reply: 0, fragments: 0, unrecorded: [], answering: "", held: "" },
+  focus: { phase: "", phases: [], held: [], asked: server.asked, resume: server.resume, drafts: server.drafts },
   posed: server.posed,
 });
 
@@ -247,6 +251,70 @@ async function offer(notice) {
   const { said, ...sent } = notice;
   await emit("said", { text: said });
   await emit("asked", sent);
+}
+
+const unposed = (extra) => ({ ...extra, said: undefined, posed: undefined, key: "r1", open: true });
+const drafts = [draft, { ...draft, question: "other", title: "別の論点" }, { ...draft, question: "third", title: "残す論点" }];
+const listed = () => drafts.map((one) => one.question).filter((id) => byKey("later:" + id)).join();
+const followUp = () => server.posts.find((post) => post.route === "/api/messages")?.body;
+
+async function keptList(origin, how) {
+  server.drafts = drafts;
+  if (origin === "review") {
+    await offer(question("q1", "決定案を確認しますか", { choices: [], review: { drafts: ["scope", "other", "third"], next: "設計" } }));
+  } else {
+    server.asked = unposed(question("", "確認しますか", { choices: [], review: { drafts: ["scope"], next: "設計" } }));
+    await offer(question("q1", "どちらを優先しますか"));
+    await press("drafts");
+  }
+  await press("later:third");
+  server.drafts = [drafts[0], drafts[2]];
+  server.posed = null;
+  if (how === "discard") {
+    await press("discard-ask:other");
+    await press("discard:other");
+  } else {
+    await emit("applied");
+  }
+  check("the list stays", Boolean(byKey("confirm-drafts")) && listed() === "scope,third");
+  check("the postponed draft stays postponed", byKey("later:third")?.textContent === "今回の対象にする");
+  if (!byKey("confirm-drafts")) return;
+  await press("confirm-drafts");
+  const confirmed = server.posts.find((post) => post.route === "/api/confirm")?.body.items.map((item) => item.question).join();
+  check("only the draft that is not postponed is confirmed", confirmed === "scope");
+  check("the follow-up answers only the review of the outside session", followUp()?.posed === (origin === "review" ? "q1" : null));
+  check("the follow-up keeps the next phase", Boolean(followUp()?.text.includes("次の工程の設計に進んでください。")));
+}
+
+async function replacedList(origin) {
+  server.drafts = drafts;
+  if (origin === "review") {
+    await offer(question("q1", "決定案を確認しますか", { choices: [], review: { drafts: ["scope", "other"], next: "設計" } }));
+  } else {
+    await offer(question("q1", "どちらを優先しますか"));
+    await press("drafts");
+  }
+  server.drafts = [drafts[0]];
+  server.posed = null;
+  await emit("applied");
+  check("the list stays without the outside question", Boolean(byKey("confirm-drafts")));
+  await offer(question("q2", "別の論点ですか"));
+  check("another outside question closes the list", !byKey("confirm-drafts") && shown().includes("別の論点ですか"));
+}
+
+async function emptiedList(origin) {
+  server.drafts = [draft];
+  if (origin === "review") {
+    await offer(question("q1", "決定案を確認しますか", reviewing));
+  } else {
+    await offer(question("q1", "どちらを優先しますか"));
+    await press("drafts");
+  }
+  server.drafts = [];
+  server.posed = null;
+  await emit("applied");
+  check("a list without drafts closes", !byKey("confirm-drafts"));
+  check("the screen asks for the next subject", shown().includes("検討する内容を入力してください。"));
 }
 
 const shown = () => $("question").textContent;
@@ -363,13 +431,13 @@ const scenarios = {
     await offer(question("q1", "決定案を確認しますか", reviewing));
     check("a broken stored value is ignored", Boolean(byKey("confirm-drafts")));
     await press("close-review");
-    check("a broken stored value is replaced", stored.get("maat.closedReviews") === '["q1"]');
+    check("a broken stored value is replaced", stored.get("maat.closedQuestions") === '["q1"]');
   },
   async overflowing() {
     server.drafts = [draft];
     await offer(question("q1", "決定案を確認しますか", reviewing));
     await press("close-review");
-    const kept = JSON.parse(stored.get("maat.closedReviews"));
+    const kept = JSON.parse(stored.get("maat.closedQuestions"));
     check("the stored identifiers are limited", kept.length === 50);
     check("the oldest identifiers are dropped", kept[0] === "old51" && kept[49] === "q1");
   },
@@ -505,6 +573,126 @@ const scenarios = {
     await flush();
     check("focusing a choice switches the figure", byKey("option:b")?.getAttribute("aria-pressed") === "true");
   },
+  discardedReview: () => keptList("review", "discard"),
+  decidedReview: () => keptList("review", "decide"),
+  discardedFooter: () => keptList("footer", "discard"),
+  decidedFooter: () => keptList("footer", "decide"),
+  replacedReview: () => replacedList("review"),
+  replacedFooter: () => replacedList("footer"),
+  emptiedReview: () => emptiedList("review"),
+  emptiedFooter: () => emptiedList("footer"),
+  async footerAside() {
+    server.drafts = [draft];
+    await offer(question("q1", "どちらを優先しますか"));
+    await press("drafts");
+    server.drafts = [];
+    await press("confirm-drafts");
+    check("the confirmation names no unrelated question", followUp()?.posed === null);
+    check("the unrelated question stays unanswered", shown().includes("どちらを優先しますか") && Boolean(byKey("close-outside")));
+  },
+  async footerTyping() {
+    server.drafts = [draft];
+    await offer(question("q1", "どちらを優先しますか"));
+    await press("drafts");
+    await type("別の話です");
+    await submit();
+    check("an utterance beside the list names no unrelated question", followUp()?.posed === null);
+    check("the unrelated question stays unanswered", shown().includes("どちらを優先しますか") && Boolean(byKey("close-outside")));
+  },
+  async footerOverReview() {
+    server.drafts = [draft];
+    await offer(question("q1", "決定案を確認しますか", reviewing));
+    await press("drafts");
+    await press("confirm-drafts");
+    check("the confirmation answers the outside review", followUp()?.posed === "q1");
+  },
+  async vacant() {
+    server.questions = [{ id: "scope", title: "延長の範囲", status: "considering", phase: "analysis" }];
+    server.resume = { id: "scope", title: "延長の範囲", status: "considering" };
+    await emit("applied");
+    check("a chat without utterances offers to resume", Boolean(byKey("resume")));
+    await offer(question("q1", "どちらを優先しますか"));
+    await press("close-outside");
+    check("closing returns to the first screen", Boolean(byKey("resume")));
+    server.drafts = [draft];
+    await offer(question("q2", "決定案を確認しますか", reviewing));
+    await press("close-review");
+    check("closing the outside review returns to the first screen", Boolean(byKey("resume")));
+  },
+  async dismissing() {
+    await offer(question("q1", "どちらを優先しますか"));
+    check("an outside question can be closed", byKey("close-outside")?.disabled === false);
+    check("closing has no number key", byKey("close-outside")?.getAttribute("aria-keyshortcuts") === null);
+    await press("close-outside");
+    await emit("applied");
+    check("a closed outside question leaves the screen", !shown().includes("どちらを優先しますか"));
+    check("the closed identifier is stored", stored.get("maat.closedQuestions") === '["q1"]');
+    await type("別の話です");
+    await submit();
+    check("the next utterance names no question", server.posts.at(-1).body.posed === null);
+    await offer(question("q2", "別の論点ですか"));
+    check("the next outside question shows", shown().includes("別の論点ですか"));
+  },
+  async redismissed() {
+    await offer(question("q1", "どちらを優先しますか"));
+    check("a closed question stays closed after a reload", !shown().includes("どちらを優先しますか"));
+    await offer(question("q2", "別の論点ですか"));
+    check("another question shows after a reload", shown().includes("別の論点ですか"));
+  },
+  async unset() {
+    server.configured = false;
+    await offer(question("q1", "どちらを優先しますか"));
+    check("no choice can answer", byKey("choice:0")?.disabled === true);
+    check("the question can be closed without a partner", byKey("close-outside")?.disabled === false);
+    await press("close-outside");
+    check("the question leaves the screen", !shown().includes("どちらを優先しますか"));
+  },
+  async redismissedUnset() {
+    server.configured = false;
+    await offer(question("q1", "どちらを優先しますか"));
+    check("a closed question stays closed after a reload", !shown().includes("どちらを優先しますか"));
+    await offer(question("q2", "別の論点ですか"));
+    check("another question shows after a reload", shown().includes("別の論点ですか"));
+  },
+  async uncovering() {
+    server.asked = unposed(question("", "チャットの論点ですか"));
+    await emit("applied");
+    check("the chat's question has no closing", !byKey("close-outside"));
+    await offer(question("q1", "外部の論点ですか"));
+    await press("close-outside");
+    check("the hidden question of the chat shows", shown().includes("チャットの論点ですか") && !shown().includes("外部の論点ですか"));
+    check("its choices can be chosen", byKey("choice:0")?.disabled === false);
+    server.drafts = [draft];
+    server.asked = unposed(question("", "決定案を確認しますか", reviewing));
+    await offer(question("q2", "別の論点ですか"));
+    await press("close-outside");
+    check("the hidden review of the chat opens", Boolean(byKey("confirm-drafts")));
+  },
+  async locked() {
+    const accepted = gate();
+    server.answers["/api/messages"] = [{ status: 202, data: {}, wait: accepted.wait }];
+    await type("発言");
+    await submit();
+    await offer(question("q1", "どちらを優先しますか"));
+    check("closing waits while sending", byKey("close-outside")?.disabled === true);
+    accepted.open();
+    await flush();
+    await emit("done", { conversation: "main" });
+    check("closing opens after sending", byKey("close-outside")?.disabled === false);
+    await offer(question("q2", "どちらを優先しますか", drafted));
+    await press("choice:0");
+    check("the confirmation can be closed", byKey("close-outside")?.disabled === false);
+    const decided = gate();
+    server.answers["/api/decide"] = [{ status: 200, data: {}, wait: decided.wait }];
+    await press("confirm-decide");
+    check("closing waits while an operation runs", byKey("close-outside")?.disabled === true);
+    decided.open();
+    await flush();
+    check("closing opens after the operation", byKey("close-outside")?.disabled === false);
+    server.broken = { code: "restart", error: "maat を再起動してください" };
+    await emit("applied");
+    check("closing is stopped", byKey("close-outside")?.disabled === true);
+  },
 };
 
 await import("./main.js");
@@ -551,7 +739,7 @@ test "the screen keeps unsent utterances and follows the outside question the se
         let root = temp.path()
         defer std.r#test.TempDir.close_quiet(move temp)
         write_screen(root)?
-        for scenario in ["offline", "resend", "done", "confirming", "reviewing", "footer", "bulk", "closing", "reloaded", "unstored", "unreadable", "overflowing", "narrow", "discarding", "restart", "reasons", "halted", "closed", "order", "waiting", "announced", "figure"] {
+        for scenario in ["offline", "resend", "done", "confirming", "reviewing", "footer", "bulk", "closing", "reloaded", "unstored", "unreadable", "overflowing", "narrow", "discarding", "restart", "reasons", "halted", "closed", "order", "waiting", "announced", "figure", "discardedReview", "decidedReview", "discardedFooter", "decidedFooter", "replacedReview", "replacedFooter", "emptiedReview", "emptiedFooter", "dismissing", "redismissed", "unset", "redismissedUnset", "uncovering", "locked", "footerAside", "footerTyping", "footerOverReview", "vacant"] {
             assert screen_output(root, scenario)? == "$scenario: passed\n"
         }
     }
