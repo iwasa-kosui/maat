@@ -1,0 +1,179 @@
+namespace maat.app.spec
+
+priv fn second_question() -> maat.workspace.ChangeSet fails {
+    maat.core.InvalidId,
+    maat.core.BlankText,
+    maat.core.Violation,
+    maat.workspace.ChangeSetRefusal,
+} {
+    let option = maat.core.Alternative.new(maat.core.OptionId.parse("free")?, label("無料")?, [element_id()?], [])?
+    let added = maat.core.Question.new(fee_id()?, label("延滞料を取るか")?, requirement_id()?, [], [option.clone()], [], [])?
+    change([.AddQuestion(added)])?
+}
+
+priv fn fee_id() -> maat.core.QuestionId fails { maat.core.InvalidId } { maat.core.QuestionId.parse("fee")? }
+
+priv fn open_in(id: maat.core.ConversationId) -> Option<maat.workspace.Asked>
+    needs { maat.app.ConversationStore, maat.app.TurnStore, maat.app.HistoryStore }
+    fails { maat.app.AppError, maat.app.StoreError }
+{
+    maat.app.open_asked(maat.app.TurnStore.turns(id)?, maat.app.conversation(id)?, maat.app.HistoryStore.trail()?)
+}
+
+priv fn ledger_for(id: maat.core.ConversationId) -> maat.app.Ledger
+    needs { maat.app.AgentDesk, maat.app.ConversationStore, maat.app.TurnStore, maat.app.Timekeeper }
+    fails { maat.app.AppError, NotFound }
+{
+    let snapshot = maat.app.AgentDesk.look()?
+    let workspace = snapshot.workspace().to_owned()
+    for ledger in maat.app.ledgers(workspace)? {
+        if ledger.conversation.id() == id { return ledger.clone() }
+    }
+    fail NotFound {}
+}
+
+priv fn titled(id: maat.core.ConversationId) -> str
+    needs { maat.app.AgentDesk, maat.app.ConversationStore, maat.app.TurnStore, maat.app.Timekeeper }
+    fails { maat.app.AppError, NotFound }
+{
+    let conversation = ledger_for(id)?.conversation.clone()
+    if conversation.title() is .Titled { name, .. } { return name.as_str().to_owned() }
+    ""
+}
+
+priv fn entered(id: maat.core.ConversationId) -> str needs { maat.app.ConversationStore } fails { maat.app.StoreError } {
+    for entry in maat.app.ConversationStore.index()? {
+        if entry.id() == id && entry.title() is .Titled { name, .. } { return name.as_str().to_owned() }
+    }
+    ""
+}
+
+test "each conversation keeps its own utterances, records and question, and the agent reads only its own" {
+    provide { Probe.Memory, maat.app.AgentDesk.Live, Stage.Memory } {
+        let first = main_talk()
+        Stage.script([
+            [proposing(setup()?), asking(question(.Analysis, "認めますか", .None)?)?, .Finished],
+            [asking(question(.Design, "どこに持たせますか", .None)?)?, .Finished],
+            answering("続けます。"),
+        ])
+        let _ = maat.app.converse(first.clone(), prose("貸出を延長したい")?)?
+        let second = maat.app.start_conversation()?.id().to_owned()
+        assert second != first
+        let _ = maat.app.converse(second.clone(), prose("督促を見直したい")?)?
+        let _ = maat.app.converse(second.clone(), prose("認める")?)?
+        let requests = Stage.requests()
+        assert requests[1].history.len() == 1
+        assert requests[1].history[0].text().as_str() == "督促を見直したい"
+        assert requests[2].history.len() == 3
+        assert !requests[2].history.any({ m => m.text().as_str().contains("貸出を延長したい") })
+        assert maat.app.conversation(first)?.len() == 2
+        assert maat.app.TurnStore.turns(first)?.len() == 1
+        assert maat.app.TurnStore.turns(second)?.len() == 2
+        let .Some(waiting) = open_in(first)? else { assert false; return }
+        assert waiting.prompt.phase() == .Analysis
+        assert open_in(second)?.is_none()
+        let .Some(latest) = maat.app.latest_asked(maat.app.TurnStore.turns(second)?) else { assert false; return }
+        assert latest.prompt.phase() == .Design
+    }
+}
+
+test "a decision closes only the open question about the decided question, in any conversation" {
+    provide { Probe.Memory, maat.app.AgentDesk.Live, Stage.Memory } {
+        let _ = maat.app.apply_change_set(at_version(0), setup()?)?
+        let _ = maat.app.apply_change_set(at_version(1), second_question()?)?
+        let fee = maat.app.start_conversation()?.id().to_owned()
+        let plain = maat.app.start_conversation()?.id().to_owned()
+        Stage.script([
+            [asking(about(question_id()?, .Analysis, "認めますか", .None)?)?, .Finished],
+            [asking(about(fee_id()?, .Analysis, "取りますか", .None)?)?, .Finished],
+            [asking(question(.Analysis, "対象は誰ですか", .None)?)?, .Finished],
+        ])
+        let _ = maat.app.converse(main_talk(), prose("延長")?)?
+        let _ = maat.app.converse(fee.clone(), prose("延滞料")?)?
+        let _ = maat.app.converse(plain.clone(), prose("対象")?)?
+        let _ = maat.app.decide(at_version(2), question_id()?, resolution()?)?
+        assert open_in(main_talk())?.is_none()
+        assert open_in(fee)?.is_some()
+        assert open_in(plain)?.is_some()
+        let _ = maat.app.hear(plain.clone(), prose("会員です")?)?
+        assert open_in(plain)?.is_none()
+        assert open_in(fee)?.is_some()
+    }
+}
+
+test "the title comes from the first utterance, then from the first question shown about a question" {
+    provide { Probe.Memory, maat.app.AgentDesk.Live, Stage.Memory } {
+        let _ = maat.app.apply_change_set(at_version(0), setup()?)?
+        let _ = maat.app.apply_change_set(at_version(1), second_question()?)?
+        let id = maat.app.start_conversation()?.id().to_owned()
+        assert titled(id)? == ""
+        Stage.script([
+            answering("確認します。"),
+            [asking(question(.Analysis, "対象は誰ですか", .None)?)?, .Finished],
+            [asking(about(fee_id()?, .Analysis, "取りますか", .None)?)?, .Finished],
+            [asking(about(question_id()?, .Analysis, "認めますか", .None)?)?, .Finished],
+        ])
+        let long = std.text.repeat("あ", 40)
+        let _ = maat.app.converse(id.clone(), prose("\n  $long\n二行目")?)?
+        let head = std.text.repeat("あ", 30)
+        assert titled(id)? == "$head…"
+        assert entered(id)? == "$head…"
+        let _ = maat.app.converse(id.clone(), prose("続けて")?)?
+        assert titled(id)? == "$head…"
+        let _ = maat.app.converse(id.clone(), prose("延滞料の話")?)?
+        assert titled(id)? == "延滞料を取るか"
+        assert entered(id)? == "延滞料を取るか"
+        let _ = maat.app.converse(id.clone(), prose("延長の話")?)?
+        assert titled(id)? == "延滞料を取るか"
+    }
+}
+
+test "a title chosen by a person is not replaced" {
+    provide { Probe.Memory, maat.app.AgentDesk.Live, Stage.Memory } {
+        let _ = maat.app.apply_change_set(at_version(0), setup()?)?
+        let id = maat.app.start_conversation()?.id().to_owned()
+        let snapshot = maat.app.AgentDesk.look()?
+        let workspace = snapshot.workspace().to_owned()
+        let _ = maat.app.rename_conversation(id.clone(), label("延長の相談")?, workspace)?
+        Stage.script([[asking(about(question_id()?, .Analysis, "認めますか", .None)?)?, .Finished]])
+        let _ = maat.app.converse(id.clone(), prose("延長を見直したい")?)?
+        assert titled(id)? == "延長の相談"
+        assert entered(id)? == "延長の相談"
+        let automatic = maat.core.Conversation.start(id.clone(), maat.core.Timestamp.from_millis(1)).discussed(label("自動の題名")?)
+        maat.app.ConversationStore.enter(automatic)?
+        assert entered(id)? == "延長の相談"
+    }
+}
+
+test "the records made before conversations are the first conversation" {
+    provide { Probe.Memory, maat.app.AgentDesk.Live, Stage.Memory } {
+        maat.app.ConversationStore.record(main_talk(), maat.app.Message.new(maat.app.MessageId.from_str("p"), maat.core.Timestamp.from_millis(7), .Person, prose("延長を見直したい")?))?
+        maat.app.ConversationStore.record(main_talk(), maat.app.Message.new(maat.app.MessageId.from_str("r"), maat.core.Timestamp.from_millis(9), .Agent, prose("確認します。")?))?
+        assert maat.app.ConversationStore.index()?.is_empty()
+        let first = ledger_for(main_talk())?.conversation.clone()
+        assert first.created_at().to_millis() == 7
+        assert first.updated_at().to_millis() == 9
+        assert titled(main_talk())? == "延長を見直したい"
+        let _ = maat.app.start_conversation()?
+        let index = maat.app.ConversationStore.index()?
+        assert index.len() == 2
+        assert index[0].id() == main_talk()
+        assert index[0].created_at().to_millis() == 7
+        assert index[1].id() != main_talk()
+    }
+}
+
+test "only the conversation that is answering can be claimed or cancelled" {
+    let main = main_talk()
+    let other = maat.core.ConversationId.of(maat.core.Slug.parse("other")?)
+    let idle = maat.core.Responding.idle()
+    assert (try idle.require_cancellable(other)).is_ok()
+    let busy = idle.claim(main.clone())?
+    let refused = try busy.clone().claim(other.clone())
+    let .Err(found) = move refused else { assert false; return }
+    assert found.answering == main
+    assert (try busy.clone().claim(main.clone())).is_err()
+    assert (try busy.require_cancellable(main)).is_ok()
+    assert (try busy.require_cancellable(other)).is_err()
+    assert busy.finished() == .Idle
+}

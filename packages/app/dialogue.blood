@@ -12,58 +12,64 @@ priv struct Answer {
 
 // 受け付けた発言を応答より先に保存し、応答を待つ間も対話に表示する
 pub fn hear(
+    id: maat.core.ConversationId,
     utterance: maat.core.Prose,
 ) -> Message needs { ConversationStore, TurnStore, Identifiers, Timekeeper } fails { AppError } {
     // 適用の後で読めないと分かると記録を残せないので、先に読めることを確かめる
-    let _ = TurnStore.turns() catch {
-        error => fail AppError.Store(error.clone()),
-    }
-    say(.Person, utterance)?
+    let _ = kept_turns(id)?
+    let message = say(id, .Person, utterance)?
+    enter_title(id, .None)
+    message
 }
 
 /// 別のセッションが画面に示した論点を、利用者の回答の前の発言として残す。回答を受けるエージェントに論点を伝える
 pub fn record_question(
+    id: maat.core.ConversationId,
     words: maat.core.Prose,
     asked: maat.workspace.Asked,
-) needs { ConversationStore, TurnStore, Identifiers, Timekeeper } fails { AppError } {
-    let message = say(.Agent, words)?
+) needs { AgentDesk, ConversationStore, TurnStore, Backoff, Identifiers, Timekeeper } fails { AppError } {
+    let message = say(id, .Agent, words)?
     let record = TurnRecord.new(message.id().to_owned(), message.id().to_owned(), [], [], .None).with_asked(.Some(asked.clone()))
-    TurnStore.keep(record) catch {
+    TurnStore.keep(id, record) catch {
         error => fail AppError.Store(error.clone()),
     }
+    enter_topic_title(id, asked)
 }
 
 pub fn converse(
+    id: maat.core.ConversationId,
     utterance: maat.core.Prose,
 ) -> TurnResult
     needs { Agent, AgentDesk, ConversationStore, TurnStore, ReplyFeed, Backoff, Identifiers, Timekeeper }
     fails { AppError }
 {
-    respond(hear(utterance)?)?
+    respond(id, hear(id, utterance)?)?
 }
 
 // needs に保存のポートを持たせないことで、エージェントの経路から決定の操作を呼べなくする
 pub fn respond(
+    id: maat.core.ConversationId,
     prompt: Message,
 ) -> TurnResult
     needs { Agent, AgentDesk, ConversationStore, TurnStore, ReplyFeed, Backoff, Identifiers, Timekeeper }
     fails { AppError }
 {
     let utterance = prompt.text().to_owned()
-    let turns = kept_turns()?
-    let history = recounted(conversation()?, turns)
+    let turns = kept_turns(id)?
+    let history = recounted(conversation(id)?, turns)
     let turn = standing_at(begun(), standing_phase(turns))
     while !turn.closed {
         turn = advance(move turn, history, utterance)
     }
-    concluded(move turn, prompt, utterance)
+    concluded(id, move turn, prompt, utterance)
 }
 
 priv fn concluded(
+    id: maat.core.ConversationId,
     move turn: Turn,
     prompt: Message,
     utterance: maat.core.Prose,
-) -> TurnResult needs { ConversationStore, TurnStore, ReplyFeed, Identifiers, Timekeeper } {
+) -> TurnResult needs { AgentDesk, ConversationStore, TurnStore, ReplyFeed, Backoff, Identifiers, Timekeeper } {
     let words = closing_words(turn)
     if words != turn.text { ReplyFeed.publish(.Text(words.clone())) }
     let text = maat.core.Prose.parse(words) catch {
@@ -71,14 +77,15 @@ priv fn concluded(
     }
     let failure: Option<maat.core.Prose> = .None
     if turn.failure is .Some(reason) { failure = .Some(maat.core.Prose.parse(reason) ?? text.clone()) }
-    let replied = try keep_message(.Agent, text)
+    let replied = try keep_message(id, .Agent, text)
     let reply = match move replied {
         .Ok(reply) => reply,
         .Err(cause) => return unsaved(turn, move failure, cause),
     }
     let record = TurnRecord.new(prompt.id().to_owned(), reply.id().to_owned(), turn.applied.clone(), turn.views.clone(), failure.clone())
         .with_asked(turn.asked.clone())
-    let kept = try TurnStore.keep(record)
+    let kept = try TurnStore.keep(id, record)
+    if turn.asked is .Some(asked) && kept.is_ok() { enter_topic_title(id, asked) }
     match move kept {
         .Ok(_) => .Saved(record),
         .Err(cause) => unsaved(turn, move failure, cause),
@@ -353,8 +360,8 @@ priv fn put_question(move turn: Turn, question: maat.workspace.Prompt, reply: ma
     }
 }
 
-priv fn kept_turns() -> Vec<TurnRecord> needs { TurnStore } fails { AppError } {
-    TurnStore.turns() catch {
+priv fn kept_turns(id: maat.core.ConversationId) -> Vec<TurnRecord> needs { TurnStore } fails { AppError } {
+    TurnStore.turns(id) catch {
         error => fail AppError.Store(error.clone()),
     }
 }
