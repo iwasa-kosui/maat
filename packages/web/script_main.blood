@@ -15,6 +15,7 @@ const PAGES = ["questions", "constraints", "models", "phase", "records", "histor
 let state = null;
 let plan = null;
 let content = { kind: "loading" };
+let contentVersion = -1;
 let loads = 0;
 let views = 0;
 let figures = 0;
@@ -348,11 +349,22 @@ function getFigure(query, room, option) {
   return found;
 }
 
-function unfetched(content, option) {
-  const label = content.options.find((found) => found.id === option)?.label;
-  const subject = label ? `「${label}」の図` : "図";
-  return { ...content, failure: `${subject}を取得できませんでした。もう一度選択してください。` };
+function settle(shown, answer, chosen, outdated) {
+  const switching = Boolean(chosen) && chosen !== shown?.option;
+  const tabs = switching && shown?.options ? { options: shown.options, option: chosen } : {};
+  if (answer.view) {
+    if (answer.view.kind !== "empty") return { status: "fetched", content: answer.view };
+    return { status: "unavailable", content: { ...answer.view, ...tabs } };
+  }
+  if (shown?.kind !== "drawing" || !shown.options?.length) return { status: "unavailable", content: { kind: "empty", message: answer.error.message, ...tabs } };
+  const status = outdated || !switching ? "refresh-failed" : "switch-failed";
+  const label = shown.options.find((found) => found.id === (chosen || shown.option))?.label;
+  const stale = status === "refresh-failed";
+  const note = stale ? "表示中の図は更新前の内容です。" : "";
+  return { status, content: { ...shown, stale, failure: `「${label}」の図を取得できませんでした。${note}もう一度選択してください。` } };
 }
+
+const retained = (settled) => settled.status === "switch-failed" || settled.status === "refresh-failed";
 
 // 論点と図を同時に置き換えるため、図は描画の前に読み込む
 async function prepare() {
@@ -363,28 +375,29 @@ async function prepare() {
   const option = figure && ui.compare.query === figure.query ? ui.compare.option : "";
   if (key === ui.figure.key && option === ui.figure.option) {
     figures++;
+    if (ui.figure.content?.stale) ui.figure = { ...ui.figure, content: { ...ui.figure.content, stale: false, failure: undefined } };
     return;
   }
   const ticket = ++figures;
-  let next = null;
-  let lost = false;
+  let answer = null;
   if (figure && !figure.query.startsWith("view=task-list")) {
     try {
-      next = figure.query.startsWith("view=figure&") ? await getFigure(figure.query, room, option) : await getView(figure.query);
+      answer = { view: figure.query.startsWith("view=figure&") ? await getFigure(figure.query, room, option) : await getView(figure.query) };
     } catch (error) {
-      lost = true;
-      next = { kind: "empty", message: error.message };
+      answer = { error };
     }
   }
   if (ticket !== figures) return;
-  const shown = ui.figure.content;
-  const switching = option !== ui.figure.option;
-  if (shown?.options?.length && ui.figure.query === figure?.query && (lost || (switching && next.kind !== "drawing"))) {
+  const shown = figure && ui.figure.query === figure.query ? ui.figure.content : null;
+  const settled = answer ? settle(shown, answer, option, key !== ui.figure.key) : { status: "fetched", content: null };
+  if (retained(settled)) {
     ui.compare = { query: figure.query, option: ui.figure.option };
-    ui.figure = { ...ui.figure, content: unfetched(shown, option || shown.option) };
+    ui.figure = { ...ui.figure, content: settled.content };
     return;
   }
+  const next = settled.content;
   ui.figure = { key, option, query: figure?.query || "", content: next };
+  if (settled.status !== "fetched") return;
   for (const found of (next?.options || []).slice(0, 4)) {
     if (found.id !== next.option) getFigure(figure.query, room, found.id).catch(() => {});
   }
@@ -419,27 +432,26 @@ async function loadView() {
   const ticket = ++views;
   const query = currentQuery();
   const chosen = ui.view.kind === "custom" ? ui.view.option || "" : "";
-  let next;
+  const version = state.version;
+  let answer;
   if (ui.view.kind === "plan" && ui.view.screen !== "roadmap") {
-    next = { kind: "plan" };
+    answer = { view: { kind: "plan" } };
   } else if (!query) {
-    next = { kind: "empty", message: state.question ? "影響を受ける要素が選択肢に登録されていません。" : "論点はありません" };
+    answer = { view: { kind: "empty", message: state.question ? "影響を受ける要素が選択肢に登録されていません。" : "論点はありません" } };
   } else {
     const option = chosen ? "&option=" + chosen : "";
     try {
-      next = await getView(query + option);
-      if (ui.view.kind === "custom" && ui.view.query === query) ui.view.title = next.title;
+      answer = { view: await getView(query + option) };
+      if (ui.view.kind === "custom" && ui.view.query === query && answer.view.title) ui.view.title = answer.view.title;
     } catch (error) {
-      next = { kind: "empty", message: error.message };
+      answer = { error };
     }
   }
   if (ticket !== views) return;
-  if (ui.view.kind === "custom" && content.options?.length && next.kind !== "drawing") {
-    ui.view = { ...ui.view, option: content.option };
-    content = unfetched(content, chosen || content.option);
-  } else {
-    content = next;
-  }
+  const settled = settle(ui.view.kind === "custom" ? content : null, answer, chosen, contentVersion !== version);
+  content = settled.content;
+  if (retained(settled)) ui.view = { ...ui.view, option: content.option };
+  else contentVersion = version;
   paint();
 }
 
@@ -614,18 +626,19 @@ const actions = {
     if (!shown?.options?.some((found) => found.id === option)) return;
     const query = custom ? ui.view.query : ui.figure.query;
     const wanted = custom ? ui.view.option || shown.option : ui.compare.query === query ? ui.compare.option || shown.option : shown.option;
-    if (shown.failure && option === shown.option) {
+    const retry = shown.stale && option === shown.option;
+    if (!retry && shown.failure && option === shown.option) {
       if (custom) content = { ...shown, failure: undefined };
       else ui.figure = { ...ui.figure, content: { ...shown, failure: undefined } };
       paint();
     }
-    if (wanted === option) return;
+    if (!retry && wanted === option) return;
     if (custom) {
       ui.view = { ...ui.view, option };
       await loadView();
       return;
     }
-    ui.compare = { query, option };
+    ui.compare = { query, option: retry ? ui.figure.option : option };
     await refresh();
   },
   showFigure: (query) => open({ kind: "custom", query, title: "", from: ui.view.kind === "models" ? ui.view : undefined }),
