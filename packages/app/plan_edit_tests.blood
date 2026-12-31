@@ -1,0 +1,119 @@
+namespace maat.app.spec
+
+priv fn sprint_id(raw: str) -> maat.plan.SprintId fails { maat.plan.InvalidPlanId } { maat.plan.SprintId.parse(raw)? }
+
+priv fn sprinted() -> maat.workspace.ChangeSet fails {
+    maat.core.BlankText,
+    maat.plan.InvalidPlanId,
+    maat.plan.InvalidDate,
+    maat.workspace.ChangeSetRefusal,
+} {
+    let first = maat.plan.SprintContent {
+        id: sprint_id("one")?,
+        name: label("第1スプリント")?,
+        start: date("2027-01-18")?,
+        end: date("2027-01-29")?,
+    }
+    let second = maat.plan.SprintContent {
+        id: sprint_id("two")?,
+        name: label("第2スプリント")?,
+        start: date("2027-02-01")?,
+        end: date("2027-02-12")?,
+    }
+    let content = maat.plan.TaskContent { id: task_id("extend-api")?, name: label("延長の処理")?, sprint: .Some(sprint_id("one")?) }
+    change([.AddSprint(first), .AddSprint(second), .AddTask(content)])?
+}
+
+priv fn renaming(seen: str, next: str) -> maat.app.PlanEdit fails { maat.plan.InvalidPlanId, maat.core.BlankText } {
+    .ReviseTask {
+        task: task_id("extend-api")?,
+        revision: maat.plan.TaskRevision { name: .Some(maat.plan.Revision { seen: label(seen)?, next: label(next)? }) },
+    }
+}
+
+priv fn to_backlog(seen: str, next: str) -> maat.app.PlanEdit fails { maat.plan.InvalidPlanId } {
+    let from: Option<maat.plan.SprintId> = if seen.is_empty() { .None } else { .Some(sprint_id(seen)?) }
+    let to: Option<maat.plan.SprintId> = if next.is_empty() { .None } else { .Some(sprint_id(next)?) }
+    .MoveTask { task: task_id("extend-api")?, sprint: maat.plan.Revision { seen: from, next: to }, before: .None }
+}
+
+test "a person's edit of one field keeps a change of another field made meanwhile" {
+    provide { Probe.Memory } {
+        let _ = maat.app.apply_change_set(at_version(0), setup()?)?
+        let _ = maat.app.apply_change_set(at_version(1), sprinted()?)?
+        let _ = maat.app.edit_plan(at_version(2), renaming("延長の処理", "延長の受付")?)?
+        let prioritized = maat.app.edit_plan(at_version(2), .ReviseTask {
+            task: task_id("extend-api")?,
+            revision: maat.plan.TaskRevision { priority: .Some(maat.plan.Revision { seen: .None, next: .Some(.High) }) },
+        })?
+        let content = task_of(prioritized)?.content().to_owned()
+        assert content.name == label("延長の受付")?
+        assert content.priority == .Some(.High)
+        assert content.sprint == .Some(sprint_id("one")?)
+        let clash = refusal(try maat.app.edit_plan(at_version(4), renaming("延長の処理", "別の名称")?))?
+        assert clash == .EditClash(maat.plan.EditClash { fields: [.Name] })
+        assert Probe.records().len() == 4
+        let .PlanEdit { reason } = Probe.records()[2].action() else { assert false; return }
+        assert reason.as_str().contains("延長の処理")
+        let back = maat.app.undo(at_version(4), at_version(4))?
+        assert task_of(back)?.content().priority.is_none()
+    }
+}
+
+test "removal, start and completion are refused on a version the person has not seen" {
+    provide { Probe.Memory } {
+        let _ = maat.app.apply_change_set(at_version(0), setup()?)?
+        let _ = maat.app.apply_change_set(at_version(1), sprinted()?)?
+        let edits: Vec<maat.app.PlanEdit> = [
+            .RemoveTask(task_id("extend-api")?),
+            .RemoveSprint(sprint_id("two")?),
+            .StartSprint(sprint_id("one")?),
+            .CompleteSprint { sprint: sprint_id("one")?, carry_to: .None },
+        ]
+        for edit in edits {
+            assert refusal(try maat.app.edit_plan(at_version(1), edit))? ==
+                .Conflict { expected: at_version(1), actual: at_version(2) }
+        }
+        assert Probe.records().len() == 2
+    }
+}
+
+test "completing a sprint moves its unfinished tasks in one change" {
+    provide { Probe.Memory } {
+        let _ = maat.app.apply_change_set(at_version(0), setup()?)?
+        let _ = maat.app.apply_change_set(at_version(1), sprinted()?)?
+        let _ = maat.app.edit_plan(at_version(2), .StartSprint(sprint_id("one")?))?
+        let done = maat.app.edit_plan(at_version(3), .CompleteSprint { sprint: sprint_id("one")?, carry_to: .Some(sprint_id("two")?) })?
+        assert task_of(done)?.content().sprint == .Some(sprint_id("two")?)
+        let .Some(closed) = done.workspace().plan().sprint(sprint_id("one")?) else { assert false; return }
+        assert closed.progress() == .Completed(date("2027-01-20")?)
+        assert Probe.records().len() == 4
+        let back = maat.app.undo(at_version(4), at_version(4))?
+        assert task_of(back)?.content().sprint == .Some(sprint_id("one")?)
+    }
+}
+
+test "a move is refused once the item has left the place the person saw" {
+    provide { Probe.Memory } {
+        let _ = maat.app.apply_change_set(at_version(0), setup()?)?
+        let _ = maat.app.apply_change_set(at_version(1), sprinted()?)?
+        let same = maat.app.edit_plan(at_version(2), to_backlog("one", "one")?)?
+        assert same.version() == at_version(2)
+        let moved = maat.app.edit_plan(at_version(2), to_backlog("one", "")?)?
+        assert task_of(moved)?.content().sprint.is_none()
+        assert refusal(try maat.app.edit_plan(at_version(3), to_backlog("one", "two")?))? ==
+            .EditClash(maat.plan.EditClash { fields: [.Sprint] })
+        assert refusal(try maat.app.edit_plan(at_version(3), to_backlog("one", "one")?))? ==
+            .EditClash(maat.plan.EditClash { fields: [.Sprint] })
+        assert Probe.records().len() == 3
+    }
+}
+
+test "an edit of an item that does not exist is refused" {
+    provide { Probe.Memory } {
+        let _ = maat.app.apply_change_set(at_version(0), setup()?)?
+        let error = refusal(try maat.app.edit_plan(at_version(1), renaming("延長の処理", "延長の受付")?))?
+        let .Rejected(refused) = error else { assert false; return }
+        assert refused.fault == .Plan(.Unknown(.Task(task_id("extend-api")?)))
+    }
+}

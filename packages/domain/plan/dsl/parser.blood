@@ -9,6 +9,7 @@ pub fn parse_plan(source: maat.dsl.lexer.Source) -> maat.plan.dsl.Tree fails { m
     let epics: Vec<maat.plan.dsl.EpicBlock> = []
     let milestones: Vec<maat.plan.dsl.MilestoneLine> = []
     let tasks: Vec<maat.plan.dsl.TaskBlock> = []
+    let sprints: Vec<maat.plan.dsl.SprintBlock> = []
     while !at_kind(cursor, .End) {
         if at_word(cursor, "theme") {
             themes.push(theme_block(mut cursor, mut notes)?)
@@ -18,12 +19,14 @@ pub fn parse_plan(source: maat.dsl.lexer.Source) -> maat.plan.dsl.Tree fails { m
             milestones.push(milestone_line(mut cursor, mut notes)?)
         } else if at_word(cursor, "task") {
             tasks.push(task_block(mut cursor, mut notes)?)
+        } else if at_word(cursor, "sprint") {
+            sprints.push(sprint_block(mut cursor, mut notes)?)
         } else {
-            fail unexpected(cursor, one_of(["theme", "epic", "milestone", "task"]))
+            fail unexpected(cursor, one_of(["theme", "epic", "milestone", "task", "sprint"]))
         }
     }
     keep_end(mut notes, cursor, .EndOfFile)
-    maat.plan.dsl.Tree { themes, epics, milestones, tasks, notes }
+    maat.plan.dsl.Tree { themes, epics, milestones, tasks, sprints, notes }
 }
 
 priv fn theme_block(
@@ -78,6 +81,8 @@ priv fn epic_block(
     let theme: Option<maat.dsl.tree.Name<maat.plan.ThemeId>> = .None
     let based_on: Vec<maat.dsl.tree.Name<maat.core.QuestionId>> = []
     let milestone: Option<maat.dsl.tree.Name<maat.plan.MilestoneId>> = .None
+    let begins: Option<maat.dsl.tree.Name<maat.plan.Date>> = .None
+    let due: Option<maat.dsl.tree.Name<maat.plan.Date>> = .None
     let touches: Vec<maat.dsl.tree.Name<maat.core.ElementRef>> = []
     let end = cursor.last
     let braced = at_kind(cursor, .OpenBrace)
@@ -106,6 +111,14 @@ priv fn epic_block(
                 advance(mut cursor)
                 milestone = .Some(milestone_id(mut cursor)?)
                 keep(mut notes, cursor, .EpicMilestone(id.value.clone()), line)
+            } else if begins.is_none() && at_word(cursor, "start") {
+                advance(mut cursor)
+                begins = .Some(date(mut cursor)?)
+                keep(mut notes, cursor, .EpicStart(id.value.clone()), line)
+            } else if due.is_none() && at_word(cursor, "due") {
+                advance(mut cursor)
+                due = .Some(date(mut cursor)?)
+                keep(mut notes, cursor, .EpicDue(id.value.clone()), line)
             } else if touches.is_empty() && at_word(cursor, "touches") {
                 advance(mut cursor)
                 touches = elements(mut cursor)?
@@ -116,6 +129,8 @@ priv fn epic_block(
                     ("theme", theme.is_some()),
                     ("based-on", !based_on.is_empty()),
                     ("milestone", milestone.is_some()),
+                    ("start", begins.is_some()),
+                    ("due", due.is_some()),
                     ("touches", !touches.is_empty()),
                 ]))
             }
@@ -124,7 +139,7 @@ priv fn epic_block(
         end = close_brace(mut cursor, ["}"])?
         keep(mut notes, cursor, .EpicClose(id.value.clone()), close)
     }
-    maat.plan.dsl.EpicBlock { span: joined(start, end), id, name, aim, theme, based_on, milestone, touches }
+    maat.plan.dsl.EpicBlock { span: joined(start, end), id, name, aim, theme, based_on, milestone, start: begins, due, touches }
 }
 
 priv fn milestone_line(
@@ -157,6 +172,8 @@ priv fn task_block(
     let epic: Option<maat.dsl.tree.Name<maat.plan.EpicId>> = .None
     let based_on: Option<maat.dsl.tree.Name<maat.core.QuestionId>> = .None
     let milestone: Option<maat.dsl.tree.Name<maat.plan.MilestoneId>> = .None
+    let sprint: Option<maat.dsl.tree.Name<maat.plan.SprintId>> = .None
+    let priority: Option<maat.dsl.tree.Name<maat.plan.Priority>> = .None
     let assignee: Option<maat.dsl.tree.Literal<maat.plan.Assignee>> = .None
     let begins: Option<maat.dsl.tree.Name<maat.plan.Date>> = .None
     let due: Option<maat.dsl.tree.Name<maat.plan.Date>> = .None
@@ -185,6 +202,14 @@ priv fn task_block(
                 advance(mut cursor)
                 milestone = .Some(milestone_id(mut cursor)?)
                 keep(mut notes, cursor, .TaskMilestone(id.value.clone()), line)
+            } else if sprint.is_none() && at_word(cursor, "sprint") {
+                advance(mut cursor)
+                sprint = .Some(sprint_id(mut cursor)?)
+                keep(mut notes, cursor, .TaskSprint(id.value.clone()), line)
+            } else if priority.is_none() && at_word(cursor, "priority") {
+                advance(mut cursor)
+                priority = .Some(written_priority(mut cursor)?)
+                keep(mut notes, cursor, .TaskPriority(id.value.clone()), line)
             } else if assignee.is_none() && at_word(cursor, "assignee") {
                 advance(mut cursor)
                 assignee = .Some(assignee_text(mut cursor)?)
@@ -215,6 +240,8 @@ priv fn task_block(
                     ("epic", epic.is_some()),
                     ("based-on", based_on.is_some()),
                     ("milestone", milestone.is_some()),
+                    ("sprint", sprint.is_some()),
+                    ("priority", priority.is_some()),
                     ("assignee", assignee.is_some()),
                     ("start", begins.is_some()),
                     ("due", due.is_some()),
@@ -236,12 +263,95 @@ priv fn task_block(
         epic,
         based_on,
         milestone,
+        sprint,
+        priority,
         assignee,
         start: begins,
         due,
         after,
         touches,
     }
+}
+
+priv fn sprint_block(
+    mut cursor: Cursor,
+    mut notes: Vec<maat.dsl.Note<maat.plan.dsl.Anchor>>,
+) -> maat.plan.dsl.SprintBlock fails { maat.dsl.lexer.SyntaxError } {
+    let from = cursor.at
+    let start = keyword(mut cursor, "sprint")?
+    let id = sprint_id(mut cursor)?
+    let name = display_name(mut cursor)?
+    let progress = written_sprint_progress(mut cursor)?
+    let goal: Option<maat.dsl.tree.Literal<maat.core.Prose>> = .None
+    let begins: Option<maat.dsl.tree.Name<maat.plan.Date>> = .None
+    let ends: Option<maat.dsl.tree.Name<maat.plan.Date>> = .None
+    open_brace(mut cursor)?
+    keep(mut notes, cursor, .SprintOpen(id.value.clone()), from)
+    while !at_kind(cursor, .CloseBrace) {
+        let line = cursor.at
+        if goal.is_none() && at_word(cursor, "goal") {
+            advance(mut cursor)
+            goal = .Some(prose(mut cursor)?)
+            keep(mut notes, cursor, .SprintGoal(id.value.clone()), line)
+        } else if begins.is_none() && at_word(cursor, "start") {
+            advance(mut cursor)
+            begins = .Some(date(mut cursor)?)
+            keep(mut notes, cursor, .SprintStart(id.value.clone()), line)
+        } else if ends.is_none() && at_word(cursor, "end") {
+            advance(mut cursor)
+            ends = .Some(date(mut cursor)?)
+            keep(mut notes, cursor, .SprintEnd(id.value.clone()), line)
+        } else {
+            fail unexpected(cursor, remaining([("goal", goal.is_some()), ("start", begins.is_some()), ("end", ends.is_some())]))
+        }
+    }
+    let required: [(str, bool)] = [("start", begins.is_some()), ("end", ends.is_some())]
+    let .Some(first) = begins else { fail unexpected(cursor, remaining(required)) }
+    let .Some(last) = ends else { fail unexpected(cursor, remaining(required)) }
+    let close = cursor.at
+    let end = close_brace(mut cursor, ["}"])?
+    keep(mut notes, cursor, .SprintClose(id.value.clone()), close)
+    maat.plan.dsl.SprintBlock { span: joined(start, end), id, name, progress, goal, start: first.clone(), end: last.clone() }
+}
+
+priv fn written_sprint_progress(mut cursor: Cursor) -> maat.plan.SprintProgress fails { maat.dsl.lexer.SyntaxError } {
+    if at_word(cursor, "active") {
+        advance(mut cursor)
+        .Active
+    } else if at_word(cursor, "completed") {
+        advance(mut cursor)
+        .Completed(date(mut cursor)?.value.clone())
+    } else {
+        .Planned
+    }
+}
+
+pub fn priority_word(priority: maat.plan.Priority) -> maat.dsl.lexer.Lexeme {
+    maat.dsl.lexer.Lexeme.from_str(match priority {
+        .Highest => "highest",
+        .High => "high",
+        .Medium => "medium",
+        .Low => "low",
+    })
+}
+
+priv fn written_priority(mut cursor: Cursor) -> maat.dsl.tree.Name<maat.plan.Priority> fails { maat.dsl.lexer.SyntaxError } {
+    let choices = maat.plan.Priority.all()
+    for priority in choices {
+        if at_word(cursor, priority_word(priority).as_str()) {
+            let span = current_span(cursor)
+            advance(mut cursor)
+            return maat.dsl.tree.Name { value: priority, span }
+        }
+    }
+    fail unexpected(cursor, .OneOf([priority_word(p) for p in choices]))
+}
+
+priv fn sprint_id(mut cursor: Cursor) -> maat.dsl.tree.Name<maat.plan.SprintId> fails { maat.dsl.lexer.SyntaxError } {
+    let (word, span) = next_word(mut cursor)?
+    let raw = word.as_str().to_owned()
+    let parsed = (try maat.plan.SprintId.parse(raw)).ok()
+    named(word, span, move parsed)?
 }
 
 priv fn written_progress(mut cursor: Cursor) -> maat.plan.Progress fails { maat.dsl.lexer.SyntaxError } {

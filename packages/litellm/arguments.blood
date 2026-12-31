@@ -115,6 +115,30 @@ priv struct WireEpic {
     based_on: Option<Vec<str>>
     milestone: Option<str>
     touches: Option<Vec<str>>
+    start: Option<str>
+    due: Option<str>
+}
+
+@derive(std.Json)
+priv struct WireSprint {
+    id: str
+    name: str
+    goal: Option<str>
+    start: Option<str>
+    end: Option<str>
+}
+
+@derive(std.Json)
+priv struct WireDestination {
+    sprint_id: Option<str>
+    theme_id: Option<str>
+    before_id: Option<str>
+}
+
+@derive(std.Json)
+priv struct WireCompletion {
+    done_on: Option<str>
+    carry_to: Option<str>
 }
 
 @derive(std.Json)
@@ -137,6 +161,8 @@ priv struct WireTask {
     due: Option<str>
     after: Option<Vec<str>>
     touches: Option<Vec<str>>
+    sprint: Option<str>
+    priority: Option<str>
 }
 
 @derive(std.Json)
@@ -170,6 +196,9 @@ priv struct WireOperation {
     milestone: Option<WireMilestone>
     task: Option<WireTask>
     to: Option<WireTransition>
+    sprint: Option<WireSprint>
+    destination: Option<WireDestination>
+    completion: Option<WireCompletion>
     phase: Option<str>
     reason: Option<str>
     parked: Option<WireParked>
@@ -462,7 +491,7 @@ priv fn checked_operation(arguments: str, index: u64, wire: WireOperation) -> ma
             bad => fail Defect { detail: "引数の JSON を読み取れません（${bad.format()}）" },
         }
         if !omitted.is_empty() {
-            fail Defect { detail: "置換では全ての項目が必要です。不足する項目: ${std.text.join(omitted, ", ")}" }
+            fail Defect { detail: "置換と移動と完了では全ての項目が必要です。不足する項目: ${std.text.join(omitted, ", ")}" }
         }
         return tagged_operation(tag, wire)?
     }
@@ -560,6 +589,25 @@ priv fn tagged_operation(tag: OperationTag, wire: WireOperation) -> maat.workspa
         .TransitionTask => maat.workspace.Operation.TransitionTask {
             task: task_id(required(wire.id, "id")?)?,
             to: progress_of(wire.to)?,
+        },
+        .AddSprint => maat.workspace.Operation.AddSprint(sprint_of(wire.sprint)?),
+        .ReplaceSprint => maat.workspace.Operation.ReplaceSprint(sprint_of(wire.sprint)?),
+        .RemoveSprint => maat.workspace.Operation.RemoveSprint(sprint_id(required(wire.id, "id")?)?),
+        .StartSprint => maat.workspace.Operation.StartSprint(sprint_id(required(wire.id, "id")?)?),
+        .CompleteSprint => completion_of(wire)?,
+        .MoveTask => maat.workspace.Operation.MoveTask {
+            task: task_id(required(wire.id, "id")?)?,
+            sprint: destined_sprint(wire.destination)?,
+            before: destined_task(wire.destination)?,
+        },
+        .MoveEpic => maat.workspace.Operation.MoveEpic {
+            epic: epic_id(required(wire.id, "id")?)?,
+            theme: destined_theme(wire.destination)?,
+            before: destined_epic(wire.destination)?,
+        },
+        .MoveTheme => maat.workspace.Operation.MoveTheme {
+            theme: theme_id(required(wire.id, "id")?)?,
+            before: leading_theme(wire.destination)?,
         },
         .SetPhase => maat.workspace.Operation.SetPhase { question: asked(wire)?, phase: optional_phase(wire.phase)? },
         .AddParked => maat.workspace.Operation.AddParked(parked_of(wire.parked)?),
@@ -1064,6 +1112,17 @@ priv fn task_id(raw: str) -> maat.plan.TaskId fails { Defect } {
     maat.plan.TaskId.parse(raw) catch { _bad => fail not_identifier(raw) }
 }
 
+priv fn sprint_id(raw: str) -> maat.plan.SprintId fails { Defect } {
+    maat.plan.SprintId.parse(raw) catch { _bad => fail not_identifier(raw) }
+}
+
+priv fn priority_of(word: str) -> maat.plan.Priority fails { Defect } {
+    for priority in maat.plan.Priority.all() {
+        if maat.dsl.parser.priority_word(priority).as_str() == word { return priority }
+    }
+    fail invalid("priority")
+}
+
 priv fn date_of(raw: str, name: str) -> maat.plan.Date fails { Defect } {
     maat.plan.Date.parse(raw) catch {
         maat.plan.InvalidDate.Unreal => fail Defect { detail: "$name は実在する日付を YYYY-MM-DD で指定してください" },
@@ -1111,7 +1170,66 @@ priv fn epic_of(value: Option<WireEpic>) -> maat.plan.Epic fails { Defect } {
         based_on,
         milestone,
         touches: element_ids(wire.touches)?,
+        start: optional_date(wire.start, "start")?,
+        due: optional_date(wire.due, "due")?,
     }
+}
+
+priv fn sprint_of(value: Option<WireSprint>) -> maat.plan.SprintContent fails { Defect } {
+    let .Some(wire) = value else { fail missing("sprint") }
+    maat.plan.SprintContent {
+        id: sprint_id(wire.id)?,
+        name: label(wire.name, "name")?,
+        goal: optional_prose(wire.goal, "goal")?,
+        start: date_of(required(wire.start, "start")?, "start")?,
+        end: date_of(required(wire.end, "end")?, "end")?,
+    }
+}
+
+priv fn completion_of(wire: WireOperation) -> maat.workspace.Operation fails { Defect } {
+    let .Some(completion) = wire.completion else { fail missing("completion") }
+    let carry_to: Option<maat.plan.SprintId> = .None
+    if completion.carry_to is .Some(raw) { carry_to = .Some(sprint_id(raw)?) }
+    maat.workspace.Operation.CompleteSprint {
+        sprint: sprint_id(required(wire.id, "id")?)?,
+        on: date_of(required(completion.done_on, "done_on")?, "done_on")?,
+        carry_to,
+    }
+}
+
+priv fn destined_sprint(value: Option<WireDestination>) -> Option<maat.plan.SprintId> fails { Defect } {
+    let .Some(wire) = value else { fail missing("destination") }
+    let found: Option<maat.plan.SprintId> = .None
+    if wire.sprint_id is .Some(raw) { found = .Some(sprint_id(raw)?) }
+    found
+}
+
+priv fn destined_task(value: Option<WireDestination>) -> Option<maat.plan.TaskId> fails { Defect } {
+    let .Some(wire) = value else { fail missing("destination") }
+    let found: Option<maat.plan.TaskId> = .None
+    if wire.before_id is .Some(raw) { found = .Some(task_id(raw)?) }
+    found
+}
+
+priv fn destined_theme(value: Option<WireDestination>) -> Option<maat.plan.ThemeId> fails { Defect } {
+    let .Some(wire) = value else { fail missing("destination") }
+    let found: Option<maat.plan.ThemeId> = .None
+    if wire.theme_id is .Some(raw) { found = .Some(theme_id(raw)?) }
+    found
+}
+
+priv fn destined_epic(value: Option<WireDestination>) -> Option<maat.plan.EpicId> fails { Defect } {
+    let .Some(wire) = value else { fail missing("destination") }
+    let found: Option<maat.plan.EpicId> = .None
+    if wire.before_id is .Some(raw) { found = .Some(epic_id(raw)?) }
+    found
+}
+
+priv fn leading_theme(value: Option<WireDestination>) -> Option<maat.plan.ThemeId> fails { Defect } {
+    let .Some(wire) = value else { fail missing("destination") }
+    let found: Option<maat.plan.ThemeId> = .None
+    if wire.before_id is .Some(raw) { found = .Some(theme_id(raw)?) }
+    found
 }
 
 priv fn milestone_of(value: Option<WireMilestone>) -> maat.plan.Milestone fails { Defect } {
@@ -1139,6 +1257,8 @@ priv fn task_of(value: Option<WireTask>) -> maat.plan.TaskContent fails { Defect
     if wire.epic is .Some(raw) { content.epic = .Some(epic_id(raw)?) }
     if wire.based_on is .Some(raw) { content.based_on = .Some(question_id(raw)?) }
     if wire.milestone is .Some(raw) { content.milestone = .Some(milestone_id(raw)?) }
+    if wire.sprint is .Some(raw) { content.sprint = .Some(sprint_id(raw)?) }
+    if wire.priority is .Some(raw) { content.priority = .Some(priority_of(raw)?) }
     if wire.assignee is .Some(raw) {
         content.assignee = .Some(maat.plan.Assignee.parse(raw) catch { _blank => fail invalid("assignee") })
     }

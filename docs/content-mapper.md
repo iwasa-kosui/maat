@@ -83,8 +83,8 @@ RDRA の DSL のファイルは、要素の種類ごとの一覧を公開しま�
 
 計画の DSL のファイルは、次の名前を公開します。
 
-- `themes`・`epics`・`milestones`・`tasks`
-- `ThemeId`・`EpicId`・`MilestoneId`・`TaskId`
+- `themes`・`epics`・`milestones`・`sprints`・`tasks`
+- `ThemeId`・`EpicId`・`MilestoneId`・`SprintId`・`TaskId`
 - `TaskStatus`
 
 `TaskStatus` は、`"not-started"` `"in-progress"` `"done"` `"cancelled"` のいずれかです。各タスクの `status` は、そのタスクの状態のリテラル型です。
@@ -124,7 +124,7 @@ content mapper は、次の3つを `.maat` の型エラーにします。
 - content mapper は `assess` の基準の識別子を同じ論点の評価基準への参照として出力します。論点にない基準は、型エラーになります。エディターはこの参照を定義ジャンプ・参照の検索・改名の対象にします。
 - content mapper は DSL が拒否する重複を2つ目の記述の位置の型エラー TS2344 にします。対象は識別子・決定・参照・関連・属性・値・操作・評価の重複です。content mapper は重複した2つ目の定義を公開する一覧に含めません。
 - content mapper は、次の参照を同じファイルの定義への参照として出力します。対象は保留事項の `taken` の論点と図の中の項目です。定義がない識別子は、型エラーになります。
-- content mapper は計画の DSL の `theme`・`epic`・`milestone`・`after` を同じファイルの定義への参照として出力します。定義がない識別子は、型エラーになります。エディターはこの参照も定義ジャンプ・参照の検索・改名の対象にします。
+- content mapper は計画の DSL の `theme`・`epic`・`milestone`・`sprint`・`after` を同じファイルの定義への参照として出力します。定義がない識別子は、型エラーになります。エディターはこの参照も定義ジャンプ・参照の検索・改名の対象にします。
 
 ## 要見直しな決定
 

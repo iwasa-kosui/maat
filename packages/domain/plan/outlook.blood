@@ -9,6 +9,7 @@ pub enum Attention {
     Overdue { task: TaskId, due: Date },
     DueAfterMilestone { task: TaskId, milestone: MilestoneId },
     StartsBeforePredecessorDue { task: TaskId, predecessor: TaskId },
+    OutsideEpicPeriod { task: TaskId, epic: EpicId },
     EpicNeedsReview { epic: EpicId, question: maat.core.QuestionId },
     EpicWithoutTasks(EpicId),
     DecisionWithoutWork(maat.core.QuestionId),
@@ -102,6 +103,46 @@ pub fn Plan.milestone_tallies(plan: Plan) -> Vec<MilestoneTally> {
 }
 
 pub fn Plan.epic_outlook(plan: Plan, epic: EpicId) -> Outlook { outlook_of(plan.tasks_of_epic(epic)) }
+
+@derive(std.Eq, std.Show)
+pub struct Period {
+    pub start: Boundary
+    pub due: Boundary
+}
+
+pub fn Plan.epic_period(plan: Plan, epic: EpicId) -> Period {
+    let outlook = plan.epic_outlook(epic)
+    let period = Period { start: outlook.start.clone(), due: outlook.due.clone() }
+    let .Some(found) = plan.epic(epic) else { return period }
+    if found.start is .Some(start) {
+        period.start = .Firm(start.clone())
+        if found.due.is_none() && boundary_date(period.due) is .Some(derived) && derived < start { period.due = .Unset }
+    }
+    if found.due is .Some(due) {
+        period.due = .Firm(due.clone())
+        if found.start.is_none() && boundary_date(period.start) is .Some(derived) && derived > due { period.start = .Unset }
+    }
+    period
+}
+
+pub fn Plan.theme_start(plan: Plan, theme: ThemeId) -> Option<Date> {
+    let earliest: Option<Date> = .None
+    for epic in plan.epics() {
+        if epic.theme != .Some(theme.clone()) { continue }
+        let .Some(date) = boundary_date(plan.epic_period(epic.id).start) else { continue }
+        if earliest is .Some(found) && found <= date { continue }
+        earliest = .Some(date.clone())
+    }
+    earliest
+}
+
+pub fn Plan.unfinished_tasks_of_sprint(plan: Plan, sprint: SprintId) -> Vec<Task> {
+    [t.clone() for t in plan.tasks() if t.content().sprint == .Some(sprint.clone()) && unfinished(t.status())]
+}
+
+pub fn Plan.sprint_tally(plan: Plan, sprint: SprintId) -> Tally {
+    tally_of([t.clone() for t in plan.tasks() if t.content().sprint == .Some(sprint.clone())])
+}
 
 pub fn Plan.theme_outlook(plan: Plan, theme: ThemeId) -> Outlook {
     let tasks: Vec<Task> = []
@@ -211,6 +252,9 @@ priv fn task_attentions(
         }
     }
     if !open { return }
+    if content.epic is .Some(owner) && plan.epic(owner) is .Some(epic) && outside_period(content, epic) {
+        found.push(.OutsideEpicPeriod { task: id.clone(), epic: owner.clone() })
+    }
     for predecessor in plan.pending_predecessors(content) {
         if status == .InProgress {
             found.push(.WaitingOnPredecessor { task: id.clone(), predecessor: predecessor.clone() })
@@ -226,6 +270,23 @@ priv fn task_attentions(
         if target.due is .Some(date) && due > date {
             found.push(.DueAfterMilestone { task: id.clone(), milestone: milestone.clone() })
         }
+    }
+}
+
+priv fn outside_period(content: TaskContent, epic: Epic) -> bool {
+    for date in [content.start.clone(), content.due.clone()] {
+        let .Some(found) = date else { continue }
+        if epic.start is .Some(start) && found < start { return true }
+        if epic.due is .Some(due) && found > due { return true }
+    }
+    false
+}
+
+priv fn boundary_date(boundary: Boundary) -> Option<Date> {
+    match boundary {
+        .Unset => .None,
+        .Tentative(date) => .Some(date.clone()),
+        .Firm(date) => .Some(date.clone()),
     }
 }
 
