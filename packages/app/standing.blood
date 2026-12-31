@@ -9,8 +9,12 @@ pub fn latest_asked(turns: Vec<TurnRecord>) -> Option<maat.workspace.Asked> {
     found
 }
 
-/// いま答える論点。次の発言か、論点の対象を人が決定した後は、古い論点として返さない
-pub fn open_asked(turns: Vec<TurnRecord>, messages: Vec<Message>, trail: maat.history.Trail) -> Option<maat.workspace.Asked> {
+/// いま答える論点。回答の発言か、論点の対象を人が決定した後は、古い論点として返さない
+pub fn open_asked(
+    turns: Vec<TurnRecord>,
+    messages: Vec<Message>,
+    trail: maat.history.Trail,
+) -> Option<maat.workspace.Asked> {
     still_open(latest_asked(turns), awaiting_reply(turns, messages), trail)
 }
 
@@ -21,35 +25,55 @@ pub fn still_open(
 ) -> Option<maat.workspace.Asked> {
     let .Some(reply) = awaited else { return .None }
     let .Some(found) = asked else { return .None }
-    if found.openness(reply, trail) == .Closed { return .None }
+    if found.standing(reply, trail) == .Closed { return .None }
     .Some(found.clone())
 }
 
 pub fn awaiting_reply(turns: Vec<TurnRecord>, messages: Vec<Message>) -> Option<maat.workspace.Awaiting> {
-    if turns.is_empty() { return .None }
-    let last = turns.len() - 1
-    if turns[last].asked.is_none() { return .None }
+    let from: Option<u64> = .None
+    for i in 0..turns.len() {
+        if turns[i].asked.is_some() { from = .Some(i) }
+    }
+    let .Some(at) = from else { return .None }
+    let asked = asked_id(turns[at].reply)
     let shown = false
-    let reply: maat.workspace.Awaiting = .Unreplied
+    let reply = maat.workspace.Awaiting.unheard()
     for message in messages {
-        if message.id() == turns[last].reply {
+        if message.id() == turns[at].reply {
             shown = true
         } else if shown && message.speaker() == .Person {
-            reply = .Replied
+            reply = reply.heard(message.addressee().to_owned(), asked)
         }
     }
     if !shown { return .None }
     .Some(reply)
 }
 
-pub fn response_to(turn: TurnRecord, messages: Vec<Message>, trail: maat.history.Trail) -> Option<maat.workspace.Response> {
+priv fn asked_id(message: MessageId) -> Option<maat.workspace.AskedId> {
+    let parsed = try maat.core.Slug.parse(message.as_str().to_owned())
+    let .Some(key) = (move parsed).ok() else { return .None }
+    .Some(maat.workspace.AskedId.of(key.clone()))
+}
+
+pub fn response_to(
+    turn: TurnRecord,
+    turns: Vec<TurnRecord>,
+    messages: Vec<Message>,
+    trail: maat.history.Trail,
+) -> Option<maat.workspace.Response> {
     let .Some(asked) = turn.asked else { return .None }
+    let id = asked_id(turn.reply)
     let replied = false
     let reply: Option<maat.core.Prose> = .None
+    let recency: maat.workspace.Recency = .Latest
     for message in messages {
         if message.id() == turn.reply {
             replied = true
-        } else if replied && message.speaker() == .Person {
+        } else if !replied {
+            continue
+        } else if posed_by(turns, message.id().to_owned()).is_some() {
+            recency = .Superseded
+        } else if message.speaker() == .Person && message.addressee().response(id, recency) == .Replied {
             reply = .Some(message.text().to_owned())
             break
         }
@@ -62,18 +86,64 @@ priv fn standing_phase(turns: Vec<TurnRecord>) -> Option<maat.core.Phase> {
     .None
 }
 
-// エージェントが利用者の回答を読み取れるように、示した論点を応答の発言に足して渡す
-priv fn recounted(messages: Vec<Message>, turns: Vec<TurnRecord>) -> Vec<Message> {
-    let found: Vec<Message> = []
-    for message in messages {
-        let next = message.clone()
-        for turn in turns {
-            if turn.reply != message.id() { continue }
-            let .Some(asked) = turn.asked else { continue }
-            let text = "${message.text().as_str()}\n\n${asked_text(asked)}"
-            next = Message.new(message.id().to_owned(), message.at(), message.speaker(), maat.core.Prose.parse(text) ?? message.text().to_owned())
-        }
-        found.push(next)
+priv fn posed_by(turns: Vec<TurnRecord>, reply: MessageId) -> Option<maat.workspace.Asked> {
+    let found: Option<maat.workspace.Asked> = .None
+    for turn in turns {
+        if turn.reply == reply && turn.asked is .Some(asked) { found = .Some(asked.clone()) }
     }
     found
+}
+
+// エージェントが利用者の回答を読み取れるように、示した論点を応答の発言に足して渡す
+priv fn recounted(messages: Vec<Message>, turns: Vec<TurnRecord>, trail: Option<maat.history.Trail>) -> Vec<Message> {
+    let found: Vec<Message> = []
+    for i in 0..messages.len() {
+        let message = messages[i].clone()
+        let text = message.text().as_str().to_owned()
+        if message.speaker() == .Person {
+            if remark_on(messages, turns, trail, i) is .Some(note) { text = "$note\n\n$text" }
+        } else if posed_by(turns, message.id().to_owned()) is .Some(asked) {
+            text = "$text\n\n${asked_text(asked)}"
+        }
+        let told = maat.core.Prose.parse(text) ?? message.text().to_owned()
+        found.push(Message.new(message.id().to_owned(), message.at(), message.speaker(), told).addressed(message.addressee().to_owned()))
+    }
+    found
+}
+
+priv fn remark_on(messages: Vec<Message>, turns: Vec<TurnRecord>, trail: Option<maat.history.Trail>, at: u64) -> Option<str> {
+    let addressee = messages[at].addressee().to_owned()
+    let addressed = ""
+    let interval: maat.workspace.Interval = .Direct
+    let latest: Option<maat.workspace.Asked> = .None
+    let latest_id: Option<maat.workspace.AskedId> = .None
+    let reply = maat.workspace.Awaiting.unheard()
+    for i in 0..at {
+        let message = messages[i].clone()
+        if message.speaker() == .Person {
+            reply = reply.heard(message.addressee().to_owned(), latest_id)
+            continue
+        }
+        interval = .Interrupted
+        let .Some(asked) = posed_by(turns, message.id().to_owned()) else { continue }
+        let id = asked_id(message.id().to_owned())
+        if id is .Some(shown) && addressee == .Question(shown.clone()) {
+            addressed = asked.prompt.question().as_str().to_owned()
+            interval = .Direct
+        }
+        latest = .Some(asked.clone())
+        latest_id = id
+        reply = maat.workspace.Awaiting.unheard()
+    }
+    let waiting: maat.workspace.Openness = .Closed
+    let unanswered = ""
+    if latest is .Some(asked) && trail is .Some(known) {
+        waiting = asked.standing_after(reply, addressee, latest_id, known.until(messages[at].at()))
+        unanswered = asked.prompt.question().as_str().to_owned()
+    }
+    match maat.workspace.Remark.of(addressee, interval, waiting) {
+        .Unmarked => .None,
+        .Answering => if addressed.is_empty() { .None } else { .Some(answering_note(addressed)) },
+        .Passing => .Some(passing_note(unanswered)),
+    }
 }

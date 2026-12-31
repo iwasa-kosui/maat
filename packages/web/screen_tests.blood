@@ -207,6 +207,7 @@ globalThis.fetch = async (path, options) => {
     if (server.holding) await new Promise((release) => server.held.push(release));
     return respond(200, snapshot);
   }
+  if (route === "/api/view" && server.drawing) await server.drawing;
   if (route === "/api/plan") return respond(200, { notices: [], work: [], tasks: [], epics: [] });
   if (route === "/api/agent") return respond(200, { partner: "litellm", label: "", destination: "", notice: "", hint: "" });
   server.views.push(path);
@@ -258,6 +259,13 @@ const unposed = (extra) => ({ ...extra, said: undefined, posed: undefined, key: 
 const drafts = [draft, { ...draft, question: "other", title: "別の論点" }, { ...draft, question: "third", title: "残す論点" }];
 const listed = () => drafts.map((one) => one.question).filter((id) => byKey("later:" + id)).join();
 const followUp = () => server.posts.find((post) => post.route === "/api/messages")?.body;
+const sent = () => JSON.stringify(server.posts.filter((post) => post.route === "/api/messages").map((post) => post.body.asked ?? "missing"));
+const chatAsked = (key, asking, extra = {}) => ({ ...unposed(question("", asking, extra)), key });
+const exchange = (...replies) => replies.flatMap(([said, id, reply, asked]) => [
+  { id: "p-" + id, speaker: "person", text: said, views: [] },
+  { id, speaker: "agent", text: reply, views: [], asked: asked || "" },
+]);
+const talk = () => $("talk").textContent;
 
 async function keptList(origin, how) {
   server.drafts = drafts;
@@ -284,6 +292,7 @@ async function keptList(origin, how) {
   const confirmed = server.posts.find((post) => post.route === "/api/confirm")?.body.items.map((item) => item.question).join();
   check("only the draft that is not postponed is confirmed", confirmed === "scope");
   check("the follow-up answers only the review of the outside session", followUp()?.posed === (origin === "review" ? "q1" : null));
+  check("the follow-up names no question of the chat hidden behind the outside one", followUp()?.asked === "");
   check("the follow-up keeps the next phase", Boolean(followUp()?.text.includes("次の工程の設計に進んでください。")));
 }
 
@@ -672,6 +681,258 @@ const scenarios = {
   replacedFooter: () => replacedList("footer"),
   emptiedReview: () => emptiedList("review"),
   emptiedFooter: () => emptiedList("footer"),
+  async typedToChat() {
+    server.asked = chatAsked("r1", "チャットの論点ですか");
+    await emit("applied");
+    await type("自由な回答");
+    await submit();
+    await press("choice:0");
+    check("the composer and the choices answer the shown question", sent() === '["r1","r1"]');
+  },
+  async typedToOutside() {
+    server.asked = chatAsked("r1", "チャットの論点ですか");
+    await offer(question("q1", "外部の論点ですか"));
+    await type("外部への回答");
+    await submit();
+    check("an answer to the outside question names no question of the chat", followUp()?.posed === "q1" && followUp()?.asked === "");
+  },
+  async typedBesideResumption() {
+    resumable();
+    server.asked = { ...chatAsked("r1", "閉じた論点ですか"), open: false };
+    await emit("applied");
+    check("the resumption shows", Boolean(byKey("resume")));
+    await type("別の話です");
+    await submit();
+    await press("resume");
+    check("neither the composer nor the resumption answers", sent() === '["",""]');
+  },
+  async typedOnEmptyScreen() {
+    await emit("applied");
+    await type("最初の発言");
+    await submit();
+    check("an utterance on the empty screen answers nothing", sent() === '[""]');
+  },
+  async typedAway() {
+    server.asked = chatAsked("r1", "チャットの論点ですか");
+    await emit("applied");
+    await emit("shown", { query: "view=system-context" });
+    await type("図を見ながらの発言");
+    await submit();
+    check("an utterance while the question is not on screen answers nothing", sent() === '[""]');
+  },
+  async typedBeforePaint() {
+    server.asked = chatAsked("r1", "表示中の論点ですか");
+    await emit("applied");
+    const drawn = gate();
+    server.drawing = drawn.wait;
+    server.asked = chatAsked("r2", "描画前の論点ですか", { figure: "view=system-context", highlight: [] });
+    notify("applied");
+    await flush();
+    check("the new question is not painted yet", shown().includes("表示中の論点ですか"));
+    server.answers["/api/messages"] = [refusedWith(409, "question-changed", "回答先の論点が変わったため、送信していません")];
+    await type("表示中の論点への回答");
+    await submit();
+    check("the utterance names the painted question", sent() === '["r1"]');
+    drawn.open();
+    await flush();
+  },
+  async repliedBesideQuestion() {
+    server.asked = chatAsked("r1", "残る論点ですか");
+    server.conversation = exchange(["延長を見直したい", "r1", "確認します。", "残る論点ですか"], ["督促の話です", "r2", "督促の返事"]);
+    await emit("done", { conversation: "main" });
+    check("the reply stays readable", talk().includes("督促の返事"));
+    check("the unanswered question stays", shown().includes("残る論点ですか") && byKey("choice:0")?.disabled === false);
+    check("the question is not repeated above the reply", !talk().includes("残る論点ですか"));
+  },
+  async repliedBesideReview() {
+    server.drafts = [draft];
+    server.asked = chatAsked("r1", "決定案を確認しますか", reviewing);
+    server.conversation = exchange(["確認したい", "r1", "確認します。", "決定案を確認しますか"], ["督促の話です", "r2", "督促の返事"]);
+    await emit("done", { conversation: "main" });
+    check("the reply stays readable above the list", talk().includes("督促の返事") && Boolean(byKey("confirm-drafts")));
+    await press("close-review");
+    check("the reply stays readable after closing the list", talk().includes("督促の返事") && !byKey("confirm-drafts"));
+    await type("閉じた後の発言");
+    await submit();
+    check("an utterance after closing the list answers it", sent() === '["r1"]');
+  },
+  async closedList() {
+    await closedListOfChat();
+    await type("閉じた後の発言");
+    await submit();
+    check("an utterance after closing the list answers it", sent() === '["r1"]');
+  },
+  async closedListReplaced() {
+    await closedListOfChat();
+    const drawn = gate();
+    server.drawing = drawn.wait;
+    server.asked = chatAsked("r2", "描画前の論点ですか", { figure: "view=system-context", highlight: [] });
+    notify("applied");
+    await flush();
+    await type("閉じた後の発言");
+    await submit();
+    check("a closed list that is no longer the latest question is not answered", sent() === '[""]');
+    drawn.open();
+    await flush();
+  },
+  async closedListBehindOutside() {
+    await closedListOfChat();
+    await offer(question("q1", "外部の論点ですか"));
+    await type("外部への回答");
+    await submit();
+    check("the closed list is not answered while an outside question shows", followUp()?.posed === "q1" && followUp()?.asked === "");
+  },
+  async closedListOverOutside() {
+    server.drafts = [draft];
+    server.asked = chatAsked("r1", "決定案を確認しますか", reviewing);
+    await offer(question("q1", "どちらを優先しますか"));
+    await press("drafts");
+    await press("close-review");
+    await press("close-outside");
+    await type("閉じた後の発言");
+    await submit();
+    check("a list opened over an outside question answers nothing after closing", sent() === '[""]');
+  },
+  async figureOfQuestion() {
+    await repliedWithFigure("view=decision-tree&id=scope");
+    check("the figure of the question stays beside a later reply", $("figure").dataset.query === "view=decision-tree&id=scope");
+    const link = byKey("talk:r2:0");
+    check("the hidden figure of the reply has a button", link?.textContent === "図" && link?.getAttribute("class") === "shown");
+    if (!link) return;
+    await press("talk:r2:0");
+    check("the button opens the figure", !$("screen").hidden && server.views.some((path) => path.includes("view=system-context")));
+  },
+  async figureShownWithQuestion() {
+    await repliedAfterShownFigure([]);
+    check("the figure shown with the question stays beside a later reply", $("figure").dataset.query === "view=context");
+  },
+  async figureShownWithQuestionOverLater() {
+    await repliedAfterShownFigure([{ title: "図", query: "view=system-context" }]);
+    check("the figure shown with the question stays beside another figure", $("figure").dataset.query === "view=context");
+    check("the figure of the later reply has a button", byKey("talk:r2:0")?.textContent === "図");
+  },
+  async figuresOfReply() {
+    server.asked = chatAsked("r1", "残る論点ですか", { figure: "view=decision-tree&id=scope", highlight: [] });
+    server.conversation = exchange(["延長を見直したい", "r1", "確認します。", "残る論点ですか"], ["督促の図を見たい", "r2", "督促の返事"]);
+    server.conversation[3].views = [{ title: "図", query: "view=system-context" }, { title: "図", query: "view=context" }];
+    await emit("done", { conversation: "main" });
+    check("figures with the same title have their own buttons", Boolean(byKey("talk:r2:0")) && Boolean(byKey("talk:r2:1")));
+  },
+  async figureOfReply() {
+    await repliedWithFigure("");
+    check("the figure of the reply shows when the question has none", $("figure").dataset.query === "view=system-context");
+    check("a shown figure has no button", !byKey("talk:r2:0"));
+  },
+  async figureOfSameReply() {
+    server.asked = chatAsked("r1", "残る論点ですか", { figure: "view=decision-tree&id=scope", highlight: [] });
+    server.conversation = exchange(["延長を見直したい", "r1", "確認します。", "残る論点ですか"]);
+    server.conversation[1].views = [{ title: "図", query: "view=system-context" }];
+    await emit("done", { conversation: "main" });
+    check("the figure of the asking reply comes first", $("figure").dataset.query === "view=system-context");
+    check("a shown figure has no button", !byKey("talk:r1:0"));
+  },
+  async decidedThenAsked() {
+    server.asked = chatAsked("r1", "どちらを優先しますか", drafted);
+    await emit("applied");
+    await press("choice:0");
+    const decided = gate();
+    server.answers["/api/decide"] = [{ status: 200, data: {}, wait: decided.wait }];
+    await press("confirm-decide");
+    server.asked = chatAsked("r2", "適用の間に届いた論点ですか");
+    decided.open();
+    await flush();
+    check("the follow-up is not an answer to the unseen question", sent() === '[""]');
+    server.conversation = exchange(["延長", "r2", "確認します。", "適用の間に届いた論点ですか"], ["次に進んでください。", "r3", "進めます。"]);
+    await emit("done", { conversation: "main" });
+    check("the unseen question shows with the reply", shown().includes("適用の間に届いた論点ですか") && talk().includes("進めます。"));
+  },
+  async decidedOnSameQuestion() {
+    server.asked = chatAsked("r1", "どちらを優先しますか", drafted);
+    await emit("applied");
+    await press("choice:0");
+    await press("confirm-decide");
+    check("the follow-up answers the decided question", sent() === '["r1"]');
+  },
+  async confirmedListThenAsked() {
+    server.drafts = [draft];
+    server.asked = chatAsked("r1", "決定案を確認しますか", reviewing);
+    await emit("applied");
+    const confirmed = gate();
+    server.answers["/api/confirm"] = [{ status: 200, data: {}, wait: confirmed.wait }];
+    await press("confirm-drafts");
+    server.asked = chatAsked("r2", "適用の間に届いた論点ですか");
+    server.drafts = [];
+    confirmed.open();
+    await flush();
+    check("the follow-up is not an answer to the unseen question", sent() === '[""]');
+    await emit("done", { conversation: "main" });
+    check("the unseen question shows", shown().includes("適用の間に届いた論点ですか"));
+  },
+  async confirmedList() {
+    server.drafts = [draft];
+    server.asked = chatAsked("r1", "決定案を確認しますか", reviewing);
+    await emit("applied");
+    await press("confirm-drafts");
+    check("the follow-up answers the confirmation of the chat", sent() === '["r1"]');
+  },
+  async reopenedList() {
+    server.drafts = [draft];
+    server.asked = chatAsked("r1", "決定案を確認しますか", reviewing);
+    await emit("applied");
+    await press("close-review");
+    $("drafts").querySelector("button").fire("click");
+    await flush();
+    await press("confirm-drafts");
+    check("the list of the chat's confirmation answers it", sent() === '["r1"]');
+  },
+  async questionBehindFooterList() {
+    server.drafts = [draft];
+    await emit("applied");
+    $("drafts").querySelector("button").fire("click");
+    await flush();
+    check("the list opens", Boolean(byKey("confirm-drafts")));
+    const held = gate();
+    server.drawing = held.wait;
+    server.asked = chatAsked("r1", "一覧の間に届いた論点ですか", { figure: "view=system-context", highlight: [] });
+    notify("done");
+    await flush();
+    check("the list is still painted", Boolean(byKey("confirm-drafts")));
+    server.answers["/api/messages"] = [refusedWith(409, "question-changed", "回答先の論点が変わったため、送信していません")];
+    await type("一覧を見ながらの発言");
+    await submit();
+    check("an utterance beside the list names no unseen question", sent() === '[""]');
+    held.open();
+    await flush();
+    check("the question that arrived behind the list stays", shown().includes("一覧の間に届いた論点ですか"));
+  },
+  async resentToSame() {
+    server.asked = chatAsked("r1", "チャットの論点ですか");
+    await emit("applied");
+    server.answers["/api/messages"] = [refusedWith(503, "store-busy", "保存できません")];
+    await type("回答");
+    await submit();
+    server.asked = chatAsked("r2", "次の論点ですか");
+    await emit("applied");
+    server.answers["/api/messages"] = [refusedWith(409, "question-changed", "回答先の論点が変わったため、送信していません")];
+    await press("unsent-resend");
+    check("a resend keeps the question it answered", sent() === '["r1","r1"]');
+    check("it cannot be resent again", byKey("unsent-resend")?.disabled === true);
+    await press("unsent-edit");
+    await submit();
+    check("the edited utterance answers nothing", sent() === '["r1","r1",""]');
+    check("the later question stays", shown().includes("次の論点ですか"));
+  },
+  async editedToSame() {
+    server.asked = chatAsked("r1", "チャットの論点ですか");
+    await emit("applied");
+    server.answers["/api/messages"] = [refusedWith(503, "store-busy", "保存できません")];
+    await type("回答");
+    await submit();
+    await press("unsent-edit");
+    await type("直した回答");
+    await submit();
+    check("an edited utterance keeps the question it answered", sent() === '["r1","r1"]');
+  },
   async footerAside() {
     server.drafts = [draft];
     await offer(question("q1", "どちらを優先しますか"));
@@ -822,6 +1083,28 @@ const scenarios = {
   },
 };
 
+async function closedListOfChat() {
+  server.drafts = [draft];
+  server.asked = chatAsked("r1", "決定案を確認しますか", reviewing);
+  await emit("applied");
+  await press("close-review");
+}
+
+async function repliedWithFigure(figure) {
+  server.asked = chatAsked("r1", "残る論点ですか", { figure, highlight: [] });
+  server.conversation = exchange(["延長を見直したい", "r1", "確認します。", "残る論点ですか"], ["督促の図を見たい", "r2", "督促の返事"]);
+  server.conversation[3].views = [{ title: "図", query: "view=system-context" }];
+  await emit("done", { conversation: "main" });
+}
+
+async function repliedAfterShownFigure(views) {
+  server.asked = chatAsked("r1", "残る論点ですか");
+  server.conversation = exchange(["延長を見直したい", "r1", "確認します。", "残る論点ですか"], ["督促の話です", "r2", "督促の返事"]);
+  server.conversation[1].views = [{ title: "図", query: "view=decision-tree&id=scope" }, { title: "図", query: "view=context" }];
+  server.conversation[3].views = views;
+  await emit("done", { conversation: "main" });
+}
+
 await import("./main.js");
 await flush();
 const name = process.argv[2];
@@ -868,7 +1151,7 @@ test "the screen keeps unsent utterances and follows the outside question the se
         let root = temp.path()
         defer std.r#test.TempDir.close_quiet(move temp)
         write_screen(root)?
-        for scenario in ["offline", "resend", "done", "confirming", "reviewing", "footer", "bulk", "closing", "reloaded", "unstored", "unreadable", "overflowing", "narrow", "discarding", "restart", "reasons", "halted", "closed", "order", "waiting", "announced", "figure", "discardedReview", "decidedReview", "discardedFooter", "decidedFooter", "replacedReview", "replacedFooter", "emptiedReview", "emptiedFooter", "dismissing", "redismissed", "unset", "redismissedUnset", "uncovering", "locked", "footerAside", "footerTyping", "footerOverReview", "vacant", "recorded", "answeredElsewhereReview", "answeredElsewhereFooter", "decidedBothReview", "decidedBothFooter", "changedChatReview", "changedChatFooter", "confirmedAfterChange", "decidedInEmptyChat", "discardedInEmptyChat", "answeredInAnotherTab"] {
+        for scenario in ["offline", "resend", "done", "confirming", "reviewing", "footer", "bulk", "closing", "reloaded", "unstored", "unreadable", "overflowing", "narrow", "discarding", "restart", "reasons", "halted", "closed", "order", "waiting", "announced", "figure", "discardedReview", "decidedReview", "discardedFooter", "decidedFooter", "replacedReview", "replacedFooter", "emptiedReview", "emptiedFooter", "dismissing", "redismissed", "unset", "redismissedUnset", "uncovering", "locked", "footerAside", "footerTyping", "footerOverReview", "vacant", "recorded", "answeredElsewhereReview", "answeredElsewhereFooter", "decidedBothReview", "decidedBothFooter", "changedChatReview", "changedChatFooter", "confirmedAfterChange", "decidedInEmptyChat", "discardedInEmptyChat", "answeredInAnotherTab", "typedToChat", "typedToOutside", "typedBesideResumption", "typedOnEmptyScreen", "typedAway", "typedBeforePaint", "repliedBesideQuestion", "repliedBesideReview", "decidedThenAsked", "decidedOnSameQuestion", "confirmedListThenAsked", "confirmedList", "reopenedList", "questionBehindFooterList", "resentToSame", "editedToSame", "closedList", "closedListReplaced", "closedListBehindOutside", "closedListOverOutside", "figureOfQuestion", "figureOfReply", "figureOfSameReply", "figuresOfReply", "figureShownWithQuestion", "figureShownWithQuestionOverLater"] {
             assert screen_output(root, scenario)? == "$scenario: passed\n"
         }
     }

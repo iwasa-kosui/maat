@@ -110,3 +110,134 @@ test "a hosted question closes the tools, and a session only shows it" {
         assert maat.app.conversation(main_talk())?.is_empty()
     }
 }
+
+priv layer Echoing: maat.app.HostedAgent {
+    fn partner() -> maat.app.Partner { .Disabled }
+    fn respond(request: maat.app.HostedRequest, emit: maat.app.HostedEvent -> (), cancelled: () -> bool) {
+        let out = ""
+        for message in request.history {
+            out.push(message.text().as_str())
+            out.push("\n")
+        }
+        emit(.Text(out))
+        emit(.Finished)
+    }
+}
+
+priv fn said(utterance: str, move addressee: maat.workspace.Addressee) -> maat.app.TurnResult
+    needs { maat.app.Agent, maat.app.AgentDesk, maat.app.ConversationStore, maat.app.TurnStore, maat.app.ReplyFeed, maat.app.Backoff, maat.app.Identifiers, maat.app.Timekeeper }
+    fails { maat.app.AppError, maat.core.BlankText }
+{
+    let heard = maat.app.hear_to(main_talk(), prose(utterance)?, addressee)?
+    maat.app.respond(main_talk(), heard)?
+}
+
+priv fn latest_id() -> maat.workspace.AskedId needs { maat.app.TurnStore } fails { maat.app.AppError, NotFound } {
+    let .Some(id) = maat.app.latest_asked_id(main_talk())? else { fail NotFound {} }
+    id.clone()
+}
+
+test "the instructions say how to read the note on an utterance" {
+    assert maat.app.instructions().contains("「注記:」の行は、maat が付けた情報です。利用者の発言ではありません。")
+}
+
+test "the agent reads which question an utterance answers, and the note is not saved" {
+    provide { Probe.Memory, maat.app.AgentDesk.Live, Stage.Memory, maat.app.HostedTurns.Live, Echoing } {
+        Stage.script([
+            [asking(question(.Analysis, "認めますか", .None)?)?, .Finished],
+            answering("督促の返事です。"),
+            answering("受け取りました。"),
+            answering("はい。"),
+        ])
+        let _ = maat.app.converse(main_talk(), prose("延長を決めたい")?)?
+        let _ = said("督促の話です", maat.workspace.Addressee.aside())?
+        let _ = said("認めます", maat.workspace.Addressee.question(latest_id()?))?
+        let _ = said("次に進みます", maat.workspace.Addressee.unrecorded())?
+        let history = Stage.requests()[3].history.clone()
+        assert history[0].text().as_str() == "延長を決めたい"
+        assert history[2].text().as_str() == "注記: 次の発言は、未回答の論点「認めますか」への回答ではありません。\n\n督促の話です"
+        assert history[4].text().as_str() == "注記: 次の発言は論点「認めますか」への回答です。\n\n認めます"
+        assert history[6].text().as_str() == "次に進みます"
+        assert maat.app.conversation(main_talk())?[2].text().as_str() == "督促の話です"
+
+        let _ = maat.app.converse_hosted(main_talk(), prose("続けます")?)?
+        assert replied()?.contains("注記: 次の発言は論点「認めますか」への回答です。\n\n認めます")
+    }
+}
+
+test "an utterance right after its question, or after the question was decided, has no note" {
+    provide { Probe.Memory, maat.app.AgentDesk.Live, Stage.Memory } {
+        let prompt = about(question_id()?, .Analysis, "認めますか", .None)?
+        Stage.script([
+            [proposing(setup()?), asking(prompt)?, .Finished],
+            [asking(question(.Analysis, "続けますか", .None)?)?, .Finished],
+            answering("はい。"),
+            [asking(prompt)?, .Finished],
+            answering("はい。"),
+            answering("はい。"),
+        ])
+        let _ = maat.app.converse(main_talk(), prose("整理して")?)?
+        let _ = said("認めます", maat.workspace.Addressee.question(latest_id()?))?
+        assert Stage.requests()[1].history[2].text().as_str() == "認めます"
+        let _ = said("続けます", maat.workspace.Addressee.question(latest_id()?))?
+        let _ = said("もう一度聞いてください", maat.workspace.Addressee.unrecorded())?
+        let _ = said("先に別の話です", maat.workspace.Addressee.aside())?
+        let _ = maat.app.decide(at_version(1), question_id()?, resolution()?)?
+        let _ = said("別の画面からの発言です", maat.workspace.Addressee.aside())?
+        let history = Stage.requests()[5].history.clone()
+        assert history[history.len() - 3].text().as_str() == "注記: 次の発言は、未回答の論点「認めますか」への回答ではありません。\n\n先に別の話です"
+        assert history[history.len() - 1].text().as_str() == "別の画面からの発言です"
+    }
+}
+
+priv fn drafted_setup() needs { maat.app.ModelStore, maat.app.HistoryStore, maat.app.Timekeeper } fails {
+    maat.app.AppError,
+    maat.core.InvalidId,
+    maat.core.BlankText,
+    maat.core.Violation,
+    maat.workspace.ChangeSetRefusal,
+} {
+    let _ = maat.app.apply_change_set(at_version(0), setup()?)?
+    let _ = maat.app.apply_change_set(at_version(1), change([draft_operation(question_id()?, .Unheard)?])?)?
+}
+
+priv fn scope_confirmation() -> maat.workspace.Prompt fails { maat.core.BlankText, maat.core.InvalidId, maat.workspace.PromptViolation } {
+    maat.workspace.Prompt.confirmation(.Analysis, prose("ここまでの案を確認してください")?, [question_id()?], .Design)?
+}
+
+test "the first utterance beside a confirmation whose drafts were cleared has no note" {
+    provide { Probe.Memory, maat.app.AgentDesk.Live, Stage.Memory } {
+        drafted_setup()?
+        Stage.script([[asking(scope_confirmation()?)?, .Finished], answering("はい。")])
+        let _ = maat.app.converse(main_talk(), prose("確認したい")?)?
+        let _ = maat.app.apply_change_set(at_version(2), change([.ClearDraft(question_id()?)])?)?
+        let _ = said("別の話です", maat.workspace.Addressee.aside())?
+        assert Stage.requests()[1].history[2].text().as_str() == "別の話です"
+    }
+}
+
+test "the first utterance beside a question whose topic was drafted elsewhere has no note" {
+    provide { Probe.Memory, maat.app.AgentDesk.Live, Stage.Memory } {
+        let _ = maat.app.apply_change_set(at_version(0), setup()?)?
+        let prompt = about(question_id()?, .Analysis, "認めますか", .None)?
+        Stage.script([[asking(prompt)?, .Finished], answering("はい。")])
+        let _ = maat.app.converse(main_talk(), prose("確認したい")?)?
+        let _ = maat.app.apply_change_set(at_version(1), change([draft_operation(question_id()?, .Unheard)?])?)?
+        let _ = said("別の話です", maat.workspace.Addressee.aside())?
+        assert Stage.requests()[1].history[2].text().as_str() == "別の話です"
+    }
+}
+
+test "undoing the change that cleared the drafts opens the confirmation again" {
+    provide { Probe.Memory, maat.app.AgentDesk.Live, Stage.Memory } {
+        drafted_setup()?
+        Stage.script([[asking(scope_confirmation()?)?, .Finished], answering("はい。")])
+        let turn = maat.app.converse(main_talk(), prose("確認したい")?)?
+        let .Some(asked) = turn.asked() else { assert false; return }
+        let _ = maat.app.apply_change_set(at_version(2), change([.ClearDraft(question_id()?)])?)?
+        let _ = said("別の話です", maat.workspace.Addressee.aside())?
+        assert still_open()?.is_none()
+        let _ = maat.app.undo(at_version(3), at_version(3))?
+        assert still_open()? == .Some(asked)
+    }
+}

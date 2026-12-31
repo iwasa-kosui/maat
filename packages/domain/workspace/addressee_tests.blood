@@ -1,0 +1,214 @@
+namespace maat.spec.workspace
+
+priv fn asked_id(raw: str) -> maat.workspace.AskedId fails { maat.core.InvalidSlug } {
+    maat.workspace.AskedId.of(maat.core.Slug.parse(raw)?)
+}
+
+priv fn addressees() -> Vec<maat.workspace.Addressee> fails { maat.core.InvalidSlug } {
+    [
+        maat.workspace.Addressee.unrecorded(),
+        maat.workspace.Addressee.aside(),
+        maat.workspace.Addressee.question(asked_id("shown")?),
+        maat.workspace.Addressee.question(asked_id("other")?),
+    ]
+}
+
+priv fn confirmation_asked() -> maat.workspace.Asked
+    fails { maat.core.BlankText, maat.core.InvalidId, maat.workspace.PromptViolation }
+{
+    let prompt = maat.workspace.Prompt.confirmation(
+        .Definition,
+        spoken("ここまでの決定案を確認してください。")?,
+        [maat.core.QuestionId.parse("extension")?],
+        .Design,
+    )?
+    maat.workspace.Asked { prompt, version: maat.history.Sequence.origin() }
+}
+
+priv fn listed_workspace(decisions: str) -> maat.workspace.Workspace fails { maat.workspace.SourceFault } {
+    let sources = maat.history.Sources.new(
+        maat.dsl.lexer.Source.from_str(decisions),
+        maat.dsl.lexer.Source.from_str(""),
+        maat.dsl.lexer.Source.from_str(""),
+        maat.dsl.lexer.Source.from_str(""),
+    )
+    let manuscript = maat.workspace.Manuscript.read(sources)?
+    manuscript.workspace().to_owned()
+}
+
+priv const UNDRAFTED: str = "requirement extend \"延長したい\" {\n}\n\nquestion extension \"延長を認めるか\" {\n  requirement extend\n  option once \"1回だけ認める\"\n}\n"
+
+priv const DRAFT: str = "\ndecision extension drafted {\n  adopt once\n  reason \"手間を減らす\"\n  said \"1回は延ばしたい\"\n}\n"
+
+test "one utterance answers a question only when it names that question or records nothing" {
+    let wanted: Vec<maat.workspace.Awaiting> = [.Replied, .Passed, .Replied, .Passed]
+    let unknown: Vec<maat.workspace.Awaiting> = [.Replied, .Passed, .Passed, .Passed]
+    let stated = addressees()?
+    for i in 0..stated.len() {
+        assert stated[i].toward(.Some(asked_id("shown")?)) == wanted[i]
+        assert stated[i].toward(.None) == unknown[i]
+    }
+}
+
+test "an answered question stays answered, and another utterance keeps it waiting" {
+    let stated = addressees()?
+    let id = asked_id("shown")?
+    let unheard = maat.workspace.Awaiting.unheard()
+    assert unheard == .Unreplied
+    let passed = unheard.heard(maat.workspace.Addressee.aside(), .Some(id.clone()))
+    let replied = unheard.heard(maat.workspace.Addressee.unrecorded(), .Some(id.clone()))
+    for addressee in stated {
+        let alone = addressee.toward(.Some(id.clone()))
+        assert unheard.heard(addressee, .Some(id.clone())) == alone
+        assert passed.heard(addressee, .Some(id.clone())) == alone
+        assert replied.heard(addressee, .Some(id.clone())) == .Replied
+    }
+}
+
+test "only an answer naming a question other than the latest one is refused" {
+    let stated = addressees()?
+    let latest: Vec<bool> = [true, true, true, false]
+    let without: Vec<bool> = [true, true, false, false]
+    for i in 0..stated.len() {
+        let found = try stated[i].admitted(.Some(asked_id("shown")?))
+        assert found.is_ok() == latest[i]
+        let none = try stated[i].admitted(.None)
+        assert none.is_ok() == without[i]
+    }
+    let refused = try maat.workspace.Addressee.question(asked_id("other")?).admitted(.Some(asked_id("shown")?))
+    assert (move refused).err() == .Some(.Changed)
+}
+
+test "the recorded outside question replaces what the request states" {
+    let id = maat.workspace.AskedId.spoken(saved("words")?)
+    assert id == asked_id("words")?
+    for stated in addressees()? {
+        assert stated.clone().preferring(.None) == stated
+        assert stated.clone().preferring(.Some(id.clone())) == maat.workspace.Addressee.question(id.clone())
+    }
+}
+
+test "a question closes by an answer, a decision, or another utterance after its drafts are cleared" {
+    let asked = confirmation_asked()?
+    let pending = listed_workspace("$UNDRAFTED$DRAFT")?
+    let emptied = listed_workspace(UNDRAFTED)?
+    assert asked.readiness(pending) == .Answerable
+    assert asked.readiness(emptied) == .Emptied
+    let undecided = maat.history.Trail.of([])?
+    let decided = trail_deciding("extension")?
+    let unheard = maat.workspace.Awaiting.unheard()
+    let id = asked_id("shown")?
+    let passed = unheard.heard(maat.workspace.Addressee.aside(), .Some(id.clone()))
+    let replied = unheard.heard(maat.workspace.Addressee.question(id.clone()), .Some(id.clone()))
+
+    assert asked.standing(unheard, undecided) == .Open
+    assert asked.standing(passed, undecided) == .Open
+    assert asked.standing(replied, undecided) == .Closed
+    let discarded = trail_of([(changed()?, moved("extension", .Drafted, .Considering)?)])?
+    assert asked.standing(unheard, discarded) == .Open
+    assert asked.standing(passed, discarded) == .Closed
+    for reply in [unheard, passed, replied] {
+        assert asked.standing(reply, decided) == .Closed
+    }
+}
+
+priv fn listing_asked(targets: Vec<str>) -> maat.workspace.Asked
+    fails { maat.core.BlankText, maat.core.InvalidId, maat.workspace.PromptViolation }
+{
+    let drafts: Vec<maat.core.QuestionId> = []
+    for target in targets { drafts.push(maat.core.QuestionId.parse(target)?) }
+    let prompt = maat.workspace.Prompt.confirmation(.Definition, spoken("ここまでの決定案を確認してください。")?, drafts, .Design)?
+    maat.workspace.Asked { prompt, version: maat.history.Sequence.origin() }
+}
+
+priv fn topic_asked(topic: str) -> maat.workspace.Asked
+    fails { maat.core.BlankText, maat.core.InvalidId, maat.workspace.PromptViolation }
+{
+    let prompt = maat.workspace.Prompt.new(
+        .Definition,
+        spoken("延長を認めますか。")?,
+        [],
+        .None,
+        .Some(maat.core.QuestionId.parse(topic)?),
+        .None,
+    )?
+    maat.workspace.Asked { prompt, version: maat.history.Sequence.origin() }
+}
+
+priv fn moved(question: str, from: maat.core.DecisionStatus, to: maat.core.DecisionStatus) -> maat.core.HistoryRecord
+    fails { maat.core.InvalidId }
+{
+    maat.core.HistoryRecord.restore(
+        maat.core.Timestamp.from_millis(0),
+        maat.core.QuestionId.parse(question)?,
+        from,
+        to,
+        .None,
+        .Unrecorded,
+    )
+}
+
+priv fn changed() -> maat.history.Action fails { maat.core.BlankText } {
+    .ChangeSet { reason: spoken("整理")?, utterance: spoken("発言")? }
+}
+
+priv fn trail_of(steps: Vec<(maat.history.Action, maat.core.HistoryRecord)>) -> maat.history.Trail
+    fails { maat.history.BrokenTrail }
+{
+    let trail = maat.history.Trail.of([])?
+    for step in steps {
+        let empty = maat.history.Sources.empty()
+        trail = trail.appended(trail.next_record(maat.core.Timestamp.from_millis(1), step.0.clone(), empty, empty.clone(), [step.1.clone()], []))?
+    }
+    trail
+}
+
+priv fn passed() -> maat.workspace.Awaiting {
+    maat.workspace.Awaiting.unheard().heard(maat.workspace.Addressee.aside(), .None)
+}
+
+test "a confirmation closes once every listed draft was cleared, and a new draft does not reopen it" {
+    let asked = listing_asked(["extension", "notice"])?
+    let one = trail_of([(changed()?, moved("extension", .Drafted, .Considering)?)])?
+    assert asked.standing(passed(), one) == .Open
+    let rewritten = trail_of([(changed()?, moved("extension", .Drafted, .Drafted)?), (changed()?, moved("notice", .Drafted, .Drafted)?)])?
+    assert asked.standing(passed(), rewritten) == .Open
+    let cleared = trail_of([
+        (changed()?, moved("extension", .Drafted, .Considering)?),
+        (changed()?, moved("notice", .Drafted, .Considering)?),
+        (changed()?, moved("extension", .Considering, .Drafted)?),
+    ])?
+    assert asked.standing(passed(), cleared) == .Closed
+    assert asked.standing(maat.workspace.Awaiting.unheard(), cleared) == .Open
+}
+
+test "a question about a topic closes after another utterance once the topic is drafted or withdrawn" {
+    let asked = topic_asked("extension")?
+    let drafted = trail_of([(changed()?, moved("extension", .Considering, .Drafted)?)])?
+    let withdrawn = trail_of([(.ManualEdit, moved("extension", .Considering, .Withdrawn)?)])?
+    let elsewhere = trail_of([(changed()?, moved("notice", .Considering, .Drafted)?)])?
+    let reverted = trail_of([
+        (changed()?, moved("extension", .Considering, .Drafted)?),
+        (.Undo(maat.history.Sequence.from_u64(1)), moved("extension", .Drafted, .Considering)?),
+    ])?
+    assert asked.standing(passed(), drafted) == .Closed
+    assert asked.standing(passed(), withdrawn) == .Closed
+    assert asked.standing(passed(), elsewhere) == .Open
+    assert asked.standing(passed(), reverted) == .Open
+    assert asked.standing(maat.workspace.Awaiting.unheard(), drafted) == .Open
+}
+
+test "a confirmation reopens when the change that cleared its draft is undone" {
+    let asked = listing_asked(["extension"])?
+    let undo: maat.history.Action = .Undo(maat.history.Sequence.from_u64(1))
+    let restored = trail_of([
+        (changed()?, moved("extension", .Drafted, .Considering)?),
+        (undo.clone(), moved("extension", .Considering, .Drafted)?),
+    ])?
+    assert asked.standing(passed(), restored) == .Open
+    let removed = trail_of([
+        (changed()?, moved("extension", .Considering, .Drafted)?),
+        (undo, moved("extension", .Drafted, .Considering)?),
+    ])?
+    assert asked.standing(passed(), removed) == .Closed
+}

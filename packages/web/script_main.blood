@@ -6,7 +6,7 @@ import { fit, highlight, renderHead, renderReview, renderStage } from "./center.
 import { renderCard, renderHistory, renderRecords } from "./chat.js";
 import { renderUnsent } from "./unsent.js";
 import { confirms, focusModel, holding, identityOf, INLINE, outsideOf, place, priorOf, renderDrafts, renderFocus, renderHeld, subjectOf, superseded, tracked, unplace } from "./focus.js";
-import { accept, canCancel, canDecide, canSend, canType, discard, dispatch, factsOf, finish, halt, idle, reject, resend, startEdit, stopEdit } from "./delivery.js";
+import { accept, addresseeOf, addresseeOfList, addresseeShown, addresseeTyped, canCancel, canDecide, canSend, canType, discard, dispatch, factsOf, finish, halt, idle, reject, resend, startEdit, stillLatest, stopEdit } from "./delivery.js";
 import { heading, renderList, renderMenu, renderPhases } from "./menu.js";
 import { editOf, reviewDrafts } from "./review.js";
 import { deviationsOf, forgetReasons, importRequest, renderConstraints } from "./constraints.js";
@@ -16,6 +16,7 @@ import { untouched } from "./estimate.js";
 const $ = (id) => document.getElementById(id);
 const PAGES = ["questions", "constraints", "models", "phase", "records", "history"];
 const CLOSED_QUESTIONS = "maat.closedQuestions";
+const CLOSED_LIST = "maat.closedList";
 const CLOSED_LIMIT = 50;
 let state = null;
 let plan = null;
@@ -55,6 +56,24 @@ function closeQuestion(key) {
   }
 }
 
+function storedList() {
+  try {
+    return sessionStorage.getItem(CLOSED_LIST) || "";
+  } catch {
+    return "";
+  }
+}
+
+function closeList(key) {
+  if (!key) return;
+  ui.closedList = key;
+  try {
+    sessionStorage.setItem(CLOSED_LIST, key);
+  } catch {
+    return;
+  }
+}
+
 const ui = {
   questionId: "",
   view: { kind: "focus" },
@@ -66,6 +85,7 @@ const ui = {
   stream: silent(),
   delivery: idle(),
   announced: null,
+  addressee: "",
   working: false,
   navOpen: false,
   menu: null,
@@ -81,6 +101,7 @@ const ui = {
   confirm: null,
   review: null,
   closedQuestions: storedClosed(),
+  closedList: storedList(),
   emptied: false,
   taken: null,
   redrafted: null,
@@ -230,6 +251,7 @@ function paint() {
   if (!state) return;
   const model = focused();
   const away = ui.view.kind !== "focus";
+  ui.addressee = away ? "" : addresseeShown(model, state.focus.asked, ui.closedList);
   const asking = model.mode === "asked" || model.mode === "waiting";
   const current = asking && model.asked ? model.asked.phase : model.mode === "fresh" ? "" : state.focus.phase;
   renderPhases($("phases"), state, ui, current, actions);
@@ -612,10 +634,15 @@ async function operate(path, body, settles = true, refused = () => {}) {
   return done;
 }
 
-async function send(text, previous, posed) {
+async function send(text, previous, { posed, addressee } = {}) {
   if (!text.trim()) return false;
   const shown = previous === undefined ? focusModel(state, ui).asked : previous;
-  const message = { body: text, conversation: state.conversation_id, posed: posed ?? shown?.posed ?? ui.review?.posed ?? "" };
+  const message = {
+    body: text,
+    conversation: state.conversation_id,
+    posed: posed ?? shown?.posed ?? ui.review?.posed ?? "",
+    asked: addressee ?? (previous === undefined ? addresseeTyped(ui.addressee, ui.closedList, state.focus.asked) : addresseeOf(previous)),
+  };
   return transmit(dispatch(ui.delivery, facts(), message, shown));
 }
 
@@ -631,7 +658,7 @@ async function transmit(next) {
   deliver(next);
   let accepted = false;
   try {
-    await post("/api/messages", { text: next.body, conversation: next.conversation, posed: next.posed || null });
+    await post("/api/messages", { text: next.body, conversation: next.conversation, posed: next.posed || null, asked: next.asked });
     accepted = true;
     deliver(accept(ui.delivery));
   } catch (error) {
@@ -856,7 +883,8 @@ const actions = {
     if (!done) return;
     forgetReasons(ui, asked.topic);
     ui.confirm = null;
-    if (state.agent.configured) await send(`「${choice.label}」を採用しました。次に進んでください。`, asked);
+    const addressee = stillLatest(addresseeOf(asked), state.focus.asked);
+    if (state.agent.configured) await send(`「${choice.label}」を採用しました。次に進んでください。`, asked, { addressee });
     else await refresh();
   },
   openDrafts() {
@@ -867,6 +895,7 @@ const actions = {
     refresh().then(() => $("asked")?.focus({ preventScroll: true }));
   },
   async closeReview() {
+    if (ui.review) closeList(addresseeOfList(ui.review));
     if (ui.review?.key) closeQuestion(ui.review.key);
     ui.review = null;
     ui.discarding = null;
@@ -934,7 +963,8 @@ const actions = {
     ui.later.clear();
     const what = drafts.length <= 3 ? drafts.map((draft) => `「${draft.title}」`).join("") : `${drafts.length}件の論点`;
     const next = review.next ? `次の工程の${review.next}に進んでください。` : "現在の工程を引き続き進めてください。";
-    if (state.agent.configured) return send(`${what}の決定案を確定しました。${next}`, null, review.posed || "");
+    const addressee = stillLatest(addresseeOfList(review), state.focus.asked);
+    if (state.agent.configured) return send(`${what}の決定案を確定しました。${next}`, null, { posed: review.posed || "", addressee });
     await refresh();
   },
   resume(question) {
