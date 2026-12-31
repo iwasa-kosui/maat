@@ -6,7 +6,7 @@ import fs from "node:fs";
 const NAME = process.argv[2];
 const RELOADS = {
   reloaded: "closing", redismissed: "dismissing", redismissedUnset: "unset", chatReloaded: "chatLeaving",
-  interruptedRecorded: "interrupted", interruptedLost: "interruptedAgain", interruptedBusy: "interruptedWhileBusy",
+  interruptedRecorded: "interrupted", interruptedLost: "interruptedAgain", interruptedBusy: "interruptedWhileBusy", listReloaded: "listRows",
 };
 const SESSION = `session-${RELOADS[NAME] || NAME}.json`;
 const stored = new Map(fs.existsSync(SESSION) ? Object.entries(JSON.parse(fs.readFileSync(SESSION, "utf8"))) : []);
@@ -72,7 +72,7 @@ class Element {
   toggleAttribute(name, on) { if (on) this.attributes[name] = ""; else delete this.attributes[name]; }
   addEventListener(name, listener) { (this.listeners[name] ||= []).push(listener); }
   fire(name, event = {}) {
-    for (const listener of this.listeners[name] || []) listener({ preventDefault() {}, target: this, currentTarget: this, ...event });
+    for (const listener of this.listeners[name] || []) listener({ preventDefault() {}, stopPropagation() {}, target: this, currentTarget: this, ...event });
   }
   append(...children) {
     for (const child of children) {
@@ -139,7 +139,11 @@ const now = make(focusPane, "now");
 for (const id of ["talk", "figure", "question"]) make(now, id);
 const screen = make(main, "screen");
 for (const id of ["title", "tabs", "return", "review", "stage", "card"]) make(screen, id);
-for (const id of ["alert", "dock", "more", "held", "unsent", "hint"]) make(app, id);
+for (const id of ["alert", "dock", "more", "held", "unsent", "hold", "hint"]) make(app, id);
+make(app, "toggle", "button").setAttribute("data-key", "toggle");
+const chats = make(app, "chats", "aside");
+make(chats, "create", "button").setAttribute("data-key", "create");
+for (const id of ["chats-fault", "chat-list"]) make(chats, id);
 const composer = make(app, "composer", "form");
 make(composer, "message", "textarea");
 for (const id of ["drafts", "send"]) make(composer, id);
@@ -163,7 +167,7 @@ globalThis.DOMParser = class {
     return { documentElement: root };
   }
 };
-globalThis.window = { matchMedia: () => ({ matches: NAME === "narrow", addEventListener() {} }) };
+globalThis.window = { matchMedia: () => ({ matches: NAME === "narrow" || NAME === "listNarrow", addEventListener() {} }) };
 globalThis.ResizeObserver = class { observe() {} };
 globalThis.CSS = { escape: (text) => text };
 globalThis.requestAnimationFrame = (run) => run();
@@ -189,6 +193,11 @@ const server = {
   held_reason: "",
   partner: "litellm",
   loads: [],
+  listing: [],
+  listings: 0,
+  holdingList: false,
+  heldList: [],
+  answering: "",
 };
 
 const chatOnServer = (id) => (id === "main" ? server : server.chats[id]);
@@ -198,7 +207,7 @@ const workspace = (id) => {
   return {
     project: "図書館", version: server.version, questions: server.questions, question: null, elements: [], inconsistencies: 0,
     conversation: chat.conversation || [], conversation_id: id, changes: [], figures: [], constraints: [], rulings: [],
-    agent: { configured: server.configured, hint: "", busy: Boolean(chat.busy), draft: "", failure: "", reply: 0, fragments: 0, unrecorded: [], answering: "", held: server.held_reason },
+    agent: { configured: server.configured, hint: "", busy: Boolean(chat.busy), draft: "", failure: "", reply: 0, fragments: 0, unrecorded: [], answering: server.answering, held: server.held_reason },
     focus: { phase: "", phases: [], held: [], asked: chat.asked || null, resume: chat.resume || null, drafts: server.drafts },
     posed: server.posed,
   };
@@ -211,6 +220,11 @@ globalThis.fetch = async (path, options) => {
   const route = path.split("?")[0];
   if (options?.method === "POST") {
     server.posts.push({ route, body: JSON.parse(options.body) });
+    if (route === "/api/conversations" && !server.answers[route]?.length) {
+      const id = "n" + server.posts.filter((post) => post.route === route).length;
+      server.chats[id] = { conversation: [] };
+      return respond(201, { conversation: id });
+    }
     const answer = server.answers[route]?.shift() || { status: route === "/api/messages" ? 202 : 200, data: {} };
     if (answer.wait) await answer.wait;
     return respond(answer.status, answer.data);
@@ -223,6 +237,12 @@ globalThis.fetch = async (path, options) => {
     const snapshot = workspace(id);
     if (server.holding) await new Promise((release) => server.held.push(release));
     return respond(200, snapshot);
+  }
+  if (route === "/api/conversations") {
+    server.listings++;
+    const listed = { conversations: server.listing, answering: server.answering };
+    if (server.holdingList) await new Promise((release) => server.heldList.push(release));
+    return respond(200, listed);
   }
   if (route === "/api/view" && server.drawing) await server.drawing;
   if (route === "/api/plan") return respond(200, { notices: [], work: [], tasks: [], epics: [] });
@@ -1197,6 +1217,216 @@ const scenarios = {
     await choose("unknown");
     check("opening a missing chat returns to the first chat", openedChat() === "main" && alerted() === "指定されたチャットが見つかりません");
   },
+  async listRows() {
+    check("the list starts closed", !opened() && $("toggle").getAttribute("aria-expanded") === "false");
+    await openList(
+      chatRow("main", { updated_at: 3000, activity: "waiting", question: "延長を認めますか" }),
+      chatRow("old", { updated_at: null, created_at: 500, title: "" }),
+      chatRow("b", { updated_at: Date.now(), activity: "answering", question: "応答中の論点ですか" }),
+      chatRow("same", { updated_at: 4000, title: "同じ文ですか", question: "同じ文ですか", activity: "waiting" }),
+      chatRow("done", { updated_at: 1500, question: "回答済みの論点ですか" }),
+      chatRow("lost", { updated_at: null, created_at: null, unreadable: "turns.jsonl が壊れています", phase_label: "" }),
+    );
+    check("the list opens", opened() && $("toggle").getAttribute("aria-expanded") === "true" && $("app").getAttribute("class")?.includes("listed"));
+    check("the newest chat comes first", rowIds() === "b,same,main,done,old,lost");
+    check("a waiting chat shows its question", rowText("main").includes("要求分析 · 延長を認めますか") && rowText("main").includes("回答待ち"));
+    check("a question equal to the title is not repeated", rowText("same").split("同じ文ですか").length === 2);
+    check("an answered question is not shown", !rowText("done").includes("回答済みの論点ですか"));
+    check("an answering chat says so without its question", rowText("b").includes("応答中") && !rowText("b").includes("応答中の論点ですか"));
+    check("a chat without a title is named", rowText("old").includes("題名のないチャット"));
+    check("an unreadable chat shows the reason", rowText("lost").includes("このチャットの記録を読み取れません。turns.jsonl が壊れています"));
+    const time = byKey("chat:b").querySelector("time");
+    check("the time of today is machine readable", /^\d{4}-\d\d-\d\dT/.test(time.getAttribute("datetime")) && /^\d\d:\d\d$/.test(time.textContent));
+    check("an older chat shows its date", byKey("chat:old").querySelector("time").textContent.includes("1月1日"));
+    check("a chat without any time has none", !byKey("chat:lost").querySelector("time"));
+    check("the open chat is marked without words", byKey("chat:main").getAttribute("aria-current") === "true" && !byKey("chat:b").getAttribute("aria-current") && !rowText("main").includes("選択中"));
+    check("the edit button names its chat", byKey("rename:main").getAttribute("aria-label") === "「題名main」の題名を変更");
+    check("the opened list is stored", stored.get("maat.sidebar") === "open");
+  },
+  async listReloaded() {
+    check("the list stays open after a reload", opened() && $("toggle").getAttribute("aria-expanded") === "true");
+    await press("toggle");
+    check("the list closes", !opened() && !stored.has("maat.sidebar"));
+  },
+  async listSwitch() {
+    addChat({ asked: chatAsked("rb", "b の論点ですか") });
+    await openList(chatRow("main"), chatRow("b"));
+    await press("chat:b");
+    await settled();
+    check("choosing a chat opens it", server.loads.at(-1).includes("conversation=b") && shown().includes("b の論点ですか"));
+    check("the mark moves", byKey("chat:b").getAttribute("aria-current") === "true" && !byKey("chat:main").getAttribute("aria-current"));
+    check("a wide screen keeps the list open", opened());
+    await emit("shown", { conversation: "b", query: "view=system-context" });
+    await press("chat:b");
+    check("choosing the open chat returns to it", $("screen").hidden);
+  },
+  async listNarrow() {
+    addChat();
+    await openList(chatRow("main"), chatRow("b"));
+    await onDocument("click", { target: byKey("chat:b") });
+    check("a click in the list keeps it open", opened());
+    await press("chat:b");
+    check("choosing a chat closes the list", !opened() && openedChat() === "b" && document.activeElement === $("main"));
+    await press("toggle");
+    await onDocument("keydown", { key: "Escape" });
+    check("Escape closes the list", !opened() && document.activeElement === $("toggle"));
+    await press("toggle");
+    await onDocument("click", { target: $("main") });
+    check("a click outside closes the list", !opened());
+  },
+  async listCreate() {
+    await openList(chatRow("main"));
+    const created = gate();
+    server.answers["/api/conversations"] = [{ status: 201, data: { conversation: "b" }, wait: created.wait }];
+    addChat();
+    byKey("create").fire("click");
+    byKey("create").fire("click");
+    await flush();
+    check("the button waits", $("create").disabled);
+    server.listing = [chatRow("main"), chatRow("b", { title: "", updated_at: null, created_at: 5000 })];
+    created.open();
+    await flush();
+    await settled();
+    check("one chat is created", posted("/api/conversations").length === 1);
+    check("the new chat opens", openedChat() === "b" && server.loads.at(-1).includes("conversation=b"));
+    check("the composer is focused", document.activeElement === $("message"));
+    check("the new chat is listed first", rowIds() === "b,main" && $("create").disabled === false);
+    server.answers["/api/conversations"] = [refusedWith(503, "store-busy", "保存できません")];
+    await press("create");
+    check("a failure is shown and the button returns", alerted() === "保存できません" && $("create").disabled === false && openedChat() === "b");
+  },
+  async listRename() {
+    await openList(chatRow("main"), chatRow("b"));
+    await press("rename:b");
+    check("the title is edited in place", titleField("b")?.value === "題名b" && document.activeElement === titleField("b"));
+    await retype("b", "へんかんちゅう");
+    await keyIn(titleField("b"), "Enter", { isComposing: true });
+    await keyIn(titleField("b"), "Enter", { keyCode: 229 });
+    check("the Enter of a conversion does not save", renamed().length === 0 && titleField("b")?.value === "へんかんちゅう");
+    titleField("b").fire("compositionstart");
+    const composed = titleField("b");
+    server.listing = [chatRow("main", { activity: "waiting" }), chatRow("b")];
+    await emit("applied");
+    await settled();
+    check("a conversion is not interrupted by a new list", titleField("b") === composed);
+    composed.fire("compositionend", { target: composed });
+    await flush();
+    check("the list updates after the conversion", rowText("main").includes("回答待ち") && titleField("b")?.value === "へんかんちゅう");
+    server.listing = [chatRow("main"), chatRow("b")];
+    $("chats").scrollTop = 40;
+    await emit("done", { conversation: "main" });
+    await settled();
+    check("an update keeps the edit, the focus and the scroll", titleField("b")?.value === "へんかんちゅう" && document.activeElement === titleField("b") && $("chats").scrollTop === 40);
+    await retype("b", "長い題名");
+    const saving = gate();
+    server.answers["/api/conversations/title"] = [{ ...refusedWith(422, "invalid", "題名は 60 文字以内で入力してください"), wait: saving.wait }];
+    await keyIn(titleField("b"), "Enter");
+    await keyIn(titleField("b"), "Enter");
+    check("the text stays while saving", renamed().length === 1 && titleField("b").value === "長い題名" && titleField("b").getAttribute("readonly") !== null);
+    saving.open();
+    await flush();
+    check("the reason shows beside the field", $("chat-list").textContent.includes("題名は 60 文字以内で入力してください") && titleField("b").value === "長い題名");
+    server.answers["/api/conversations/title"] = [refusedWith(404, "conversation-not-found", "指定されたチャットが見つかりません")];
+    server.listing = [chatRow("main")];
+    await keyIn(titleField("b"), "Enter");
+    await emit("applied");
+    await settled();
+    check("a missing chat keeps the text and the reason", titleField("b")?.value === "長い題名" && $("chat-list").textContent.includes("指定されたチャットが見つかりません"));
+    await keyIn(titleField("b"), "Escape");
+    check("Escape cancels", !titleField("b") && renamed().length === 2);
+    server.listing = [chatRow("main"), chatRow("b")];
+    await emit("applied");
+    await settled();
+    await press("rename:b");
+    await keyIn(titleField("b"), "Enter");
+    check("an unchanged title is not saved", renamed().length === 2 && !titleField("b"));
+    await press("rename:b");
+    await retype("b", " 新しい題名 ");
+    server.listing = [chatRow("main"), chatRow("b", { title: "新しい題名" })];
+    await keyIn(titleField("b"), "Enter");
+    check("the new title is saved", renamed().at(-1).conversation === "b" && renamed().at(-1).title === " 新しい題名 ");
+    check("the edit closes with the new title", !titleField("b") && rowText("b").includes("新しい題名") && document.activeElement === byKey("rename:b"));
+  },
+  async listUnsent() {
+    addChat();
+    await openList(chatRow("main"), chatRow("b"));
+    server.answers["/api/messages"] = [fail503()];
+    await type("届かない発言");
+    await submit();
+    check("the chat with an unsent utterance is marked", rowText("main").includes("送信できなかった発言あり") && !rowText("b").includes("送信できなかった発言あり"));
+    await press("chat:b");
+    check("the mark stays in another chat", rowText("main").includes("送信できなかった発言あり"));
+    await press("chat:main");
+    await press("unsent-discard");
+    check("discarding removes the mark", !rowText("main").includes("送信できなかった発言あり"));
+  },
+  async listOrder() {
+    await openList(chatRow("main"));
+    const before = server.listings;
+    for (const name of ["started", "asked", "done", "applied"]) await emit(name, name === "asked" ? {} : { conversation: "main" });
+    await settled();
+    check("events in a short time fetch the list once", server.listings === before + 1);
+    server.holdingList = true;
+    server.listing = [chatRow("main", { title: "古い一覧" })];
+    await emit("applied");
+    await settled();
+    server.listing = [chatRow("main", { title: "新しい一覧" })];
+    await emit("applied");
+    await settled();
+    server.heldList[1]();
+    await flush();
+    server.heldList[0]();
+    await flush();
+    check("an older list does not replace the newer one", rowText("main").includes("新しい一覧"));
+  },
+  async listHold() {
+    addChat({ asked: chatAsked("rb", "b の論点ですか") });
+    server.held_reason = "別のチャットで応答を生成中です。完了してから送信してください";
+    server.answering = "b";
+    server.listing = [chatRow("main"), chatRow("b", { title: "返却の期限", activity: "answering" })];
+    await emit("started", { conversation: "b" });
+    await settled();
+    check("the reason names the answering chat", $("hold").textContent.includes("「返却の期限」が応答中のため送信できません") && !$("hold").hidden);
+    check("the reason is not repeated", $("hint").hidden && $("send").disabled);
+    server.held_reason = "";
+    server.answering = "";
+    server.chats.b.busy = true;
+    await press("go-answering");
+    check("the button opens the answering chat", openedChat() === "b" && $("hold").hidden);
+  },
+  async confirmKept() {
+    addChat();
+    server.asked = chatAsked("r1", "どちらを優先しますか", drafted);
+    await emit("applied");
+    await press("choice:0");
+    const field = (name) => byKey("confirm-" + name);
+    for (const name of ["reason", "accepted"]) { field(name).value = "直した" + name; field(name).fire("input"); }
+    await choose("b");
+    check("the confirmation does not follow to another chat", !field("reason"));
+    await choose("main");
+    check("the typed reason returns", field("reason")?.value === "直したreason" && field("accepted")?.value === "直したaccepted");
+    await choose("b");
+    server.asked = chatAsked("r2", "どちらを優先しますか", drafted);
+    await choose("main");
+    check("another question drops the input", !field("reason") && Boolean(byKey("choice:0")));
+    await press("choice:0");
+    field("reason").value = "次の理由";
+    field("reason").fire("input");
+    await choose("b");
+    server.asked = chatAsked("r2", "どちらを優先しますか", { ...drafted, choices: [{ label: "別の案", note: "", draft: { option: "b", reason: "理由", accepted: "代償" } }] });
+    await choose("main");
+    check("a changed choice drops the input", !field("reason"));
+  },
+  async heardKept() {
+    addChat();
+    resumable();
+    server.conversation = exchange(["延長を見直したい", "r1", "確認します。"]);
+    await emit("done", { conversation: "main" });
+    check("the reply shows", talk().includes("確認します。") && !byKey("resume"));
+    await choose("b");
+    await choose("main");
+    check("the reply shows again after switching back", talk().includes("確認します。") && !byKey("resume"));
+  },
   vacant: resumedAfterClosing,
   async recorded() {
     server.conversation = [{ speaker: "person", text: "前の発言", views: [] }, { speaker: "agent", text: "前の返事", views: [] }];
@@ -1361,6 +1591,25 @@ async function repliedAfterShownFigure(views) {
 }
 
 const person = (id, text) => ({ id, speaker: "person", text, views: [] });
+const settled = async () => { await new Promise((done) => setTimeout(done, 150)); await flush(); };
+const chatRow = (id, extra = {}) => ({
+  id, title: "題名" + id, created_at: 1000, updated_at: 2000, phase: "analysis", phase_label: "要求分析", topic: "", question: "", activity: "idle", unreadable: "", ...extra,
+});
+const rows = () => $("chat-list").elements;
+const rowIds = () => rows().map((row) => row.querySelector(".chat-open")?.getAttribute("data-key").slice(5) || "form").join();
+const rowText = (id) => byKey("chat:" + id)?.textContent || "";
+const click = async (node) => { node.fire("click"); await flush(); };
+const keyIn = async (node, key, extra = {}) => { node.fire("keydown", { key, ...extra }); await flush(); };
+const onDocument = async (name, event) => { documentListeners.fire(name, event); await flush(); };
+const opened = () => !$("chats").hidden;
+const titleField = (id) => byKey("title:" + id);
+const retype = async (id, value) => { titleField(id).value = value; titleField(id).fire("input"); await flush(); };
+const renamed = () => posted("/api/conversations/title");
+const openList = async (...listing) => {
+  server.listing = listing;
+  await press("toggle");
+  await settled();
+};
 const PRESETS = {
   chatReloaded: () => addChat(),
   interruptedRecorded: () => { server.conversation = [person("p1", "結果の分からない発言")]; },
@@ -1383,6 +1632,8 @@ priv fn write_screen(root: str) needs { std.sys.Fs } fails { std.sys.IoError } {
     std.sys.write_text("$root/main.js", MAIN_JS)?
     std.sys.write_text("$root/delivery.js", DELIVERY_JS)?
     std.sys.write_text("$root/chats.js", CHATS_JS)?
+    std.sys.write_text("$root/chatlist.js", CHATLIST_JS)?
+    std.sys.write_text("$root/sidebar.js", SIDEBAR_JS)?
     std.sys.write_text("$root/unsent.js", UNSENT_JS)?
     std.sys.write_text("$root/focus.js", FOCUS_JS)?
     std.sys.write_text("$root/review.js", REVIEW_JS)?
@@ -1415,7 +1666,7 @@ test "the screen keeps unsent utterances and follows the outside question the se
         let root = temp.path()
         defer std.r#test.TempDir.close_quiet(move temp)
         write_screen(root)?
-        for scenario in ["offline", "resend", "done", "confirming", "reviewing", "footer", "bulk", "closing", "reloaded", "unstored", "unreadable", "overflowing", "narrow", "discarding", "restart", "reasons", "halted", "closed", "order", "waiting", "announced", "figure", "discardedReview", "decidedReview", "discardedFooter", "decidedFooter", "replacedReview", "replacedFooter", "emptiedReview", "emptiedFooter", "dismissing", "redismissed", "unset", "redismissedUnset", "uncovering", "locked", "footerAside", "footerTyping", "footerOverReview", "vacant", "recorded", "answeredElsewhereReview", "answeredElsewhereFooter", "decidedBothReview", "decidedBothFooter", "changedChatReview", "changedChatFooter", "confirmedAfterChange", "decidedInEmptyChat", "discardedInEmptyChat", "answeredInAnotherTab", "typedToChat", "typedToOutside", "typedBesideResumption", "typedOnEmptyScreen", "typedAway", "typedBeforePaint", "repliedBesideQuestion", "repliedBesideReview", "decidedThenAsked", "decidedOnSameQuestion", "confirmedListThenAsked", "confirmedList", "reopenedList", "questionBehindFooterList", "resentToSame", "editedToSame", "closedList", "closedListReplaced", "closedListBehindOutside", "closedListOverOutside", "figureOfQuestion", "figureOfReply", "figureOfSameReply", "figuresOfReply", "figureShownWithQuestion", "figureShownWithQuestionOverLater", "chatRequests", "chatEvents", "chatDelivery", "chatSending", "chatScreen", "chatWhileFetching", "chatStaleFetch", "decidedAcrossChats", "confirmedAcrossChats", "followUpRefusedAway", "chatHalted", "chatLeaving", "chatReloaded", "interrupted", "interruptedRecorded", "interruptedAgain", "interruptedLost", "interruptedWhileBusy", "interruptedBusy", "missingChat"] {
+        for scenario in ["offline", "resend", "done", "confirming", "reviewing", "footer", "bulk", "closing", "reloaded", "unstored", "unreadable", "overflowing", "narrow", "discarding", "restart", "reasons", "halted", "closed", "order", "waiting", "announced", "figure", "discardedReview", "decidedReview", "discardedFooter", "decidedFooter", "replacedReview", "replacedFooter", "emptiedReview", "emptiedFooter", "dismissing", "redismissed", "unset", "redismissedUnset", "uncovering", "locked", "footerAside", "footerTyping", "footerOverReview", "vacant", "recorded", "answeredElsewhereReview", "answeredElsewhereFooter", "decidedBothReview", "decidedBothFooter", "changedChatReview", "changedChatFooter", "confirmedAfterChange", "decidedInEmptyChat", "discardedInEmptyChat", "answeredInAnotherTab", "typedToChat", "typedToOutside", "typedBesideResumption", "typedOnEmptyScreen", "typedAway", "typedBeforePaint", "repliedBesideQuestion", "repliedBesideReview", "decidedThenAsked", "decidedOnSameQuestion", "confirmedListThenAsked", "confirmedList", "reopenedList", "questionBehindFooterList", "resentToSame", "editedToSame", "closedList", "closedListReplaced", "closedListBehindOutside", "closedListOverOutside", "figureOfQuestion", "figureOfReply", "figureOfSameReply", "figuresOfReply", "figureShownWithQuestion", "figureShownWithQuestionOverLater", "chatRequests", "chatEvents", "chatDelivery", "chatSending", "chatScreen", "chatWhileFetching", "chatStaleFetch", "decidedAcrossChats", "confirmedAcrossChats", "followUpRefusedAway", "chatHalted", "chatLeaving", "chatReloaded", "interrupted", "interruptedRecorded", "interruptedAgain", "interruptedLost", "interruptedWhileBusy", "interruptedBusy", "missingChat", "listRows", "listReloaded", "listSwitch", "listNarrow", "listCreate", "listRename", "listUnsent", "listOrder", "listHold", "confirmKept", "heardKept"] {
             assert screen_output(root, scenario)? == "$scenario: passed\n"
         }
     }
