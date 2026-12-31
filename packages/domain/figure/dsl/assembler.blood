@@ -41,6 +41,15 @@ pub fn figure_repeats(tree: maat.figure.dsl.Tree) -> Vec<maat.dsl.lexer.Span> {
         repeated_names(maat.figure.dsl.declared_items(block), mut found)
         if block.body is .Blueprint(body) {
             for item in body.items { repeated_names(item.next, mut found) }
+            repeated_names([v.option.clone() for v in body.variants], mut found)
+            for variant in body.variants {
+                let touched = variant.drop.clone()
+                for item in variant.items {
+                    touched.push(item.id.clone())
+                    repeated_names(item.next, mut found)
+                }
+                repeated_names(touched, mut found)
+            }
         }
         if block.body is .Table(body) {
             for rule in body.rules { repeated_names([c.condition.clone() for c in rule.cells], mut found) }
@@ -50,13 +59,16 @@ pub fn figure_repeats(tree: maat.figure.dsl.Tree) -> Vec<maat.dsl.lexer.Span> {
 }
 
 priv fn figure_of(block: maat.figure.dsl.FigureBlock) -> maat.figure.Figure fails { FigureRejection } {
-    maat.figure.Figure.new(
+    let comparison: Option<maat.core.QuestionId> = .None
+    if block.head.compare is .Some(name) { comparison = .Some(name.value.clone()) }
+    maat.figure.Figure.comparing(
         block.head.id.value.clone(),
         block.head.title.value.clone(),
         [f.value.clone() for f in block.head.focus],
         [e.value.clone() for e in block.head.elements],
         [r.value.clone() for r in block.head.requirements],
         content_of_figure(block.body),
+        comparison,
     ) catch {
         violation => fail FigureRejection { span: violation_span(block, violation), violation: violation.clone() },
     }
@@ -96,6 +108,14 @@ priv fn content_of_figure(body: maat.figure.dsl.Body) -> maat.figure.Content {
             tense: written.tense,
             stages: [maat.figure.BlueprintStage { id: s.id.value.clone(), name: s.name.value.clone() } for s in written.stages],
             items: [blueprint_item_of(i) for i in written.items],
+            variants: [
+                maat.figure.BlueprintVariant {
+                    option: v.option.value.clone(),
+                    drop: [d.value.clone() for d in v.drop],
+                    items: [blueprint_item_of(i) for i in v.items],
+                }
+                for v in written.variants
+            ],
         }),
         .Table(written) => .Table(table_of(written)),
         .Robustness(written) => .Robustness(maat.figure.Robustness {
@@ -207,14 +227,59 @@ priv fn violation_span(block: maat.figure.dsl.FigureBlock, violation: maat.figur
             let at: Vec<maat.dsl.lexer.Span> = [n.span for n in block.head.requirements if n.value == id]
             if at.len() > 1 { return at[1] }
         },
+        .Duplicate(.Variant { option, .. }) => {
+            if variant_named(block, option) is .Some(span) { return span }
+        },
+        .Duplicate(.VariantItem { option, item, .. }) | .Unknown(.VariantItem { option, item, .. }) => {
+            if variant_item(block, option, item) is .Some(span) { return span }
+        },
+        .VariantSelfLink { option, item, .. } => {
+            if variant_item(block, option, item) is .Some(span) { return span }
+        },
         _ => {},
     }
     block.head.id.span
 }
 
+priv fn variant_named(block: maat.figure.dsl.FigureBlock, option: maat.core.OptionId) -> Option<maat.dsl.lexer.Span> {
+    let .Blueprint(body) = block.body else { return .None }
+    let at: Vec<maat.dsl.lexer.Span> = [v.option.span for v in body.variants if v.option.value == option]
+    if at.len() > 1 { return .Some(at[1]) }
+    if at.len() == 1 { return .Some(at[0]) }
+    .None
+}
+
+priv fn variant_item(
+    block: maat.figure.dsl.FigureBlock,
+    option: maat.core.OptionId,
+    item: maat.figure.FigureItemId,
+) -> Option<maat.dsl.lexer.Span> {
+    let .Blueprint(body) = block.body else { return .None }
+    for variant in body.variants {
+        if variant.option.value != option { continue }
+        for name in variant.drop {
+            if name.value == item { return .Some(name.span) }
+        }
+        for written in variant.items {
+            if written.id.value == item { return .Some(written.id.span) }
+            if written.stage.value == item { return .Some(written.stage.span) }
+            for next in written.next {
+                if next.value == item { return .Some(next.span) }
+            }
+        }
+    }
+    .None
+}
+
 priv fn known_span(tree: maat.figure.dsl.Tree, violation: maat.figure.FigureViolation) -> maat.dsl.lexer.Span {
     for block in tree.figures {
         match violation {
+            .Unknown(.Question { figure, .. }) => {
+                if block.head.id.value == figure && block.head.compare is .Some(name) { return name.span }
+            },
+            .Unknown(.Variant { figure, option }) => {
+                if block.head.id.value == figure && variant_named(block, option) is .Some(span) { return span }
+            },
             .Unknown(.Requirement(id)) => {
                 for name in block.head.requirements {
                     if name.value == id { return name.span }

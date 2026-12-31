@@ -73,7 +73,8 @@ const ui = {
   addForm: { id: "", statement: "", kind: "standard", level: "must", document: "", section: "", url: "", audience: "", elements: "", requirements: "" },
   audience: null,
   importForm: { source: "", preview: null, choices: new Map() },
-  figure: { key: "", query: "", content: null },
+  figure: { key: "", option: "", query: "", content: null },
+  compare: { query: "", option: "" },
 };
 
 function resetForm() {
@@ -329,25 +330,46 @@ async function cancel(event) {
 
 const figureRoom = () => Math.max(320, Math.min(1070, Math.floor(($("main").clientWidth - 42) / 2) * 2));
 
+const fetched = new Map();
+let fetchedVersion = -1;
+
+function getFigure(query, room, option) {
+  if (fetchedVersion !== state.version) {
+    fetched.clear();
+    fetchedVersion = state.version;
+  }
+  const url = `${query}${option ? "&option=" + option : ""}&width=${room}`;
+  let found = fetched.get(url);
+  if (!found) {
+    found = getView(url);
+    fetched.set(url, found);
+    found.catch(() => fetched.delete(url));
+  }
+  return found;
+}
+
 // 論点と図を同時に置き換えるため、図は描画の前に読み込む
 async function prepare() {
   if (!state || ui.view.kind !== "focus") return;
   const figure = focused().figure;
   const room = figureRoom();
   const key = figure ? `${figure.query}|${room}|${state.version}` : "";
-  if (key === ui.figure.key) return;
+  const option = figure && ui.compare.query === figure.query ? ui.compare.option : "";
+  if (key === ui.figure.key && option === ui.figure.option) return;
   const ticket = ++figures;
   let next = null;
   if (figure && !figure.query.startsWith("view=task-list")) {
-    const query = figure.query.startsWith("view=figure&") ? `${figure.query}&width=${room}` : figure.query;
     try {
-      next = await getView(query);
+      next = figure.query.startsWith("view=figure&") ? await getFigure(figure.query, room, option) : await getView(figure.query);
     } catch (error) {
       next = { kind: "empty", message: error.message };
     }
   }
   if (ticket !== figures) return;
-  ui.figure = { key, query: figure?.query || "", content: next };
+  ui.figure = { key, option, query: figure?.query || "", content: next };
+  for (const found of (next?.options || []).slice(0, 4)) {
+    if (found.id !== next.option) getFigure(figure.query, room, found.id).catch(() => {});
+  }
 }
 
 async function refresh() {
@@ -384,8 +406,9 @@ async function loadView() {
   } else if (!query) {
     next = { kind: "empty", message: state.question ? "影響を受ける要素が選択肢に登録されていません。" : "論点はありません" };
   } else {
+    const option = ui.view.kind === "custom" && ui.view.option ? "&option=" + ui.view.option : "";
     try {
-      next = await getView(query);
+      next = await getView(query + option);
       if (ui.view.kind === "custom" && ui.view.query === query) ui.view.title = next.title;
     } catch (error) {
       next = { kind: "empty", message: error.message };
@@ -561,6 +584,21 @@ const actions = {
     open({ kind: "phase", phase });
   },
   showTab: (tab) => show({ ...ui.view, tab }),
+  async compare(option) {
+    const custom = ui.view.kind === "custom";
+    const shown = custom ? content : ui.figure.content;
+    if (!shown?.options?.some((found) => found.id === option)) return;
+    const query = custom ? ui.view.query : ui.figure.query;
+    const wanted = custom ? ui.view.option || shown.option : ui.compare.query === query ? ui.compare.option : shown.option;
+    if (wanted === option) return;
+    if (custom) {
+      ui.view = { ...ui.view, option };
+      await loadView();
+      return;
+    }
+    ui.compare = { query, option };
+    await refresh();
+  },
   showFigure: (query) => open({ kind: "custom", query, title: "", from: ui.view.kind === "models" ? ui.view : undefined }),
   // 見直しの欄は論点の画面にあるので、履歴は論点の画面で開く
   async showView(query) {
@@ -692,6 +730,7 @@ const actions = {
   undo: (target) => operate("/api/undo", { target }, false),
   choose(asked, choice) {
     if (!choice.draft || !asked.topic) return send(choice.label);
+    actions.compare(choice.draft.option);
     ui.confirm = { asked, choice, reason: choice.draft.reason, accepted: choice.draft.accepted };
     paint();
     const field = choice.draft.reason ? "decide" : "reason";
