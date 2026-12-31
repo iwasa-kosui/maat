@@ -1,0 +1,114 @@
+namespace maat.spec.response
+
+priv const CORE: str = "requirement extend \"延長したい\" {\n}\n\nquestion scope \"延長を認めるか\" {\n  requirement extend\n  option once \"1回だけ認める\"\n  option never \"認めない\"\n}\n\nquestion notice \"到着を知らせるか\" {\n  requirement extend\n  option mail \"知らせる\"\n}\n"
+
+priv fn start() -> maat.workspace.Workspace fails { maat.workspace.SourceFault } {
+    let sources = maat.history.Sources.new(
+        maat.dsl.lexer.Source.from_str(CORE),
+        maat.dsl.lexer.Source.from_str("method rdra\n"),
+        maat.dsl.lexer.Source.from_str(""),
+        maat.dsl.lexer.Source.from_str(""),
+    )
+    let manuscript = maat.workspace.Manuscript.read(sources)?
+    manuscript.workspace().to_owned()
+}
+
+priv fn prose(text: str) -> maat.core.Prose fails { maat.core.BlankText } { maat.core.Prose.parse(text)? }
+
+priv fn question(id: str) -> maat.core.QuestionId fails { maat.core.InvalidId } { maat.core.QuestionId.parse(id)? }
+
+priv fn version(raw: u64) -> maat.history.Sequence { maat.history.Sequence.from_u64(raw) }
+
+priv fn asked() -> maat.workspace.Asked
+    fails { maat.core.BlankText, maat.core.InvalidId, maat.workspace.PromptViolation }
+{
+    let prompt = maat.workspace.Prompt.new(
+        .Definition,
+        prose("延長を認めますか。")?,
+        [maat.workspace.Choice {
+            label: maat.core.DisplayName.parse("1回だけ認める")?,
+            draft: .Some(maat.workspace.DecisionDraft { option: maat.core.OptionId.parse("once")? }),
+        }],
+        .None,
+        .Some(question("scope")?),
+        .None,
+    )?
+    maat.workspace.Asked { prompt, version: version(1) }
+}
+
+priv fn trail_of(steps: Vec<(maat.history.Action, Vec<maat.core.HistoryRecord>)>) -> maat.history.Trail
+    fails { maat.history.BrokenTrail }
+{
+    let trail = maat.history.Trail.of([])?
+    for step in steps {
+        let record = trail.next_record(maat.core.Timestamp.from_millis(1), step.0.clone(), trail.sources(), trail.sources(), step.1.clone(), [])
+        let records = trail.records().to_owned()
+        records.push(record)
+        trail = maat.history.Trail.of(move records)?
+    }
+    trail
+}
+
+priv fn changed() -> maat.history.Action fails { maat.core.BlankText } {
+    .ChangeSet { reason: prose("整理")?, utterance: prose("発言")? }
+}
+
+priv fn earlier() -> (maat.history.Action, Vec<maat.core.HistoryRecord>) fails { maat.core.BlankText } { (changed()?, []) }
+
+priv fn decided(id: str, option: str) -> (maat.history.Action, Vec<maat.core.HistoryRecord>) fails {
+    maat.workspace.SourceFault,
+    maat.core.BlankText,
+    maat.core.InvalidId,
+    maat.core.Violation,
+} {
+    let resolution = maat.core.Resolution.new(maat.core.OptionId.parse(option)?, prose("理由")?, prose("代償")?)
+    let (_, record) = start()?.decide(question(id)?, resolution, maat.core.Timestamp.from_millis(1))?
+    (.HumanDecision, [record])
+}
+
+priv fn drafted(id: str, option: str) -> (maat.history.Action, Vec<maat.core.HistoryRecord>) fails {
+    maat.workspace.SourceFault,
+    maat.core.BlankText,
+    maat.core.InvalidId,
+    maat.workspace.ChangeSetRefusal,
+    maat.workspace.ApplyRefusal,
+} {
+    let proposal = maat.core.Proposal.new(maat.core.OptionId.parse(option)?, prose("理由")?, .Unheard, prose("発言")?)
+    let change = maat.workspace.ChangeSet.new([.DraftDecision { question: question(id)?, proposal }], prose("整理")?, prose("発言")?)?
+    let (_, records) = start()?.apply(change, maat.core.Timestamp.from_millis(1))?
+    (changed()?, records)
+}
+
+priv fn answer(trail: maat.history.Trail, reply: Option<maat.core.Prose>) -> maat.workspace.Response
+    fails { maat.core.BlankText, maat.core.InvalidId, maat.workspace.PromptViolation }
+{
+    asked()?.response(reply, [], trail)
+}
+
+test "a decision or a draft on another question does not answer the question" {
+    assert answer(trail_of([earlier()?, decided("notice", "mail")?])?, .None)? == .Unconfirmed
+    assert answer(trail_of([earlier()?, drafted("notice", "mail")?])?, .None)? == .Unconfirmed
+}
+
+test "speaking about another topic does not answer the question" {
+    let trail = trail_of([earlier()?])?
+    assert answer(trail, .Some(prose("延滞料の扱いも相談したい")?))? == .Unconfirmed
+    assert answer(trail, .None)? == .Unconfirmed
+}
+
+test "sending the label of a choice answers the question" {
+    assert answer(trail_of([earlier()?])?, .Some(prose("1回だけ認める")?))? == .Answered
+}
+
+test "a decision or a draft on the same question after it was shown answers it" {
+    assert answer(trail_of([earlier()?, decided("scope", "once")?])?, .None)? == .Answered
+    assert answer(trail_of([earlier()?, drafted("scope", "never")?])?, .Some(prose("認めない方向で")?))? == .Answered
+}
+
+test "records from before the question, from the asking reply, or undone do not answer it" {
+    assert answer(trail_of([drafted("scope", "once")?])?, .None)? == .Unconfirmed
+    let own = trail_of([earlier()?, drafted("scope", "once")?])?
+    assert asked()?.response(.None, [version(2)], own) == .Unconfirmed
+    let reverted = trail_of([earlier()?, drafted("scope", "once")?, (.Undo(version(2)), [])])?
+    assert answer(reverted, .None)? == .Unconfirmed
+}
