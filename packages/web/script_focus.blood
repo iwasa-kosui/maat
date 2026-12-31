@@ -2,7 +2,7 @@ namespace maat.web
 
 priv const FOCUS_JS: str = r##"import { h, icon, render } from "./dom.js";
 import { agentText, askedLine } from "./chat.js";
-import { drawing, fit, framed, listing } from "./center.js";
+import { absentNote, drawing, fit, framed, listing, pin, reveal, switcher } from "./center.js";
 import { reviewCard, reviewSignature } from "./review.js";
 import { blocked, excluded, foldedRules, gate, gateOf, gateSignature, notesOf } from "./constraints.js";
 
@@ -80,16 +80,26 @@ function renderTalk(container, state, model) {
   ]);
 }
 
-function zoom(dialog, title, svg) {
-  const copy = svg.cloneNode(true);
-  const [, , width, height] = copy.getAttribute("viewBox").split(" ").map(Number);
-  const close = h("button", { type: "button", class: "button", onclick: () => dialog.close() }, "閉じる");
-  dialog.replaceChildren(h("header", {}, h("h2", {}, title), close), h("div", { class: "zoom-body", tabindex: "0" }, copy));
-  dialog.showModal();
-  const room = dialog.querySelector(".zoom-body").clientWidth - 16;
-  const scale = Math.max(1, Math.min(1.6, room / width));
-  copy.setAttribute("width", String(Math.floor(width * scale)));
-  copy.setAttribute("height", String(Math.floor(height * scale)));
+function zoom(dialog, content, svg, actions) {
+  const shown = dialog.open ? dialog.querySelector(".zoom-body") : null;
+  const [left, top] = shown ? [shown.scrollLeft, shown.scrollTop] : [0, 0];
+  const held = dialog.contains(document.activeElement) ? document.activeElement.getAttribute("data-key") : null;
+  const title = content.title || dialog.querySelector("h2")?.textContent;
+  const copy = svg?.cloneNode(true);
+  for (const stub of copy?.querySelectorAll(".mt-stub") || []) stub.removeAttribute("transform");
+  const close = h("button", { type: "button", class: "button", "data-key": "zoom-close", onclick: () => dialog.close() }, "閉じる");
+  const body = h("div", { class: "zoom-body", tabindex: "0", onscroll: () => pin(body) }, copy || h("div", { class: "empty" }, content.message));
+  dialog.replaceChildren(...[h("header", {}, h("h2", {}, title), close), switcher(content, actions), body, absentNote(content)].filter(Boolean));
+  if (!dialog.open) dialog.showModal();
+  if (copy) {
+    const [, , width, height] = copy.getAttribute("viewBox").split(" ").map(Number);
+    const scale = Math.max(1, Math.min(1.6, (body.clientWidth - 16) / width));
+    copy.setAttribute("width", String(Math.floor(width * scale)));
+    copy.setAttribute("height", String(Math.floor(height * scale)));
+    body.scrollTop = top;
+    if (content.options?.length) reveal(body, left);
+  }
+  if (held) dialog.querySelector(`[data-key="${CSS.escape(held)}"]`)?.focus({ preventScroll: true });
 }
 
 function figureCard(model, content, actions) {
@@ -99,30 +109,57 @@ function figureCard(model, content, actions) {
   }
   if (!content) return null;
   if (content.kind === "listing") return h("div", { class: "figure-card listed" }, h("div", { class: "sheet" }, listing(content.entries)));
-  if (content.kind !== "drawing") return h("div", { class: "figure-card" }, h("div", { class: "sheet" }, h("div", { class: "empty" }, content.message)));
+  if (content.kind !== "drawing") return h("div", { class: "figure-card" }, h("div", { class: "sheet" }, switcher(content, actions), h("div", { class: "empty" }, content.message)));
   const svg = drawing(content.svg, () => null);
   svg.setAttribute("role", "img");
   const marked = new Set(model.figure.highlight);
   for (const node of svg.querySelectorAll(".mt-node")) if (marked.has(node.getAttribute("data-id"))) node.classList.add("is-picked");
-  const open = () => zoom(document.getElementById("zoom"), content.title, svg);
+  const open = () => {
+    const dialog = document.getElementById("zoom");
+    dialog.dataset.query = model.figure.query;
+    zoom(dialog, content, svg, actions);
+  };
   return h("figure", { class: "figure-card", "aria-label": content.title },
     h("header", {},
       h("h2", {}, content.title),
       h("button", { type: "button", class: "enlarge", "data-key": "enlarge", "aria-label": "図を拡大", title: "図を拡大", onclick: open }, icon("expand"))),
     h("div", { class: "sheet" },
+      switcher(content, actions),
       content.omitted ? h("p", { class: "omitted" }, `上限を超えた${content.omitted}件は表示していません`) : null,
-      h("div", { class: "zoomable", onclick: open }, framed(content.title, svg))));
+      h("div", { class: "zoomable", onclick: open }, framed(content.title, svg)),
+      absentNote(content)));
+}
+
+export async function holding(node, change) {
+  if (!INLINE.matches) return change();
+  const main = document.getElementById("main");
+  const figure = document.getElementById("figure");
+  figure.style.minHeight = figure.offsetHeight + "px";
+  const before = node.getBoundingClientRect().top;
+  await change();
+  if (node.isConnected) main.scrollTop += node.getBoundingClientRect().top - before;
 }
 
 function renderFigure(container, model, ui, actions) {
   if (!model.figure) {
+    document.getElementById("zoom").close();
+    container.style.minHeight = "";
     render(container, "none", () => []);
     return;
   }
   // 次の図を読み込むまでは、前の図を残す。順に表示すると画面の位置が動くため
   if (ui.figure.query !== model.figure.query) return;
-  const changed = render(container, [ui.figure.key, model.figure.highlight], () => [figureCard(model, ui.figure.content, actions)]);
-  if (changed) fit(container);
+  const same = container.dataset.query === ui.figure.query;
+  const left = (same && container.querySelector(".canvas")?.scrollLeft) || 0;
+  if (!same || !INLINE.matches) container.style.minHeight = "";
+  const signature = [ui.figure.key, ui.figure.option, ui.figure.content?.failure, model.figure.highlight];
+  const changed = render(container, signature, () => [figureCard(model, ui.figure.content, actions)]);
+  if (!changed) return;
+  container.dataset.query = ui.figure.query;
+  fit(container);
+  if (ui.figure.content?.options?.length) reveal(container.querySelector(".canvas"), left);
+  const dialog = document.getElementById("zoom");
+  if (dialog.open && dialog.dataset.query === ui.figure.query) zoom(dialog, ui.figure.content, container.querySelector(".canvas > svg"), actions);
 }
 
 function numbered(index, attributes, ...content) {
@@ -137,7 +174,13 @@ function choices(state, asked, model, actions) {
   return h("div", { class: "choices", role: "group", "aria-label": "選択肢" }, asked.choices.map((choice, index) => {
     const option = choice.draft?.option;
     const barred = excluded(state, asked.topic, option);
-    return numbered(index, { class: barred ? "choice barred" : "choice", "data-key": "choice:" + index, disabled: model.busy || model.held, onclick: () => actions.choose(asked, choice) },
+    const compare = () => option && actions.compare(option);
+    const pointed = (event) => !INLINE.matches && event.pointerType === "mouse" && compare();
+    const focused = (event) => {
+      const button = event.currentTarget;
+      requestAnimationFrame(() => button.matches(":focus-visible") && holding(button, compare));
+    };
+    return numbered(index, { class: barred ? "choice barred" : "choice", "data-key": "choice:" + index, disabled: model.busy || model.held, onfocus: focused, onpointermove: pointed, onclick: () => actions.choose(asked, choice) },
       h("b", {}, choice.label),
       choice.note && h("small", {}, choice.note),
       notesOf(state, asked.topic, option).map((note) => h("small", { class: "ruled" }, note)));
