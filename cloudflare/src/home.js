@@ -98,6 +98,8 @@ input { font: inherit; min-height: 36px; padding: 6px 10px; color: var(--ink); b
 const SCRIPT = `const $ = (id) => document.getElementById(id);
 const dated = new Intl.DateTimeFormat("ja-JP", { dateStyle: "medium" });
 const listed = new Set();
+let loads = 0;
+let applied = 0;
 const composing = (event) => event.isComposing || event.keyCode === 229;
 
 function show(message) {
@@ -219,18 +221,27 @@ function row(project) {
   return element("li", {}, link, rename, form);
 }
 
+function add(project) {
+  if (listed.has(project.id)) return;
+  listed.add(project.id);
+  $("list").append(row(project));
+}
+
+function reveal() {
+  $("list").hidden = !listed.size;
+  $("empty").hidden = listed.size > 0;
+}
+
 async function load() {
+  const ticket = ++loads;
   try {
     const { projects } = await request("/api/projects");
-    for (const project of projects) {
-      if (listed.has(project.id)) continue;
-      listed.add(project.id);
-      $("list").append(row(project));
-    }
-    $("list").hidden = !projects.length;
-    $("empty").hidden = projects.length > 0;
+    if (ticket < applied) return;
+    applied = ticket;
+    projects.forEach(add);
+    reveal();
   } catch (error) {
-    show(error.message);
+    if (ticket > applied) show(error.message);
   }
 }
 
@@ -240,10 +251,12 @@ $("create").addEventListener("submit", async (event) => {
   $("submit").disabled = true;
   show("");
   try {
-    await send("POST", "/api/projects", { id: $("project-id").value, name: $("name").value });
+    const { project } = await send("POST", "/api/projects", { id: $("project-id").value, name: $("name").value });
     $("name").value = "";
     $("project-id").value = "";
     await load();
+    add(project);
+    reveal();
   } catch (error) {
     show(error.message);
   }

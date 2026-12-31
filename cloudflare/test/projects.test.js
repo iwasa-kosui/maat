@@ -345,6 +345,76 @@ test("保存中に別の場所へ移動した場合は、フォーカスを戻�
   assert.equal(page.document.activeElement, elsewhere);
 });
 
+function held() {
+  const pending = [];
+  const answer = () => {
+    const { promise, resolve } = Promise.withResolvers();
+    pending.push(resolve);
+    return promise;
+  };
+  return { answer, pending };
+}
+
+const listOf = (...ids) => Response.json({ projects: ids.map((id) => ({ id, name: id, createdAt: 0 })) });
+const created = (id) => Response.json({ project: { id, name: id, createdAt: 0 } }, { status: 201 });
+const unavailable = () => Response.json({ error: "一覧を取得できません" }, { status: 500 });
+const shown = ($) => ({ rows: $("list").children.map((item) => item.children[0].href), list: !$("list").hidden, empty: !$("empty").hidden });
+const only = (...ids) => ({ rows: ids.map((id) => `/p/${id}/`), list: true, empty: false });
+
+async function creating(initial) {
+  const server = held();
+  const page = await openHome(server.answer);
+  const $ = page.document.getElementById;
+  const respond = async (at, response) => {
+    server.pending[at](response);
+    await settle();
+  };
+  if (initial) await respond(0, initial);
+  $("create").fire("submit");
+  await respond(1, created("paytiv"));
+  return { page, $, respond };
+}
+
+test("初回の一覧が作成後の取得より遅れて届いても、作成したプロジェクトを表示し続ける", async () => {
+  for (const late of [listOf(), unavailable()]) {
+    const { $, respond } = await creating();
+    await respond(2, listOf("paytiv"));
+    assert.deepEqual(shown($), only("paytiv"));
+    await respond(0, late);
+    assert.deepEqual(shown($), only("paytiv"));
+    assert.equal($("alert").textContent, "");
+    assert.equal($("submit").disabled, false);
+  }
+});
+
+test("作成後の取得だけが失敗しても、作成したプロジェクトを表示して理由を示す", async () => {
+  const loaded = await creating(listOf());
+  await loaded.respond(2, unavailable());
+  assert.deepEqual(shown(loaded.$), only("paytiv"));
+  assert.equal(loaded.$("alert").textContent, "一覧を取得できません");
+  assert.deepEqual([loaded.$("submit").disabled, loaded.$("name").value], [false, ""]);
+
+  const waiting = await creating();
+  await waiting.respond(2, unavailable());
+  assert.deepEqual(shown(waiting.$), only("paytiv"));
+  await waiting.respond(0, listOf("saniwa"));
+  assert.deepEqual(shown(waiting.$), only("paytiv", "saniwa"));
+});
+
+test("名称の保存中に一覧の取得が届いても、入力とフォーカスを保つ", async () => {
+  const { page, $, respond } = await creating(listOf("saniwa"));
+  const [link, rename, form] = $("list").children[0].children;
+  const [field, save] = form.children;
+  rename.fire("click");
+  field.value = "書きかけ";
+  field.fire("keydown", { key: "Enter" });
+  await respond(2, listOf("saniwa", "paytiv"));
+  assert.deepEqual(shown($), only("saniwa", "paytiv"));
+  assert.deepEqual([form.hidden, link.hidden, field.value, field.readOnly, save.disabled, page.document.activeElement === field], [false, true, "書きかけ", true, true, true]);
+  await respond(3, Response.json({ project: { id: "saniwa", name: "書きかけ", createdAt: 0 } }));
+  assert.deepEqual([form.hidden, link.children[0].textContent, page.document.activeElement === rename], [true, "書きかけ", true]);
+});
+
 test("再起動しても登録簿が残り、サービスは一覧の取得だけができる", async () => {
   const before = await listed();
   await worker.stop({ keep: true });
