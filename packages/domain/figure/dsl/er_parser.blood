@@ -1,0 +1,166 @@
+namespace maat.dsl.parser
+
+priv fn er_line(
+    mut cursor: Cursor,
+    mut notes: Vec<maat.dsl.Note<maat.figure.dsl.Anchor>>,
+    owner: maat.figure.FigureId,
+    mut lines: Lines,
+) fails { maat.dsl.lexer.SyntaxError } {
+    if at_word(cursor, "entity") {
+        lines.er_entities.push(er_entity(mut cursor, mut notes, owner, .None)?)
+    } else if at_word(cursor, "relation") {
+        lines.er_relations.push(er_relation(mut cursor, mut notes, owner, .None)?)
+    } else if at_word(cursor, "variant") {
+        lines.er_variants.push(er_variant(mut cursor, mut notes, owner)?)
+    } else {
+        fail unexpected(cursor, one_of(["focus", "elements", "requirements", "compare", "entity", "relation", "variant", "}"]))
+    }
+}
+
+priv fn er_variant(
+    mut cursor: Cursor,
+    mut notes: Vec<maat.dsl.Note<maat.figure.dsl.Anchor>>,
+    owner: maat.figure.FigureId,
+) -> maat.figure.dsl.ErVariantBlock fails { maat.dsl.lexer.SyntaxError } {
+    let from = cursor.at
+    advance(mut cursor)
+    let option = option_id(mut cursor)?
+    open_brace(mut cursor)?
+    keep(mut notes, cursor, .VariantOpen(owner.clone(), option.value.clone()), from)
+    let block = maat.figure.dsl.ErVariantBlock { option, drop: [], entities: [], relations: [] }
+    while !at_kind(cursor, .CloseBrace) {
+        let line = cursor.at
+        if block.drop.is_empty() && at_word(cursor, "drop") {
+            advance(mut cursor)
+            block.drop = item_list(mut cursor)?
+            keep(mut notes, cursor, .VariantDrop(owner.clone(), block.option.value.clone()), line)
+        } else if at_word(cursor, "entity") {
+            block.entities.push(er_entity(mut cursor, mut notes, owner, .Some(block.option.value.clone()))?)
+        } else if at_word(cursor, "relation") {
+            block.relations.push(er_relation(mut cursor, mut notes, owner, .Some(block.option.value.clone()))?)
+        } else {
+            fail unexpected(cursor, one_of(["drop", "entity", "relation", "}"]))
+        }
+    }
+    let close = cursor.at
+    close_brace(mut cursor, ["}"])?
+    keep(mut notes, cursor, .VariantClose(owner.clone(), block.option.value.clone()), close)
+    block
+}
+
+priv fn er_entity(
+    mut cursor: Cursor,
+    mut notes: Vec<maat.dsl.Note<maat.figure.dsl.Anchor>>,
+    owner: maat.figure.FigureId,
+    variant: Option<maat.core.OptionId>,
+) -> maat.figure.dsl.ErEntityBlock fails { maat.dsl.lexer.SyntaxError } {
+    let from = cursor.at
+    advance(mut cursor)
+    let id = item_id(mut cursor)?
+    let name = display_name(mut cursor)?
+    let braced = at_kind(cursor, .OpenBrace)
+    if braced { open_brace(mut cursor)? }
+    keep(mut notes, cursor, item_open(owner, variant, id.value), from)
+    let block = maat.figure.dsl.ErEntityBlock { id, name, attributes: [], grounding: .Guess }
+    if !braced { return block }
+    let grounded = false
+    while !at_kind(cursor, .CloseBrace) {
+        let line = cursor.at
+        let item = block.id.value.clone()
+        if at_word(cursor, "attribute") {
+            block.attributes.push(er_attribute(mut cursor)?)
+            keep(mut notes, cursor, er_attribute_slot(owner, variant, item, ordinal(block.attributes.len())), line)
+        } else if !grounded && at_grounding(cursor) {
+            block.grounding = grounding_line(mut cursor)?
+            grounded = true
+            keep(mut notes, cursor, item_slot(owner, variant, item, .Grounding), line)
+        } else {
+            fail unexpected(cursor, one_of(["attribute", "evidence", "source", "guess", "}"]))
+        }
+    }
+    er_close(mut cursor, mut notes, owner, variant, block.id.value)?
+    block
+}
+
+priv fn er_attribute(mut cursor: Cursor) -> maat.figure.dsl.ErAttributeLine fails { maat.dsl.lexer.SyntaxError } {
+    advance(mut cursor)
+    let name = display_name(mut cursor)?
+    let marks: Vec<maat.figure.KeyMark> = []
+    let more = true
+    while more {
+        more = false
+        for mark in maat.figure.KeyMark.all() {
+            if !marks.contains(mark) && at_word(cursor, maat.figure.dsl.key_mark_word(mark).as_str()) {
+                advance(mut cursor)
+                marks.push(mark)
+                more = true
+            }
+        }
+    }
+    maat.figure.dsl.ErAttributeLine { name, marks }
+}
+
+priv fn er_attribute_slot(
+    owner: maat.figure.FigureId,
+    variant: Option<maat.core.OptionId>,
+    item: maat.figure.FigureItemId,
+    at: maat.figure.dsl.Ordinal,
+) -> maat.figure.dsl.Anchor {
+    let .Some(option) = variant else { return .ItemLine(owner.clone(), item.clone(), .Attribute, at) }
+    .VariantItemLine(owner.clone(), option.clone(), item.clone(), .Attribute, at)
+}
+
+priv fn er_relation(
+    mut cursor: Cursor,
+    mut notes: Vec<maat.dsl.Note<maat.figure.dsl.Anchor>>,
+    owner: maat.figure.FigureId,
+    variant: Option<maat.core.OptionId>,
+) -> maat.figure.dsl.ErRelationBlock fails { maat.dsl.lexer.SyntaxError } {
+    let from = cursor.at
+    advance(mut cursor)
+    let id = item_id(mut cursor)?
+    let first = er_end(mut cursor)?
+    let second = er_end(mut cursor)?
+    let braced = at_kind(cursor, .OpenBrace)
+    if braced { open_brace(mut cursor)? }
+    keep(mut notes, cursor, item_open(owner, variant, id.value), from)
+    let block = maat.figure.dsl.ErRelationBlock { id, first, second, grounding: .Guess }
+    if !braced { return block }
+    if at_grounding(cursor) {
+        let line = cursor.at
+        block.grounding = grounding_line(mut cursor)?
+        keep(mut notes, cursor, item_slot(owner, variant, block.id.value, .Grounding), line)
+    }
+    if !at_kind(cursor, .CloseBrace) { fail unexpected(cursor, one_of(["evidence", "source", "guess", "}"])) }
+    er_close(mut cursor, mut notes, owner, variant, block.id.value)?
+    block
+}
+
+priv fn er_end(mut cursor: Cursor) -> maat.figure.dsl.ErEndWords fails { maat.dsl.lexer.SyntaxError } {
+    let entity = item_id(mut cursor)?
+    let multiplicity = er_multiplicity(mut cursor)?
+    maat.figure.dsl.ErEndWords { entity, multiplicity }
+}
+
+priv fn er_multiplicity(mut cursor: Cursor) -> maat.figure.Multiplicity fails { maat.dsl.lexer.SyntaxError } {
+    for found in maat.figure.Multiplicity.all() {
+        if !at_word(cursor, maat.figure.dsl.multiplicity_word(found).as_str()) { continue }
+        advance(mut cursor)
+        return found
+    }
+    fail unexpected(cursor, one_of(["one", "zero-one", "one-many", "zero-many"]))
+}
+
+priv fn er_close(
+    mut cursor: Cursor,
+    mut notes: Vec<maat.dsl.Note<maat.figure.dsl.Anchor>>,
+    owner: maat.figure.FigureId,
+    variant: Option<maat.core.OptionId>,
+    item: maat.figure.FigureItemId,
+) fails { maat.dsl.lexer.SyntaxError } {
+    let close = cursor.at
+    close_brace(mut cursor, ["}"])?
+    let closed: maat.figure.dsl.Anchor = .ItemClose(owner.clone(), item.clone())
+    if variant is .Some(option) { closed = .VariantItemClose(owner.clone(), option.clone(), item.clone()) }
+    keep(mut notes, cursor, closed, close)
+}

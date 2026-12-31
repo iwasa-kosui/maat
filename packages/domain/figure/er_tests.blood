@@ -1,0 +1,229 @@
+namespace maat.spec.er
+
+priv const CORE: str = "requirement lend \"貸出を記録したい\" {\n}\n\nquestion scope \"延長回数を持つか\" {\n  requirement lend\n  option once \"回数を持つ\"\n  option never \"回数を持たない\"\n  evidence log \"窓口の記録\"\n}\n"
+
+priv const FIGURE: str = "figures\n\ner library \"貸出のデータ\" {\n  compare scope\n  entity member \"会員\" {\n    attribute \"会員番号\" pk\n    attribute \"氏名\"\n    guess\n  }\n  entity loan \"貸出\" {\n    attribute \"貸出番号\" pk fk unique\n    attribute \"会員番号\" fk\n    evidence log\n  }\n  relation borrows member one loan zero-many {\n    guess\n  }\n  # 延長を記録する案\n  variant once {\n    entity extension \"延長\" {\n      attribute \"貸出番号\" pk fk\n      attribute \"回数\" pk # 複合主キー\n      guess\n    }\n    relation extends loan zero-one extension one-many {\n      evidence log\n    }\n  }\n  variant never {\n    drop member\n    entity patron \"利用者\" {\n      source \"発言\"\n    }\n    relation visits patron zero-one loan one-many {\n      guess\n    }\n  }\n}\n"
+
+priv fn read(figures: str) -> maat.workspace.Manuscript fails { maat.workspace.SourceFault } {
+    let sources = maat.history.Sources.new(
+        maat.dsl.lexer.Source.from_str(CORE),
+        maat.dsl.lexer.Source.from_str(""),
+        maat.dsl.lexer.Source.from_str(""),
+        maat.dsl.lexer.Source.from_str(figures),
+    )
+    maat.workspace.Manuscript.read(sources)?
+}
+
+priv fn refused(figures: str) -> maat.workspace.SourceFault fails { NotFound } {
+    let outcome = try read(figures)
+    let .Some(fault) = outcome.err() else { fail NotFound {} }
+    fault.clone()
+}
+
+priv fn drawn(figures: str) -> maat.figure.Figure fails { maat.workspace.SourceFault, maat.figure.InvalidFigureId, NotFound } {
+    let manuscript = read(figures)?
+    let workspace = manuscript.workspace().to_owned()
+    let .Some(figure) = workspace.figures().figure(maat.figure.FigureId.parse("library")?) else { fail NotFound {} }
+    figure.clone()
+}
+
+priv fn option(raw: str) -> maat.core.OptionId fails { maat.core.InvalidId } { maat.core.OptionId.parse(raw)? }
+
+priv fn both() -> Vec<maat.core.OptionId> fails { maat.core.InvalidId } { [option("once")?, option("never")?] }
+
+priv fn ids(found: Vec<maat.figure.FigureItemId>) -> Vec<str> { [i.as_str().to_owned() for i in found] }
+
+priv fn rows(resolved: maat.figure.Resolved) -> Vec<str> {
+    ["${r.entity.as_str()}.${r.name.as_str()}" for r in resolved.rows]
+}
+
+priv fn absent(resolved: maat.figure.Resolved) -> Vec<str> { [a.name.as_str().to_owned() for a in resolved.absent] }
+
+priv fn differing(variant: str, chosen: str) -> maat.figure.Resolved
+    fails { maat.workspace.SourceFault, maat.figure.InvalidFigureId, maat.core.InvalidId, NotFound }
+{
+    let text = "figures\ner library \"貸出\" {\n  compare scope\n  entity loan \"貸出\" {\n    attribute \"番号\" pk\n    attribute \"期限\" fk unique\n  }\n  entity book \"資料\"\n  relation lends loan zero-many book one\n  variant never {\n    $variant\n  }\n}\n"
+    let figure = drawn(text)?
+    figure.resolve(.Some(option(chosen)?), both()?)
+}
+
+test "an ER diagram with variants and comments is read and written in the same form" {
+    let manuscript = read(FIGURE)?
+    let written = manuscript.write()
+    assert written.figures().as_str().to_owned() == FIGURE
+    let figure = drawn(FIGURE)?
+    let again = drawn(written.figures().as_str().to_owned())?
+    assert again == figure
+}
+
+test "lines of an ER diagram may omit braces, and marks are written in one order" {
+    let loose = "figures\ner library \"貸出\" {\n  entity loan \"貸出\" { attribute \"番号\" unique fk pk }\n  entity book \"資料\"\n  relation lends loan many book one\n}\n".replace("many", "zero-many")
+    let manuscript = read(loose)?
+    let written = manuscript.write()
+    let printed = written.figures().as_str().to_owned()
+    assert printed.contains("attribute \"番号\" pk fk unique\n    guess\n")
+    assert printed.contains("entity book \"資料\" {\n    guess\n  }\n")
+    assert printed.contains("relation lends loan zero-many book one {\n    guess\n  }\n")
+}
+
+test "a mark written twice and an unknown multiplicity are refused as syntax" {
+    for (from, to) in [
+        ("attribute \"会員番号\" pk\n", "attribute \"会員番号\" pk pk\n"),
+        ("attribute \"会員番号\" fk\n", "attribute \"会員番号\" fk unique fk\n"),
+        ("member one loan zero-many", "member one loan many"),
+    ] {
+        let fault = refused(FIGURE.replace(from, to))?
+        let .Syntax(_) = fault.reason else { assert false; return }
+    }
+}
+
+test "composite primary keys, self relations, repeated and many-to-many relations are accepted" {
+    let text = "figures\ner library \"貸出\" {\n  entity loan \"貸出\" {\n    attribute \"番号\" pk\n    attribute \"枝番\" pk\n  }\n  entity book \"資料\"\n  relation renews loan zero-one loan zero-one\n  relation lends loan zero-many book one-many\n  relation returns loan zero-many book one-many\n}\n"
+    let figure = drawn(text)?
+    assert figure.item_ids().len() == 5
+    assert figure.data_model_faults([]).is_empty()
+}
+
+test "resolving an ER diagram applies the difference and tells what varies" {
+    let figure = drawn(FIGURE)?
+    let once = figure.resolve(.Some(option("once")?), both()?)
+    assert ids(once.figure.item_ids()) == ["member", "loan", "extension", "borrows", "extends"]
+    assert ids(once.changed) == ["member", "extension", "borrows", "extends"]
+    assert rows(once).is_empty()
+    assert absent(once) == ["利用者", "利用者と貸出の関連"]
+    let never = figure.resolve(.Some(option("never")?), both()?)
+    assert ids(never.figure.item_ids()) == ["loan", "patron", "visits"]
+    assert ids(never.changed) == ["patron", "visits"]
+    assert absent(never) == ["会員", "延長", "会員と貸出の関連", "貸出と延長の関連"]
+}
+
+test "dropping an entity removes the relations of the body that reach it" {
+    let text = FIGURE.replace("    entity patron \"利用者\" {\n      source \"発言\"\n    }\n    relation visits patron zero-one loan one-many {\n      guess\n    }\n", "")
+    let figure = drawn(text)?
+    let resolved = figure.resolve(.Some(option("never")?), both()?)
+    assert ids(resolved.figure.item_ids()) == ["loan"]
+}
+
+test "an added attribute is highlighted where it is shown and listed where it is not" {
+    let variant = "entity loan \"貸出\" { attribute \"番号\" pk attribute \"期限\" fk unique attribute \"回数\" }"
+    let shown = differing(variant, "never")?
+    assert rows(shown) == ["loan.回数"]
+    assert ids(shown.changed).is_empty()
+    assert absent(shown).is_empty()
+    let other = differing(variant, "once")?
+    assert rows(other).is_empty()
+    assert ids(other.changed).is_empty()
+    assert absent(other) == ["貸出の回数"]
+}
+
+test "a removed attribute is highlighted where it is shown and listed where it is not" {
+    let variant = "entity loan \"貸出\" { attribute \"番号\" pk }"
+    let body = differing(variant, "once")?
+    assert rows(body) == ["loan.期限"]
+    assert ids(body.changed).is_empty()
+    let fewer = differing(variant, "never")?
+    assert rows(fewer).is_empty()
+    assert absent(fewer) == ["貸出の期限"]
+}
+
+test "an attribute whose marks differ is highlighted and not listed as missing" {
+    let variant = "entity loan \"貸出\" { attribute \"番号\" pk attribute \"期限\" fk }"
+    for chosen in ["once", "never"] {
+        let resolved = differing(variant, chosen)?
+        assert rows(resolved) == ["loan.期限"]
+        assert ids(resolved.changed).is_empty()
+        assert absent(resolved).is_empty()
+    }
+}
+
+test "a difference only in the order of attributes and marks is not highlighted" {
+    let variant = "entity loan \"貸出\" { attribute \"期限\" unique fk attribute \"番号\" pk }"
+    for chosen in ["once", "never"] {
+        let resolved = differing(variant, chosen)?
+        assert rows(resolved).is_empty()
+        assert ids(resolved.changed).is_empty()
+        assert absent(resolved).is_empty()
+    }
+}
+
+test "a renamed entity and a relation with other ends or multiplicities are highlighted" {
+    let renamed = differing("entity loan \"貸出記録\" { attribute \"番号\" pk attribute \"期限\" fk unique }", "never")?
+    assert ids(renamed.changed) == ["loan"]
+    assert rows(renamed).is_empty()
+    for relation in ["relation lends loan one-many book one", "relation lends book zero-many book one"] {
+        assert ids(differing(relation, "once")?.changed) == ["lends"]
+    }
+    assert ids(differing("relation lends book one loan zero-many", "once")?.changed).is_empty()
+}
+
+test "a relation to a missing entity, a mixed id and an unknown drop are refused" {
+    let body = refused(FIGURE.replace("member one loan", "ghost one loan"))?
+    let .Figures(.DataModel { option: in_body, defect: .UnknownEnd { .. }, .. }) = body.reason else { assert false; return }
+    assert in_body.is_none()
+    let variant = refused(FIGURE.replace("patron zero-one loan", "member zero-one loan"))?
+    let .Figures(.DataModel { option: in_variant, defect: .UnknownEnd { .. }, .. }) = variant.reason else { assert false; return }
+    assert in_variant == .Some(option("never")?)
+    let dropped = refused(FIGURE.replace("drop member", "drop ghost"))?
+    let .Figures(.DataModel { defect: .UnknownDrop(_), .. }) = dropped.reason else { assert false; return }
+    let mixed = refused(FIGURE.replace("relation visits", "relation loan"))?
+    let .Figures(.DataModel { defect: .MixedId(_), .. }) = mixed.reason else { assert false; return }
+    let shared = refused(FIGURE.replace("relation borrows", "relation loan"))?
+    let .Figures(.Duplicate(.Item { .. })) = shared.reason else { assert false; return }
+    let bare = refused(FIGURE.replace("  compare scope\n", ""))?
+    let .Figures(.VariantWithoutComparison(_)) = bare.reason else { assert false; return }
+}
+
+test "repeated attribute names of a saved diagram are read, and refused when the diagram is added" {
+    let text = FIGURE.replace("attribute \"回数\" pk # 複合主キー", "attribute \"貸出番号\"")
+    let figure = drawn(text)?
+    let faults = figure.data_model_faults(both()?)
+    assert faults.len() == 1
+    let .RepeatedAttribute { .. } = faults[0].fault else { assert false; return }
+    assert faults[0].options == [option("once")?]
+    let .Some(violation) = (try figure.require_distinct_attributes()).err() else { assert false; return }
+    let .DataModel { option: refused_in, defect: .RepeatedAttribute { .. }, .. } = violation else { assert false; return }
+    assert refused_in == .Some(option("once")?)
+    let sound = drawn(FIGURE)?
+    assert (try sound.require_distinct_attributes()).is_ok()
+}
+
+test "an entity without a primary key or with a foreign key and no relation is reported" {
+    let text = "figures\ner library \"貸出\" {\n  entity loan \"貸出\" {\n    attribute \"会員番号\" fk\n  }\n  entity book \"資料\"\n}\n"
+    let figure = drawn(text)?
+    let faults = figure.data_model_faults([])
+    assert faults.len() == 2
+    let .NoPrimaryKey { .. } = faults[0].fault else { assert false; return }
+    let .UnrelatedForeignKey { .. } = faults[1].fault else { assert false; return }
+    assert faults[0].options.is_empty()
+    let related = drawn(text.replace("  entity book \"資料\"\n", "  entity book \"資料\"\n  relation lends loan zero-many book one\n"))?
+    assert related.data_model_faults([]).len() == 1
+}
+
+test "the limits of an ER diagram are accepted at the bound and reported above it" {
+    let cases: Vec<(u64, u64, u64, u64)> = [(12, 20, 20, 0), (13, 20, 20, 1), (12, 21, 20, 1), (12, 20, 21, 1)]
+    for (entities, relations, attributes, faults) in cases {
+        let text = "figures\ner library \"貸出\" {\n"
+        for i in 0..entities {
+            text.push("  entity e$i \"項目\"")
+            if i == 0 {
+                text.push(" {\n")
+                for a in 0..attributes { text.push("    attribute \"属性$a\" pk\n") }
+                text.push("  }")
+            }
+            text.push("\n")
+        }
+        for i in 0..relations { text.push("  relation r$i e0 one e1 zero-many\n") }
+        text.push("}\n")
+        let figure = drawn(text)?
+        assert figure.range_faults().len() == faults
+        assert (try figure.require_drawable()).is_ok() == (faults == 0)
+    }
+}
+
+test "a variant that draws too many entities is reported for the figure" {
+    let text = "figures\ner library \"貸出\" {\n  compare scope\n"
+    for i in 0..12 { text.push("  entity e$i \"項目\"\n") }
+    text.push("  variant never {\n    entity extra \"追加\"\n  }\n}\n")
+    let figure = drawn(text)?
+    assert figure.range_faults().len() == 1
+}
