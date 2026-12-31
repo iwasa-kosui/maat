@@ -1,0 +1,119 @@
+namespace maat.figure
+
+@derive(std.Eq, std.Show)
+pub enum NumberFault {
+    InitialOutOfRange(QuantityName),
+    StepNotPositive(QuantityName),
+    Formula { option: maat.core.OptionId, metric: FigureItemId, fault: FormulaFault },
+}
+
+@derive(std.Eq, std.Show)
+pub struct Miscalculation {
+    pub figure: FigureId
+    pub title: maat.core.DisplayName
+    pub fault: NumberFault
+}
+
+pub fn Figure.number_faults(figure: Figure) -> Vec<NumberFault> {
+    let .Scenario(scenario) = figure.content else { return [] }
+    let found: Vec<NumberFault> = []
+    let ranges: Vec<QuantityRange> = []
+    for input in scenario.inputs {
+        if input.initial.value < input.least.value || input.initial.value > input.most.value {
+            found.push(.InitialOutOfRange(input.id.clone()))
+        }
+        if input.step.value <= 0 { found.push(.StepNotPositive(input.id.clone())) }
+        ranges.push(QuantityRange.new(input.id.clone(), input.least, input.most))
+    }
+    for constant in scenario.constants { ranges.push(QuantityRange.new(constant.id.clone(), constant.value, constant.value)) }
+    for plan in scenario.plans {
+        for outcome in plan.outcomes {
+            let .Formula(formula) = outcome.reading else { continue }
+            if (try formula.validate(ranges)).err() is .Some(fault) {
+                found.push(.Formula { option: plan.option.clone(), metric: outcome.metric.clone(), fault: fault.clone() })
+            }
+        }
+    }
+    found
+}
+
+pub fn Figure.require_computable(figure: Figure) fails { FigureViolation } {
+    let faults = Figure.number_faults(figure)
+    if !faults.is_empty() {
+        fail .Miscalculated(Miscalculation { figure: figure.id.clone(), title: figure.title.clone(), fault: faults[0].clone() })
+    }
+}
+
+pub fn Figures.miscalculations(figures: Figures) -> Vec<Miscalculation> {
+    let found: Vec<Miscalculation> = []
+    for figure in figures.figures {
+        for fault in Figure.number_faults(figure) {
+            found.push(Miscalculation { figure: figure.id.clone(), title: figure.title.clone(), fault: fault.clone() })
+        }
+    }
+    found
+}
+
+priv fn scenario_item_ids(scenario: Scenario) -> Vec<FigureItemId> {
+    let ids: Vec<FigureItemId> = [i.id.item() for i in scenario.inputs]
+    for constant in scenario.constants { ids.push(constant.id.item()) }
+    for metric in scenario.metrics { ids.push(metric.id.clone()) }
+    let steps: Vec<FigureItemId> = []
+    for plan in scenario.plans {
+        for step in plan.steps {
+            if !steps.contains(step.id) { steps.push(step.id.clone()) }
+        }
+    }
+    for id in steps { ids.push(id.clone()) }
+    ids
+}
+
+priv fn require_planned(figure: FigureId, comparison: Option<maat.core.QuestionId>, scenario: Scenario) fails { FigureViolation } {
+    if comparison.is_none() { fail .ScenarioWithoutComparison(figure.clone()) }
+    if scenario.plans.is_empty() { fail .NoScenarioPlan(figure.clone()) }
+}
+
+priv fn require_scenario(figure: FigureId, scenario: Scenario) fails { FigureViolation } {
+    let options: Vec<maat.core.OptionId> = []
+    for plan in scenario.plans {
+        if options.contains(plan.option) { fail .Duplicate(.Plan { figure: figure.clone(), option: plan.option.clone() }) }
+        options.push(plan.option.clone())
+        let steps: Vec<FigureItemId> = []
+        for step in plan.steps {
+            require_once(figure, plan.option, steps, step.id)?
+            steps.push(step.id.clone())
+        }
+        let valued: Vec<FigureItemId> = []
+        for outcome in plan.outcomes {
+            require_once(figure, plan.option, valued, outcome.metric)?
+            valued.push(outcome.metric.clone())
+            require_reading(figure, plan.option, scenario.metrics, outcome)?
+        }
+    }
+}
+
+priv fn require_once(
+    figure: FigureId,
+    option: maat.core.OptionId,
+    seen: Vec<FigureItemId>,
+    item: FigureItemId,
+) fails { FigureViolation } {
+    if seen.contains(item) { fail .Duplicate(.PlanItem { figure: figure.clone(), option: option.clone(), item: item.clone() }) }
+}
+
+priv fn require_reading(
+    figure: FigureId,
+    option: maat.core.OptionId,
+    metrics: Vec<Metric>,
+    outcome: Outcome,
+) fails { FigureViolation } {
+    for metric in metrics {
+        if metric.id != outcome.metric { continue }
+        let expected: MetricKind = if outcome.reading is .Formula(_) { .Number } else { .Words }
+        if metric.kind() != expected {
+            fail .MismatchedReading { figure: figure.clone(), option: option.clone(), metric: metric.id.clone() }
+        }
+        return
+    }
+    fail .Unknown(.PlanItem { figure: figure.clone(), option: option.clone(), item: outcome.metric.clone() })
+}
