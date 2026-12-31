@@ -1,31 +1,85 @@
 const isJournal = (name) => name.endsWith(".jsonl");
+const encoder = new TextEncoder();
+const PART_BYTES = 1_900_000;
 
 export const SOURCES = ["decisions.maat", "rdra.maat", "plan.maat", "figures.maat"];
 
+export class StorageFull extends Error {
+  name = "StorageFull";
+
+  constructor(cause) {
+    super("保存できる容量の上限を超えたため、保存できません", { cause });
+  }
+
+  static of(error) {
+    return /SQLITE_(FULL|TOOBIG)|database or disk is full|string or blob too big/.test(error?.message) ? new StorageFull(error) : error;
+  }
+}
+
+function split(text) {
+  const buffer = new Uint8Array(PART_BYTES);
+  const parts = [];
+  let at = 0;
+  do {
+    const { read } = encoder.encodeInto(text.slice(at), buffer);
+    parts.push(text.slice(at, at + read));
+    at += read;
+  } while (at < text.length);
+  return parts;
+}
+
 /** 保存の内容は、手元で動かす maat のディレクトリと同じ名前と形式にする */
 export class Shelf {
+  #storage;
   #sql;
 
-  constructor(sql) {
-    this.#sql = sql;
-    sql.exec("CREATE TABLE IF NOT EXISTS files (name TEXT PRIMARY KEY, body TEXT NOT NULL) WITHOUT ROWID");
-    sql.exec("CREATE TABLE IF NOT EXISTS lines (id INTEGER PRIMARY KEY AUTOINCREMENT, name TEXT NOT NULL, body TEXT NOT NULL)");
-    sql.exec("CREATE INDEX IF NOT EXISTS lines_by_name ON lines (name, id)");
+  constructor(storage) {
+    this.#storage = storage;
+    this.#sql = storage.sql;
+    this.#sql.exec("CREATE TABLE IF NOT EXISTS files (name TEXT PRIMARY KEY, body TEXT NOT NULL) WITHOUT ROWID");
+    this.#sql.exec("CREATE TABLE IF NOT EXISTS lines (id INTEGER PRIMARY KEY AUTOINCREMENT, name TEXT NOT NULL, body TEXT NOT NULL)");
+    this.#sql.exec("CREATE INDEX IF NOT EXISTS lines_by_name ON lines (name, id)");
+    this.#sql.exec("CREATE TABLE IF NOT EXISTS file_parts (name TEXT NOT NULL, part INTEGER NOT NULL, body TEXT NOT NULL, PRIMARY KEY (name, part)) WITHOUT ROWID");
+    this.#sql.exec("CREATE TABLE IF NOT EXISTS line_parts (line INTEGER NOT NULL, part INTEGER NOT NULL, body TEXT NOT NULL, PRIMARY KEY (line, part)) WITHOUT ROWID");
   }
 
   read(name) {
     if (isJournal(name)) {
-      const rows = this.#sql.exec("SELECT body FROM lines WHERE name = ? ORDER BY id", name).toArray();
-      return rows.length ? rows.map((row) => row.body + "\n").join("") : null;
+      const rows = this.#sql.exec("SELECT id, body FROM lines WHERE name = ? ORDER BY id", name).toArray();
+      if (!rows.length) return null;
+      const rest = new Map();
+      const parts = this.#sql.exec("SELECT line, p.body AS body FROM line_parts p JOIN lines l ON l.id = p.line WHERE l.name = ? ORDER BY line, part", name);
+      for (const { line, body } of parts.toArray()) rest.set(line, (rest.get(line) ?? "") + body);
+      return rows.map((row) => row.body + (rest.get(row.id) ?? "") + "\n").join("");
     }
-    return this.#sql.exec("SELECT body FROM files WHERE name = ?", name).toArray()[0]?.body ?? null;
+    const head = this.#sql.exec("SELECT body FROM files WHERE name = ?", name).toArray()[0];
+    if (!head) return null;
+    const parts = this.#sql.exec("SELECT body FROM file_parts WHERE name = ? ORDER BY part", name).toArray();
+    return head.body + parts.map((row) => row.body).join("");
   }
 
   write(name, body) {
-    this.#sql.exec("INSERT INTO files (name, body) VALUES (?, ?) ON CONFLICT (name) DO UPDATE SET body = excluded.body", name, body);
+    const [head, ...rest] = split(body);
+    this.#save(() => {
+      this.#sql.exec("INSERT INTO files (name, body) VALUES (?, ?) ON CONFLICT (name) DO UPDATE SET body = excluded.body", name, head);
+      this.#sql.exec("DELETE FROM file_parts WHERE name = ?", name);
+      rest.forEach((part, at) => this.#sql.exec("INSERT INTO file_parts (name, part, body) VALUES (?, ?, ?)", name, at + 1, part));
+    });
   }
 
   append(name, line) {
-    this.#sql.exec("INSERT INTO lines (name, body) VALUES (?, ?)", name, line);
+    const [head, ...rest] = split(line);
+    this.#save(() => {
+      const [{ id }] = this.#sql.exec("INSERT INTO lines (name, body) VALUES (?, ?) RETURNING id", name, head).toArray();
+      rest.forEach((part, at) => this.#sql.exec("INSERT INTO line_parts (line, part, body) VALUES (?, ?, ?)", id, at + 1, part));
+    });
+  }
+
+  #save(write) {
+    try {
+      this.#storage.transactionSync(write);
+    } catch (error) {
+      throw StorageFull.of(error);
+    }
   }
 }

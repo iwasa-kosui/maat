@@ -49,6 +49,7 @@ export function instantiate(module, host) {
   const { exports } = new WebAssembly.Instance(module, { env });
   memory = exports.memory;
   exports.__wasm_call_ctors();
+  const changes = exports.maat_changes();
 
   const lend = (inputs) => {
     const taken = [];
@@ -71,7 +72,11 @@ export function instantiate(module, host) {
   };
 
   return {
-    exchange: (setting, head, body) => call("maat_exchange", setting, head, body),
+    exchange(setting, head, body) {
+      const { args, free } = lend([setting, head, body]);
+      exports.maat_exchange(changes, ...args);
+      free();
+    },
     admit: (head) => call("maat_admit", head),
     abandon: (reason) => call("maat_abandon", reason),
     async converse(setting) {

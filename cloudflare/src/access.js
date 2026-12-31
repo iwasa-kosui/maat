@@ -1,4 +1,6 @@
 const CERTS_TTL_MS = 60 * 60 * 1000;
+const CERTS_RETRY_MS = 60 * 1000;
+const CERTS_KEPT_MS = 24 * 60 * 60 * 1000;
 const LEEWAY_S = 60;
 const LOCAL = new Set(["localhost", "127.0.0.1"]);
 const LOCAL_PERSON = { email: "local@localhost", sub: "local" };
@@ -6,23 +8,41 @@ const LOCAL_SERVICE = { common_name: "local" };
 
 export const CLAIMS_HEADER = "X-Maat-Claims";
 
+const Certs = {
+  none: () => ({ at: -Infinity, keys: new Map(), failedAt: -Infinity }),
+  fetched: (keys, now) => ({ at: now, keys: new Map(keys.map((key) => [key.kid, key])), failedAt: -Infinity }),
+  failed: (certs, now) => ({ ...certs, failedAt: now }),
+  due: (certs, kid, now) =>
+    now - certs.failedAt >= CERTS_RETRY_MS
+    && (now - certs.at > CERTS_TTL_MS || (!certs.keys.has(kid) && now - certs.at > CERTS_RETRY_MS)),
+  key: (certs, kid, now) => (now - certs.at <= CERTS_KEPT_MS ? certs.keys.get(kid) ?? null : null),
+};
+
 const certs = new Map();
 
 const decode = (part) => Uint8Array.from(atob(part.replaceAll("-", "+").replaceAll("_", "/")), (c) => c.charCodeAt(0));
 const parse = (part) => JSON.parse(new TextDecoder().decode(decode(part)));
 
+async function fetchKeys(team) {
+  const response = await fetch(`https://${team}/cdn-cgi/access/certs`);
+  if (!response.ok) throw new Error(`Access の鍵を取得できません (${response.status})`);
+  const { keys } = await response.json();
+  return keys;
+}
+
 async function keyOf(team, kid, now) {
-  let known = certs.get(team);
+  const known = certs.get(team) ?? Certs.none();
   // 鍵は入れ替わるので、知らない番号なら取得し直す。ただし1分に1回までにする
-  const stale = !known || now - known.at > CERTS_TTL_MS || (!known.keys.has(kid) && now - known.at > 60_000);
-  if (stale) {
-    const response = await fetch(`https://${team}/cdn-cgi/access/certs`);
-    if (!response.ok) throw new Error(`Access の鍵を取得できません (${response.status})`);
-    const { keys } = await response.json();
-    known = { at: now, keys: new Map(keys.map((key) => [key.kid, key])) };
-    certs.set(team, known);
+  if (Certs.due(known, kid, now)) {
+    if (known.failedAt > -Infinity) certs.set(team, Certs.failed(known, now));
+    try {
+      certs.set(team, Certs.fetched(await fetchKeys(team), now));
+    } catch (error) {
+      console.error("maat: Access の鍵の取得に失敗しました", error);
+      certs.set(team, Certs.failed(certs.get(team) ?? known, now));
+    }
   }
-  return known.keys.get(kid) ?? null;
+  return Certs.key(certs.get(team) ?? known, kid, now);
 }
 
 async function verified(token, team, audience, now) {

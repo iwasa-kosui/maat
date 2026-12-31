@@ -3,7 +3,7 @@ import module from "../build/maat.wasm";
 import { CLAIMS_HEADER } from "./access.js";
 import { Feed } from "./feed.js";
 import { plain, SECURITY } from "./reply.js";
-import { Shelf, SOURCES } from "./shelf.js";
+import { Shelf, SOURCES, StorageFull } from "./shelf.js";
 import { Upstream } from "./upstream.js";
 import { instantiate } from "./wasm.js";
 
@@ -14,6 +14,8 @@ const FORWARDED = ["content-type", "authorization", "mcp-protocol-version"];
 const DROPPED = new Set(["connection", "content-length", "date", "keep-alive", "transfer-encoding"]);
 const BROKEN = "maat の内部でエラーが発生しました。もう一度操作してください";
 const FORBIDDEN = "この要求は受け付けられません";
+
+const full = (error) => Response.json({ error: error.message, code: "storage-full" }, { status: 507, headers: SECURITY });
 
 /** 1つのモデルを持つ。保存・画面・対話を1つの Durable Object にまとめ、書き込みを直列にする */
 export class Workshop extends DurableObject {
@@ -27,7 +29,7 @@ export class Workshop extends DurableObject {
 
   constructor(ctx, env) {
     super(ctx, env);
-    this.#shelf = new Shelf(ctx.storage.sql);
+    this.#shelf = new Shelf(ctx.storage);
   }
 
   async fetch(request) {
@@ -82,6 +84,7 @@ export class Workshop extends DurableObject {
       answered = this.#transact(method, target, headers, claims, body);
     } catch (error) {
       console.error("maat: 要求の処理に失敗しました", error);
+      if (error instanceof StorageFull) return full(error);
       return Response.json({ error: BROKEN, code: "internal" }, { status: 500, headers: SECURITY });
     }
     for (const [event, data] of answered.events) this.#feed.publish(event, data);
@@ -183,7 +186,7 @@ export class Workshop extends DurableObject {
       console.error("maat: 応答の生成に失敗しました", error);
       this.#reserved = false;
       try {
-        instantiate(module, this.#ports()).abandon(BROKEN);
+        instantiate(module, this.#ports()).abandon(error instanceof StorageFull ? error.message : BROKEN);
       } catch (failed) {
         console.error("maat: 対話の状態を復旧できません", failed);
         this.#desk = "";
@@ -227,8 +230,10 @@ export class Workshop extends DurableObject {
         if (!checked.ok) throw undo;
       });
     } catch (error) {
+      if (error instanceof StorageFull) return full(error);
       if (error !== undo) throw error;
-      return new Response(checked.body, { status: 422, headers: checked.headers });
+      this.#desktop = null;
+      return new Response(checked.body, { status: checked.status === 507 ? 507 : 422, headers: checked.headers });
     }
     return checked;
   }
