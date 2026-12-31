@@ -1,0 +1,86 @@
+namespace maat.storage.spec
+
+priv layer MemoryShelf: maat.storage.Shelf {
+    let files: std.sync.Shared<std.sync.Mutex<Map<str, str>>> = std.sync.Shared.new_mutex<Map<str, str>>(Map.new())
+    let held: std.sync.Shared<std.sync.Mutex<bool>> = std.sync.Shared.new_mutex<bool>(false)
+
+    fn read(name: str) -> Option<Vec<u8>> {
+        std.sync.Shared.with_mutex(files, { mut f =>
+            if !f.contains(name) { return Option.None }
+            Option.Some(std.bytes.of_str(f.get(name) ?? ""))
+        })
+    }
+    fn write(name: str, text: str) {
+        std.sync.Shared.with_mutex(files, { mut f => { let _ = f.insert(name.clone(), text.clone()) } })
+    }
+    fn append(name: str, line: str) {
+        std.sync.Shared.with_mutex(files, { mut f =>
+            let before = (f.get(name) ?? "").clone()
+            let _ = f.insert(name.clone(), "$before$line\n")
+        })
+    }
+    fn line(name: str, number: u64) -> Option<Vec<u8>> {
+        std.sync.Shared.with_mutex(files, { mut f =>
+            let found: Option<Vec<u8>> = .None
+            let at: u64 = 0
+            for text in (f.get(name) ?? "").lines() {
+                at += 1
+                if at == number { found = .Some(std.bytes.of_str(text)) }
+            }
+            found
+        })
+    }
+    fn reserve() -> bool {
+        std.sync.Shared.with_mutex(held, { mut h =>
+            let free = !h
+            h = true
+            free
+        })
+    }
+    fn release() { std.sync.Shared.with_mutex(held, { mut h => h = false }) }
+}
+
+priv fn shelved(name: str) -> str needs { maat.storage.Shelf } { std.bytes.to_str(maat.storage.Shelf.read(name) ?? []) ?? "" }
+
+test "a cabinet keeps the same source files as a directory" {
+    provide { std.sys.Host } {
+        let dir = std.r#test.TempDir.with_prefix("maat-cabinet")?
+        defer dir.close()?
+        let root = dir.path()
+        seed(root)?
+        provide { MemoryShelf, maat.storage.Cabinet, maat.storage.SystemTime } {
+            let _ = maat.app.apply_change_set(at_version(0), setup()?)?
+            let _ = maat.app.decide(at_version(1), question_id()?, resolution()?)?
+            assert shelved("decisions.maat") == text_of("$root/decisions.maat")?
+            assert shelved("rdra.maat") == text_of("$root/rdra.maat")?
+            assert maat.app.open()?.version() == at_version(2)
+            assert maat.app.HistoryStore.trail()?.headings().len() == 2
+        }
+    }
+}
+
+test "a cabinet takes in sources written from outside" {
+    provide { std.sys.Host, MemoryShelf, maat.storage.Cabinet, maat.storage.SystemTime } {
+        let _ = maat.app.apply_change_set(at_version(0), setup()?)?
+        maat.storage.Shelf.write("rdra.maat", shelved("rdra.maat").replace("会員", "利用者"))
+        assert maat.app.open()?.version() == at_version(2)
+        assert maat.app.HistoryStore.trail()?.headings()[1].action() == .ManualEdit
+    }
+}
+
+test "a cabinet in use refuses another operation" {
+    provide { std.sys.Host, MemoryShelf, maat.storage.Cabinet, maat.storage.SystemTime } {
+        maat.app.HistoryStore.reserve()?
+        assert (try maat.app.HistoryStore.reserve()).err() == .Some(.Busy)
+        maat.app.HistoryStore.release()
+        maat.app.HistoryStore.reserve()?
+    }
+}
+
+test "a broken line in a cabinet is reported with its number" {
+    provide { std.sys.Host, MemoryShelf, maat.storage.Cabinet, maat.storage.SystemTime } {
+        let _ = maat.app.apply_change_set(at_version(0), setup()?)?
+        maat.storage.Shelf.append("history.jsonl", "{")
+        assert (try maat.app.HistoryStore.trail()).err() == .Some(.CorruptHistory { line: 2 })
+    }
+}

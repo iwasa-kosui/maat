@@ -50,7 +50,14 @@ pub fn Settings.parse(url: Option<str>, model: Option<str>, key: Option<str>) ->
         }
         secret = .Some(std.Redacted.new(move value))
     }
-    Settings { endpoint: endpoint_of(address)?, model: name, key: secret, limits: Limits {} }
+    Settings { endpoint: endpoint_of(address, false)?, model: name, key: secret, limits: Limits {} }
+}
+
+// 接続を担う側が TLS を終端する場合にだけ使う。Blood の TLS は使わない
+pub fn Settings.relayed(url: str, model: str, key: Option<str>) -> Settings fails { SettingsError } {
+    let settings = Settings.parse(.None, .Some(model.clone()), key)?
+    settings.endpoint = endpoint_of(url.trim(), true)?
+    settings
 }
 
 pub fn Settings.from_env() -> Settings needs { std.sys.Env } fails { SettingsError } {
@@ -72,19 +79,20 @@ pub fn Settings.endpoint(settings: Settings) -> view str { settings.endpoint }
 pub fn Settings.model(settings: Settings) -> view str { settings.model }
 
 // 接続先の解釈が HTTP クライアントと食い違わないように、解析した結果から URL を組み直す
-priv fn endpoint_of(address: str) -> str fails { SettingsError } {
+priv fn endpoint_of(address: str, relayed: bool) -> str fails { SettingsError } {
     let url = std.url.parse(address) catch {
         _malformed => fail SettingsError.InvalidUrl,
     }
-    if url.scheme == "https" { fail SettingsError.TlsNotAccepted }
-    if url.scheme != "http" || !url.userinfo.is_empty() || url.query.is_some() || url.fragment.is_some() {
+    if url.scheme == "https" && !relayed { fail SettingsError.TlsNotAccepted }
+    let secure = url.scheme == "https"
+    if (url.scheme != "http" && !secure) || !url.userinfo.is_empty() || url.query.is_some() || url.fragment.is_some() {
         fail SettingsError.InvalidUrl
     }
     let host = if url.host == "localhost" { "127.0.0.1" } else { url.host.clone() }
-    if host != "[::1]" && !is_loopback_v4(host) { fail SettingsError.PlainHttpToRemote }
-    let port: u16 = 80
+    if !secure && host != "[::1]" && !is_loopback_v4(host) { fail SettingsError.PlainHttpToRemote }
+    let port: u16 = if secure { 443 } else { 80 }
     if url.port is .Some(given) { port = given }
-    "http://$host:$port${trimmed_path(url.path)}/v1/chat/completions"
+    "${url.scheme}://$host:$port${trimmed_path(url.path)}/v1/chat/completions"
 }
 
 priv fn trimmed_path(path: str) -> str {

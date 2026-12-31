@@ -19,6 +19,13 @@ priv fn read_trail() -> maat.history.Trail needs { HistoryStore } fails { AppErr
     }
 }
 
+pub fn sources_at(sequence: maat.history.Sequence) -> maat.history.Sources needs { HistoryStore } fails { AppError } {
+    if sequence == maat.history.Sequence.origin() { return maat.history.Sources.empty() }
+    HistoryStore.sources_at(sequence) catch {
+        error => fail AppError.Store(error.clone()),
+    }
+}
+
 priv fn read_applied() -> Option<maat.history.Sequence> needs { HistoryStore } fails { AppError } {
     HistoryStore.applied() catch {
         error => fail AppError.Store(error.clone()),
@@ -54,7 +61,8 @@ priv fn synchronize() -> Session needs { ModelStore, HistoryStore, Timekeeper } 
     let applied = read_applied()?
     let loaded = load_found()?
     let actual = loaded.sources()
-    let settled = trail.reconcile(loaded, applied) catch {
+    let latest = sources_at(trail.version())?
+    let settled = trail.reconcile(latest, loaded, applied) catch {
         ahead => fail AppError.AppliedAhead(ahead),
     }
     match settled {
@@ -71,7 +79,7 @@ priv fn synchronize() -> Session needs { ModelStore, HistoryStore, Timekeeper } 
             mark_applied(trail.version())?
             Session { trail: trail.clone(), sources: completed.clone(), manuscript, absorbed: [] }
         },
-        .Edited(edited) => absorb_edit(move trail, move actual, edited.clone())?,
+        .Edited(edited) => absorb_edit(move trail, move latest, move actual, edited.clone())?,
     }
 }
 
@@ -82,11 +90,12 @@ priv fn resume(move trail: maat.history.Trail, move sources: maat.history.Source
 
 priv fn absorb_edit(
     move trail: maat.history.Trail,
+    move latest: maat.history.Sources,
     move actual: maat.history.Sources,
     move edited: maat.history.Sources,
 ) -> Session needs { ModelStore, HistoryStore, Timekeeper } fails { AppError } {
     let manuscript = parse_sources(edited)?
-    let previous = maat.workspace.Manuscript.read_before_edit(trail.sources(), manuscript.workspace().to_owned()) catch {
+    let previous = maat.workspace.Manuscript.read_before_edit(latest, manuscript.workspace().to_owned()) catch {
         fault => fail AppError.Unreadable(fault.clone()),
     }
     // 確定済みで未反映の置換を先に終える。残すと次の起動でそのファイルが手作業の編集に見える
@@ -142,9 +151,7 @@ priv fn persist(
     HistoryStore.mark_applied(record.sequence()) catch {
         error => fail AppError.CommittedButNotWritten { version: record.sequence(), cause: error.clone() },
     }
-    let records = trail.records().to_owned()
-    records.push(record.clone())
-    maat.history.Trail.of(move records) catch {
+    trail.appended(record) catch {
         _broken => fail AppError.Store(.OutOfOrder),
     }
 }

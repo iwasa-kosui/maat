@@ -31,14 +31,31 @@ pub fn Action.reason(action: Action) -> Option<maat.core.Prose> {
 }
 
 @derive(std.Eq, std.Show)
-pub struct Record {
+pub struct Heading {
     priv sequence: Sequence
     priv at: maat.core.Timestamp
     priv action: Action
     priv before: Digests
-    priv after: Sources
     priv transitions: Vec<maat.core.HistoryRecord>
     priv task_transitions: Vec<maat.plan.TaskRecord>
+}
+
+pub fn Heading.sequence(heading: Heading) -> Sequence { heading.sequence }
+
+pub fn Heading.at(heading: Heading) -> maat.core.Timestamp { heading.at }
+
+pub fn Heading.action(heading: Heading) -> view Action { heading.action }
+
+pub fn Heading.before(heading: Heading) -> Digests { heading.before }
+
+pub fn Heading.transitions(heading: Heading) -> view Vec<maat.core.HistoryRecord> { heading.transitions }
+
+pub fn Heading.task_transitions(heading: Heading) -> view Vec<maat.plan.TaskRecord> { heading.task_transitions }
+
+@derive(std.Eq, std.Show)
+pub struct Record {
+    priv heading: Heading
+    priv after: Sources
 }
 
 pub fn Record.restore(
@@ -50,71 +67,79 @@ pub fn Record.restore(
     move transitions: Vec<maat.core.HistoryRecord>,
     move task_transitions: Vec<maat.plan.TaskRecord>,
 ) -> Record {
-    Record { sequence, at, action, before, after, transitions, task_transitions }
+    Record { heading: Heading { sequence, at, action, before, transitions, task_transitions }, after }
 }
 
-pub fn Record.sequence(record: Record) -> Sequence { record.sequence }
+pub fn Record.of(move heading: Heading, move after: Sources) -> Record { Record { heading, after } }
 
-pub fn Record.at(record: Record) -> maat.core.Timestamp { record.at }
+pub fn Record.heading(record: Record) -> view Heading { record.heading }
 
-pub fn Record.action(record: Record) -> view Action { record.action }
+pub fn Record.sequence(record: Record) -> Sequence { record.heading.sequence }
 
-pub fn Record.before(record: Record) -> Digests { record.before }
+pub fn Record.at(record: Record) -> maat.core.Timestamp { record.heading.at }
+
+pub fn Record.action(record: Record) -> view Action { record.heading.action }
+
+pub fn Record.before(record: Record) -> Digests { record.heading.before }
 
 pub fn Record.after(record: Record) -> view Sources { record.after }
 
-pub fn Record.transitions(record: Record) -> view Vec<maat.core.HistoryRecord> { record.transitions }
+pub fn Record.transitions(record: Record) -> view Vec<maat.core.HistoryRecord> { record.heading.transitions }
 
-pub fn Record.task_transitions(record: Record) -> view Vec<maat.plan.TaskRecord> { record.task_transitions }
+pub fn Record.task_transitions(record: Record) -> view Vec<maat.plan.TaskRecord> { record.heading.task_transitions }
 
 @derive(std.Eq, std.Show)
-pub struct Trail { priv records: Vec<Record> }
+pub struct Trail { priv headings: Vec<Heading> }
 
 @derive(Copy, std.Eq, std.Show)
 pub struct BrokenTrail { pub expected: Sequence }
 
-pub fn Trail.of(move records: Vec<Record>) -> Trail fails { BrokenTrail } {
+pub fn Trail.of(move headings: Vec<Heading>) -> Trail fails { BrokenTrail } {
     let version = Sequence.origin()
-    for record in records {
+    for heading in headings {
         version = following(version)
-        if record.sequence != version { fail BrokenTrail { expected: version } }
+        if heading.sequence != version { fail BrokenTrail { expected: version } }
     }
-    Trail { records }
+    Trail { headings }
 }
 
-pub fn Trail.records(trail: Trail) -> view Vec<Record> { trail.records }
+pub fn Trail.appended(trail: Trail, record: Record) -> Trail fails { BrokenTrail } {
+    let headings = trail.headings.clone()
+    headings.push(record.heading.clone())
+    Trail.of(move headings)?
+}
+
+pub fn Trail.headings(trail: Trail) -> view Vec<Heading> { trail.headings }
 
 pub fn Trail.version(trail: Trail) -> Sequence {
     let version = Sequence.origin()
-    for record in trail.records { version = record.sequence }
+    for heading in trail.headings { version = heading.sequence }
     version
 }
 
 // 取り消しの対象になる、エージェントと外部のセッションの変更
 pub fn Trail.proposals(trail: Trail) -> Vec<Sequence> {
     let found: Vec<Sequence> = []
-    for record in trail.records {
-        if record.action is .ChangeSet { .. } | .SessionChange { .. } { found.push(record.sequence) }
+    for heading in trail.headings {
+        if heading.action is .ChangeSet { .. } | .SessionChange { .. } { found.push(heading.sequence) }
     }
     found
 }
 
 pub fn Trail.session_changes(trail: Trail) -> Vec<Sequence> {
     let found: Vec<Sequence> = []
-    for record in trail.records {
-        if record.action is .SessionChange { .. } { found.push(record.sequence) }
+    for heading in trail.headings {
+        if heading.action is .SessionChange { .. } { found.push(heading.sequence) }
     }
     found
 }
 
 pub fn Trail.decision_after(trail: Trail, version: Sequence) -> Option<Sequence> {
-    for record in trail.records {
-        if record.sequence > version && record.action is .HumanDecision { return .Some(record.sequence) }
+    for heading in trail.headings {
+        if heading.sequence > version && heading.action is .HumanDecision { return .Some(heading.sequence) }
     }
     .None
 }
-
-pub fn Trail.sources(trail: Trail) -> Sources { sources_before(trail, trail.records.len()) }
 
 @derive(Copy, std.Eq, std.Show)
 pub struct AppliedAhead {
@@ -122,17 +147,16 @@ pub struct AppliedAhead {
     pub last: Sequence
 }
 
-pub fn Trail.reconcile(trail: Trail, found: Found, applied: Option<Sequence>) -> Reconciliation fails { AppliedAhead } {
-    let count = trail.records.len()
-    let after = sources_before(trail, count)
+pub fn Trail.reconcile(trail: Trail, latest: Sources, found: Found, applied: Option<Sequence>) -> Reconciliation fails { AppliedAhead } {
+    let count = trail.headings.len()
     let last = trail.version()
     if applied is .Some(mark) && mark > last { fail AppliedAhead { applied: mark, last } }
-    let before = if count == 0 { Digests.of(Sources.empty()) } else { trail.records[count - 1].before }
+    let before = if count == 0 { Digests.of(Sources.empty()) } else { trail.headings[count - 1].before }
     let written = applied == .Some(last)
-    if lost_file(before, after, found, written) is .Some(file) { return .Missing(file) }
+    if lost_file(before, latest, found, written) is .Some(file) { return .Missing(file) }
     let actual = found.sources()
-    if written { return if actual == after { .Consistent } else { .Edited(actual.clone()) } }
-    reconcile(before, after, actual)
+    if written { return if actual == latest { .Consistent } else { .Edited(actual.clone()) } }
+    reconcile(before, latest, actual)
 }
 
 pub fn Trail.next_record(
@@ -144,17 +168,5 @@ pub fn Trail.next_record(
     move transitions: Vec<maat.core.HistoryRecord>,
     move task_transitions: Vec<maat.plan.TaskRecord>,
 ) -> Record {
-    Record {
-        sequence: following(trail.version()),
-        at,
-        action,
-        before: Digests.of(current),
-        after,
-        transitions,
-        task_transitions,
-    }
-}
-
-priv fn sources_before(trail: Trail, index: u64) -> Sources {
-    if index == 0 { Sources.empty() } else { trail.records[index - 1].after.clone() }
+    Record.restore(following(trail.version()), at, move action, Digests.of(current), move after, move transitions, move task_transitions)
 }
