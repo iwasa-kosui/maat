@@ -194,6 +194,89 @@ priv fn check_session_question()
     assert answered_with(posted("/api/messages", "{\"text\":\"待つ会員\"}")).0 == 202
 }
 
+priv fn resumed_in(conversation: str) -> str needs { http.Exchange } {
+    let body = body_of("/api/workspace?conversation=$conversation")
+    if body.contains("\"resume\":null") { return "" }
+    if body.contains("\"resume\":{\"id\":\"extension-scope\"") { return "extension-scope" }
+    "other"
+}
+
+priv fn check_resumption()
+    needs { http.Exchange, maat.app.AgentDesk, maat.app.Backoff, maat.app.ConversationStore, maat.app.TurnStore, maat.app.Identifiers, maat.app.Timekeeper }
+    fails { std.json.Bad, maat.app.AppError, maat.core.InvalidSlug, maat.core.InvalidId, maat.core.BlankText, maat.workspace.PromptViolation }
+{
+    assert resumed_in("main") == "extension-scope"
+    assert body_of("/api/workspace").contains("\"project_id\":\"library\"")
+
+    let replied = started_talk()?
+    assert resumed_in(replied) == ""
+    assert resumed_in("main") == ""
+
+    let _ = maat.app.say(talk_id(replied)?, .Person, maat.core.Prose.parse("督促の話です")?)?
+    let _ = maat.app.say(talk_id(replied)?, .Agent, maat.core.Prose.parse("督促の返事")?)?
+    assert resumed_in(replied) == ""
+    assert body_of("/api/workspace?conversation=$replied").contains("督促の返事")
+
+    let asking = started_talk()?
+    let message = maat.app.say(talk_id(asking)?, .Agent, maat.core.Prose.parse("確認します。")?)?
+    let prompt = maat.workspace.Prompt.new(
+        .Definition,
+        maat.core.Prose.parse("予約があっても延長を認めますか")?,
+        [maat.workspace.Choice { label: maat.core.DisplayName.parse("認める")?, draft: .None }],
+        .None,
+        .Some(maat.core.QuestionId.parse("extension-scope")?),
+        .None,
+    )?
+    maat.app.keep_question(talk_id(asking)?, message.id().to_owned(), maat.workspace.Asked { prompt, version: maat.history.Sequence.from_u64(1) })?
+    let _ = maat.app.say(talk_id(asking)?, .Person, maat.core.Prose.parse("認めます")?)?
+    assert resumed_in(asking) == "extension-scope"
+    assert resumed_in(replied) == ""
+    assert resumed_in("main") == ""
+}
+
+test "a project is identified by a one-way value of its resolved directory" {
+    provide { std.sys.Host } {
+        let temp = std.r#test.TempDir.with_prefix("maat-web-identity")?
+        let root = temp.path()
+        defer std.r#test.TempDir.close_quiet(move temp)
+        std.sys.Fs.make_dir_all("$root/one/library")?
+        std.sys.Fs.make_dir_all("$root/two/library")?
+        let first = project_identity("$root/one/library")
+        assert first.len() == 64
+        assert !first.contains("library")
+        assert project_identity("$root/one/../one/./library/") == first
+        assert project_identity("$root/two/library") != first
+        let before = project_identity("$root/later/library")
+        assert before != first
+        std.sys.Fs.make_dir_all("$root/later/library")?
+        assert project_identity("$root/later/library") == before
+    }
+}
+
+test "a conversation is offered to resume only the questions it has shown, once there are several" {
+    provide { std.sys.Host } {
+        let temp = std.r#test.TempDir.with_prefix("maat-web-resume")?
+        let root = temp.path()
+        defer std.r#test.TempDir.close_quiet(move temp)
+        seed(root, LIBRARY_DECISIONS, LIBRARY_RDRA)?
+        provide { maat.storage.Directory(root) } {
+            provide { maat.storage.SystemTime, maat.storage.RandomIds, maat.storage.TurnLog(root), maat.storage.ShortPause } {
+                provide {
+                    maat.app.AgentDesk.Live,
+                    maat.app.HostedAgent.None(.Disabled),
+                    maat.app.HostedTurns.Live,
+                    LiveChatDesk,
+                    Outbox,
+                    HubFeed,
+                    MaatExchange(site_of(true))
+                } {
+                    check_resumption()?
+                }
+            }
+        }
+    }
+}
+
 priv fn posed_in(frames: str) -> str {
     let at = frames.find("\"posed\":\"") catch { std.NotFound { .. } => return "" }
     let rest: view str = frames[at + 9..]
@@ -251,6 +334,13 @@ priv fn check_broken(root: str)
     assert shown.contains("このチャットの記録を読み取れません。")
     assert shown.contains("\"conversation\":[]")
     assert shown.contains("\"unrecorded\":[]")
+    assert shown.contains("\"unreadable\":true")
+    assert body_of("/api/workspace").contains("\"unreadable\":false")
+    std.sys.write_text("$root/turns-$other.jsonl", "{broken\n")?
+    let unanswered = body_of("/api/workspace?conversation=$other")
+    assert unanswered.contains("\"conversation\":[]")
+    assert unanswered.contains("\"unreadable\":true")
+    std.sys.write_text("$root/turns-$other.jsonl", "")?
     assert answered_with(fetched("/api/workspace")).0 == 200
     assert answered_with(said_in(added, "a")).0 == 500
     assert answered_with(said_in(other, "a")).0 == 202

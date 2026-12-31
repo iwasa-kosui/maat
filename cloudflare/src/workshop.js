@@ -167,6 +167,7 @@ export class Workshop extends DurableObject {
     const { MAAT_PROJECT, MAAT_LITELLM_MODEL, MAAT_LITELLM_URL, MAAT_LITELLM_API_KEY } = this.env;
     return JSON.stringify({
       project: MAAT_PROJECT || "maat",
+      identity: this.#shelf.identity(),
       model: MAAT_LITELLM_MODEL || "",
       url: MAAT_LITELLM_URL || "",
       key: MAAT_LITELLM_API_KEY || "",
