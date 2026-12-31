@@ -1,0 +1,83 @@
+namespace maat.web
+
+priv const SEQUENCE_CORE: str = "requirement upload \"画像を登録したい\" {\n}\n\nquestion timing \"画像の検査をいつ実行するか\" {\n  requirement upload\n  option before \"登録の完了前\"\n  option after \"登録の完了後\"\n}\n"
+
+priv const SEQUENCE_PLAIN: str = "figures\nsequence inspect \"検査の順番\" {\n  compare timing\n  participant employee \"社員\"\n  participant app \"アプリ\"\n  participant checker \"画像の検査\"\n  message m1 employee app \"画像を登録\" sync\n  message m2 app checker \"検査を依頼\" sync\n  message m3 app employee \"撮り直しを依頼\" async\n  variant after {\n    message m2 app checker \"検査を依頼\" async\n  }\n}\n"
+
+priv const SEQUENCE_BRANCH: str = "  frame f1 alt \"画像が鮮明な場合\" m2 else \"それ以外の場合\" m3\n  variant after {\n"
+
+priv fn sequence_framed() -> str { SEQUENCE_PLAIN.replace("  variant after {\n", SEQUENCE_BRANCH) }
+
+priv fn sequence_details(before: str, after: str) -> Vec<str>
+    fails { maat.workspace.SourceFault, maat.plan.InvalidDate }
+{
+    let today = maat.plan.Date.parse("2027-01-20")?
+    let found = differences(compared_workspace(SEQUENCE_CORE, before)?, compared_workspace(SEQUENCE_CORE, after)?, today)
+    ["${i.action} ${i.kind} ${i.name}: ${i.detail}" for i in found]
+}
+
+test "the list of changes names the participants, messages and frames of a sequence diagram" {
+    let added = sequence_details("", sequence_framed())?
+    assert added.any({ d => d.starts_with("added シーケンス図 検査の順番: ") })
+    assert added.contains("added 参加者 社員: 参加者を追加。根拠「仮説」")
+    assert added.contains("added メッセージ 社員からアプリへの「画像を登録」: メッセージを追加。送信元「社員」、送信先「アプリ」、内容「画像を登録」、種類「同期」、根拠「仮説」")
+    assert added.contains("added 枠 「画像が鮮明な場合」の枠: 枠を追加。種類「条件による分岐」、条件「画像が鮮明な場合」、メッセージ「アプリから画像の検査への「検査を依頼」」、2つ目の条件「それ以外の場合」、2つ目の区分のメッセージ「アプリから社員への「撮り直しを依頼」」、根拠「仮説」")
+    assert !added.any({ d => d.contains("メッセージの順番") })
+    assert sequence_details(sequence_framed(), sequence_framed())?.is_empty()
+}
+
+test "renaming a participant leaves its messages and frames unchanged in the list of changes" {
+    let details = sequence_details(sequence_framed(), sequence_framed().replace("\"アプリ\"", "\"窓口\""))?
+    assert details == ["changed 参加者 窓口: 名称を「アプリ」から変更"]
+}
+
+test "the list of changes names what changed in a message and in a frame" {
+    let text = sequence_details(SEQUENCE_PLAIN, SEQUENCE_PLAIN.replace("\"画像を登録\"", "\"写真を登録\""))?
+    assert text == ["changed メッセージ 社員からアプリへの「写真を登録」: 内容を「写真を登録」に変更"]
+    let moved = sequence_details(SEQUENCE_PLAIN, SEQUENCE_PLAIN.replace("m3 app employee", "m3 checker employee"))?
+    assert moved == ["changed メッセージ 画像の検査から社員への「撮り直しを依頼」: 送信元を「画像の検査」に変更"]
+    let kinds = sequence_details(SEQUENCE_PLAIN, SEQUENCE_PLAIN.replace("\"撮り直しを依頼\" async", "\"撮り直しを依頼\" sync"))?
+    assert kinds == ["changed メッセージ アプリから社員への「撮り直しを依頼」: 種類を「同期」に変更"]
+    let worded = sequence_details(sequence_framed(), sequence_framed().replace("画像が鮮明な場合", "画像が読める場合"))?
+    assert worded == ["changed 枠 「画像が読める場合」の枠: 条件を「画像が読める場合」に変更"]
+    let held = sequence_details(sequence_framed(), sequence_framed().replace("m2 else", "m1, m2 else"))?
+    assert held == ["changed 枠 「画像が鮮明な場合」の枠: メッセージ「社員からアプリへの「画像を登録」」を追加"]
+}
+
+test "the list of changes tells a new order of messages apart from added messages" {
+    let asked = "  message m2 app checker \"検査を依頼\" sync\n"
+    let retaken = "  message m3 app employee \"撮り直しを依頼\" async\n"
+    let swapped = SEQUENCE_PLAIN.replace("$asked$retaken", "$retaken$asked")
+    let details = sequence_details(SEQUENCE_PLAIN, swapped)?
+    assert details == ["changed メッセージの順番 検査の順番: 順番を「画像を登録 → 撮り直しを依頼 → 検査を依頼」に変更"]
+    let inserted = SEQUENCE_PLAIN.replace(asked, "  message m4 app app \"画像を保存\" async\n$asked")
+    let added = sequence_details(SEQUENCE_PLAIN, inserted)?
+    assert added.len() == 1
+    assert added[0].starts_with("added メッセージ アプリからアプリへの「画像を保存」: ")
+}
+
+test "the list of changes shows the order an option writes" {
+    let ordered = SEQUENCE_PLAIN.replace("\"検査を依頼\" async\n", "\"検査を依頼\" async\n    order m1, m3, m2\n")
+    let details = sequence_details(SEQUENCE_PLAIN, ordered)?
+    assert details == ["changed 案の差分 登録の完了後: 順番「画像を登録 → 撮り直しを依頼 → 検査を依頼」を追加"]
+    let turned = sequence_details(ordered, ordered.replace("order m1, m3, m2", "order m3, m1, m2"))?
+    assert turned == ["changed 案の差分 登録の完了後: 順番を「撮り直しを依頼 → 画像を登録 → 検査を依頼」に変更"]
+    assert sequence_details(ordered, ordered.replace("\"アプリ\"", "\"窓口\""))?.len() == 1
+}
+
+test "a sequence diagram reaches the screen with its options" {
+    let asked = figure_query("view=figure&id=inspect&option=after&width=390")?
+    let prefix = maat.diagram.IdPrefix.new("figure")?
+    let made = maat.views.figure_drawing(
+        compared_workspace(SEQUENCE_CORE, SEQUENCE_PLAIN)?,
+        asked.id,
+        asked.focus,
+        asked.option,
+        asked.width,
+        prefix,
+    )?
+    let shown = std.json.encode(drawn_figure(made))
+    assert shown.contains("\"kind\":\"drawing\"")
+    assert shown.contains("\"option\":\"after\"")
+    assert figure_refs(compared_workspace(SEQUENCE_CORE, SEQUENCE_PLAIN)?)[0].kind == "シーケンス図"
+}
