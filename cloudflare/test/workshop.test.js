@@ -1,10 +1,14 @@
 import assert from "node:assert/strict";
 import { after, before, test } from "node:test";
-import { librarySources, listen, startWorker, until } from "./harness.js";
+import { cleanups, librarySources, listen, startWorker, until } from "./harness.js";
 
+const cleanup = cleanups();
 let worker;
-before(async () => { worker = await startWorker(); });
-after(() => worker.stop());
+before(async () => {
+  worker = await startWorker();
+  cleanup.add(worker.stop);
+});
+after(cleanup.run);
 
 const version = async () => (await worker.json("/api/workspace")).version;
 
@@ -88,6 +92,7 @@ test("モデルを指定していなければ、発言を受け付けない", as
 
 test("MCP で変更を提案すると、画面に届き、取り消せる", async () => {
   const feed = await listen(worker);
+  cleanup.add(feed.close);
   const call = (method, params) => worker.post("/mcp", { jsonrpc: "2.0", id: 1, method, params }, { Accept: "application/json, text/event-stream" });
   const listed = await (await call("tools/list", {})).json();
   assert.ok(listed.result.tools.some((tool) => tool.name === "propose_changes"), JSON.stringify(listed));
@@ -110,6 +115,7 @@ test("再起動しても保存した内容が残る", async () => {
   const [sources, at] = [await worker.json("/api/sources"), await version()];
   await worker.stop({ keep: true });
   worker = await startWorker({ state: worker.state });
+  cleanup.add(worker.stop);
   assert.deepEqual(await worker.json("/api/sources"), sources);
   assert.equal(await version(), at);
 });

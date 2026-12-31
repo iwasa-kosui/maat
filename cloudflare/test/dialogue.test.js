@@ -1,20 +1,19 @@
 import assert from "node:assert/strict";
 import { test } from "node:test";
-import { listen, startModel, startWorker, until } from "./harness.js";
+import { listen, startModel, startWorker, until, withCleanup } from "./harness.js";
 
 const KEY = "sk-test-secret";
 
 async function stage(script, run) {
-  const model = await startModel(script);
-  const worker = await startWorker({ vars: { MAAT_LITELLM_URL: model.url, MAAT_LITELLM_MODEL: "test-model", MAAT_LITELLM_API_KEY: KEY } });
-  const feed = await listen(worker);
-  try {
+  await withCleanup(async (cleanup) => {
+    const model = await startModel(script);
+    cleanup.add(model.stop);
+    const worker = await startWorker({ vars: { MAAT_LITELLM_URL: model.url, MAAT_LITELLM_MODEL: "test-model", MAAT_LITELLM_API_KEY: KEY } });
+    cleanup.add(worker.stop);
+    const feed = await listen(worker);
+    cleanup.add(feed.close);
     await run({ model, worker, feed });
-  } finally {
-    feed.close();
-    await worker.stop();
-    await model.stop();
-  }
+  });
 }
 
 const say = async (worker, text) => {
