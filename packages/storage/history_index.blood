@@ -1,0 +1,149 @@
+namespace maat.storage
+
+priv const HISTORY: str = "history.jsonl"
+priv const SCAN_BYTES: u64 = 1_048_576
+
+@derive(Copy)
+priv struct Span {
+    at: u64
+    len: u64
+}
+
+priv struct Scanned {
+    spans: Vec<Span>
+    complete: u64
+    torn: Vec<u8>
+}
+
+priv struct Index {
+    stamp: Option<std.sys.Stat>
+    spans: Vec<Span>
+    headings: Vec<maat.history.Heading>
+    notes: Map<str, str>
+}
+
+priv fn unindexed() -> Index { Index { stamp: .None, spans: [], headings: [], notes: Map.new() } }
+
+priv fn stamp_of(path: str) -> Option<std.sys.Stat> needs { std.sys.Fs } fails { maat.app.StoreError } {
+    if !exists(path)? { return .None }
+    let found = std.sys.Fs.stat(path) catch {
+        error => fail unavailable(error),
+    }
+    .Some(found)
+}
+
+priv fn refresh(path: str, mut index: Index) needs { std.sys.Fs } fails { maat.app.StoreError } {
+    let found = stamp_of(path)?
+    if found.is_none() || found != index.stamp { reindex(path, mut index)? }
+}
+
+priv fn indexed_trail(root: str, mut index: Index) -> maat.history.Trail needs { std.sys.Fs } fails { maat.app.StoreError } {
+    refresh("$root/$HISTORY", mut index)?
+    maat.history.Trail.of(index.headings.clone()) catch {
+        broken => fail maat.app.StoreError.CorruptHistory { line: broken.expected.to_u64() },
+    }
+}
+
+priv fn reindex(path: str, mut index: Index) needs { std.sys.Fs } fails { maat.app.StoreError } {
+    index.stamp = .None
+    index.spans = []
+    index.headings = []
+    index.notes = Map.new()
+    if !exists(path)? { return }
+    let spans = settled_spans(path)?
+    let headings: Vec<maat.history.Heading> = []
+    for i in 0..spans.len() {
+        let record = record_of(bytes_at(path, spans[i])?, i + 1)?
+        headings.push(record.heading().to_owned())
+    }
+    index.spans = spans
+    index.headings = headings
+    index.stamp = stamp_of(path)?
+}
+
+priv fn settled_spans(path: str) -> Vec<Span> needs { std.sys.Fs } fails { maat.app.StoreError } {
+    let scanned = try { scan(path)? } catch {
+        std.sys.IoError { kind, path: failed } => fail maat.app.StoreError.Unavailable { path: failed.clone(), detail: kind.message() },
+    }
+    if !scanned.torn.is_empty() {
+        let torn = scanned.torn.clone()
+        torn.push('\n')
+        append_bytes("$path.torn", torn, .None)?
+        truncate_file(path, scanned.complete)?
+    }
+    scanned.spans.clone()
+}
+
+priv fn scan(path: str) -> Scanned needs { std.sys.Fs } fails { std.sys.IoError } {
+    let fd = std.sys.Fs.open(path, std.sys.OpenHow.Read)?
+    defer std.sys.Fs.close_quiet(move fd)
+    let spans: Vec<Span> = []
+    let chunk = std.bytes.Bytes.with_capacity(SCAN_BYTES)
+    let at: u64 = 0
+    let complete: u64 = 0
+    loop {
+        chunk.clear()
+        let read = std.sys.Fs.read_at(fd, at, SCAN_BYTES, mut chunk)?
+        if read == 0 { break }
+        let bytes = chunk.view_of()
+        for i in 0..bytes.len() {
+            if bytes[i] == '\n' {
+                spans.push(Span { at: complete, len: at + i - complete })
+                complete = at + i + 1
+            }
+        }
+        at += read
+    }
+    let torn = read_span(fd, Span { at: complete, len: at - complete })?
+    Scanned { spans, complete, torn }
+}
+
+priv fn read_span(fd: std.os.Fd, span: Span) -> Vec<u8> needs { std.sys.Fs } fails { std.sys.IoError } {
+    let into = std.bytes.Bytes.with_capacity(span.len)
+    while into.len() < span.len {
+        let read = std.sys.Fs.read_at(fd, span.at + into.len(), span.len - into.len(), mut into)?
+        if read == 0 { break }
+    }
+    into.into_vec()
+}
+
+priv fn bytes_at(path: str, span: Span) -> Vec<u8> needs { std.sys.Fs } fails { maat.app.StoreError } {
+    try {
+        let fd = std.sys.Fs.open(path, std.sys.OpenHow.Read)?
+        defer std.sys.Fs.close_quiet(move fd)
+        read_span(fd, span)?
+    } catch {
+        std.sys.IoError { kind, path: failed } => fail maat.app.StoreError.Unavailable { path: failed.clone(), detail: kind.message() },
+    }
+}
+
+priv fn indexed_sources(
+    root: str,
+    mut index: Index,
+    sequence: maat.history.Sequence,
+) -> maat.history.Sources needs { std.sys.Fs } fails { maat.app.StoreError } {
+    refresh("$root/$HISTORY", mut index)?
+    let number = sequence.to_u64()
+    if number == 0 { return maat.history.Sources.empty() }
+    if number > index.spans.len() { fail maat.app.StoreError.CorruptHistory { line: number } }
+    let record = record_of(bytes_at("$root/$HISTORY", index.spans[number - 1])?, number)?
+    if record.sequence() != sequence { fail maat.app.StoreError.CorruptHistory { line: number } }
+    record.after().to_owned()
+}
+
+priv fn append_record(root: str, mut index: Index, record: maat.history.Record) needs { std.sys.Fs } fails { maat.app.StoreError } {
+    if record.sequence().to_u64() != indexed_trail(root, mut index)?.version().to_u64() + 1 { fail maat.app.StoreError.OutOfOrder }
+    let path = "$root/$HISTORY"
+    let line = encode_record(record)
+    let at: u64 = 0
+    if index.stamp is .Some(found) { at = found.len }
+    let len = std.bytes.of_str(line).len()
+    append_line(root, path, line)?
+    let stamped = try stamp_of(path)
+    index.stamp = .None
+    if (move stamped) is .Ok(found) && found is .Some(now) && now.len == at + len + 1 {
+        index.spans.push(Span { at, len })
+        index.headings.push(record.heading().to_owned())
+        index.stamp = .Some(now)
+    }
+}

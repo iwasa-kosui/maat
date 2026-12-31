@@ -5,6 +5,7 @@ pub service Shelf {
     fn read(name: str) -> Option<Vec<u8>>;
     fn write(name: str, text: str);
     fn append(name: str, line: str);
+    fn line(name: str, number: u64) -> Option<Vec<u8>>;
     fn reserve() -> bool;
     fn release();
 }
@@ -24,15 +25,29 @@ pub layer Cabinet: maat.app.ModelStore, maat.app.HistoryStore, maat.app.Conversa
         if !Shelf.reserve() { fail .Busy }
     }
     fn release() { Shelf.release() }
-    fn trail() -> maat.history.Trail fails { maat.app.StoreError } { trail_of(shelved_lines("history.jsonl"))? }
+    fn trail() -> maat.history.Trail fails { maat.app.StoreError } { shelved_trail()? }
+    fn sources_at(sequence: maat.history.Sequence) -> maat.history.Sources fails { maat.app.StoreError } {
+        let number = sequence.to_u64()
+        if number == 0 { return maat.history.Sources.empty() }
+        let .Some(bytes) = Shelf.line(HISTORY, number) else { fail .CorruptHistory { line: number } }
+        record_of(bytes, number)?.after().to_owned()
+    }
     fn append(record: maat.history.Record) fails { maat.app.StoreError } {
-        if record.sequence().to_u64() != trail_of(shelved_lines("history.jsonl"))?.version().to_u64() + 1 { fail .OutOfOrder }
-        Shelf.append("history.jsonl", encode_record(record))
+        let number = record.sequence().to_u64()
+        if number != shelved_trail()?.version().to_u64() + 1 { fail .OutOfOrder }
+        Shelf.append(HISTORY, encode_record(record))
+        Shelf.write(heading_name(number), encode_heading(record.heading()))
     }
     fn applied() -> Option<maat.history.Sequence> fails { maat.app.StoreError } { applied_of(Shelf.read("applied") ?? []) }
     fn mark_applied(sequence: maat.history.Sequence) fails { maat.app.StoreError } {
         Shelf.write("applied", "${sequence.to_u64()}\n")
     }
+    fn noted(key: str) -> Option<str> {
+        let .Some(bytes) = Shelf.read("notes/$key") else { return .None }
+        let text = try std.bytes.to_str(bytes)
+        (move text).ok()
+    }
+    fn note(key: str, value: str) { Shelf.write("notes/$key", value) }
     fn transcript() -> Vec<maat.app.Message> fails { maat.app.StoreError } { messages_of(shelved_lines("conversation.jsonl"))? }
     fn record(message: maat.app.Message) fails { maat.app.StoreError } {
         let _ = messages_of(shelved_lines("conversation.jsonl"))?
@@ -42,6 +57,27 @@ pub layer Cabinet: maat.app.ModelStore, maat.app.HistoryStore, maat.app.Conversa
     fn keep(turn: maat.app.TurnRecord) fails { maat.app.StoreError } {
         let _ = turns_of(shelved_lines("turns.jsonl"))?
         Shelf.append("turns.jsonl", encode_turn(turn))
+    }
+}
+
+priv fn heading_name(number: u64) -> str { "headings/$number" }
+
+priv fn shelved_trail() -> maat.history.Trail needs { Shelf } fails { maat.app.StoreError } {
+    let headings: Vec<maat.history.Heading> = []
+    let number: u64 = 1
+    loop {
+        if Shelf.read(heading_name(number)) is .Some(bytes) {
+            headings.push(record_of(bytes, number)?.heading().to_owned())
+        } else {
+            let .Some(bytes) = Shelf.line(HISTORY, number) else { break }
+            let heading = record_of(bytes, number)?.heading().to_owned()
+            Shelf.write(heading_name(number), encode_heading(heading))
+            headings.push(heading)
+        }
+        number += 1
+    }
+    maat.history.Trail.of(move headings) catch {
+        broken => fail maat.app.StoreError.CorruptHistory { line: broken.expected.to_u64() },
     }
 }
 

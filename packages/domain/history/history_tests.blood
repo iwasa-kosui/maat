@@ -19,16 +19,15 @@ priv fn trail_of(actions: Vec<maat.history.Action>) -> maat.history.Trail fails 
     let trail = maat.history.Trail.of([])?
     for action in actions {
         let next = "${trail.version().to_u64() + 1}"
-        let record = trail.next_record(maat.core.Timestamp.from_millis(1), action.clone(), trail.sources(), sources(next, next), [], [])
-        let records = trail.records().to_owned()
-        records.push(record)
-        trail = maat.history.Trail.of(move records)?
+        let before = if trail.version() == maat.history.Sequence.origin() { maat.history.Sources.empty() } else { sources("${trail.version().to_u64()}", "${trail.version().to_u64()}") }
+        let record = trail.next_record(maat.core.Timestamp.from_millis(1), action.clone(), before, sources(next, next), [], [])
+        trail = trail.appended(record)?
     }
     trail
 }
 
 priv fn refused(trail: maat.history.Trail, target: u64) -> maat.history.UndoRefusal fails { NotFound } {
-    let outcome = try trail.sources_to_undo(at_version(target))
+    let outcome = try trail.undo_destination(at_version(target))
     let .Some(error) = outcome.err() else { fail NotFound {} }
     error
 }
@@ -45,43 +44,43 @@ test "each file is settled against the latest record" {
 
 test "files without a history are a manual edit unless they are empty" {
     let trail = maat.history.Trail.of([])?
-    assert trail.reconcile(maat.history.Found.of(maat.history.Sources.empty()), .None)? == .Consistent
-    assert trail.reconcile(maat.history.Found.of(sources("x", "")), .None)? == .Edited(sources("x", ""))
+    assert trail.reconcile(maat.history.Sources.empty(), maat.history.Found.of(maat.history.Sources.empty()), .None)? == .Consistent
+    assert trail.reconcile(maat.history.Sources.empty(), maat.history.Found.of(sources("x", "")), .None)? == .Edited(sources("x", ""))
 }
 
 test "once the last record is applied every difference is a manual edit" {
     let trail = trail_of([changed()?, changed()?])?
-    assert trail.reconcile(maat.history.Found.of(sources("2", "2")), .Some(at_version(2)))? == .Consistent
-    assert trail.reconcile(maat.history.Found.of(sources("1", "1")), .Some(at_version(2)))? == .Edited(sources("1", "1"))
-    assert trail.reconcile(maat.history.Found.of(sources("2", "1")), .Some(at_version(2)))? == .Edited(sources("2", "1"))
+    assert trail.reconcile(sources("2", "2"), maat.history.Found.of(sources("2", "2")), .Some(at_version(2)))? == .Consistent
+    assert trail.reconcile(sources("2", "2"), maat.history.Found.of(sources("1", "1")), .Some(at_version(2)))? == .Edited(sources("1", "1"))
+    assert trail.reconcile(sources("2", "2"), maat.history.Found.of(sources("2", "1")), .Some(at_version(2)))? == .Edited(sources("2", "1"))
 }
 
 test "an unconfirmed last record is completed from the previous content" {
     let trail = trail_of([changed()?, changed()?])?
     for applied in [Option<maat.history.Sequence>.None, .Some(at_version(1))] {
-        assert trail.reconcile(maat.history.Found.of(sources("2", "2")), applied)? == .Consistent
-        assert trail.reconcile(maat.history.Found.of(sources("1", "1")), applied)? == .Interrupted(sources("2", "2"))
+        assert trail.reconcile(sources("2", "2"), maat.history.Found.of(sources("2", "2")), applied)? == .Consistent
+        assert trail.reconcile(sources("2", "2"), maat.history.Found.of(sources("1", "1")), applied)? == .Interrupted(sources("2", "2"))
     }
 }
 
 test "an applied sequence beyond the history is refused" {
     let trail = trail_of([changed()?])?
-    let outcome = try trail.reconcile(maat.history.Found.of(sources("1", "1")), .Some(at_version(2)))
+    let outcome = try trail.reconcile(sources("1", "1"), maat.history.Found.of(sources("1", "1")), .Some(at_version(2)))
     assert outcome.err() == .Some(maat.history.AppliedAhead { applied: at_version(2), last: at_version(1) })
 }
 
 test "records must be numbered from one without gaps" {
-    let records = trail_of([changed()?, changed()?])?.records().to_owned()
-    let outcome = try maat.history.Trail.of([records[1].clone()])
+    let headings = trail_of([changed()?, changed()?])?.headings().to_owned()
+    let outcome = try maat.history.Trail.of([headings[1].clone()])
     assert outcome.err() == .Some(maat.history.BrokenTrail { expected: at_version(1) })
 }
 
-test "undo returns the files from before the target, from the last change set backwards" {
+test "undo points at the version from before the target, from the last change set backwards" {
     let trail = trail_of([changed()?, changed()?, .Undo(at_version(2))])?
-    assert trail.sources_to_undo(at_version(1))? == maat.history.Sources.empty()
+    assert trail.undo_destination(at_version(1))? == maat.history.Sequence.origin()
     assert refused(trail, 2)? == .AlreadyUndone(at_version(2))
     let two = trail_of([changed()?, changed()?])?
-    assert two.sources_to_undo(at_version(2))? == sources("1", "1")
+    assert two.undo_destination(at_version(2))? == at_version(1)
     assert refused(two, 1)? == .LaterChangeSet(at_version(2))
 }
 
@@ -90,20 +89,20 @@ test "undo is refused across a decision or a manual edit" {
     assert refused(trail_of([changed()?, .ManualEdit])?, 1)? == .ManualEditBetween(at_version(2))
     assert refused(trail_of([changed()?, .ManualEdit])?, 2)? == .NotChangeSet(at_version(2))
     assert refused(trail_of([changed()?])?, 5)? == .Unknown(at_version(5))
-    assert trail_of([changed()?, .HumanDecision, changed()?])?.sources_to_undo(at_version(3))? == sources("2", "2")
+    assert trail_of([changed()?, .HumanDecision, changed()?])?.undo_destination(at_version(3))? == at_version(2)
 }
 
 test "an absent file is lost unless it was never written" {
     let empty = maat.history.Trail.of([])?
     let none = maat.history.Found.new(.None, .None, .None, .None)
-    assert empty.reconcile(none, .None)? == .Consistent
+    assert empty.reconcile(maat.history.Sources.empty(), none, .None)? == .Consistent
     let first = trail_of([changed()?])?
-    assert first.reconcile(none, .None)? == .Interrupted(sources("1", "1"))
-    assert first.reconcile(none, .Some(at_version(1)))? == .Missing(.Decisions)
+    assert first.reconcile(sources("1", "1"), none, .None)? == .Interrupted(sources("1", "1"))
+    assert first.reconcile(sources("1", "1"), none, .Some(at_version(1)))? == .Missing(.Decisions)
     let two = trail_of([changed()?, changed()?])?
     let kept = maat.history.Found.new(.Some(maat.dsl.lexer.Source.from_str("2")), .None, .None, .None)
     for applied in [Option<maat.history.Sequence>.None, .Some(at_version(1)), .Some(at_version(2))] {
-        assert two.reconcile(kept, applied)? == .Missing(.Rdra)
+        assert two.reconcile(sources("2", "2"), kept, applied)? == .Missing(.Rdra)
     }
 }
 
@@ -125,18 +124,16 @@ test "the plan file is settled on its own" {
 }
 
 test "an absent plan file is lost only when it had content" {
-    let records: Vec<maat.history.Record> = []
     let empty = maat.history.Trail.of([])?
-    records.push(empty.next_record(maat.core.Timestamp.from_millis(1), changed()?, empty.sources(), with_plan("r", "p"), [], []))
-    let trail = maat.history.Trail.of(move records)?
+    let trail = empty.appended(empty.next_record(maat.core.Timestamp.from_millis(1), changed()?, maat.history.Sources.empty(), with_plan("r", "p"), [], []))?
     let found = maat.history.Found.new(
         .Some(maat.dsl.lexer.Source.from_str("d")),
         .Some(maat.dsl.lexer.Source.from_str("r")),
         .None,
         .None,
     )
-    assert trail.reconcile(found, .Some(at_version(1)))? == .Missing(.Plan)
-    assert trail.reconcile(found, .None)? == .Interrupted(with_plan("r", "p"))
+    assert trail.reconcile(with_plan("r", "p"), found, .Some(at_version(1)))? == .Missing(.Plan)
+    assert trail.reconcile(with_plan("r", "p"), found, .None)? == .Interrupted(with_plan("r", "p"))
 }
 
 priv fn four(figures: str) -> maat.history.Sources {
@@ -153,13 +150,12 @@ test "the figures file is settled and reported missing like the other files" {
     assert maat.history.reconcile(before, four("F"), four("f")) == .Interrupted(four("F"))
     assert maat.history.reconcile(before, four("F"), four("x")) == .Edited(four("x"))
     let trail = maat.history.Trail.of([])?
-    let record = trail.next_record(maat.core.Timestamp.from_millis(1), changed()?, trail.sources(), four("F"), [], [])
-    let written = maat.history.Trail.of([record])?
+    let written = trail.appended(trail.next_record(maat.core.Timestamp.from_millis(1), changed()?, maat.history.Sources.empty(), four("F"), [], []))?
     let found = maat.history.Found.new(
         .Some(maat.dsl.lexer.Source.from_str("d")),
         .Some(maat.dsl.lexer.Source.from_str("r")),
         .Some(maat.dsl.lexer.Source.from_str("p")),
         .None,
     )
-    assert written.reconcile(found, .Some(at_version(1)))? == .Missing(.Figures)
+    assert written.reconcile(four("F"), found, .Some(at_version(1)))? == .Missing(.Figures)
 }

@@ -1,0 +1,64 @@
+namespace maat.web
+
+priv service BodyCount {
+    fn add_body();
+    fn bodies_read() -> u64;
+}
+
+priv layer Tally: BodyCount {
+    let total: std.sync.Shared<std.sync.Mutex<u64>> = std.sync.Shared.new_mutex<u64>(0)
+
+    fn add_body() { std.sync.Shared.with_mutex(total, { mut t => t += 1 }) }
+    fn bodies_read() -> u64 { std.sync.Shared.with_mutex(total, { mut t => t }) }
+}
+
+priv layer CountBodies: maat.app.HistoryStore needs { maat.app.HistoryStore, BodyCount } {
+    fn sources_at(sequence: maat.history.Sequence) -> maat.history.Sources fails { maat.app.StoreError } {
+        BodyCount.add_body()
+        maat.app.HistoryStore.sources_at(sequence)?
+    }
+    ..
+}
+
+priv fn sought_change(operations: Vec<maat.workspace.Operation>) -> maat.workspace.ChangeSet fails {
+    maat.core.BlankText,
+    maat.workspace.ChangeSetRefusal,
+} {
+    maat.workspace.ChangeSet.new(operations.clone(), maat.core.Prose.parse("整理する")?, maat.core.Prose.parse("整理したい")?)?
+}
+
+priv fn removed_cause(snapshot: maat.app.Snapshot) -> str needs { maat.app.HistoryStore } fails { maat.app.AppError, maat.app.StoreError } {
+    let workspace = snapshot.workspace().to_owned()
+    let entry = workspace.decisions().entries()[0].clone()
+    let past = past_names(workspace, maat.app.HistoryStore.trail()?, .Some(entry.clone()))?
+    wire_question(workspace, past, entry).cause
+}
+
+test "the name of a removed target is found once and read again only from newer versions" {
+    provide { std.sys.Host } {
+        let dir = std.r#test.TempDir.with_prefix("maat-past")?
+        defer dir.close()?
+        let member = maat.core.ElementRef.parse("member")?
+        let actor = maat.rdra.Element.new(member.clone(), maat.core.DisplayName.parse("会員")?, .None, .Actor)
+        let requirement_id = maat.core.RequirementId.parse("extend")?
+        let option_id = maat.core.OptionId.parse("reject")?
+        let requirement = maat.core.Requirement.new(requirement_id.clone(), maat.core.Prose.parse("延長したい")?, [])?
+        let option = maat.core.Alternative.new(option_id.clone(), maat.core.DisplayName.parse("認めない")?, [member.clone()], [])?
+        let question_id = maat.core.QuestionId.parse("scope")?
+        let question = maat.core.Question.new(question_id.clone(), maat.core.DisplayName.parse("延長を認めるか")?, requirement_id, [], [option], [], [])?
+        let resolution = maat.core.Resolution.new(option_id, maat.core.Prose.parse("理由")?, maat.core.Prose.parse("代償")?)
+        provide { maat.storage.Directory(dir.path()), maat.storage.SystemTime } {
+            let origin = maat.history.Sequence.origin()
+            let added = maat.app.apply_change_set(origin, sought_change([.AddElement(actor), .AddRequirement(requirement), .AddQuestion(question)])?)?
+            let decided = maat.app.decide(added.version(), question_id, resolution)?
+            let removed = maat.app.apply_change_set(decided.version(), sought_change([.RemoveElement(member)])?)?
+            provide { Tally, CountBodies } {
+                assert removed_cause(removed)? == "要素「会員」が削除されました"
+                let first = BodyCount.bodies_read()
+                assert first == 2
+                assert removed_cause(removed)? == "要素「会員」が削除されました"
+                assert BodyCount.bodies_read() == first
+            }
+        }
+    }
+}

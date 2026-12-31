@@ -30,6 +30,7 @@ export function instantiate(module, host) {
     maat_host_read: (at, size) => stage(host.read(text(at, size))),
     maat_host_write: (name, nameSize, at, size) => host.write(text(name, nameSize), text(at, size)),
     maat_host_append: (name, nameSize, at, size) => host.append(text(name, nameSize), text(at, size)),
+    maat_host_line: (name, nameSize, number) => stage(host.line(text(name, nameSize), Number(number))),
     maat_host_reserve: () => (host.reserve() ? 1 : 0),
     maat_host_release: () => host.release(),
     maat_host_now: () => BigInt(host.now()),
@@ -49,8 +50,6 @@ export function instantiate(module, host) {
   const { exports } = new WebAssembly.Instance(module, { env });
   memory = exports.memory;
   exports.__wasm_call_ctors();
-  const changes = exports.maat_changes();
-
   const lend = (inputs) => {
     const taken = [];
     const args = inputs.flatMap((input) => {
@@ -74,7 +73,7 @@ export function instantiate(module, host) {
   return {
     exchange(setting, head, body) {
       const { args, free } = lend([setting, head, body]);
-      exports.maat_exchange(changes, ...args);
+      exports.maat_exchange(...args);
       free();
     },
     admit: (head) => call("maat_admit", head),

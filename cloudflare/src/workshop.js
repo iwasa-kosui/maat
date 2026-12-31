@@ -114,6 +114,7 @@ export class Workshop extends DurableObject {
       });
     } catch (error) {
       this.#desktop = null;
+      this.#shelf.discard();
       this.#desk = before.desk;
       this.#reserved = before.reserved;
       throw error;
@@ -135,8 +136,16 @@ export class Workshop extends DurableObject {
       read: (name) => this.#shelf.read(name),
       write: (name, body) => this.#shelf.write(name, body),
       append: (name, line) => this.#shelf.append(name, line),
-      reserve: () => (this.#reserved ? false : (this.#reserved = true)),
-      release: () => { this.#reserved = false; },
+      line: (name, number) => this.#shelf.line(name, number),
+      reserve: () => {
+        if (this.#reserved) return false;
+        this.#shelf.begin();
+        return (this.#reserved = true);
+      },
+      release: () => {
+        this.#reserved = false;
+        this.#shelf.commit();
+      },
       now: () => Date.now(),
       today: () => new Intl.DateTimeFormat("sv-SE", { timeZone: zone }).format(new Date()),
       identifier: () => crypto.randomUUID().replaceAll("-", ""),
@@ -184,6 +193,7 @@ export class Workshop extends DurableObject {
       await instance.converse(this.#setting());
     } catch (error) {
       console.error("maat: 応答の生成に失敗しました", error);
+      this.#shelf.discard();
       this.#reserved = false;
       try {
         instantiate(module, this.#ports()).abandon(error instanceof StorageFull ? error.message : BROKEN);

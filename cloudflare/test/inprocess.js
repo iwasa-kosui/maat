@@ -36,7 +36,7 @@ export function openStorage(db = new DatabaseSync(":memory:")) {
   return { db, sql, transactionSync, setAlarm: async () => {}, deleteAlarm: async () => {} };
 }
 
-export async function openWorkshop(storage = openStorage()) {
+export async function openWorkshop(storage = openStorage(), env = {}) {
   hooks ??= registerHooks({
     resolve: (specifier, context, next) =>
       specifier === "cloudflare:workers" ? { url: RUNTIME, shortCircuit: true } : next(specifier, context),
@@ -46,7 +46,7 @@ export async function openWorkshop(storage = openStorage()) {
         : next(url, context),
   });
   const { Workshop } = await import("../src/workshop.js");
-  const workshop = new Workshop({ storage, waitUntil: () => {} }, {});
+  const workshop = new Workshop({ storage, waitUntil: () => {} }, env);
   const claims = encodeURIComponent(JSON.stringify({ email: "local@localhost", sub: "local" }));
   const request = (method, path, body, headers = {}) =>
     workshop.fetch(new Request(`https://maat.example${path}`, {

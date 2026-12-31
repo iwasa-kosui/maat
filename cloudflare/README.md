@@ -16,7 +16,7 @@ Claude Code を子プロセスとして起動する対話だけは利用でき�
 
 ## 手元での実行
 
-利用者は、Blood 0.0.26 と `wasm-ld` と Node.js 22 以降と pnpm を用意します。
+利用者は、Blood 0.0.26 と `wasm-ld` と Node.js 22.15 以降と pnpm を用意します。
 
 ```sh
 pnpm install

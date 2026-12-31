@@ -1,0 +1,102 @@
+namespace maat.web
+
+@derive(std.Json)
+priv struct WireSought {
+    version: u64
+    name: Option<str>
+}
+
+priv struct Sought {
+    key: str
+    question: maat.core.QuestionId
+    target: maat.core.Target
+    searched: u64
+    name: Option<str>
+}
+
+priv fn sought_key(question: maat.core.QuestionId, target: maat.core.Target) -> str {
+    let named = match target {
+        .Element(id) => "element/${id.as_str()}",
+        .Question(id) => "question/${id.as_str()}",
+        .Requirement(id) => "requirement/${id.as_str()}",
+        .Assumption(id) => "assumption/${id.as_str()}",
+        .Evidence(id) => "evidence/${id.as_str()}",
+        .Alternative(id) => "option/${id.as_str()}",
+        .Constraint(id) => "constraint/${id.as_str()}",
+    }
+    "${question.as_str()}/$named"
+}
+
+priv fn wanting(workspace: maat.workspace.Workspace, chosen: Option<maat.core.Entry>) -> Vec<(maat.core.Question, maat.core.Target)> {
+    let found: Vec<(maat.core.Question, maat.core.Target)> = []
+    if chosen is .Some(entry) && entry.decision() is .NeedsReview(state) {
+        found.push((entry.question().to_owned(), state.cause().target()))
+    }
+    for draft in workspace.decisions().drafts() {
+        for entry in workspace.decisions().entries() {
+            if entry.question().id() != draft.question() { continue }
+            if draft.change() is .Some(change) { found.push((entry.question().to_owned(), change.target())) }
+            if draft.origin() is .UnderReview { cause: trigger, .. } { found.push((entry.question().to_owned(), trigger.target())) }
+        }
+    }
+    found
+}
+
+priv fn recalled(key: str, question: maat.core.QuestionId, target: maat.core.Target, last: u64) -> Sought needs { maat.app.HistoryStore } {
+    let sought = Sought { key: key.clone(), question: question.clone(), target: target.clone(), searched: 0, name: .None }
+    let .Some(text) = maat.app.HistoryStore.noted("name/1/$key") else { return sought }
+    let read = try std.json.decode<WireSought>(text)
+    if (move read).ok() is .Some(found) && found.version <= last {
+        sought.searched = found.version
+        sought.name = found.name.clone()
+    }
+    sought
+}
+
+priv fn name_in(workspace: maat.workspace.Workspace, question: maat.core.QuestionId, target: maat.core.Target) -> Option<str> {
+    for entry in workspace.decisions().entries() {
+        if entry.question().id() != question { continue }
+        if target_text(workspace, entry.question(), target) is .Some(text) { return .Some(text.clone()) }
+    }
+    .None
+}
+
+priv fn past_names(
+    workspace: maat.workspace.Workspace,
+    trail: maat.history.Trail,
+    chosen: Option<maat.core.Entry>,
+) -> Map<str, str> needs { maat.app.HistoryStore } fails { maat.app.AppError } {
+    let last = trail.version().to_u64()
+    let names: Map<str, str> = Map.new()
+    let pending: Vec<Sought> = []
+    for wanted in wanting(workspace, chosen) {
+        let question = wanted.0.id()
+        if target_text(workspace, wanted.0, wanted.1).is_some() { continue }
+        let key = sought_key(question, wanted.1)
+        if pending.any({ p => p.key == key }) { continue }
+        pending.push(recalled(key, question.to_owned(), wanted.1, last))
+    }
+    let settled: Set<str> = Set.new()
+    let number = last
+    while pending.any({ p => !settled.contains(p.key) && p.searched < number }) {
+        let sources = maat.app.sources_at(maat.history.Sequence.from_u64(number))?
+        if workspace_of(sources) is .Some(past) {
+            for sought in pending {
+                if settled.contains(sought.key) || sought.searched >= number { continue }
+                if name_in(past, sought.question, sought.target) is .Some(text) {
+                    let _ = names.insert(sought.key.clone(), text.clone())
+                    let _ = settled.insert(sought.key.clone())
+                }
+            }
+        }
+        number -= 1
+    }
+    for sought in pending {
+        if !settled.contains(sought.key) && sought.name is .Some(text) { let _ = names.insert(sought.key.clone(), text.clone()) }
+        if sought.searched == last { continue }
+        let name: Option<str> = .None
+        if names.lookup(sought.key) is .Some(text) { name = .Some(text.clone()) }
+        maat.app.HistoryStore.note("name/1/${sought.key}", std.json.encode(WireSought { version: last, name }))
+    }
+    names
+}
