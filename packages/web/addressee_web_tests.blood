@@ -1,0 +1,227 @@
+namespace maat.web
+
+priv fn chat_prompt() -> maat.workspace.Prompt
+    fails { maat.core.BlankText, maat.core.InvalidId, maat.workspace.PromptViolation }
+{
+    maat.workspace.Prompt.new(
+        .Definition,
+        maat.core.Prose.parse("予約があっても延長を認めますか")?,
+        [maat.workspace.Choice { label: maat.core.DisplayName.parse("認める")?, draft: .None }],
+        .None,
+        .Some(maat.core.QuestionId.parse("extension-scope")?),
+        .None,
+    )?
+}
+
+priv fn emptied_prompt() -> maat.workspace.Prompt
+    fails { maat.core.BlankText, maat.core.InvalidId, maat.workspace.PromptViolation }
+{
+    maat.workspace.Prompt.confirmation(
+        .Definition,
+        maat.core.Prose.parse("ここまでの決定案を確認してください。")?,
+        [maat.core.QuestionId.parse("extension-scope")?],
+        .Design,
+    )?
+}
+
+priv fn asked_in_chat(prompt: maat.workspace.Prompt) -> str
+    needs { maat.app.ConversationStore, maat.app.TurnStore, maat.app.Identifiers, maat.app.Timekeeper }
+    fails { maat.app.AppError, maat.app.StoreError, maat.core.BlankText }
+{
+    let talk = maat.core.ConversationId.first()
+    let said = maat.app.say(talk, .Person, maat.core.Prose.parse("延長を見直したい")?)?
+    let reply = maat.app.say(talk, .Agent, maat.core.Prose.parse("確認します。")?)?
+    let record = maat.app.TurnRecord.new(said.id().to_owned(), reply.id().to_owned(), [], [], .None)
+        .with_asked(.Some(maat.workspace.Asked { prompt: prompt.clone(), version: maat.history.Sequence.from_u64(1) }))
+    maat.app.TurnStore.keep(talk, record)?
+    reply.id().as_str().to_owned()
+}
+
+priv fn stated(text: str, asked: str) -> (u32, str) needs { http.Exchange } {
+    answered_with(posted("/api/messages", "{\"text\":\"$text\",\"asked\":\"$asked\"}"))
+}
+
+priv fn unstated(text: str) -> (u32, str) needs { http.Exchange } {
+    answered_with(posted("/api/messages", "{\"text\":\"$text\"}"))
+}
+
+priv fn open_key(key: str) -> bool needs { http.Exchange } {
+    body_of("/api/workspace").contains("\"asked\":{\"key\":\"$key\",\"open\":true")
+}
+
+priv fn closed_key(key: str) -> bool needs { http.Exchange } {
+    body_of("/api/workspace").contains("\"asked\":{\"key\":\"$key\",\"open\":false")
+}
+
+priv fn talk_waits() -> bool needs { http.Exchange } {
+    body_of("/api/conversations").contains("\"activity\":\"waiting\"")
+}
+
+priv fn check_unseen(key: str)
+    needs { http.Exchange, ChatDesk, maat.app.Agent, maat.app.HostedAgent, maat.app.HostedTurns, maat.app.AgentDesk, maat.app.ConversationStore, maat.app.TurnStore, maat.app.ReplyFeed, maat.app.Backoff, maat.app.Identifiers, maat.app.Timekeeper, http.SseHub }
+{
+    assert open_key(key)
+    assert stated("督促も見直したい", "").0 == 202
+    answer_pending()
+    assert body_of("/api/workspace").contains("確認しました。")
+    assert open_key(key)
+    assert talk_waits()
+    assert !body_of("/api/workspace").contains("\"answered\":true")
+
+    assert stated("認める", "").0 == 202
+    answer_pending()
+    assert open_key(key)
+    assert !body_of("/api/workspace").contains("\"answered\":true")
+
+    assert stated("認める", key).0 == 202
+    answer_pending()
+    assert closed_key(key)
+    assert !talk_waits()
+    assert body_of("/api/workspace").contains("\"answered\":true")
+
+    assert stated("続けてください", key).0 == 202
+}
+
+priv fn check_unstated(key: str)
+    needs { http.Exchange, ChatDesk, maat.app.Agent, maat.app.HostedAgent, maat.app.HostedTurns, maat.app.AgentDesk, maat.app.ConversationStore, maat.app.TurnStore, maat.app.ReplyFeed, maat.app.Backoff, maat.app.Identifiers, maat.app.Timekeeper, http.SseHub }
+{
+    assert talk_waits()
+    assert unstated("督促も見直したい").0 == 202
+    answer_pending()
+    assert closed_key(key)
+    assert !talk_waits()
+}
+
+priv fn check_changed(key: str)
+    needs { http.Exchange, ChatDesk }
+    fails { std.json.Bad }
+{
+    let (status, body) = stated("古い論点への回答", "gone")
+    assert status == 409
+    assert body.contains("\"code\":\"question-changed\"")
+    assert ChatDesk.responding() == .Idle
+    assert !body_of("/api/workspace").contains("古い論点への回答")
+    assert open_key(key)
+
+    let (invalid, reason) = stated("不正な指定", "Bad Id")
+    assert invalid == 422
+    assert reason.contains("論点の指定が正しくありません")
+
+    let added = started_talk()?
+    let elsewhere = answered_with(posted("/api/messages", "{\"text\":\"別のチャット\",\"asked\":\"$key\",\"conversation\":\"$added\"}"))
+    assert elsewhere.0 == 409
+    assert elsewhere.1.contains("\"code\":\"question-changed\"")
+    assert ChatDesk.responding() == .Idle
+}
+
+priv fn check_emptied(key: str)
+    needs { http.Exchange, ChatDesk, maat.app.Agent, maat.app.HostedAgent, maat.app.HostedTurns, maat.app.AgentDesk, maat.app.ConversationStore, maat.app.TurnStore, maat.app.ReplyFeed, maat.app.Backoff, maat.app.Identifiers, maat.app.Timekeeper, http.SseHub }
+{
+    assert body_of("/api/workspace").contains("\"emptied\":true")
+    assert stated("督促も見直したい", "").0 == 202
+    answer_pending()
+    assert closed_key(key)
+    assert body_of("/api/workspace").contains("\"emptied\":false")
+    assert !talk_waits()
+}
+
+priv fn check_decided_then_answered(key: str)
+    needs { http.Exchange }
+{
+    assert answered_with(posted("/api/decide", DECIDING)).0 == 200
+    assert closed_key(key)
+    assert stated("「1回だけ認める」を採用しました。", key).0 == 202
+}
+
+test "a question of the chat that an utterance does not answer stays waiting" {
+    provide { std.sys.Host } {
+        for scenario in [0u64, 1, 2, 3, 4] {
+            let temp = std.r#test.TempDir.with_prefix("maat-web-addressee")?
+            let root = temp.path()
+            defer std.r#test.TempDir.close_quiet(move temp)
+            seed(root, LIBRARY_DECISIONS, LIBRARY_RDRA)?
+            provide { maat.storage.Directory(root) } {
+                provide { maat.storage.SystemTime, maat.storage.RandomIds, maat.storage.TurnLog(root), maat.storage.ShortPause } {
+                    check_data()?
+                    let key = asked_in_chat(if scenario == 3 { emptied_prompt()? } else { chat_prompt()? })?
+                    provide {
+                        Echo,
+                        maat.app.AgentDesk.Live,
+                        maat.app.HostedAgent.None(.Disabled),
+                        maat.app.HostedTurns.Live,
+                        LiveChatDesk,
+                        Outbox,
+                        HubFeed,
+                        MaatExchange(site_of(true))
+                    } {
+                        if scenario == 0 {
+                            check_unseen(key)
+                        } else if scenario == 1 {
+                            check_unstated(key)
+                        } else if scenario == 2 {
+                            check_changed(key)?
+                        } else if scenario == 3 {
+                            check_emptied(key)
+                        } else {
+                            check_decided_then_answered(key)
+                        }
+                    }
+                }
+            }
+        }
+    }
+}
+
+priv fn check_retried_posed(root: str)
+    needs { http.Exchange, ChatDesk, Mailbag, Mishap, maat.app.ConversationStore, std.sys.Fs }
+    fails { maat.app.StoreError, std.sys.IoError, std.Malformed }
+{
+    let posed = asked_outside()
+    Mishap.refuse(.Person)
+    assert replied(posed, "main").0 == 503
+    let saved = ChatDesk.saved()
+    ChatDesk.restore("")
+    ChatDesk.restore(saved)
+    assert ChatDesk.saved() == saved
+
+    assert answered_with(posted("/api/messages", "{\"text\":\"別の話です\",\"asked\":\"\"}")).0 == 202
+    let waiting = ChatDesk.saved()
+    ChatDesk.restore(waiting)
+    assert ChatDesk.saved() == waiting
+    assert waiting.contains("asked")
+    ChatDesk.release()
+
+    assert replied(posed, "main").0 == 202
+    assert times_recorded("main") == 1
+    let shown = maat.app.ConversationStore.transcript(maat.core.ConversationId.first())?
+    let question = shown[0].id().as_str().to_owned()
+    let lines = std.sys.Fs.read_text("$root/conversation.jsonl")?
+    assert lines.contains("\"text\":\"待つ会員\",\"asked\":\"$question\"}")
+    assert lines.contains("\"text\":\"別の話です\",\"asked\":\"\"}")
+    assert body_of("/api/workspace").contains("\"asked\":{\"key\":\"$question\",\"open\":false")
+}
+
+test "a resent answer to an outside question keeps the recorded question as its addressee" {
+    provide { std.sys.Host } {
+        let temp = std.r#test.TempDir.with_prefix("maat-web-retried")?
+        let root = temp.path()
+        defer std.r#test.TempDir.close_quiet(move temp)
+        seed(root, LIBRARY_DECISIONS, LIBRARY_RDRA)?
+        provide { maat.storage.Directory(root) } {
+            provide { maat.storage.SystemTime, maat.storage.RandomIds, maat.storage.TurnLog(root), maat.storage.ShortPause } {
+                provide { LiveChatDesk, ArmedMishap, MishapRecords, MishapTurns } {
+                    provide {
+                        maat.app.AgentDesk.Live,
+                        maat.app.HostedAgent.None(.Disabled),
+                        maat.app.HostedTurns.Live,
+                        Outbox,
+                        HubFeed,
+                        MaatExchange(site_of(true))
+                    } {
+                        check_retried_posed(root)?
+                    }
+                }
+            }
+        }
+    }
+}

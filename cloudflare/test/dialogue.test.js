@@ -123,3 +123,34 @@ test("画面を閉じても、30秒を超える応答を最後まで保存する
     assert.equal(conversation.at(-1).text, "長く考えました");
   });
 });
+
+test("回答ではない発言の後も、チャットの論点は回答待ちのまま残り、古い論点への回答は受け付けない", async () => {
+  await stage([
+    async ({ call, finish }) => {
+      call(0, "ask", { phase: "analysis", question: "どちらを優先しますか", reply: "確認します。", choices: [{ label: "待つ会員" }] });
+      finish("tool_calls");
+    },
+    async ({ text, finish }) => { text("督促を確認します"); finish("stop"); },
+    async ({ text, finish }) => { text("承知しました"); finish("stop"); },
+  ], async ({ worker, feed }) => {
+    await say(worker, "延長を見直したい");
+    await finished(feed, 1);
+    const { key } = (await worker.json("/api/workspace")).focus.asked;
+
+    const stale = await worker.post("/api/messages", { text: "古い論点への回答", asked: "gone" });
+    assert.equal(stale.status, 409);
+    assert.equal((await stale.json()).code, "question-changed");
+
+    assert.equal((await worker.post("/api/messages", { text: "督促も見直したい", asked: "" })).status, 202);
+    await finished(feed, 2);
+    const waiting = await worker.json("/api/workspace");
+    assert.equal(waiting.focus.asked.open, true);
+    assert.equal(waiting.conversation.at(-1).text, "督促を確認します");
+    assert.equal((await worker.json("/api/conversations")).conversations[0].activity, "waiting");
+
+    assert.equal((await worker.post("/api/messages", { text: "待つ会員", asked: key })).status, 202);
+    await finished(feed, 3);
+    assert.equal((await worker.json("/api/workspace")).focus.asked.open, false);
+    assert.equal((await worker.json("/api/conversations")).conversations[0].activity, "idle");
+  });
+});

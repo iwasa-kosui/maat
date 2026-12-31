@@ -1,0 +1,93 @@
+namespace maat.storage.spec
+
+priv const EARLIER_LINE: str = "{\"format\":1,\"id\":\"p0\",\"at\":5,\"speaker\":\"person\",\"text\":\"以前の発言\"}"
+
+@derive(std.Json)
+priv struct EarlierMessage {
+    format: u64
+    id: str
+    at: u64
+    speaker: str
+    text: str
+}
+
+priv fn spoken_to(raw: str) -> maat.workspace.Addressee fails { maat.core.InvalidSlug } {
+    maat.workspace.Addressee.question(maat.workspace.AskedId.of(maat.core.Slug.parse(raw)?))
+}
+
+priv fn said_to(addressee: maat.workspace.Addressee)
+    needs { maat.app.ConversationStore, maat.app.TurnStore, maat.app.Identifiers, maat.app.Timekeeper }
+    fails { maat.app.AppError, maat.core.BlankText }
+{
+    let _ = maat.app.hear_to(main_talk(), prose("発言")?, addressee.clone())?
+}
+
+priv fn say_each()
+    needs { maat.app.ConversationStore, maat.app.TurnStore, maat.app.Identifiers, maat.app.Timekeeper }
+    fails { maat.app.AppError, maat.core.BlankText, maat.core.InvalidSlug }
+{
+    said_to(maat.workspace.Addressee.unrecorded())?
+    said_to(maat.workspace.Addressee.aside())?
+    said_to(spoken_to("r1")?)?
+}
+
+priv fn check_mixed()
+    needs { maat.app.ConversationStore }
+    fails { maat.app.StoreError, maat.core.InvalidSlug }
+{
+    let found = maat.app.ConversationStore.transcript(main_talk())?
+    let wanted: Vec<maat.workspace.Addressee> = [
+        maat.workspace.Addressee.unrecorded(),
+        maat.workspace.Addressee.unrecorded(),
+        maat.workspace.Addressee.aside(),
+        spoken_to("r1")?,
+    ]
+    assert [m.addressee().to_owned() for m in found] == wanted
+}
+
+priv fn check_lines(text: str) fails { std.json.Bad } {
+    let lines: Vec<str> = []
+    for line in text.lines() { lines.push(line.clone()) }
+    assert lines.len() == 4
+    assert lines[0] == EARLIER_LINE
+    assert !lines[1].contains("asked")
+    assert lines[2].ends_with(",\"asked\":\"\"}")
+    assert lines[3].ends_with(",\"asked\":\"r1\"}")
+    for line in lines {
+        let earlier: EarlierMessage = std.json.decode<EarlierMessage>(line.clone())?
+        assert earlier.format == 1
+    }
+}
+
+test "a directory keeps whom an utterance answers beside lines written without it, and an earlier reader accepts them" {
+    provide { std.sys.Host } {
+        let dir = std.r#test.TempDir.with_prefix("maat-addressee")?
+        defer dir.close()?
+        let root = dir.path()
+        put("$root/conversation.jsonl", "$EARLIER_LINE\n")?
+        provide { maat.storage.Directory(root), maat.storage.SystemTime, maat.storage.RandomIds, maat.storage.TurnLog(root) } {
+            say_each()?
+            check_mixed()?
+        }
+        check_lines(text_of("$root/conversation.jsonl")?)?
+    }
+}
+
+test "a cabinet keeps whom an utterance answers in the same lines" {
+    provide { std.sys.Host, MemoryShelf, maat.storage.Cabinet, maat.storage.SystemTime, maat.storage.RandomIds } {
+        maat.storage.Shelf.append("conversation.jsonl", EARLIER_LINE)
+        say_each()?
+        check_mixed()?
+        check_lines(shelved("conversation.jsonl"))?
+    }
+}
+
+test "a waiting utterance keeps whom it answers, and a broken value is not read" {
+    let base = maat.app.Message.new(maat.app.MessageId.from_str("p1"), maat.core.Timestamp.from_millis(1), .Person, prose("発言")?)
+    for addressee in [maat.workspace.Addressee.unrecorded(), maat.workspace.Addressee.aside(), spoken_to("r1")?] {
+        let message = base.clone().addressed(addressee.clone())
+        assert maat.storage.unpack_message(maat.storage.pack_message(message)) == .Some(message)
+    }
+    let broken = maat.storage.pack_message(base.addressed(spoken_to("r1")?)).replace("\"asked\":\"r1\"", "\"asked\":\"Bad Id\"")
+    assert maat.storage.unpack_message(broken).is_none()
+}
