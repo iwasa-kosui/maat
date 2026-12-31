@@ -1,16 +1,20 @@
 import assert from "node:assert/strict";
 import { test } from "node:test";
-import { listen, startModel, startWorker, until } from "./harness.js";
+import { cleanups, listen, startModel, startWorker, until } from "./harness.js";
 import { JSPI, openStorage, openWorkshop } from "./inprocess.js";
 
 const reply = (words) => async ({ text, finish }) => { text(words); finish("stop"); };
 
 test("再起動しても、チャットの一覧と発言と題名が残る", async () => {
-  const model = await startModel([reply("一つ目の応答です"), reply("二つ目の応答です")]);
-  const vars = { MAAT_LITELLM_URL: model.url, MAAT_LITELLM_MODEL: "test-model" };
-  let worker = await startWorker({ vars });
+  const cleanup = cleanups();
   try {
+    const model = await startModel([reply("一つ目の応答です"), reply("二つ目の応答です")]);
+    cleanup.add(model.stop);
+    const vars = { MAAT_LITELLM_URL: model.url, MAAT_LITELLM_MODEL: "test-model" };
+    let worker = await startWorker({ vars });
+    cleanup.add(worker.stop);
     const feed = await listen(worker);
+    cleanup.add(feed.close);
     const finished = (count) => until(() => feed.events.filter(({ event }) => event === "done").length >= count);
     const created = await worker.post("/api/conversations", {});
     assert.equal(created.status, 201, await created.clone().text());
@@ -27,6 +31,7 @@ test("再起動しても、チャットの一覧と発言と題名が残る", as
 
     await worker.stop({ keep: true });
     worker = await startWorker({ state: worker.state, vars });
+    cleanup.add(worker.stop);
     assert.deepEqual(await worker.json("/api/conversations"), before);
     assert.deepEqual(before.conversations.map(({ id, title }) => [id, title]), [["main", "貸出を延長したい"], [conversation, "督促の相談"]]);
     const first = await worker.json("/api/workspace");
@@ -35,14 +40,12 @@ test("再起動しても、チャットの一覧と発言と題名が残る", as
     assert.deepEqual(second.conversation.map(({ text }) => text), ["督促を見直したい", "二つ目の応答です"]);
     assert.equal(model.requests[1].body.messages.some(({ content }) => String(content).includes("貸出を延長したい")), false);
   } finally {
-    await worker.stop();
-    await model.stop();
+    await cleanup.run();
   }
 });
 
 test("応答中に Durable Object が失敗しても、応答していたチャットに理由を残して次を受け付ける", { skip: !JSPI }, async (t) => {
   t.mock.method(console, "error", () => {});
-  const model = await startModel([reply("保存できない応答です"), reply("はい")]);
   const storage = openStorage();
   const exec = storage.sql.exec;
   let failing = "";
@@ -53,6 +56,7 @@ test("応答中に Durable Object が失敗しても、応答していたチャ�
     }
     return exec(query, ...params);
   };
+  const model = await startModel([reply("保存できない応答です"), reply("はい")]);
   try {
     const { request } = await openWorkshop(storage, { MAAT_LITELLM_URL: model.url, MAAT_LITELLM_MODEL: "test-model" });
     const state = async (path) => (await request("GET", path)).json();

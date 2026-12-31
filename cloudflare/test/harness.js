@@ -1,7 +1,6 @@
 import { spawn } from "node:child_process";
 import { mkdtemp, readFile, rm } from "node:fs/promises";
 import http from "node:http";
-import net from "node:net";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { fileURLToPath } from "node:url";
@@ -21,12 +20,24 @@ export async function until(check, limit = 15_000) {
   }
 }
 
-const freePort = () => new Promise((resolve) => {
-  const probe = net.createServer().listen(0, "127.0.0.1", () => {
-    const { port } = probe.address();
-    probe.close(() => resolve(port));
-  });
-});
+export function cleanups() {
+  const tasks = [];
+  return {
+    add: (task) => { tasks.push(task); },
+    async run() {
+      const failures = [];
+      for (const task of tasks.splice(0).reverse()) {
+        try {
+          await task();
+        } catch (error) {
+          failures.push(error);
+        }
+      }
+      if (failures.length === 1) throw failures[0];
+      if (failures.length > 1) throw new AggregateError(failures, "後始末に失敗しました");
+    },
+  };
+}
 
 export async function librarySources() {
   const names = ["decisions.maat", "rdra.maat", "plan.maat", "figures.maat"];
@@ -36,25 +47,52 @@ export async function librarySources() {
 /** 本番と同じ workerd で動かす */
 export async function startWorker({ vars = {}, state } = {}) {
   const own = state ?? (await mkdtemp(join(tmpdir(), "maat-worker-")));
-  const port = await freePort();
   const settings = Object.entries({ MAAT_LOCAL_WITHOUT_ACCESS: "1", ...vars }).flatMap(([name, value]) => ["--var", `${name}:${value}`]);
-  const child = spawn("node_modules/.bin/wrangler", ["dev", "--ip", "127.0.0.1", "--port", String(port), "--inspector-port", String(await freePort()), "--persist-to", own, "--show-interactive-dev-session=false", ...settings], {
+  const child = spawn("node_modules/.bin/wrangler", ["dev", "--ip", "127.0.0.1", "--port", "0", "--inspector-port", "0", "--persist-to", own, "--show-interactive-dev-session=false", ...settings], {
     cwd: here,
     detached: true,
     env: { ...process.env, WRANGLER_SEND_METRICS: "false" },
-    stdio: ["ignore", "pipe", "pipe"],
+    stdio: ["ignore", "pipe", "pipe", "ipc"],
   });
   let log = "";
   for (const stream of [child.stdout, child.stderr]) stream.on("data", (data) => { log += data; });
-  const exited = new Promise((resolve) => child.once("exit", resolve));
-  const base = `http://127.0.0.1:${port}`;
+  let spawnFailure;
+  const exited = new Promise((resolve) => {
+    child.once("exit", resolve);
+    child.once("error", (error) => {
+      spawnFailure = error;
+      resolve();
+    });
+  });
+  let base;
+  child.on("message", (message) => {
+    const { event, port } = JSON.parse(message);
+    if (event === "DEV_SERVER_READY") base = `http://127.0.0.1:${port}`;
+  });
+  const terminate = async () => {
+    if (child.pid === undefined) return;
+    try {
+      process.kill(-child.pid, "SIGTERM");
+    } catch (error) {
+      if (error.code !== "ESRCH") throw error;
+    }
+    await exited;
+  };
+  let terminated;
+  const halt = () => (terminated ??= terminate());
+  const secrets = [...Object.values(vars), ...Object.entries(process.env).filter(([name]) => /KEY|TOKEN|SECRET|PASSWORD|CREDENTIAL/i.test(name)).map(([, value]) => value)].map(String).filter((value) => value.length >= 4);
+  const tail = () => secrets.reduce((text, value) => text.replaceAll(value, "(hidden)"), log).slice(-4_000);
   try {
     await until(async () => {
-      if (child.exitCode !== null) throw new Error("wrangler が終了しました");
-      return fetch(base + "/robots.txt").then(() => true, () => false);
+      if (spawnFailure) throw new Error(`wrangler を起動できませんでした: ${spawnFailure.code}`);
+      if (child.exitCode !== null || child.signalCode !== null) throw new Error("wrangler が終了しました");
+      return base && fetch(base + "/robots.txt").then(() => true, () => false);
     }, 40_000);
   } catch (error) {
-    throw new Error(`${error.message}\n${log}`);
+    await halt();
+    if (state === undefined) await rm(own, { recursive: true, force: true });
+    error.message = `${error.message}\n${tail()}`;
+    throw error;
   }
   const post = (path, body, headers = {}) =>
     fetch(base + path, { method: "POST", headers: { "Content-Type": "application/json", Origin: base, ...headers }, body: JSON.stringify(body) });
@@ -67,8 +105,7 @@ export async function startWorker({ vars = {}, state } = {}) {
     post,
     put: (path, body, headers = {}) => fetch(base + path, { method: "PUT", headers: { Origin: base, ...headers }, body: JSON.stringify(body) }),
     async stop({ keep = false } = {}) {
-      process.kill(-child.pid, "SIGTERM");
-      await exited;
+      await halt();
       if (!keep) await rm(own, { recursive: true, force: true });
     },
   };
