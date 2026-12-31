@@ -1,0 +1,63 @@
+namespace maat.litellm
+
+priv const PROPOSED_SEQUENCE: str = r#"{"reason":"r","operations":[{"op":"add_sequence","sequence":{"id":"inspect","title":"検査の順番","compare":"timing","participants":[{"id":"employee","name":"社員","source":"窓口の聞き取り"},{"id":"app","name":"アプリ"}],"messages":[{"id":"register","from":"employee","to":"app","text":"画像を登録","kind":"sync"},{"id":"store","from":"app","to":"app","text":"画像を保存","kind":"async"},{"id":"done","from":"app","to":"employee","text":"登録完了","kind":"reply"}],"frames":[{"id":"branch","kind":"alt","condition":"画像が鮮明な場合","messages":["store"],"else_condition":"それ以外の場合","else_messages":["done"]}],"variants":[{"option_id":"before","messages":[{"id":"store","from":"app","to":"app","text":"画像を保存","kind":"sync"}]},{"option_id":"after","drop":["branch"],"frames":[{"id":"again","kind":"loop","condition":"不備がある間","messages":["store"]},{"id":"notice","kind":"opt","condition":"不備がある場合","messages":["done"],"else_messages":[]}],"order":["register","done","store"]}]}}]}"#
+
+priv fn seq_explained(arguments: str) -> str fails { NotFound } {
+    let .Unreadable { detail, .. } = request_of("propose_changes", arguments) else { fail NotFound {} }
+    detail.clone()
+}
+
+test "a sequence diagram is converted with its participants, messages, frames and order" {
+    let .Propose { operations, .. } = request_of("propose_changes", PROPOSED_SEQUENCE) else { assert false; return }
+    let .AddFigure(figure) = operations[0] else { assert false; return }
+    assert figure.comparison().to_owned() == .Some(maat.core.QuestionId.parse("timing")?)
+    let .Sequence(sequence) = figure.content() else { assert false; return }
+    assert sequence.participants[0].grounding == .Source(maat.core.Prose.parse("窓口の聞き取り")?)
+    assert sequence.participants[1].grounding == .Guess
+    assert [m.kind for m in sequence.messages] == [.Sync, .Async, .Reply]
+    assert sequence.messages[1].from == sequence.messages[1].to
+    assert sequence.frames[0].kind() == .Alt
+    assert sequence.frames[0].branches()[1].messages[0].as_str() == "done"
+    assert sequence.variants[0].order.is_empty()
+    assert sequence.variants[1].drop[0].as_str() == "branch"
+    assert sequence.variants[1].frames[0].kind() == .Loop
+    assert sequence.variants[1].frames[1].kind() == .Opt
+    assert [o.as_str().to_owned() for o in sequence.variants[1].order] == ["register", "done", "store"]
+    let .Unreadable { detail, .. } = request_of("propose_changes", PROPOSED_SEQUENCE.replace("add_sequence", "replace_sequence")) else {
+        assert false
+        return
+    }
+    assert detail.contains("focus, elements, requirements")
+}
+
+test "a sequence diagram that cannot be converted is explained" {
+    for (from, to, expected) in [
+        ("\"kind\":\"sync\"},{\"id\":\"store\"", "\"kind\":\"call\"},{\"id\":\"store\"", "kind が不正です"),
+        ("\"kind\":\"loop\"", "\"kind\":\"par\"", "kind が不正です"),
+        (",\"else_condition\":\"それ以外の場合\"", "", "else_condition がありません"),
+        ("\"else_messages\":[]", "\"else_messages\":[\"store\"]", "else_condition と else_messages は alt だけに指定できます"),
+        ("\"else_messages\":[\"done\"]", "\"else_messages\":[]", "枠 branch の区分にメッセージがありません"),
+        ("\"to\":\"app\",\"text\":\"画像を登録\"", "\"to\":\"ghost\",\"text\":\"画像を登録\"", "メッセージ register の端 ghost がありません"),
+        ("\"messages\":[\"store\"],\"else_condition\"", "\"messages\":[\"ghost\"],\"else_condition\"", "枠 branch のメッセージ ghost がありません"),
+        ("[\"register\",\"done\",\"store\"]", "[\"register\",\"ghost\"]", "order のメッセージ ghost がありません"),
+        ("\"drop\":[\"branch\"]", "\"drop\":[\"ghost\"]", "drop の ghost が本体にありません"),
+        ("\"id\":\"again\"", "\"id\":\"app\"", "識別子 app が参加者、メッセージ、枠のうち複数の種類に使われています"),
+        ("\"text\":\"画像を保存\",\"kind\":\"async\"", "\"text\":\"画像を保存\",\"kind\":\"reply\"", "メッセージ store は自身への応答です"),
+        ("\"compare\":\"timing\",", "", "図 inspect には差分がありますが、compare がありません"),
+    ] {
+        let detail = seq_explained(PROPOSED_SEQUENCE.replace(from, to))?
+        assert detail.contains(expected)
+    }
+}
+
+test "the schema of a sequence diagram offers the kinds, the frames and the order" {
+    let added = operation_schema(.AddSequence)
+    assert added.contains("\"enum\":[\"sync\",\"async\",\"reply\"]")
+    assert added.contains("\"enum\":[\"opt\",\"loop\",\"alt\"]")
+    assert added.contains("\"required\":[\"id\",\"title\",\"participants\",\"messages\"]")
+    assert added.contains("\"order\":{\"type\":\"array\"")
+    assert added.contains("本体と同じ id の項目は全体を置き換えるので、変わらない内容と根拠も含めて全て書く")
+    assert added.contains("変わらない条件、含むメッセージ、根拠も含めて全て書く")
+    assert operation_schema(.ReplaceSequence).contains("replace_sequence")
+    assert tools_json(maat.app.ToolKind.all()).contains("add_sequence")
+}

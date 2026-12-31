@@ -1,0 +1,346 @@
+namespace maat.figure
+
+@derive(std.Eq, std.Show)
+pub enum SequenceFault {
+    MissingFromOrder(FigureItemId),
+    ExtraInOrder(FigureItemId),
+    RepeatedInOrder(FigureItemId),
+    ScatteredFrame(FigureItemId),
+    OverlappingFrames { first: FigureItemId, second: FigureItemId },
+    EmptyBranch(FigureItemId),
+    ReversedBranches(FigureItemId),
+    UncalledReply(FigureItemId),
+}
+
+@derive(std.Eq, std.Show)
+pub struct Interaction {
+    pub figure: FigureId
+    pub title: maat.core.DisplayName
+    pub options: Vec<maat.core.OptionId>
+    pub fault: SequenceFault
+}
+
+priv struct SequenceCase {
+    option: Option<maat.core.OptionId>
+    sequence: Sequence
+    order: Vec<FigureItemId>
+}
+
+priv struct Call {
+    caller: FigureItemId
+    callee: FigureItemId
+}
+
+priv struct Exchange {
+    calls: Vec<Call>
+    uncalled: Vec<FigureItemId>
+}
+
+pub fn Figure.require_coherent_interaction(figure: Figure) fails { FigureViolation } {
+    let .Sequence(sequence) = figure.content else { return }
+    for written in sequence_written_cases(sequence) {
+        for fault in sequence_faults(written) {
+            fail .Interaction { figure: figure.id.clone(), option: written.option.clone(), defect: .Broken(fault.clone()) }
+        }
+    }
+}
+
+pub fn Figure.interaction_faults(figure: Figure) -> Vec<Interaction> {
+    let .Sequence(sequence) = figure.content else { return [] }
+    let found: Vec<Interaction> = []
+    for written in sequence_written_cases(sequence) {
+        for fault in sequence_faults(written) { sequence_noted(mut found, figure, written.option, fault) }
+    }
+    found
+}
+
+priv fn sequence_written_cases(sequence: Sequence) -> Vec<SequenceCase> {
+    let found: Vec<SequenceCase> = [SequenceCase { option: .None, sequence: applied_sequence(sequence, .None), order: [] }]
+    for variant in sequence.variants {
+        found.push(SequenceCase {
+            option: .Some(variant.option.clone()),
+            sequence: applied_sequence(sequence, .Some(variant.option.clone())),
+            order: variant.order.clone(),
+        })
+    }
+    found
+}
+
+priv fn sequence_noted(mut found: Vec<Interaction>, figure: Figure, option: Option<maat.core.OptionId>, fault: SequenceFault) {
+    for i in 0..found.len() {
+        if found[i].fault != fault { continue }
+        if option is .Some(chosen) && !found[i].options.is_empty() { found[i].options.push(chosen.clone()) }
+        return
+    }
+    let options: Vec<maat.core.OptionId> = []
+    if option is .Some(chosen) { options.push(chosen.clone()) }
+    found.push(Interaction { figure: figure.id.clone(), title: figure.title.clone(), options, fault: fault.clone() })
+}
+
+priv fn sequence_faults(written: SequenceCase) -> Vec<SequenceFault> {
+    let found: Vec<SequenceFault> = []
+    order_faults(written.sequence, written.order, mut found)
+    frame_faults(written.sequence, mut found)
+    for id in uncalled_replies(written.sequence) { found.push(.UncalledReply(id.clone())) }
+    found
+}
+
+priv fn order_faults(sequence: Sequence, order: Vec<FigureItemId>, mut found: Vec<SequenceFault>) {
+    if order.is_empty() { return }
+    let shown = [m.id.clone() for m in sequence.messages]
+    for id in shown {
+        if !order.contains(id) { found.push(.MissingFromOrder(id.clone())) }
+    }
+    let seen: Vec<FigureItemId> = []
+    for id in order {
+        if seen.contains(id) {
+            let fault: SequenceFault = .RepeatedInOrder(id.clone())
+            if !found.contains(fault) { found.push(fault) }
+            continue
+        }
+        seen.push(id.clone())
+        if !shown.contains(id) { found.push(.ExtraInOrder(id.clone())) }
+    }
+}
+
+priv fn frame_faults(sequence: Sequence, mut found: Vec<SequenceFault>) {
+    let order = [m.id.clone() for m in sequence.messages]
+    let framed: Vec<Vec<FigureItemId>> = []
+    for frame in sequence.frames {
+        let branches = frame.branches()
+        let members: Vec<FigureItemId> = []
+        for branch in branches {
+            for id in branch.messages { members.push(id.clone()) }
+        }
+        let at: Vec<u64> = [position(order, id) for id in members]
+        let lowest = order.len()
+        let highest: u64 = 0
+        for index in at {
+            lowest = std.num.min(lowest, index)
+            highest = std.num.max(highest, index)
+        }
+        if highest - lowest + 1 != members.len() { found.push(.ScatteredFrame(frame.id.clone())) }
+        for i in 0..framed.len() {
+            if members.any({ id => framed[i].contains(id) }) {
+                found.push(.OverlappingFrames { first: sequence.frames[i].id.clone(), second: frame.id.clone() })
+            }
+        }
+        framed.push(members)
+        if branches.len() < 2 { continue }
+        if branches.any({ b => b.messages.is_empty() }) {
+            found.push(.EmptyBranch(frame.id.clone()))
+        } else if branches[0].messages.any({ first =>
+            branches[1].messages.any({ second => position(order, first) > position(order, second) })
+        }) {
+            found.push(.ReversedBranches(frame.id.clone()))
+        }
+    }
+}
+
+priv fn uncalled_replies(sequence: Sequence) -> Vec<FigureItemId> {
+    let exchange = Exchange { calls: [], uncalled: [] }
+    let at: u64 = 0
+    while at < sequence.messages.len() {
+        let frame = framing(sequence, sequence.messages[at].id)
+        if frame == sequence.frames.len() {
+            exchanged(mut exchange, sequence.messages[at])
+            at += 1
+            continue
+        }
+        let until = at + 1
+        while until < sequence.messages.len() && framing(sequence, sequence.messages[until].id) == frame { until += 1 }
+        let before = exchange.calls.clone()
+        let after: Vec<Vec<Call>> = []
+        let branches = sequence.frames[frame].branches()
+        for branch in branches {
+            exchange.calls = before.clone()
+            for i in at..until {
+                if branch.messages.contains(sequence.messages[i].id) { exchanged(mut exchange, sequence.messages[i]) }
+            }
+            after.push(exchange.calls.clone())
+        }
+        exchange.calls = if after.len() < 2 { before } else { shared_calls(after[0], after[1]) }
+        at = until
+    }
+    exchange.uncalled.clone()
+}
+
+priv fn framing(sequence: Sequence, message: FigureItemId) -> u64 {
+    for i in 0..sequence.frames.len() {
+        if sequence.frames[i].branches().any({ b => b.messages.contains(message) }) { return i }
+    }
+    sequence.frames.len()
+}
+
+priv fn exchanged(mut exchange: Exchange, message: Message) {
+    match message.kind {
+        .Sync => exchange.calls.push(Call { caller: message.from.clone(), callee: message.to.clone() }),
+        .Reply => {
+            for i in 0..exchange.calls.len() {
+                if exchange.calls[i].caller == message.to && exchange.calls[i].callee == message.from {
+                    exchange.calls = without(exchange.calls, i)
+                    return
+                }
+            }
+            exchange.uncalled.push(message.id.clone())
+        },
+        .Async => {},
+    }
+}
+
+priv fn shared_calls(first: Vec<Call>, second: Vec<Call>) -> Vec<Call> {
+    let rest = second.clone()
+    let found: Vec<Call> = []
+    for call in first {
+        for i in 0..rest.len() {
+            if rest[i].caller == call.caller && rest[i].callee == call.callee {
+                rest = without(rest, i)
+                found.push(call.clone())
+                break
+            }
+        }
+    }
+    found
+}
+
+priv fn without(calls: Vec<Call>, at: u64) -> Vec<Call> { [calls[i].clone() for i in 0..calls.len() if i != at] }
+
+priv fn sequence_item_ids(sequence: Sequence) -> Vec<FigureItemId> {
+    let ids: Vec<FigureItemId> = [p.id.clone() for p in sequence.participants]
+    for message in sequence.messages { ids.push(message.id.clone()) }
+    for frame in sequence.frames { ids.push(frame.id.clone()) }
+    let added: Vec<FigureItemId> = []
+    for variant in sequence.variants {
+        let written: Vec<FigureItemId> = [p.id.clone() for p in variant.participants]
+        for message in variant.messages { written.push(message.id.clone()) }
+        for frame in variant.frames { written.push(frame.id.clone()) }
+        for id in written {
+            if !ids.contains(id) && !added.contains(id) { added.push(id.clone()) }
+        }
+    }
+    for id in added { ids.push(id.clone()) }
+    ids
+}
+
+priv fn require_sequence(figure: FigureId, sequence: Sequence) fails { FigureViolation } {
+    let messages = [m.id.clone() for m in sequence.messages]
+    require_written(figure, .None, sequence.messages, sequence.frames, messages)?
+    require_message_ends(figure, .None, sequence.participants, sequence.messages)?
+}
+
+priv fn require_written(
+    figure: FigureId,
+    option: Option<maat.core.OptionId>,
+    messages: Vec<Message>,
+    frames: Vec<Frame>,
+    known: Vec<FigureItemId>,
+) fails { FigureViolation } {
+    for message in messages {
+        if message.from == message.to && message.kind == .Reply {
+            fail .Interaction { figure: figure.clone(), option: option.clone(), defect: .SelfReply(message.id.clone()) }
+        }
+    }
+    for frame in frames {
+        let listed: Vec<FigureItemId> = []
+        for branch in frame.branches() {
+            if branch.messages.is_empty() {
+                fail .Interaction { figure: figure.clone(), option: option.clone(), defect: .EmptyFrameBranch(frame.id.clone()) }
+            }
+            for id in branch.messages {
+                if !known.contains(id) {
+                    fail .Interaction {
+                        figure: figure.clone(),
+                        option: option.clone(),
+                        defect: .UnknownFrameMessage { frame: frame.id.clone(), message: id.clone() },
+                    }
+                }
+                if listed.contains(id) {
+                    fail .Interaction {
+                        figure: figure.clone(),
+                        option: option.clone(),
+                        defect: .RepeatedFrameMessage { frame: frame.id.clone(), message: id.clone() },
+                    }
+                }
+                listed.push(id.clone())
+            }
+        }
+    }
+}
+
+priv fn require_message_ends(
+    figure: FigureId,
+    option: Option<maat.core.OptionId>,
+    participants: Vec<Participant>,
+    messages: Vec<Message>,
+) fails { FigureViolation } {
+    for message in messages {
+        for end in [message.from.clone(), message.to.clone()] {
+            if !participants.any({ p => p.id == end }) {
+                fail .Interaction {
+                    figure: figure.clone(),
+                    option: option.clone(),
+                    defect: .UnknownEnd { message: message.id.clone(), end: end.clone() },
+                }
+            }
+        }
+    }
+}
+
+priv fn require_sequence_variants(figure: FigureId, sequence: Sequence) fails { FigureViolation } {
+    require_sequence_unmixed(figure, sequence)?
+    let body: Vec<FigureItemId> = [p.id.clone() for p in sequence.participants]
+    for message in sequence.messages { body.push(message.id.clone()) }
+    for frame in sequence.frames { body.push(frame.id.clone()) }
+    for variant in sequence.variants {
+        let option: Option<maat.core.OptionId> = .Some(variant.option.clone())
+        let touched: Vec<FigureItemId> = []
+        for id in variant.drop {
+            require_untouched(figure, variant.option, touched, id)?
+            if !body.contains(id) {
+                fail .Interaction { figure: figure.clone(), option: option.clone(), defect: .UnknownDrop(id.clone()) }
+            }
+            touched.push(id.clone())
+        }
+        for participant in variant.participants {
+            require_untouched(figure, variant.option, touched, participant.id)?
+            touched.push(participant.id.clone())
+        }
+        for message in variant.messages {
+            require_untouched(figure, variant.option, touched, message.id)?
+            touched.push(message.id.clone())
+        }
+        for frame in variant.frames {
+            require_untouched(figure, variant.option, touched, frame.id)?
+            touched.push(frame.id.clone())
+        }
+        let known: Vec<FigureItemId> = [m.id.clone() for m in sequence.messages]
+        for message in variant.messages { known.push(message.id.clone()) }
+        require_written(figure, option, variant.messages, variant.frames, known)?
+        for id in variant.order {
+            if !known.contains(id) {
+                fail .Interaction { figure: figure.clone(), option: option.clone(), defect: .UnknownOrderMessage(id.clone()) }
+            }
+        }
+        let shown = applied_sequence(sequence, option)
+        require_message_ends(figure, option, shown.participants, shown.messages)?
+    }
+}
+
+priv fn require_sequence_unmixed(figure: FigureId, sequence: Sequence) fails { FigureViolation } {
+    let participants: Vec<FigureItemId> = [p.id.clone() for p in sequence.participants]
+    let messages: Vec<FigureItemId> = [m.id.clone() for m in sequence.messages]
+    let frames: Vec<FigureItemId> = [f.id.clone() for f in sequence.frames]
+    for variant in sequence.variants {
+        for participant in variant.participants { participants.push(participant.id.clone()) }
+        for message in variant.messages { messages.push(message.id.clone()) }
+        for frame in variant.frames { frames.push(frame.id.clone()) }
+    }
+    for id in messages {
+        if participants.contains(id) { fail .Interaction { figure: figure.clone(), option: .None, defect: .MixedId(id.clone()) } }
+    }
+    for id in frames {
+        if participants.contains(id) || messages.contains(id) {
+            fail .Interaction { figure: figure.clone(), option: .None, defect: .MixedId(id.clone()) }
+        }
+    }
+}
