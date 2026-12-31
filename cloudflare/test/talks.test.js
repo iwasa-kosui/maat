@@ -81,3 +81,46 @@ test("応答中に Durable Object が失敗しても、応答していたチャ�
     await model.stop();
   }
 });
+
+test("再起動した後の画面の取得も、変わっていないチャットの記録を読み直さない", { skip: !JSPI }, async () => {
+  const storage = openStorage();
+  const exec = storage.sql.exec;
+  let read = [];
+  storage.sql.exec = (query, ...params) => {
+    if (query.startsWith("SELECT id, body FROM lines") && /^(conversation|turns)(-[0-9a-f]+)?\.jsonl$/.test(params[0])) read.push(params[0]);
+    return exec(query, ...params);
+  };
+  const insert = (name, line) => storage.db.prepare("INSERT INTO lines (name, body) VALUES (?, ?)").run(name, JSON.stringify(line));
+  const message = (id) => ({ format: 1, id, at: 5, speaker: "person", text: "延長を見直したい" });
+  const turn = (id) => ({ format: 1, prompt: id, reply: id, applied: [], views: [], failure: "" });
+
+  const first = await openWorkshop(storage);
+  const chats = [];
+  for (let index = 0; index < 50; index++) {
+    const { conversation } = await (await first.request("POST", "/api/conversations", {})).json();
+    chats.push(conversation);
+    insert(`conversation-${conversation}.jsonl`, message(`p${index}`));
+    insert(`turns-${conversation}.jsonl`, turn(`p${index}`));
+  }
+  read = [];
+  assert.equal((await first.request("GET", "/api/workspace")).status, 200);
+  assert.equal(read.length, 102);
+
+  const restarted = await openWorkshop(storage);
+  for (let round = 0; round < 2; round++) {
+    read = [];
+    assert.equal((await restarted.request("GET", "/api/workspace")).status, 200);
+    assert.deepEqual(read, ["conversation.jsonl", "turns.jsonl"]);
+  }
+  assert.equal((await restarted.request("GET", "/api/conversations")).status, 200);
+  read = [];
+  const listed = await (await restarted.request("GET", "/api/conversations")).json();
+  assert.equal(listed.conversations.length, 51);
+  assert.equal(listed.conversations[1].title, "延長を見直したい");
+  assert.equal(read.length, 0);
+
+  insert(`conversation-${chats[7]}.jsonl`, message("again"));
+  read = [];
+  assert.equal((await restarted.request("GET", "/api/workspace")).status, 200);
+  assert.deepEqual(read.sort(), [`conversation-${chats[7]}.jsonl`, "conversation.jsonl", `turns-${chats[7]}.jsonl`, "turns.jsonl"].sort());
+});

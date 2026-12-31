@@ -140,6 +140,7 @@ export class Workshop extends DurableObject {
       write: (name, body) => this.#shelf.write(scoped(name), body),
       append: (name, line) => this.#shelf.append(name, line),
       line: (name, number) => this.#shelf.line(name, number),
+      stamp: (name) => this.#shelf.stamp(name),
       reserve: () => {
         if (this.#reserved) return false;
         this.#shelf.begin();

@@ -4,8 +4,8 @@ namespace maat.web
 priv struct WireTalk {
     id: str
     title: str
-    created_at: u64
-    updated_at: u64
+    created_at: Option<u64>
+    updated_at: Option<u64>
     phase: str
     phase_label: str
     topic: str
@@ -51,8 +51,10 @@ priv fn known_conversation(raw: Option<str>) -> maat.core.ConversationId
     }
 }
 
+priv const HELD: str = "別のチャットで応答を生成中です。完了してから送信してください"
+
 priv fn responder_busy(wanted: maat.core.ConversationId, answering: maat.core.ConversationId) -> Refusal {
-    let message = "別のチャットで応答を生成中です。完了してから送信してください"
+    let message = HELD.clone()
     if wanted == answering { message = "応答を生成中です。完了してから送信してください" }
     let found = refusal(409, "busy", message)
     found.conversation = answering.key().as_str().to_owned()
@@ -71,35 +73,38 @@ priv fn workspace_now() -> maat.workspace.Workspace
 }
 
 priv fn wire_talk(
-    ledger: maat.app.Ledger,
+    talk: Talk,
     responding: maat.core.Responding,
     workspace: maat.workspace.Workspace,
     trail: maat.history.Trail,
 ) -> WireTalk {
-    let conversation = ledger.conversation.clone()
     let phase = ""
     let phase_label = ""
     let topic = ""
     let question = ""
-    if maat.app.latest_asked(ledger.turns) is .Some(asked) {
+    if talk.digest.asked is .Some(asked) {
         phase = phase_code(asked.prompt.phase())
         phase_label = maat.app.phase_label(asked.prompt.phase())
         if asked.prompt.topic() is .Some(id) { topic = id.as_str().to_owned() }
         question = asked.prompt.question().as_str().to_owned()
     }
-    let open = maat.app.open_asked(ledger.turns, ledger.messages, trail)
-    let activity = match maat.workspace.Activity.of(responding, conversation.id().to_owned(), open, workspace) {
+    let open = maat.app.still_open(talk.digest.asked, talk.digest.awaited, trail)
+    let activity = match maat.workspace.Activity.of(responding, talk.id.clone(), open, workspace) {
         .Answering => "answering",
         .AwaitingReply => "waiting",
         .Resting => "idle",
     }
+    let created_at: Option<u64> = .None
+    if talk.conversation.created_at() is .Some(at) { created_at = .Some(at.to_millis()) }
+    let updated_at: Option<u64> = .None
+    if talk.conversation.updated_at() is .Some(at) { updated_at = .Some(at.to_millis()) }
     let unreadable = ""
-    if ledger.unreadable is .Some(broken) { unreadable = log_message(broken.file, broken.cause) }
+    if talk.unreadable is .Some(broken) { unreadable = log_message(broken.file, broken.cause) }
     WireTalk {
-        id: conversation.id().key().as_str().to_owned(),
-        title: title_text(conversation),
-        created_at: conversation.created_at().to_millis(),
-        updated_at: conversation.updated_at().to_millis(),
+        id: talk.id.key().as_str().to_owned(),
+        title: title_text(talk.conversation),
+        created_at,
+        updated_at,
         phase,
         phase_label,
         topic,
@@ -120,13 +125,18 @@ priv fn conversations_reply() -> http.Response
         .Ok(found) => found,
         .Err(error) => fail app_refusal(error),
     }
-    let read = try maat.app.ledgers(workspace)
-    let ledgers = match move read {
+    let read = try maat.app.talk_entries()
+    let entries = match move read {
+        .Ok(found) => found,
+        .Err(error) => fail app_refusal(error),
+    }
+    let gathered = try listed_talks(entries, .None, .Some(workspace.clone()))
+    let talks = match move gathered {
         .Ok(found) => found,
         .Err(error) => fail app_refusal(error),
     }
     let conversations: Vec<WireTalk> = []
-    for ledger in ledgers { conversations.push(wire_talk(ledger, responding, workspace, history)) }
+    for talk in talks { conversations.push(wire_talk(talk, responding, workspace, history)) }
     json_reply(200, std.json.encode(WireTalks { conversations, answering: answering_word(responding) }))
 }
 

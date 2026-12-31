@@ -31,6 +31,7 @@ export function instantiate(module, host) {
     maat_host_write: (name, nameSize, at, size) => host.write(text(name, nameSize), text(at, size)),
     maat_host_append: (name, nameSize, at, size) => host.append(text(name, nameSize), text(at, size)),
     maat_host_line: (name, nameSize, number) => stage(host.line(text(name, nameSize), Number(number))),
+    maat_host_stamp: (name, nameSize) => BigInt(host.stamp(text(name, nameSize))),
     maat_host_reserve: () => (host.reserve() ? 1 : 0),
     maat_host_release: () => host.release(),
     maat_host_now: () => BigInt(host.now()),

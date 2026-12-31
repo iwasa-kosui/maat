@@ -1,0 +1,139 @@
+namespace maat.web
+
+@derive(std.Json)
+priv struct WireDigest {
+    stamp: str
+    began: Option<u64>
+    ended: Option<u64>
+    utterance: Option<str>
+    topics: Vec<str>
+    linked: Vec<u64>
+    asked: Option<str>
+    awaited: str
+}
+
+priv struct Gist {
+    digest: maat.app.Digest
+    unreadable: Option<maat.app.Unreadable>
+}
+
+priv struct Talk {
+    id: maat.core.ConversationId
+    conversation: maat.core.Conversation
+    digest: maat.app.Digest
+    unreadable: Option<maat.app.Unreadable>
+}
+
+priv fn digest_key(id: maat.core.ConversationId) -> str { "digest/1/${id.key().as_str()}" }
+
+priv fn stamp_of_talk(id: maat.core.ConversationId) -> str needs { maat.app.ConversationStore } {
+    let found = try maat.app.ConversationStore.stamp(id)
+    match move found {
+        .Ok(stamp) => stamp.clone(),
+        .Err(_) => "",
+    }
+}
+
+priv fn packed_digest(stamp: str, digest: maat.app.Digest) -> Option<str> {
+    let linked: Vec<u64> = []
+    match digest.links {
+        .Unknown => return .None,
+        .Known(versions) => {
+            for version in versions { linked.push(version.to_u64()) }
+        },
+    }
+    let began: Option<u64> = .None
+    if digest.began is .Some(at) { began = .Some(at.to_millis()) }
+    let ended: Option<u64> = .None
+    if digest.ended is .Some(at) { ended = .Some(at.to_millis()) }
+    let utterance: Option<str> = .None
+    if digest.utterance is .Some(words) { utterance = .Some(words.as_str().to_owned()) }
+    let asked: Option<str> = .None
+    if digest.asked is .Some(found) { asked = .Some(maat.storage.pack_asked(found)) }
+    let awaited = ""
+    if digest.awaited is .Some(reply) { awaited = if reply == .Replied { "replied" } else { "unreplied" } }
+    .Some(std.json.encode(WireDigest {
+        stamp: stamp.clone(),
+        began,
+        ended,
+        utterance,
+        topics: [topic.as_str().to_owned() for topic in digest.topics],
+        linked,
+        asked,
+        awaited: awaited.clone(),
+    }))
+}
+
+priv fn unpacked_digest(text: str, stamp: str) -> Option<maat.app.Digest> {
+    let decoded = try std.json.decode<WireDigest>(text)
+    let .Some(wire) = (move decoded).ok() else { return .None }
+    if wire.stamp != stamp { return .None }
+    let began: Option<maat.core.Timestamp> = .None
+    if wire.began is .Some(millis) { began = .Some(maat.core.Timestamp.from_millis(millis)) }
+    let ended: Option<maat.core.Timestamp> = .None
+    if wire.ended is .Some(millis) { ended = .Some(maat.core.Timestamp.from_millis(millis)) }
+    let utterance: Option<maat.core.Prose> = .None
+    if wire.utterance is .Some(words) {
+        let parsed = try maat.core.Prose.parse(words)
+        let .Some(prose) = (move parsed).ok() else { return .None }
+        utterance = .Some(prose.clone())
+    }
+    let topics: Vec<maat.core.QuestionId> = []
+    for raw in wire.topics {
+        let parsed = try maat.core.QuestionId.parse(raw)
+        let .Some(topic) = (move parsed).ok() else { return .None }
+        topics.push(topic.clone())
+    }
+    let asked: Option<maat.workspace.Asked> = .None
+    if wire.asked is .Some(line) {
+        let .Some(found) = maat.storage.unpack_asked(line) else { return .None }
+        asked = .Some(found.clone())
+    }
+    let awaited: Option<maat.workspace.Awaiting> = .None
+    if wire.awaited == "replied" { awaited = .Some(.Replied) }
+    if wire.awaited == "unreplied" { awaited = .Some(.Unreplied) }
+    .Some(maat.app.Digest {
+        began,
+        ended,
+        utterance,
+        topics,
+        links: .Known([maat.history.Sequence.from_u64(version) for version in wire.linked]),
+        asked,
+        awaited,
+    })
+}
+
+priv fn gist_of(reading: maat.app.Reading) -> Gist { Gist { digest: reading.digest.clone(), unreadable: reading.unreadable.clone() } }
+
+priv fn cached_gist(id: maat.core.ConversationId) -> Gist
+    needs { maat.app.ConversationStore, maat.app.TurnStore, maat.app.HistoryStore }
+    fails { maat.app.AppError }
+{
+    let stamp = stamp_of_talk(id)
+    if !stamp.is_empty() && maat.app.HistoryStore.noted(digest_key(id)) is .Some(text) {
+        if unpacked_digest(text, stamp) is .Some(digest) { return Gist { digest: digest.clone(), unreadable: .None } }
+    }
+    let reading = maat.app.read_talk(id)?
+    if reading.unreadable is .None && !stamp.is_empty() && packed_digest(stamp, reading.digest) is .Some(text) {
+        maat.app.HistoryStore.note(digest_key(id), text)
+    }
+    gist_of(reading)
+}
+
+priv fn listed_talks(
+    entries: Vec<maat.core.Conversation>,
+    shown: Option<(maat.core.ConversationId, Gist)>,
+    workspace: Option<maat.workspace.Workspace>,
+) -> Vec<Talk> needs { maat.app.ConversationStore, maat.app.TurnStore, maat.app.HistoryStore } fails { maat.app.AppError } {
+    let talks: Vec<Talk> = []
+    for id in maat.app.listed_ids(entries) {
+        let gist = if shown is .Some(found) && found.0 == id {
+            Gist { digest: found.1.digest.clone(), unreadable: found.1.unreadable.clone() }
+        } else {
+            cached_gist(id)?
+        }
+        let conversation = maat.app.composed(entries, id, gist.digest, workspace)
+        talks.push(Talk { id: id.clone(), conversation, digest: gist.digest.clone(), unreadable: gist.unreadable.clone() })
+    }
+    talks
+}

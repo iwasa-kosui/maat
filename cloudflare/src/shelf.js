@@ -95,6 +95,11 @@ export class Shelf {
     return this.#stagedLines(name)[number - 1 - stored] ?? null;
   }
 
+  stamp(name) {
+    const [{ latest }] = this.#sql.exec("SELECT coalesce(max(id), 0) AS latest FROM lines WHERE name = ?", name).toArray();
+    return latest;
+  }
+
   write(name, body) {
     if (this.#staged) {
       this.#staged.files.set(name, body);

@@ -76,6 +76,8 @@ priv struct WireChange {
     items: Vec<WireItem>
     undoable: bool
     undone: bool
+    @std.Json(omit_empty) conversation: str
+    @std.Json(omit_empty) source: str
 }
 
 @derive(std.Json)
@@ -107,6 +109,8 @@ priv struct WireAgent {
     reply: u64
     fragments: u64
     unrecorded: Vec<WireChange>
+    answering: str
+    held: str
 }
 
 @derive(std.Json)
@@ -124,6 +128,7 @@ priv struct WireState {
     constraints: Vec<WireConstraint>
     rulings: Vec<WireRuling>
     conversation_id: str
+    changes: Vec<WireChange>
 }
 
 // 可否は画面で判定せず、ドメインの遷移を試して成否を返す
@@ -358,33 +363,78 @@ priv fn wire_change(
         items: dated(change.items, today),
         undoable,
         undone,
+        conversation: "",
+        source: "",
     })
 }
 
+priv struct Changes {
+    all: Vec<WireChange>
+    unrecorded: Vec<WireChange>
+}
+
+priv fn chat_label(talks: Vec<Talk>, id: maat.core.ConversationId) -> str {
+    for talk in talks {
+        if talk.id != id { continue }
+        let title = title_text(talk.conversation)
+        if !title.is_empty() { return "チャット「$title」" }
+    }
+    "題名のないチャット"
+}
+
+priv fn attributed(move change: WireChange, attribution: maat.history.Attribution, talks: Vec<Talk>) -> WireChange {
+    let next = move change
+    match attribution {
+        .Chat(id) => {
+            next.source = "chat"
+            next.conversation = id.key().as_str().to_owned()
+            next.origin = chat_label(talks, id)
+        },
+        .Session => next.source = "session",
+        .Unrecorded => {
+            next.source = "unrecorded"
+            next.origin = "チャットの記録にない変更"
+        },
+        .Undetermined => {
+            next.source = "undetermined"
+            next.origin = "適用したチャットを判定できません"
+        },
+    }
+    next
+}
+
 // 記録に失敗した応答の変更も取り消せるように、どのチャットにも結び付いていない変更セットを履歴から集める
-priv fn unrecorded_changes(
+priv fn changes_of(
     trail: maat.history.Trail,
-    ledgers: Vec<maat.app.Ledger>,
+    talks: Vec<Talk>,
     status: ChatStatus,
     today: maat.plan.Date,
-) -> Vec<WireChange> needs { maat.app.HistoryStore } fails { maat.app.AppError } {
-    let linked: Set<u64> = Set.new()
-    for ledger in ledgers {
-        for turn in ledger.turns {
-            if ledger.unreadable is .None && !ledger.messages.any({ m => m.id() == turn.reply() }) { continue }
-            for version in turn.applied() {
-                let _ = linked.insert(version.to_u64())
-            }
+) -> Changes needs { maat.app.HistoryStore } fails { maat.app.AppError } {
+    let coverage: maat.history.Coverage = .Complete
+    let linked: Map<u64, u64> = Map.new()
+    for i in 0..talks.len() {
+        match talks[i].digest.links {
+            .Unknown => coverage = .Partial,
+            .Known(versions) => {
+                for version in versions { let _ = linked.insert(version.to_u64(), i) }
+            },
         }
     }
-    let found: Vec<WireChange> = []
+    let all: Vec<WireChange> = []
+    let unrecorded: Vec<WireChange> = []
     for version in trail.proposals() {
-        if linked.contains(version.to_u64()) { continue }
+        let number = version.to_u64()
+        let recorded: Option<maat.core.ConversationId> = .None
+        if linked.lookup(number) is .Some(i) { recorded = .Some(talks[i].id.clone()) }
         // 応答中の変更は、応答を記録するまで対話に結び付かない
-        if status.unrecorded.contains(version.to_u64()) { continue }
-        if wire_change(trail, version, today)? is .Some(change) { found.push(change.clone()) }
+        let answering: Option<maat.core.ConversationId> = .None
+        if status.unrecorded.contains(number) && status.responding is .Answering(id) { answering = .Some(id.clone()) }
+        let attribution = maat.history.Attribution.of(trail.headings()[number - 1].action().to_owned(), recorded, answering, coverage)
+        let .Some(change) = wire_change(trail, version, today)? else { continue }
+        if attribution == .Unrecorded || attribution == .Session { unrecorded.push(change.clone()) }
+        all.push(attributed(change.clone(), attribution, talks))
     }
-    found
+    Changes { all, unrecorded }
 }
 
 priv fn wire_message(
@@ -442,23 +492,23 @@ priv fn workspace_state(
     let status = ChatDesk.status(conversation_id)
     let snapshot = current()?
     let trail = read_trail()?
-    let ledgers = maat.app.ledgers(snapshot.workspace().to_owned())?
+    let entries = maat.app.talk_entries()?
+    let reading = maat.app.read_talk(conversation_id)?
     let messages: Vec<maat.app.Message> = []
     let turns: Vec<maat.app.TurnRecord> = []
     let failure = status.failure.clone()
-    for ledger in ledgers {
-        if ledger.conversation.id() != conversation_id { continue }
-        if ledger.unreadable is .Some(broken) {
-            failure = "このチャットの記録を読み取れません。${log_message(broken.file, broken.cause)}"
-        } else {
-            messages = ledger.messages.clone()
-            turns = ledger.turns.clone()
-        }
+    if reading.unreadable is .Some(broken) {
+        failure = "このチャットの記録を読み取れません。${log_message(broken.file, broken.cause)}"
+    } else {
+        messages = reading.messages.clone()
+        turns = reading.turns.clone()
     }
+    let gist = gist_of(reading)
     let today = maat.app.Timekeeper.today() catch {
         error => fail maat.app.AppError.Store(error.clone()),
     }
     let workspace = snapshot.workspace().to_owned()
+    let talks = listed_talks(entries, .Some((conversation_id.clone(), gist)), .Some(workspace.clone()))?
     let entries = workspace.decisions().entries().to_owned()
     let rows: Vec<WireRow> = []
     for entry in entries {
@@ -482,10 +532,13 @@ priv fn workspace_state(
     let past = past_names(workspace, trail, selected_entry)?
     let question: Option<WireQuestion> = .None
     if chosen < entries.len() { question = .Some(wire_question(workspace, past, entries[chosen])) }
-    let unrecorded = unrecorded_changes(trail, ledgers, status, today)?
+    let changes = changes_of(trail, talks, status, today)?
     let focus = wire_focus(workspace, trail, past, messages, turns, status.busy)
     let conversation: Vec<WireMessage> = []
     for message in messages { conversation.push(wire_message(message, messages, turns, workspace, trail, today)?) }
+    let turnstile = status.responding.turnstile(conversation_id)
+    let held = ""
+    if turnstile == .Taken { held = HELD.clone() }
     .Some(WireState {
         project: project.clone(),
         version: snapshot.version().to_u64(),
@@ -502,12 +555,15 @@ priv fn workspace_state(
             failure,
             reply: status.reply,
             fragments: status.fragments,
-            unrecorded,
+            unrecorded: changes.unrecorded.clone(),
+            answering: answering_word(status.responding),
+            held,
         },
         focus,
         figures: figure_refs(workspace),
         constraints: wire_constraints(workspace),
         rulings: wire_rulings(workspace),
         conversation_id: conversation_id.key().as_str().to_owned(),
+        changes: changes.all.clone(),
     })
 }

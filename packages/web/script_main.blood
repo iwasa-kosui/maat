@@ -50,6 +50,7 @@ const ui = {
   allNotices: false,
   agent: null,
   stopping: false,
+  unsent: "",
   heard: false,
   dismissed: false,
   notified: null,
@@ -288,10 +289,10 @@ function paintScreen() {
 
 function paintComposer() {
   const configured = state.agent.configured;
-  const busy = state.agent.busy || ui.sending;
+  const busy = state.agent.busy || ui.sending || Boolean(state.agent.held);
   $("message").disabled = !configured || ui.halted;
   paintSend(configured, busy);
-  const notice = ui.agent?.notice || "";
+  const notice = state.agent.held || ui.agent?.notice || "";
   $("hint").hidden = configured && !notice;
   $("hint").textContent = configured ? notice : state.agent.hint;
   $("partner").hidden = !configured || !ui.agent;
@@ -399,7 +400,7 @@ async function loadView() {
 function schedule() {
   clearTimeout(poll);
   // 完了の通知は未送信の上限を超えると失われるため、応答中は定期的にも取得する
-  if (state?.agent.busy || ui.sending) poll = setTimeout(load, 5000);
+  if (state?.agent.busy || state?.agent.held || ui.sending) poll = setTimeout(load, 5000);
 }
 
 async function load() {
@@ -511,12 +512,22 @@ async function operate(path, body, settles = true, refused = () => {}) {
   return done;
 }
 
+function keepUnsent(text, session) {
+  ui.unsent = session ? text : "";
+  if (!$("message").value) $("message").value = text;
+}
+
 async function send(text, previous, answering = false) {
   if (!text.trim() || ui.sending || state.agent.busy) return false;
-  fail(null);
   const shown = previous === undefined ? focusModel(state, ui).asked : previous;
   // 別のセッションの論点に答える場合は、サーバーが論点をチャット履歴に残す
-  const session = answering || Boolean(shown?.said || ui.review?.said);
+  const session = answering || text === ui.unsent || Boolean(shown?.said || ui.review?.said);
+  if (state.agent.held) {
+    keepUnsent(text, session);
+    paint();
+    return false;
+  }
+  fail(null);
   Object.assign(ui, { previous: shown, sending: true, sent: text, heard: true, dismissed: false, emptied: false, notified: null, confirm: null, review: null, discarding: null, refocus: true, navOpen: false, view: { kind: "focus" } });
   ui.stream = silent(ui.stream.reply);
   paint();
@@ -527,6 +538,7 @@ async function send(text, previous, answering = false) {
   } catch (error) {
     ui.sending = false;
     ui.sent = "";
+    keepUnsent(text, session);
     fail(error);
   }
   await load();
@@ -802,7 +814,7 @@ async function submit(event) {
   event.preventDefault();
   const box = $("message");
   const text = box.value;
-  if (!text.trim() || ui.sending || state.agent.busy) return;
+  if (!text.trim() || ui.sending || state.agent.busy || state.agent.held) return;
   box.value = "";
   if (!(await send(text)) && !box.value) box.value = text;
 }
@@ -854,6 +866,9 @@ function listen() {
     refresh();
   });
   source.addEventListener("applied", load);
+  source.addEventListener("started", (event) => {
+    if (elsewhere(JSON.parse(event.data))) load();
+  });
   // 利用者が求めた図は応答の中に出すので、応答中は画面を移さない
   source.addEventListener("shown", (event) => {
     const data = JSON.parse(event.data);
