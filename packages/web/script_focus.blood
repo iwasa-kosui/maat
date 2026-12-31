@@ -2,7 +2,7 @@ namespace maat.web
 
 priv const FOCUS_JS: str = r##"import { h, icon, render } from "./dom.js";
 import { agentText, askedLine } from "./chat.js";
-import { absentNote, drawing, fit, framed, listing, reveal, switcher } from "./center.js";
+import { absentNote, drawing, fit, framed, listing, pin, reveal, switcher } from "./center.js";
 import { reviewCard, reviewSignature } from "./review.js";
 import { blocked, excluded, foldedRules, gate, gateOf, gateSignature, notesOf } from "./constraints.js";
 
@@ -80,16 +80,24 @@ function renderTalk(container, state, model) {
   ]);
 }
 
-function zoom(dialog, title, svg) {
+function zoom(dialog, content, svg, actions) {
+  const shown = dialog.open ? dialog.querySelector(".zoom-body") : null;
+  const [left, top] = shown ? [shown.scrollLeft, shown.scrollTop] : [0, 0];
+  const held = dialog.contains(document.activeElement) ? document.activeElement.getAttribute("data-key") : null;
   const copy = svg.cloneNode(true);
+  for (const stub of copy.querySelectorAll(".mt-stub")) stub.removeAttribute("transform");
   const [, , width, height] = copy.getAttribute("viewBox").split(" ").map(Number);
-  const close = h("button", { type: "button", class: "button", onclick: () => dialog.close() }, "閉じる");
-  dialog.replaceChildren(h("header", {}, h("h2", {}, title), close), h("div", { class: "zoom-body", tabindex: "0" }, copy));
-  dialog.showModal();
-  const room = dialog.querySelector(".zoom-body").clientWidth - 16;
+  const close = h("button", { type: "button", class: "button", "data-key": "zoom-close", onclick: () => dialog.close() }, "閉じる");
+  const body = h("div", { class: "zoom-body", tabindex: "0", onscroll: () => pin(body) }, copy);
+  dialog.replaceChildren(...[h("header", {}, h("h2", {}, content.title), close), switcher(content, actions), body, absentNote(content)].filter(Boolean));
+  if (!dialog.open) dialog.showModal();
+  const room = body.clientWidth - 16;
   const scale = Math.max(1, Math.min(1.6, room / width));
   copy.setAttribute("width", String(Math.floor(width * scale)));
   copy.setAttribute("height", String(Math.floor(height * scale)));
+  body.scrollTop = top;
+  if (content.options?.length) reveal(body, left);
+  if (held) dialog.querySelector(`[data-key="${CSS.escape(held)}"]`)?.focus({ preventScroll: true });
 }
 
 function figureCard(model, content, actions) {
@@ -104,7 +112,11 @@ function figureCard(model, content, actions) {
   svg.setAttribute("role", "img");
   const marked = new Set(model.figure.highlight);
   for (const node of svg.querySelectorAll(".mt-node")) if (marked.has(node.getAttribute("data-id"))) node.classList.add("is-picked");
-  const open = () => zoom(document.getElementById("zoom"), content.title, svg);
+  const open = () => {
+    const dialog = document.getElementById("zoom");
+    dialog.dataset.query = model.figure.query;
+    zoom(dialog, content, svg, actions);
+  };
   return h("figure", { class: "figure-card", "aria-label": content.title },
     h("header", {},
       h("h2", {}, content.title),
@@ -116,8 +128,19 @@ function figureCard(model, content, actions) {
       absentNote(content)));
 }
 
+export async function holding(node, change) {
+  if (!INLINE.matches) return change();
+  const main = document.getElementById("main");
+  const figure = document.getElementById("figure");
+  figure.style.minHeight = figure.offsetHeight + "px";
+  const before = node.getBoundingClientRect().top;
+  await change();
+  if (node.isConnected) main.scrollTop += node.getBoundingClientRect().top - before;
+}
+
 function renderFigure(container, model, ui, actions) {
   if (!model.figure) {
+    container.style.minHeight = "";
     render(container, "none", () => []);
     return;
   }
@@ -125,11 +148,16 @@ function renderFigure(container, model, ui, actions) {
   if (ui.figure.query !== model.figure.query) return;
   const same = container.dataset.query === ui.figure.query;
   const left = (same && container.querySelector(".canvas")?.scrollLeft) || 0;
-  const changed = render(container, [ui.figure.key, ui.figure.option, model.figure.highlight], () => [figureCard(model, ui.figure.content, actions)]);
+  if (!same || !INLINE.matches) container.style.minHeight = "";
+  const signature = [ui.figure.key, ui.figure.option, ui.figure.content?.failure, model.figure.highlight];
+  const changed = render(container, signature, () => [figureCard(model, ui.figure.content, actions)]);
   if (!changed) return;
   container.dataset.query = ui.figure.query;
   fit(container);
-  if (ui.figure.content?.options?.length) reveal(container, left);
+  if (ui.figure.content?.options?.length) reveal(container.querySelector(".canvas"), left);
+  const dialog = document.getElementById("zoom");
+  const svg = container.querySelector(".canvas > svg");
+  if (dialog.open && dialog.dataset.query === ui.figure.query && svg) zoom(dialog, ui.figure.content, svg, actions);
 }
 
 function numbered(index, attributes, ...content) {
@@ -145,8 +173,12 @@ function choices(state, asked, model, actions) {
     const option = choice.draft?.option;
     const barred = excluded(state, asked.topic, option);
     const compare = () => option && actions.compare(option);
-    const pointed = (event) => event.pointerType === "mouse" && compare();
-    return numbered(index, { class: barred ? "choice barred" : "choice", "data-key": "choice:" + index, disabled: model.busy, onfocus: compare, onpointermove: pointed, onclick: () => actions.choose(asked, choice) },
+    const pointed = (event) => !INLINE.matches && event.pointerType === "mouse" && compare();
+    const focused = (event) => {
+      const button = event.currentTarget;
+      requestAnimationFrame(() => button.matches(":focus-visible") && holding(button, compare));
+    };
+    return numbered(index, { class: barred ? "choice barred" : "choice", "data-key": "choice:" + index, disabled: model.busy, onfocus: focused, onpointermove: pointed, onclick: () => actions.choose(asked, choice) },
       h("b", {}, choice.label),
       choice.note && h("small", {}, choice.note),
       notesOf(state, asked.topic, option).map((note) => h("small", { class: "ruled" }, note)));

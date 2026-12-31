@@ -55,6 +55,7 @@ pub struct ServiceBlueprint {
     pub arrows: Vec<BlueprintArrow>
     pub focus: Vec<NodeId>
     pub changed: Vec<NodeId> = []
+    pub rerouted: Vec<EdgeId> = []
 }
 
 priv fn layer_index(layer: BlueprintLayer) -> u64 {
@@ -144,6 +145,18 @@ priv fn put_card_face(mut sheet: Sheet, layer: BlueprintLayer, class: str, frame
     if layer == .Support { put_path(mut sheet, "mt-ink", "M${x + 6} ${y}v${h}M${x + w - 6} ${y}v$h") }
 }
 
+priv fn put_focus_ring(mut sheet: Sheet, layer: BlueprintLayer, frame: Frame) {
+    let x = frame.x.value + 4
+    let y = frame.y.value + 4
+    let w = frame.width.value - 8
+    let h = frame.height.value - 8
+    if layer == .Evidence {
+        put_path(mut sheet, "mt-focus-ring", "M$x ${y}h${w - 12}l12 12v${h - 12}h${0 - w}z")
+        return
+    }
+    put_rect(mut sheet, "mt-focus-ring", frame_of(x, y, w, h), if layer == .Customer { 11 } else { 3 })
+}
+
 priv fn card_name(card: BlueprintCard, layer: str, stage: str, chosen: bool, varies: bool) -> str {
     let out: str = "${layer}（段階「$stage」）: ${one_line(card.text)}"
     if card.duration is .Some(time) { out.push("、所要時間 ${one_line(time)}") }
@@ -162,10 +175,11 @@ priv fn put_card(mut sheet: Sheet, card: BlueprintCard, plan: Dealt, frame: Fram
     let base: str = if varies { "mt-changed-pane" } else if chosen { "mt-focus-pane" } else { "mt-pane" }
     if card.basis == .Guess { base.push(" mt-dash") }
     put_card_face(mut sheet, card.layer, base, frame)
+    if varies && chosen { put_focus_ring(mut sheet, card.layer, frame) }
     let x = frame.x.value
     let w = frame.width.value
     let y = frame.y.value + 6
-    let tone: str = if varies { "mt-fx-accent" } else { "" }
+    let tone: str = if varies { " mt-fx-accent" } else { "" }
     y += put_text(mut sheet, key, .Body, tone, plan.lines, x + w / 2, y, true, .Some(holder))
     if !plan.timing.is_empty() {
         y += put_text(mut sheet, key, .Small, "", plan.timing, x + w / 2, y + 2, true, .Some(holder)) + 2
@@ -180,7 +194,7 @@ priv fn put_card(mut sheet: Sheet, card: BlueprintCard, plan: Dealt, frame: Fram
     }
 }
 
-priv fn arrow_head(mut sheet: Sheet, points: Vec<Point>) {
+priv fn arrow_head(mut sheet: Sheet, class: str, points: Vec<Point>) {
     let tip = points[points.len() - 1]
     let before = points[points.len() - 2]
     let x = tip.x.value
@@ -189,17 +203,17 @@ priv fn arrow_head(mut sheet: Sheet, points: Vec<Point>) {
     let by = toward(y, before.y.value, 7)
     let spread_x: i64 = if y == before.y.value { 0 } else { 4 }
     let spread_y: i64 = if y == before.y.value { 4 } else { 0 }
-    put_path(mut sheet, "mt-flow-tip", "M$x ${y}L${bx + spread_x} ${by + spread_y}L${bx - spread_x} ${by - spread_y}Z")
+    put_path(mut sheet, class, "M$x ${y}L${bx + spread_x} ${by + spread_y}L${bx - spread_x} ${by - spread_y}Z")
 }
 
-priv fn put_route(mut sheet: Sheet, key: str, name: str, points: Vec<Point>) {
+priv fn put_route(mut sheet: Sheet, key: str, name: str, points: Vec<Point>, varies: bool) {
     put_open(mut sheet, key, "mt-arrow", name)
     let d: str = "M${points[0].x.value} ${points[0].y.value}"
     for i in 1..points.len() {
         d.push("L${points[i].x.value} ${points[i].y.value}")
     }
-    put_path(mut sheet, "mt-flow", d)
-    arrow_head(mut sheet, points)
+    put_path(mut sheet, if varies { "mt-changed-flow" } else { "mt-flow" }, d)
+    arrow_head(mut sheet, if varies { "mt-changed-tip" } else { "mt-flow-tip" }, points)
     put_close(mut sheet)
     sheet.strokes.push(FigureStroke { key: key.clone(), points: points.clone() })
 }
@@ -256,7 +270,7 @@ priv fn route_between(
     ]
 }
 
-priv fn speak_blueprint(blueprint: ServiceBlueprint, focus: Set<str>, changed: Set<str>) -> str {
+priv fn speak_blueprint(blueprint: ServiceBlueprint, focus: Set<str>, changed: Set<str>, rerouted: Set<str>) -> str {
     let customer = one_line(blueprint.customer)
     let out: str = "サービスブループリント（${timeframe_word(blueprint.timeframe)}）。段階は${blueprint.stages.len()}つ。"
     out.push("顧客は${customer}。上から、物的エビデンス、顧客の行動、インタラクションライン、フロントステージ、可視境界線、バックステージ、内部インタラクションライン、サポートプロセス。")
@@ -289,50 +303,108 @@ priv fn speak_blueprint(blueprint: ServiceBlueprint, focus: Set<str>, changed: S
         let from = names.lookup(blueprint.arrows[i].from.value) ?? ""
         let to = names.lookup(blueprint.arrows[i].to.value) ?? ""
         out.push("$from から $to")
+        if rerouted.contains(blueprint.arrows[i].id.value) { out.push("（案によって変わる）") }
     }
     if !blueprint.arrows.is_empty() { out.push("。") }
     out
 }
 
-priv fn put_legend(mut sheet: Sheet, blueprint: ServiceBlueprint, y: i64) -> i64 {
-    let failures = false
-    let waits = false
-    let guesses = false
-    for card in blueprint.cards {
-        if card.marks.contains(.FailurePoint) { failures = true }
-        if card.marks.contains(.Wait) { waits = true }
-        if card.basis == .Guess { guesses = true }
+@derive(Copy)
+priv enum LegendEntry {
+    Failure,
+    Waiting,
+    Guessed,
+    Varying,
+}
+
+priv fn legend_word(entry: LegendEntry) -> view str {
+    match entry {
+        .Failure => "失敗ポイント",
+        .Waiting => "待ち時間",
+        .Guessed => "未検証の内容（破線）",
+        .Varying => "案によって変わる箇所",
     }
-    let varies = !blueprint.changed.is_empty()
-    if !failures && !waits && !guesses && !varies { return y }
+}
+
+priv fn legend_sign_width(entry: LegendEntry) -> i64 {
+    match entry {
+        .Guessed => GUESS_WIDTH + 6,
+        .Failure | .Waiting | .Varying => 24,
+    }
+}
+
+priv fn put_legend(mut sheet: Sheet, blueprint: ServiceBlueprint, y: i64, right: i64) -> i64 {
+    let entries: Vec<LegendEntry> = []
+    if blueprint.cards.any({ c => c.marks.contains(.FailurePoint) }) { entries.push(.Failure) }
+    if blueprint.cards.any({ c => c.marks.contains(.Wait) }) { entries.push(.Waiting) }
+    if blueprint.cards.any({ c => c.basis == .Guess }) { entries.push(.Guessed) }
+    if !blueprint.changed.is_empty() || !blueprint.rerouted.is_empty() { entries.push(.Varying) }
+    if entries.is_empty() { return y }
+    sheet.body.push("<g class=\"mt-stub\">")
     let x: i64 = 0
     let top = y + 6
-    if failures {
-        put_failure(mut sheet, x + 9, top + 9)
-        let _ = put_text(mut sheet, "", .Small, "", ["失敗ポイント"], x + 24, top, false, .None)
-        x += 24 + text_width("失敗ポイント", 12) + 24
+    for entry in entries {
+        let word = legend_word(entry)
+        let width = legend_sign_width(entry) + text_width(word, 12)
+        if x > 0 && x + width > right {
+            x = 0
+            top += 24
+        }
+        match entry {
+            .Failure => put_failure(mut sheet, x + 9, top + 9),
+            .Waiting => put_hourglass(mut sheet, x + 9, top + 9),
+            .Guessed => put_guess(mut sheet, "", x, top),
+            .Varying => put_rect(mut sheet, "mt-changed-pane", frame_of(x, top + 2, 18, 14), 4),
+        }
+        let _ = put_text(mut sheet, "", .Small, "", [word.to_owned()], x + legend_sign_width(entry), top, false, .None)
+        x += width + 24
     }
-    if waits {
-        put_hourglass(mut sheet, x + 9, top + 9)
-        let _ = put_text(mut sheet, "", .Small, "", ["待ち時間"], x + 24, top, false, .None)
-        x += 24 + text_width("待ち時間", 12) + 24
-    }
-    if guesses {
-        put_guess(mut sheet, "", x, top)
-        let _ = put_text(mut sheet, "", .Small, "", ["未検証の内容（破線）"], x + GUESS_WIDTH + 6, top, false, .None)
-        x += GUESS_WIDTH + 6 + text_width("未検証の内容（破線）", 12) + 24
-    }
-    if varies {
-        put_rect(mut sheet, "mt-changed-pane", frame_of(x, top + 2, 18, 14), 4)
-        let _ = put_text(mut sheet, "", .Small, "", ["案によって変わる箇所"], x + 24, top, false, .None)
-    }
+    put_close(mut sheet)
     top + 18
+}
+
+priv fn divider_name(layer: u64) -> view str {
+    if layer == 2 { "インタラクションライン" } else if layer == 3 { "可視境界線" } else { "内部インタラクションライン" }
+}
+
+priv fn divider_class(layer: u64) -> view str { if layer == 3 { "mt-divide-dash" } else { "mt-divide-solid" } }
+
+priv fn put_layer_labels(
+    mut sheet: Sheet,
+    layers: [BlueprintLayer; 5],
+    tops: Vec<i64>,
+    sizes: Vec<i64>,
+    lines_at: Vec<i64>,
+    right: i64,
+    bottom: i64,
+) {
+    sheet.body.push("<g class=\"mt-stub\">")
+    let top = if sizes[0] == 0 { tops[1] - 9 } else { tops[0] - 9 }
+    put_rect(mut sheet, "mt-stub-back", frame_of(0, top, BLUEPRINT_STUB - 6, bottom - top), 0)
+    for n in 0..5 {
+        if sizes[n] == 0 { continue }
+        let word = layer_word(layers[n])
+        let lines = folded(word, .Label, BLUEPRINT_STUB - 24)
+        let tall = std.num.max(sizes[n], lines_height(lines, .Label) + 8)
+        let frame = frame_of(0, tops[n], BLUEPRINT_STUB - 6, tall)
+        let holder = put_box(mut sheet, word, .Row, frame_of(0, tops[n], right, sizes[n]))
+        put_rect(mut sheet, "mt-band", frame, 4)
+        let _ = put_text(mut sheet, "", .Label, "", lines, 8, tops[n] + (tall - lines_height(lines, .Label)) / 2, false, .Some(holder))
+    }
+    for n in 2..5 {
+        let at = lines_at[n]
+        put_path(mut sheet, divider_class(n), "M0 ${at}H${BLUEPRINT_STUB - 6}")
+        let _ = put_text(mut sheet, "", .Small, "", [divider_name(n).to_owned()], 0, at - 18, false, .None)
+    }
+    put_close(mut sheet)
 }
 
 pub fn ServiceBlueprint.layout(blueprint: ServiceBlueprint, width: FigureWidth) -> FigureLayout fails { DiagramError } {
     let focus = check_blueprint(blueprint)?
     let changed: Set<str> = Set.new()
     for id in blueprint.changed { let _ = changed.insert(id.value.clone()) }
+    let rerouted: Set<str> = Set.new()
+    for id in blueprint.rerouted { let _ = rerouted.insert(id.value.clone()) }
     let count = blueprint.stages.len().to_i64()
     let column = std.num.max(BLUEPRINT_COLUMN, (room_of(width) - BLUEPRINT_STUB) / count)
     let total = std.num.max(room_of(width), BLUEPRINT_STUB + count * column)
@@ -416,24 +488,10 @@ pub fn ServiceBlueprint.layout(blueprint: ServiceBlueprint, width: FigureWidth) 
         put_close(mut sheet)
     }
 
-    for n in 0..5 {
-        if sizes[n] == 0 { continue }
-        let layer = layers[n]
-        let word = layer_word(layer)
-        let lines = folded(word, .Label, BLUEPRINT_STUB - 24)
-        let tall = std.num.max(sizes[n], lines_height(lines, .Label) + 8)
-        let frame = frame_of(0, tops[n], BLUEPRINT_STUB - 6, tall)
-        let holder = put_box(mut sheet, word, .Row, frame_of(0, tops[n], right, sizes[n]))
-        put_rect(mut sheet, "mt-band", frame, 4)
-        let _ = put_text(mut sheet, "", .Label, "", lines, 8, tops[n] + (tall - lines_height(lines, .Label)) / 2, false, .Some(holder))
-        if n >= 2 {
-            let at = lines_at[n]
-            let name = if n == 2 { "インタラクションライン" } else if n == 3 { "可視境界線" } else { "内部インタラクションライン" }
-            let class = if n == 3 { "mt-divide-dash" } else { "mt-divide-solid" }
-            put_path(mut sheet, class, "M0 ${at}H$right")
-            sheet.strokes.push(FigureStroke { key: name.clone(), points: [point_of(0, at), point_of(right, at)] })
-            let _ = put_text(mut sheet, "", .Small, "", [name.clone()], 0, at - 18, false, .None)
-        }
+    for n in 2..5 {
+        let at = lines_at[n]
+        put_path(mut sheet, divider_class(n), "M0 ${at}H$right")
+        sheet.strokes.push(FigureStroke { key: divider_name(n).to_owned(), points: [point_of(0, at), point_of(right, at)] })
     }
 
     let frames: Vec<Frame> = []
@@ -464,6 +522,7 @@ pub fn ServiceBlueprint.layout(blueprint: ServiceBlueprint, width: FigureWidth) 
         ends.push((found.lookup(arrow.from.value) ?? 0, found.lookup(arrow.to.value) ?? 0))
     }
     let lanes: u64 = 0
+    let routes: Vec<Vec<Point>> = []
     for i in 0..blueprint.arrows.len() {
         let a = ends[i].0
         let b = ends[i].1
@@ -484,13 +543,23 @@ pub fn ServiceBlueprint.layout(blueprint: ServiceBlueprint, width: FigureWidth) 
             shift = lane_offset(lanes)
             lanes += 1
         }
-        let points = route_between(frames[a], frames[b], plans[a], plans[b], between, column, channels, shift)
-        let name = "つながり: ${one_line(blueprint.cards[a].text)} から ${one_line(blueprint.cards[b].text)}"
-        put_route(mut sheet, blueprint.arrows[i].id.value, name, points)
+        routes.push(route_between(frames[a], frames[b], plans[a], plans[b], between, column, channels, shift))
     }
+    for varies in [false, true] {
+        for i in 0..blueprint.arrows.len() {
+            if rerouted.contains(blueprint.arrows[i].id.value) != varies { continue }
+            let from = one_line(blueprint.cards[ends[i].0].text)
+            let to = one_line(blueprint.cards[ends[i].1].text)
+            let name: str = "つながり: $from から $to"
+            if varies { name.push("（案によって変わる）") }
+            put_route(mut sheet, blueprint.arrows[i].id.value, name, routes[i], varies)
+        }
+    }
+    put_layer_labels(mut sheet, layers, tops, sizes, lines_at, right, bottom)
 
-    let height = put_legend(mut sheet, blueprint, bottom)
-    sheet.spoken = speak_blueprint(blueprint, focus, changed)
+
+    let height = put_legend(mut sheet, blueprint, bottom, room_of(width))
+    sheet.spoken = speak_blueprint(blueprint, focus, changed, rerouted)
     sheet_finish(move sheet, total, height)
 }
 

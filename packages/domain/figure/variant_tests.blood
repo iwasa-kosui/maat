@@ -44,6 +44,23 @@ priv fn shown(resolved: maat.figure.Resolved) -> Vec<str> fails { NotFound } {
     [i.name.as_str().to_owned() for i in blueprint.items]
 }
 
+priv fn both() -> Vec<maat.core.OptionId> fails { maat.core.InvalidId } { [option("once")?, option("never")?] }
+
+priv fn arrows(resolved: maat.figure.Resolved) -> Vec<str> {
+    ["${l.from.as_str()}>${l.to.as_str()}" for l in resolved.rerouted]
+}
+
+priv fn replacing(item: str) -> str {
+    "figures\nblueprint check \"確認\" {\n  compare scope\n  stage a \"甲\"\n  stage b \"乙\"\n  item send \"送る\" {\n    stage a\n    layer customer\n    next keep\n  }\n  item keep \"保存する\" {\n    stage b\n    layer support\n  }\n  item done \"完了する\" {\n    stage b\n    layer support\n  }\n  variant never {\n    $item\n  }\n}\n"
+}
+
+priv fn differing(item: str, chosen: str) -> maat.figure.Resolved
+    fails { maat.workspace.SourceFault, maat.figure.InvalidFigureId, maat.core.InvalidId, NotFound }
+{
+    let figure = drawn(replacing(item))?
+    figure.resolve(.Some(option(chosen)?), both()?)
+}
+
 priv fn links(resolved: maat.figure.Resolved) -> u64 fails { NotFound } {
     let .Blueprint(blueprint) = resolved.figure.content() else { fail NotFound {} }
     let count: u64 = 0
@@ -61,12 +78,14 @@ test "variants of a blueprint are read and written in the same form" {
 
 test "resolving an option applies its variant and tells what differs" {
     let figure = drawn(FIGURE)?
-    let plain = figure.resolve(.Some(option("once")?))
+    let plain = figure.resolve(.Some(option("once")?), both()?)
     assert shown(plain)? == ["画像を登録", "画像を自動で検査"]
     assert links(plain)? == 1
     assert ids(plain.changed) == ["inspect"]
+    assert arrows(plain) == ["send>inspect"]
     assert [a.name.as_str().to_owned() for a in plain.absent] == ["経理が全件を目視"]
-    let varied = figure.resolve(.Some(option("never")?))
+    let varied = figure.resolve(.Some(option("never")?), both()?)
+    assert arrows(varied).is_empty()
     assert shown(varied)? == ["画像を登録", "経理が全件を目視"]
     assert links(varied)? == 0
     assert ids(varied.changed) == ["look"]
@@ -77,9 +96,42 @@ test "resolving an option applies its variant and tells what differs" {
 
 test "a variant item with the id of a body item replaces it in place" {
     let figure = drawn(FIGURE.replace("item look \"経理が全件を目視\"", "item send \"経理に送る\""))?
-    let varied = figure.resolve(.Some(option("never")?))
+    let varied = figure.resolve(.Some(option("never")?), both()?)
     assert shown(varied)? == ["経理に送る"]
     assert ids(varied.changed) == ["send"]
+}
+
+test "an item that differs only in its next or its grounds is not highlighted" {
+    for chosen in ["once", "never"] {
+        let same = differing("item send \"送る\" { stage a layer customer next keep source \"発言\" }", chosen)?
+        assert ids(same.changed).is_empty()
+        assert same.rerouted.is_empty()
+        let rerouted = differing("item send \"送る\" { stage a layer customer next done }", chosen)?
+        assert ids(rerouted.changed).is_empty()
+        assert rerouted.rerouted.len() == 1
+    }
+    assert arrows(differing("item send \"送る\" { stage a layer customer next done }", "once")?) == ["send>keep"]
+    assert arrows(differing("item send \"送る\" { stage a layer customer next done }", "never")?) == ["send>done"]
+}
+
+test "an item is highlighted when its name, stage, layer, duration or marks differ from an option without a variant" {
+    for item in [
+        "item send \"届ける\" { stage a layer customer next keep }",
+        "item send \"送る\" { stage b layer customer next keep }",
+        "item send \"送る\" { stage a layer frontstage next keep }",
+        "item send \"送る\" { stage a layer customer duration \"5分\" next keep }",
+        "item send \"送る\" { stage a layer customer wait next keep }",
+        "item send \"送る\" { stage a layer customer failure-prone next keep }",
+    ] {
+        assert ids(differing(item, "once")?.changed) == ["send"]
+        assert ids(differing(item, "never")?.changed) == ["send"]
+    }
+}
+
+test "the body is not compared when every option has its own variant" {
+    let figure = drawn(replacing("item send \"届ける\" { stage a layer customer next keep }\n  }\n  variant once {\n    item send \"届ける\" { stage a layer customer next keep }"))?
+    let resolved = figure.resolve(.Some(option("once")?), both()?)
+    assert ids(resolved.changed).is_empty()
 }
 
 test "a comparison that does not match its question or its items is refused" {
@@ -109,7 +161,7 @@ test "an option that a figure compares is removed only after the figure is repla
     let .Some(refusal) = (try workspace.apply(alone, maat.core.Timestamp.from_millis(1))).err() else { assert false; return }
     let .Figures(.InUse { .. }) = refusal.fault else { assert false; return }
     let written = drawn(text)?
-    let plain = written.resolve(.None)
+    let plain = written.resolve(.None, [])
     let content = plain.figure.content().to_owned()
     let replaced = maat.figure.Figure.new(check()?, written.title().to_owned(), [], [], [], content)?
     let both = maat.workspace.ChangeSet.new([.ReplaceFigure(replaced), remove], reason.clone(), reason.clone())?
