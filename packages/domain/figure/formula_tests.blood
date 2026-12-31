@@ -1,0 +1,265 @@
+namespace maat.spec.figure
+
+priv fn amount(raw: str) -> maat.figure.Quantity fails { maat.figure.InvalidQuantity } {
+    maat.figure.Quantity.parse(raw)?
+}
+
+priv fn named(raw: str) -> maat.figure.QuantityName fails { maat.figure.InvalidQuantityName } {
+    maat.figure.QuantityName.parse(raw)?
+}
+
+priv fn given(name: str, raw: str) -> maat.figure.QuantityValue fails { maat.figure.InvalidQuantity, maat.figure.InvalidQuantityName } {
+    maat.figure.QuantityValue.new(named(name)?, amount(raw)?)
+}
+
+priv fn spanning(name: str, least: str, most: str) -> maat.figure.QuantityRange fails { maat.figure.InvalidQuantity, maat.figure.InvalidQuantityName } {
+    maat.figure.QuantityRange.new(named(name)?, amount(least)?, amount(most)?)
+}
+
+priv fn computed(text: str, values: [maat.figure.QuantityValue]) -> maat.figure.Quantity fails { maat.figure.MalformedFormula, maat.figure.FormulaFault } {
+    let formula = maat.figure.Formula.parse(text)?
+    formula.evaluate(values, .Nearest)?
+}
+
+priv fn malformed(text: str) -> Option<maat.figure.MalformedFormula> {
+    let outcome = try maat.figure.Formula.parse(text)
+    let .Some(found) = outcome.err() else { return .None }
+    .Some(found)
+}
+
+priv fn unsafety(text: str, ranges: [maat.figure.QuantityRange]) -> Option<maat.figure.FormulaFault> fails { maat.figure.MalformedFormula } {
+    let formula = maat.figure.Formula.parse(text)?
+    let outcome = try formula.validate(ranges)
+    let .Some(found) = outcome.err() else { return .None }
+    .Some(found.clone())
+}
+
+priv fn failure(text: str, values: [maat.figure.QuantityValue]) -> Option<maat.figure.FormulaFault> fails { maat.figure.MalformedFormula } {
+    let formula = maat.figure.Formula.parse(text)?
+    let outcome = try formula.evaluate(values, .Nearest)
+    let .Some(found) = outcome.err() else { return .None }
+    .Some(found.clone())
+}
+
+priv fn repeated_sum(operands: u64) -> str {
+    let text = "a"
+    for _ in 1..operands { text.push(" + a") }
+    text
+}
+
+test "receipts per workday times days is computed from the given values" {
+    let values = [given("receipts", "600")?, given("workdays", "20")?, given("days", "3")?]
+    assert computed("receipts / workdays * days", values)? == amount("90")?
+}
+
+test "multiplication and division bind tighter and equal strength joins from the left" {
+    let values = [given("a", "20")?, given("b", "6")?, given("c", "2")?]
+    assert computed("a + b * c", values)? == amount("32")?
+    assert computed("a - b / c", values)? == amount("17")?
+    assert computed("a - b - c", values)? == amount("12")?
+    assert computed("a - b + c", values)? == amount("16")?
+    assert computed("a / c * b", values)? == amount("60")?
+    assert computed("a / c / c", values)? == amount("5")?
+}
+
+test "parentheses change the order and need no spaces around them" {
+    let values = [given("a", "20")?, given("b", "6")?, given("c", "2")?]
+    assert computed("(a + b) * c", values)? == amount("52")?
+    assert computed("( a + b ) * c", values)? == amount("52")?
+    assert computed("a - (b - c)", values)? == amount("16")?
+    assert computed("((a - b) * (c + c))", values)? == amount("56")?
+    assert computed("(a + b) / c", values)? == amount("13")?
+    assert computed("a", values)? == amount("20")?
+}
+
+test "a hyphen belongs to the name and is not a subtraction" {
+    let values = [given("work-days", "5")?, given("a", "9")?, given("b", "1")?, given("a-b", "100")?, given("q1", "2")?]
+    assert computed("work-days * q1", values)? == amount("10")?
+    assert computed("a-b - a", values)? == amount("91")?
+    assert computed("a - b", values)? == amount("8")?
+}
+
+test "referenced names are listed once in the order they appear" {
+    let formula = maat.figure.Formula.parse("b * (a + b) / work-days - a")?
+    assert formula.references() == [named("b")?, named("a")?, named("work-days")?]
+}
+
+test "a quantity is an integer that JavaScript holds exactly and a name is kebab case" {
+    assert (try amount("9007199254740991")).is_ok()
+    assert (try amount("-9007199254740991")).is_ok()
+    assert (try amount("9007199254740992")).is_err()
+    assert (try amount("-9007199254740992")).is_err()
+    assert (try amount("1.5")).is_err()
+    assert (try amount("")).is_err()
+    assert (try named("work-days")).is_ok()
+    assert (try named("Work")).is_err()
+    assert (try named("a--b")).is_err()
+    assert (try named("12")).is_err()
+    assert (try named("1-2")).is_err()
+}
+
+test "number literals, unary minus and empty formulas are refused apart" {
+    assert malformed("a * 2") == .Some(.NumberLiteral)
+    assert malformed("2 * a") == .Some(.NumberLiteral)
+    assert malformed("a + 1.5") == .Some(.NumberLiteral)
+    assert malformed("a 2") == .Some(.NumberLiteral)
+    assert malformed("-a") == .Some(.UnaryMinus)
+    assert malformed("- a") == .Some(.UnaryMinus)
+    assert malformed("-5") == .Some(.UnaryMinus)
+    assert malformed("-(a + b)") == .Some(.UnaryMinus)
+    assert malformed("a * - b") == .Some(.UnaryMinus)
+    assert malformed("(- a)") == .Some(.UnaryMinus)
+    assert malformed("") == .Some(.Empty)
+    assert malformed("  \n ") == .Some(.Empty)
+}
+
+test "unmatched parentheses and missing or surplus operands are refused apart" {
+    assert malformed("(a + b") == .Some(.UnmatchedParenthesis)
+    assert malformed("a + b)") == .Some(.UnmatchedParenthesis)
+    assert malformed(")") == .Some(.UnmatchedParenthesis)
+    assert malformed("a + )") == .Some(.UnmatchedParenthesis)
+    assert malformed("a +") == .Some(.MissingOperand)
+    assert malformed("+ a") == .Some(.MissingOperand)
+    assert malformed("a + * b") == .Some(.MissingOperand)
+    assert malformed("()") == .Some(.MissingOperand)
+    assert malformed("(a +)") == .Some(.MissingOperand)
+    assert malformed("(") == .Some(.MissingOperand)
+    assert malformed("a b") == .Some(.MissingOperator)
+    assert malformed("a (b)") == .Some(.MissingOperator)
+    assert malformed("(a) b") == .Some(.MissingOperator)
+}
+
+test "an operator without a space on both sides is refused" {
+    for text in ["a+b", "a +b", "a+ b", "a -b", "a- b", "a*b", "a/b", "(a)+ (b)", "(a) +(b)", "a *(b + c)"] {
+        assert malformed(text) == .Some(.MissingSpace)
+    }
+    assert malformed("A + b") == .Some(.InvalidName)
+    assert malformed("a--b") == .Some(.InvalidName)
+    assert malformed("a % b") == .Some(.MissingOperator)
+    assert malformed("%") == .Some(.InvalidName)
+}
+
+test "only a single name may divide" {
+    assert malformed("a / (b)") == .Some(.CompoundDivisor)
+    assert malformed("a / (b + c)") == .Some(.CompoundDivisor)
+    assert malformed("a / (b * c)") == .Some(.CompoundDivisor)
+    assert malformed("a * b / (c / d)") == .Some(.CompoundDivisor)
+    assert malformed("(a + b) / c") == .None
+    assert malformed("a / b / c") == .None
+}
+
+test "a formula holds at most 64 terms" {
+    assert malformed(repeated_sum(32)) == .None
+    assert malformed(repeated_sum(33)) == .Some(.TooManyTerms)
+}
+
+test "a name without a range or a value is refused" {
+    assert unsafety("a + b", [spanning("a", "0", "1")?])? == .Some(.UnknownName(named("b")?))
+    assert unsafety("a / b", [spanning("a", "0", "1")?])? == .Some(.UnknownName(named("b")?))
+    assert failure("a + b", [given("a", "1")?])? == .Some(.UnknownName(named("b")?))
+}
+
+test "a divisor that is not positive is refused" {
+    let zero = [spanning("a", "1", "9")?, spanning("b", "0", "9")?]
+    assert unsafety("a / b", zero)? == .Some(.NonPositiveDivisor(named("b")?))
+    let negative = [spanning("a", "1", "9")?, spanning("b", "-3", "9")?]
+    assert unsafety("a / b", negative)? == .Some(.NonPositiveDivisor(named("b")?))
+    assert unsafety("a * b", negative)? == .None
+    assert failure("a / b", [given("a", "1")?, given("b", "0")?])? == .Some(.NonPositiveDivisor(named("b")?))
+    assert failure("a / b", [given("a", "1")?, given("b", "-2")?])? == .Some(.NonPositiveDivisor(named("b")?))
+}
+
+test "rounding takes the nearest integer and moves a half away from zero" {
+    let values = [
+        given("two", "2")?,
+        given("three", "3")?,
+        given("five", "5")?,
+        given("seven", "7")?,
+        given("eight", "8")?,
+        given("minus-five", "-5")?,
+        given("minus-seven", "-7")?,
+        given("minus-eight", "-8")?,
+    ]
+    assert computed("seven / three", values)? == amount("2")?
+    assert computed("five / two", values)? == amount("3")?
+    assert computed("eight / three", values)? == amount("3")?
+    assert computed("minus-seven / three", values)? == amount("-2")?
+    assert computed("minus-five / two", values)? == amount("-3")?
+    assert computed("minus-eight / three", values)? == amount("-3")?
+    assert computed("two / three - three / three", values)? == amount("0")?
+}
+
+test "fractions are kept until the final rounding" {
+    let values = [given("one", "1")?, given("three", "3")?]
+    assert computed("one / three + one / three + one / three", values)? == amount("1")?
+}
+
+test "an overflow while computing is a failure and not a trap" {
+    let most = "9007199254740991"
+    let values = [given("a", most)?, given("b", most)?, given("one", "1")?]
+    assert failure("a * b", values)? == .Some(.TooLarge)
+    assert failure("a + one", values)? == .Some(.TooLarge)
+    assert failure("a / b + a / b", values)? == .Some(.TooLarge)
+    assert failure("a - b", values)? == .None
+}
+
+test "a range check counts a subtraction as an addition" {
+    let ranges = [
+        spanning("a", "0", "1099511627776")?,
+        spanning("b", "0", "1099511627776")?,
+        spanning("c", "0", "1048576")?,
+    ]
+    assert unsafety("(a - b) * c", ranges)? == .Some(.TooLarge)
+    let edge = [given("a", "1099511627776")?, given("b", "0")?, given("c", "1048576")?]
+    assert failure("(a - b) * c", edge)? == .Some(.TooLarge)
+}
+
+test "a range check uses the larger magnitude of both ends" {
+    let ranges = [spanning("a", "-1099511627776", "1")?, spanning("c", "0", "1048576")?]
+    assert unsafety("a * c", ranges)? == .Some(.TooLarge)
+}
+
+test "a range check covers the products inside sums and the values used for rounding" {
+    let half = "4503599627370495"
+    assert unsafety("a", [spanning("a", "0", half)?])? == .None
+    assert unsafety("a", [spanning("a", "0", "4503599627370496")?])? == .Some(.TooLarge)
+    let divided = [spanning("a", "0", "1")?, spanning("b", "1", "4503599627370495")?]
+    assert unsafety("a / b", divided)? == .None
+    let wide = [spanning("a", "0", "1")?, spanning("b", "1", "4503599627370496")?]
+    assert unsafety("a / b", wide)? == .Some(.TooLarge)
+    let cross = [
+        spanning("a", "0", "1073741824")?,
+        spanning("b", "1", "1048576")?,
+        spanning("c", "0", "1")?,
+    ]
+    assert unsafety("a * b / b", cross)? == .None
+    assert unsafety("c / b", cross)? == .None
+    assert unsafety("a * b / b + c / b", cross)? == .Some(.TooLarge)
+}
+
+test "a formula that passes the range check computes at every combination of the ends" {
+    let text = "(a - b) * c / d + a / d - b"
+    let ends = [["-1000000", "1000000"], ["-7", "900000"], ["-3", "1000"], ["1", "1000"]]
+    let ranges = [
+        spanning("a", ends[0][0], ends[0][1])?,
+        spanning("b", ends[1][0], ends[1][1])?,
+        spanning("c", ends[2][0], ends[2][1])?,
+        spanning("d", ends[3][0], ends[3][1])?,
+    ]
+    assert unsafety(text, ranges)? == .None
+    for i in 0..2 {
+        for j in 0..2 {
+            for k in 0..2 {
+                for l in 0..2 {
+                    let values = [
+                        given("a", ends[0][i])?,
+                        given("b", ends[1][j])?,
+                        given("c", ends[2][k])?,
+                        given("d", ends[3][l])?,
+                    ]
+                    assert failure(text, values)? == .None
+                }
+            }
+        }
+    }
+}

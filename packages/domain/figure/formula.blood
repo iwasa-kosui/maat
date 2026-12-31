@@ -1,0 +1,391 @@
+namespace maat.figure
+
+priv const MAX_TERMS: u64 = 64
+priv const SAFE_INTEGER: i64 = 9007199254740991
+
+@derive(Copy, std.Eq, std.Show)
+pub struct InvalidQuantity {}
+
+@derive(Copy, std.Eq, std.Show)
+pub struct Quantity { priv value: i64 }
+
+pub fn Quantity.parse(raw: str) -> Quantity fails { InvalidQuantity } {
+    let value = std.num.parse_i64(raw) catch { _bad => fail InvalidQuantity {} }
+    if value > SAFE_INTEGER || value < -SAFE_INTEGER { fail InvalidQuantity {} }
+    Quantity { value }
+}
+
+@derive(Copy, std.Eq, std.Show)
+pub struct InvalidQuantityName {}
+
+@derive(std.Eq, std.Ord, std.Show)
+pub struct QuantityName { priv slug: maat.core.Slug }
+
+pub fn QuantityName.parse(raw: str) -> QuantityName fails { InvalidQuantityName } {
+    let slug = maat.core.Slug.parse(raw) catch { _bad => fail InvalidQuantityName {} }
+    if is_numeral(raw) { fail InvalidQuantityName {} }
+    QuantityName { slug }
+}
+
+@derive(std.Eq, std.Show)
+pub struct QuantityValue {
+    priv name: QuantityName
+    priv value: Quantity
+}
+
+pub fn QuantityValue.new(move name: QuantityName, value: Quantity) -> QuantityValue {
+    QuantityValue { name, value }
+}
+
+@derive(std.Eq, std.Show)
+pub struct QuantityRange {
+    priv name: QuantityName
+    priv least: Quantity
+    priv most: Quantity
+}
+
+pub fn QuantityRange.new(move name: QuantityName, least: Quantity, most: Quantity) -> QuantityRange {
+    QuantityRange { name, least, most }
+}
+
+@derive(Copy, std.Eq, std.Show)
+pub enum Rounding {
+    Nearest,
+}
+
+@derive(std.Eq, std.Show)
+pub enum Term {
+    Load(QuantityName),
+    Add,
+    Sub,
+    Mul,
+    Div,
+}
+
+@derive(std.Eq, std.Show)
+pub struct Formula { priv terms: Vec<Term> }
+
+@derive(Copy, std.Eq, std.Show)
+pub enum MalformedFormula {
+    Empty,
+    NumberLiteral,
+    UnaryMinus,
+    UnmatchedParenthesis,
+    MissingOperand,
+    MissingOperator,
+    MissingSpace,
+    InvalidName,
+    CompoundDivisor,
+    TooManyTerms,
+}
+
+@derive(std.Eq, std.Show)
+pub enum FormulaFault {
+    UnknownName(QuantityName),
+    NonPositiveDivisor(QuantityName),
+    TooLarge,
+}
+
+pub fn Formula.parse(raw: str) -> Formula fails { MalformedFormula } {
+    let pieces = split_formula(raw)
+    let terms: Vec<Term> = []
+    let pending: Vec<Pending> = []
+    let wants_operand = true
+    for at in 0..pieces.len() {
+        match pieces[at] {
+            .Space => (),
+            .Open => {
+                if !wants_operand { fail .MissingOperator }
+                if pending.len() > 0 && pending[pending.len() - 1] is .Operator(.Div) { fail .CompoundDivisor }
+                pending.push(.Group)
+            },
+            .Close => {
+                if wants_operand {
+                    if pending.contains(.Group) { fail .MissingOperand }
+                    fail .UnmatchedParenthesis
+                }
+                close_group(mut terms, mut pending)?
+            },
+            .Word(word) => {
+                if wants_operand {
+                    append_term(mut terms, operand_term(word)?)?
+                    wants_operand = false
+                } else {
+                    let operator = operator_term(word)?
+                    if !is_spaced(pieces, at) { fail .MissingSpace }
+                    shift_operator(mut terms, mut pending, move operator)?
+                    wants_operand = true
+                }
+            },
+        }
+    }
+    if wants_operand {
+        if terms.is_empty() && pending.is_empty() { fail .Empty }
+        fail .MissingOperand
+    }
+    while pending.len() > 0 {
+        let top = pending.pop() catch { _none => fail MalformedFormula.UnmatchedParenthesis }
+        match move top {
+            .Group => fail .UnmatchedParenthesis,
+            .Operator(term) => append_term(mut terms, move term)?,
+        }
+    }
+    Formula { terms }
+}
+
+pub fn Formula.references(formula: Formula) -> Vec<QuantityName> {
+    let found: Vec<QuantityName> = []
+    for term in formula.terms {
+        if term is .Load(name) && !found.contains(name) { found.push(name.clone()) }
+    }
+    found
+}
+
+pub fn Formula.validate(formula: Formula, ranges: [QuantityRange]) fails { FormulaFault } {
+    let magnitudes: Vec<QuantityValue> = []
+    for at in 0..formula.terms.len() {
+        match formula.terms[at] {
+            .Load(name) => {
+                let range = range_index(ranges, name)?
+                let widest = std.num.max(ranges[range].least.value.abs(), ranges[range].most.value.abs())
+                magnitudes.push(QuantityValue { name: name.clone(), value: Quantity { value: widest } })
+            },
+            .Div => {
+                if formula.terms[at - 1] is .Load(divisor) {
+                    let range = range_index(ranges, divisor)?
+                    if ranges[range].least.value <= 0 { fail .NonPositiveDivisor(divisor.clone()) }
+                }
+            },
+            _ => (),
+        }
+    }
+    let bound = fraction_of(formula, magnitudes, .AsAddition)?
+    let _ = exact_product(bound.denominator, 2)?
+    let _ = exact_sum(exact_product(bound.numerator, 2)?, bound.denominator)?
+}
+
+pub fn Formula.evaluate(formula: Formula, values: [QuantityValue], rounding: Rounding) -> Quantity fails { FormulaFault } {
+    let exact = fraction_of(formula, values, .AsWritten)?
+    match rounding {
+        .Nearest => nearest(exact)?,
+    }
+}
+
+priv enum Piece {
+    Space,
+    Open,
+    Close,
+    Word(str),
+}
+
+@derive(std.Eq)
+priv enum Pending {
+    Group,
+    Operator(Term),
+}
+
+@derive(Copy)
+priv enum Subtraction {
+    AsWritten,
+    AsAddition,
+}
+
+@derive(Copy)
+priv struct Fraction {
+    numerator: i64
+    denominator: i64
+}
+
+priv fn split_formula(raw: str) -> Vec<Piece> {
+    let pieces: Vec<Piece> = []
+    let word = ""
+    for c in raw.chars() {
+        if c == ' ' || c == '\t' || c == '\r' || c == '\n' {
+            end_word(mut pieces, mut word)
+            pieces.push(.Space)
+        } else if c == '(' {
+            end_word(mut pieces, mut word)
+            pieces.push(.Open)
+        } else if c == ')' {
+            end_word(mut pieces, mut word)
+            pieces.push(.Close)
+        } else {
+            std.text.push_scalar(mut word, c)
+        }
+    }
+    end_word(mut pieces, mut word)
+    pieces
+}
+
+priv fn end_word(mut pieces: Vec<Piece>, mut word: str) {
+    if !word.is_empty() { pieces.push(.Word(std.mem.take(mut word))) }
+}
+
+priv fn is_numeral(word: str) -> bool {
+    for c in word.chars() {
+        if !((c >= '0' && c <= '9') || c == '.' || c == ',' || c == '_' || c == '-') { return false }
+    }
+    true
+}
+
+priv fn holds_operator(word: str) -> bool {
+    word.contains("+") || word.contains("*") || word.contains("/")
+}
+
+priv fn operand_term(word: str) -> Term fails { MalformedFormula } {
+    if word.starts_with("-") { fail .UnaryMinus }
+    if word == "+" || word == "*" || word == "/" { fail .MissingOperand }
+    if is_numeral(word) { fail .NumberLiteral }
+    if holds_operator(word) || word.ends_with("-") { fail .MissingSpace }
+    let name = QuantityName.parse(word) catch { _bad => fail MalformedFormula.InvalidName }
+    .Load(name)
+}
+
+priv fn operator_term(word: str) -> Term fails { MalformedFormula } {
+    if word == "+" { return .Add }
+    if word == "-" { return .Sub }
+    if word == "*" { return .Mul }
+    if word == "/" { return .Div }
+    if word.starts_with("-") || holds_operator(word) { fail .MissingSpace }
+    if is_numeral(word) { fail .NumberLiteral }
+    fail .MissingOperator
+}
+
+priv fn is_spaced(pieces: Vec<Piece>, at: u64) -> bool {
+    at > 0 && pieces[at - 1] is .Space && (at + 1 == pieces.len() || pieces[at + 1] is .Space | .Close)
+}
+
+priv fn precedence(term: Term) -> u64 {
+    match term {
+        .Mul | .Div => 2,
+        _ => 1,
+    }
+}
+
+priv fn append_term(mut terms: Vec<Term>, move term: Term) fails { MalformedFormula } {
+    if terms.len() >= MAX_TERMS { fail .TooManyTerms }
+    terms.push(term)
+}
+
+priv fn shift_operator(mut terms: Vec<Term>, mut pending: Vec<Pending>, move operator: Term) fails { MalformedFormula } {
+    let strength = precedence(operator)
+    while pending.len() > 0 {
+        let top = pending.pop() catch { _none => fail MalformedFormula.MissingOperand }
+        match move top {
+            .Group => {
+                pending.push(.Group)
+                break
+            },
+            .Operator(term) => {
+                if precedence(term) < strength {
+                    pending.push(.Operator(term))
+                    break
+                }
+                append_term(mut terms, move term)?
+            },
+        }
+    }
+    pending.push(.Operator(operator))
+}
+
+priv fn close_group(mut terms: Vec<Term>, mut pending: Vec<Pending>) fails { MalformedFormula } {
+    loop {
+        let top = pending.pop() catch { _none => fail MalformedFormula.UnmatchedParenthesis }
+        match move top {
+            .Group => break,
+            .Operator(term) => append_term(mut terms, move term)?,
+        }
+    }
+}
+
+priv fn range_index(ranges: [QuantityRange], name: QuantityName) -> u64 fails { FormulaFault } {
+    for at in 0..ranges.len() {
+        if ranges[at].name == name { return at }
+    }
+    fail .UnknownName(name.clone())
+}
+
+priv fn value_of(values: [QuantityValue], name: QuantityName) -> i64 fails { FormulaFault } {
+    for entry in values {
+        if entry.name == name { return entry.value.value }
+    }
+    fail .UnknownName(name.clone())
+}
+
+priv fn within_safe_integer(value: i64) -> i64 fails { FormulaFault } {
+    if value > SAFE_INTEGER || value < -SAFE_INTEGER { fail .TooLarge }
+    value
+}
+
+priv fn exact_sum(a: i64, b: i64) -> i64 fails { FormulaFault } {
+    let sum = std.i64.checked_add(a, b) catch { _over => fail FormulaFault.TooLarge }
+    within_safe_integer(sum)?
+}
+
+priv fn exact_difference(a: i64, b: i64) -> i64 fails { FormulaFault } {
+    let difference = std.i64.checked_sub(a, b) catch { _over => fail FormulaFault.TooLarge }
+    within_safe_integer(difference)?
+}
+
+priv fn exact_product(a: i64, b: i64) -> i64 fails { FormulaFault } {
+    let product = std.i64.checked_mul(a, b) catch { _over => fail FormulaFault.TooLarge }
+    within_safe_integer(product)?
+}
+
+priv fn fraction_of(formula: Formula, values: [QuantityValue], subtraction: Subtraction) -> Fraction fails { FormulaFault } {
+    let stack: Vec<Fraction> = []
+    for at in 0..formula.terms.len() {
+        match formula.terms[at] {
+            .Load(name) => stack.push(Fraction { numerator: value_of(values, name)?, denominator: 1 }),
+            .Add => combine_sum(mut stack, .AsAddition)?,
+            .Sub => combine_sum(mut stack, subtraction)?,
+            .Mul => {
+                let right = take_fraction(mut stack)
+                let left = take_fraction(mut stack)
+                stack.push(Fraction {
+                    numerator: exact_product(left.numerator, right.numerator)?,
+                    denominator: exact_product(left.denominator, right.denominator)?,
+                })
+            },
+            .Div => {
+                let right = take_fraction(mut stack)
+                let left = take_fraction(mut stack)
+                if right.numerator <= 0 {
+                    if formula.terms[at - 1] is .Load(divisor) { fail .NonPositiveDivisor(divisor.clone()) }
+                }
+                stack.push(Fraction {
+                    numerator: left.numerator,
+                    denominator: exact_product(left.denominator, right.numerator)?,
+                })
+            },
+        }
+    }
+    take_fraction(mut stack)
+}
+
+priv fn take_fraction(mut stack: Vec<Fraction>) -> Fraction {
+    let top = stack[stack.len() - 1]
+    stack.truncate(stack.len() - 1)
+    top
+}
+
+priv fn combine_sum(mut stack: Vec<Fraction>, subtraction: Subtraction) fails { FormulaFault } {
+    let right = take_fraction(mut stack)
+    let left = take_fraction(mut stack)
+    let first = exact_product(left.numerator, right.denominator)?
+    let second = exact_product(right.numerator, left.denominator)?
+    let numerator = match subtraction {
+        .AsWritten => exact_difference(first, second)?,
+        .AsAddition => exact_sum(first, second)?,
+    }
+    stack.push(Fraction { numerator, denominator: exact_product(left.denominator, right.denominator)? })
+}
+
+priv fn nearest(exact: Fraction) -> Quantity fails { FormulaFault } {
+    let quotient = std.i64.checked_div(exact.numerator, exact.denominator) catch { _bad => fail FormulaFault.TooLarge }
+    let remainder = std.i64.checked_rem(exact.numerator, exact.denominator) catch { _bad => fail FormulaFault.TooLarge }
+    let part = remainder.abs()
+    if part < exact_difference(exact.denominator, part)? { return Quantity { value: quotient } }
+    let away: i64 = if exact.numerator < 0 { -1 } else { 1 }
+    Quantity { value: exact_sum(quotient, away)? }
+}
