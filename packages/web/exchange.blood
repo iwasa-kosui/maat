@@ -265,22 +265,24 @@ priv fn submit(site: Site, body: str) -> http.Outcome
         maat.core.ResponderBusy { answering } => fail responder_busy(conversation, answering.clone()),
     }
     maat.app.HostedTurns.rearm()
-    let found = ChatDesk.answer_posed(answered)
-    if found.target == .Changed {
-        ChatDesk.release()
-        fail refusal(409, "question-changed", "回答先の論点が変わったため、送信していません")
+    let received = try ChatDesk.reception(answered, conversation)
+    let reception = match move received {
+        .Ok(found) => found,
+        .Err(refused) => {
+            ChatDesk.release()
+            fail answer_refusal(refused)
+        },
     }
     // 画面が別のセッションの論点に答えている場合だけ、その論点をチャット履歴に残す
-    if found.question is .Some(posed) {
-        let recorded = try maat.app.record_question(conversation, posed.0, posed.1)
-        if move recorded is .Err(error) {
-            ChatDesk.release()
-            fail app_refusal(error)
-        }
+    let recorded = try record_posed(conversation, reception)
+    if move recorded is .Err(error) {
+        ChatDesk.release()
+        fail app_refusal(error)
     }
     let heard = try maat.app.hear(conversation, text)
     match move heard {
         .Ok(prompt) => {
+            if answered is .Some(id) { ChatDesk.answered(id) }
             ChatDesk.submit(prompt)
             announce("started", std.json.encode(WireDone { conversation: conversation.key().as_str().to_owned() }))
         },
@@ -290,6 +292,33 @@ priv fn submit(site: Site, body: str) -> http.Outcome
         },
     }
     .Reply(json_reply(202, "{}"))
+}
+
+priv fn record_posed(conversation: maat.core.ConversationId, reception: maat.workspace.Reception)
+    needs { ChatDesk, maat.app.AgentDesk, maat.app.ConversationStore, maat.app.TurnStore, maat.app.Backoff, maat.app.Identifiers, maat.app.Timekeeper }
+    fails { maat.app.AppError }
+{
+    match reception {
+        .Utterance | .Recorded => {},
+        .Unrecorded(content) => {
+            let message = maat.app.say(conversation, .Agent, content.words().clone())?
+            if saved_words(message.id().as_str().to_owned()) is .Some(words) {
+                ChatDesk.said(content.id().clone(), conversation, words)
+            }
+            keep_posed(conversation, content, message.id().to_owned())?
+        },
+        .Said { content, words } => {
+            keep_posed(conversation, content, maat.app.MessageId.from_str(words.key().as_str().to_owned()))?
+        },
+    }
+}
+
+priv fn keep_posed(conversation: maat.core.ConversationId, content: maat.workspace.PosedContent, message: maat.app.MessageId)
+    needs { ChatDesk, maat.app.AgentDesk, maat.app.ConversationStore, maat.app.TurnStore, maat.app.Backoff }
+    fails { maat.app.AppError }
+{
+    maat.app.keep_question(conversation, message, content.asked().clone())?
+    ChatDesk.recorded(content.id().clone(), conversation)
 }
 
 priv fn rendered_view(asked: ViewQuery) -> WireView

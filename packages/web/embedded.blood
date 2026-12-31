@@ -10,10 +10,23 @@ priv struct WireOutcome {
 }
 
 @derive(std.Json)
-priv struct WireDesk {
+priv struct WireSavedWords {
+    conversation: str
+    message: str
+}
+
+@derive(std.Json)
+priv struct WirePosed {
+    id: str
+    asked: str
     words: str
-    asked: Option<str>
-    posed: Option<str>
+    said: Option<WireSavedWords>
+    recorded: Option<str>
+}
+
+@derive(std.Json)
+priv struct WireDesk {
+    posed: Option<WirePosed>
     pending: Option<str>
     answering: str
     draft: str
@@ -24,10 +37,6 @@ priv struct WireDesk {
 }
 
 priv fn packed_desk(state: ChatState) -> str {
-    let asked: Option<str> = .None
-    if state.posed.asked is .Some(found) { asked = .Some(maat.storage.pack_asked(found)) }
-    let posed: Option<str> = .None
-    if state.posed.id is .Some(found) { posed = .Some(found.key().as_str().to_owned()) }
     let pending: Option<str> = .None
     if state.pending is .Some(prompt) { pending = .Some(maat.storage.pack_message(prompt)) }
     let outcomes: Vec<WireOutcome> = [
@@ -35,9 +44,7 @@ priv fn packed_desk(state: ChatState) -> str {
         for o in state.outcomes
     ]
     std.json.encode(WireDesk {
-        words: state.posed.words.clone(),
-        asked,
-        posed,
+        posed: packed_posed(state.posed),
         pending,
         answering: answering_word(state.responding),
         draft: state.draft.clone(),
@@ -45,6 +52,23 @@ priv fn packed_desk(state: ChatState) -> str {
         fragments: state.fragments,
         unrecorded: state.unrecorded.clone(),
         outcomes,
+    })
+}
+
+priv fn packed_posed(question: maat.workspace.PosedQuestion) -> Option<WirePosed> {
+    let .Some(content) = question.content() else { return .None }
+    let said: Option<WireSavedWords> = .None
+    if question is .Said { conversation, words, .. } {
+        said = .Some(WireSavedWords { conversation: conversation.key().as_str().to_owned(), message: words.key().as_str().to_owned() })
+    }
+    let recorded: Option<str> = .None
+    if question is .Recorded { conversation, .. } { recorded = .Some(conversation.key().as_str().to_owned()) }
+    .Some(WirePosed {
+        id: content.id().key().as_str().to_owned(),
+        asked: maat.storage.pack_asked(content.asked()),
+        words: content.words().as_str().to_owned(),
+        said,
+        recorded,
     })
 }
 
@@ -60,13 +84,35 @@ priv fn stored_posed(raw: str) -> Option<maat.workspace.PosedId> {
     .Some(maat.workspace.PosedId.of(move key))
 }
 
+priv fn saved_words(raw: str) -> Option<maat.workspace.SavedWords> {
+    let parsed = try maat.core.Slug.parse(raw)
+    let .Some(key) = (move parsed).ok() else { return .None }
+    .Some(maat.workspace.SavedWords.of(move key))
+}
+
+priv fn unpacked_posed(wire: Option<WirePosed>) -> maat.workspace.PosedQuestion {
+    let absent = maat.workspace.PosedQuestion.absent()
+    let .Some(found) = wire else { return absent }
+    let .Some(id) = stored_posed(found.id) else { return absent }
+    let .Some(asked) = maat.storage.unpack_asked(found.asked) else { return absent }
+    let parsed = try maat.core.Prose.parse(found.words)
+    let .Some(words) = (move parsed).ok() else { return absent }
+    let offered = absent.offer(id.clone(), asked.clone(), words.clone())
+    if found.said is .Some(kept) {
+        let .Some(conversation) = stored_conversation(kept.conversation) else { return absent }
+        let .Some(message) = saved_words(kept.message) else { return absent }
+        return offered.say(id, conversation.clone(), message.clone())
+    }
+    let .Some(raw) = found.recorded else { return offered }
+    let .Some(conversation) = stored_conversation(raw) else { return absent }
+    offered.record(id, conversation.clone())
+}
+
 priv fn unpacked_desk(saved: str) -> ChatState {
     let decoded = try std.json.decode<WireDesk>(saved)
     let .Some(wire) = (move decoded).ok() else { return empty_desk() }
     let state = empty_desk()
-    state.posed.words = wire.words.clone()
-    if wire.asked is .Some(line) { state.posed.asked = maat.storage.unpack_asked(line) }
-    if wire.posed is .Some(raw) { state.posed.id = stored_posed(raw) }
+    state.posed = unpacked_posed(wire.posed)
     if wire.pending is .Some(line) { state.pending = maat.storage.unpack_message(line) }
     if stored_conversation(wire.answering) is .Some(conversation) {
         let claimed = try state.responding.clone().claim(conversation.clone())
