@@ -1,0 +1,299 @@
+namespace maat.diagram
+
+priv fn fx_flow_node(id: str, shape: DataflowShape, text: str) -> DataflowNode fails { DiagramError } {
+    DataflowNode { id: NodeId.new(id)?, shape, label: Label.new(text)?, basis: .Grounded }
+}
+
+priv fn fx_flow(id: str, from: str, to: str, data: str) -> DataflowLine fails { DiagramError } {
+    DataflowLine { id: EdgeId.new(id)?, from: NodeId.new(from)?, to: NodeId.new(to)?, data: Label.new(data)?, basis: .Grounded }
+}
+
+priv fn fx_link_case(api: bool) -> DataflowCase fails { DiagramError } {
+    let case = DataflowCase {
+        nodes: [fx_flow_node("claims", .Store, "経費申請")?, fx_flow_node("journal", .Process, "仕訳を作成")?],
+        lines: [fx_flow("read", "claims", "journal", "確認済みの申請")?],
+    }
+    if api {
+        case.nodes.push(fx_flow_node("send", .Process, "仕訳を送信")?)
+        case.nodes.push(fx_flow_node("software", .External, "会計ソフト")?)
+        case.lines.push(fx_flow("pass", "journal", "send", "仕訳データ")?)
+        case.lines.push(fx_flow("ask", "send", "software", "仕訳の登録要求")?)
+        case.lines.push(fx_flow("answer", "software", "send", "登録結果")?)
+    } else {
+        case.nodes.push(fx_flow_node("export", .Process, "CSVを出力")?)
+        case.nodes.push(fx_flow_node("accountant", .External, "経理")?)
+        case.lines.push(fx_flow("pass", "journal", "export", "仕訳データ")?)
+        case.lines.push(fx_flow("hand", "export", "accountant", "仕訳のCSV")?)
+    }
+    case
+}
+
+priv fn fx_linking(shown: u64) -> DataflowDiagram fails { DiagramError } {
+    DataflowDiagram { cases: [fx_link_case(false)?, fx_link_case(true)?], shown, focus: [] }
+}
+
+priv fn line_of(layout: FigureLayout, key: str) -> Vec<Point> {
+    for stroke in layout.strokes {
+        if stroke.key == key { return stroke.points.clone() }
+    }
+    []
+}
+
+test "switching the option of a data flow diagram keeps the common elements in place" {
+    for width in widths()? {
+        let csv = DataflowDiagram.layout(fx_linking(0)?, width)?
+        let api = DataflowDiagram.layout(fx_linking(1)?, width)?
+        assert figure_clean(csv)
+        assert figure_clean(api)
+        for key in ["claims", "journal"] {
+            assert box_of(csv, .Card, key) == box_of(api, .Card, key)
+        }
+        assert line_of(csv, "read") == line_of(api, "read")
+        assert line_of(csv, "read").len() >= 2
+        assert line_of(csv, "ask").is_empty()
+        assert box_of(csv, .Card, "export") == box_of(api, .Card, "send")
+        assert csv.canvas.width == api.canvas.width
+    }
+}
+
+test "a round trip is drawn as two lines with their own names" {
+    let layout = DataflowDiagram.layout(fx_linking(1)?, FigureWidth.new(760)?)?
+    let going = line_of(layout, "ask")
+    let coming = line_of(layout, "answer")
+    assert going[0].y != coming[coming.len() - 1].y
+    assert shows(layout, "仕訳の登録要求")
+    assert shows(layout, "登録結果")
+    let svg = drawn_svg(layout)?
+    assert svg.contains("データの流れ「登録結果」: 会計ソフト から 仕訳を送信")
+}
+
+test "a data flow diagram marks what varies and keeps the focus" {
+    let diagram = fx_linking(1)?
+    diagram.changed = [NodeId.new("send")?, NodeId.new("ask")?]
+    diagram.focus = [NodeId.new("send")?]
+    let svg = drawn_svg(DataflowDiagram.layout(diagram, FigureWidth.new(760)?)?)?
+    assert svg.contains("class=\"mt-changed-pane")
+    assert svg.contains("class=\"mt-changed-flow\"")
+    assert svg.contains("class=\"mt-focus-ring\"")
+    assert svg.contains("処理: 仕訳を送信（注目）（案によって変わる）")
+    assert svg.contains("案によって変わる箇所")
+    let plain = drawn_svg(DataflowDiagram.layout(fx_linking(1)?, FigureWidth.new(760)?)?)?
+    assert !plain.contains("class=\"mt-changed-flow")
+    assert !plain.contains("案によって変わる")
+}
+
+test "a line that bypasses every process is drawn as a warning" {
+    let case = fx_link_case(false)?
+    case.lines.push(fx_flow("direct", "accountant", "claims", "修正した申請")?)
+    case.nodes.push(fx_flow_node("vendor", .External, "取引先")?)
+    case.nodes.push(fx_flow_node("payer", .External, "社員")?)
+    case.lines.push(fx_flow("receipt", "vendor", "payer", "領収書")?)
+    let diagram = DataflowDiagram { cases: [case], shown: 0, focus: [], bypassing: [NodeId.new("direct")?, NodeId.new("receipt")?] }
+    for width in widths()? {
+        let layout = DataflowDiagram.layout(diagram, width)?
+        assert figure_clean(layout)
+        assert drawn_svg(layout)?.contains("class=\"mt-warn-edge")
+        assert shows(layout, "処理を通らないデータの流れ")
+    }
+}
+
+priv fn fx_renamed(from: DataflowShape, to: DataflowShape, first: str, second: str) -> DataflowDiagram fails { DiagramError } {
+    let cases: Vec<DataflowCase> = []
+    for name in [first.clone(), second.clone()] {
+        cases.push(DataflowCase {
+            nodes: [fx_flow_node("a", from, "受け付ける")?, fx_flow_node("b", to, "記録する")?],
+            lines: [fx_flow("f", "a", "b", name)?],
+        })
+    }
+    DataflowDiagram { cases, shown: 0, focus: [] }
+}
+
+priv fn name_gap(layout: FigureLayout, key: str) -> i64 {
+    let nearest: i64 = 1000
+    let points = line_of(layout, key)
+    for text in layout.texts {
+        if text.key != key { continue }
+        let f = text.frame
+        for k in 1..points.len() {
+            let a = points[k - 1]
+            let b = points[k]
+            let across = std.num.max(f.x.value - std.num.max(a.x.value, b.x.value), std.num.min(a.x.value, b.x.value) - f.x.value - f.width.value)
+            let down = std.num.max(f.y.value - std.num.max(a.y.value, b.y.value), std.num.min(a.y.value, b.y.value) - f.y.value - f.height.value)
+            nearest = std.num.min(nearest, std.num.max(across, down))
+        }
+    }
+    nearest
+}
+
+priv fn names_sit_by_their_lines(diagram: DataflowDiagram) -> bool fails { DiagramError } {
+    for width in widths()? {
+        for shown in 0..diagram.cases.len() {
+            let layout = DataflowDiagram.layout(DataflowDiagram { cases: diagram.cases.clone(), shown, focus: [] }, width)?
+            if !figure_clean(layout) { return false }
+            let gap = name_gap(layout, "f")
+            if gap < 0 || gap > 8 { return false }
+        }
+    }
+    true
+}
+
+test "a name that differs between options stays by its horizontal line" {
+    assert names_sit_by_their_lines(fx_renamed(.External, .Process, "申請", "確認が終わった経費の申請の内容")?)?
+}
+
+test "a name that differs between options stays by its vertical line" {
+    assert names_sit_by_their_lines(fx_renamed(.Process, .Process, "申請", "確認が終わった経費の申請の内容")?)?
+    assert names_sit_by_their_lines(fx_renamed(.Process, .Process, "確認済みの経費申請の一覧", "承認済みの申請書")?)?
+}
+
+test "a name that folds into more lines than a longer one stays off its line" {
+    assert names_sit_by_their_lines(fx_renamed(.External, .Process, "承認\n差戻\n取消", "確認が終わった申請")?)?
+    assert names_sit_by_their_lines(fx_renamed(.Process, .Process, "承認\n差戻\n取消", "確認が終わった申請")?)?
+}
+
+priv fn fx_gathering(shape: DataflowShape, processes: u64, lines: u64, mixed: bool) -> DataflowDiagram fails { DiagramError } {
+    let case = DataflowCase { nodes: [fx_flow_node("hub", shape, "経費申請")?], lines: [] }
+    for i in 0..processes { case.nodes.push(fx_flow_node("p$i", .Process, "処理$i")?) }
+    for i in 0..lines {
+        let process: str = "p${i % processes}"
+        if mixed && i % 2 == 1 {
+            case.lines.push(fx_flow("f$i", "hub", process, "値$i")?)
+        } else {
+            case.lines.push(fx_flow("f$i", process, "hub", "値$i")?)
+        }
+    }
+    DataflowDiagram { cases: [case], shown: 0, focus: [] }
+}
+
+priv fn ends_on(layout: FigureLayout, frame: Frame) -> Vec<i64> {
+    let found: Vec<i64> = []
+    for stroke in layout.strokes {
+        for point in [stroke.points[0], stroke.points[stroke.points.len() - 1]] {
+            let x = point.x.value
+            let y = point.y.value
+            if x != frame.x.value && x != frame.x.value + frame.width.value { continue }
+            if y >= frame.y.value && y <= frame.y.value + frame.height.value { found.push(y) }
+        }
+    }
+    found
+}
+
+priv fn ends_apart(ends: Vec<i64>) -> bool {
+    for i in 0..ends.len() {
+        for j in i + 1..ends.len() {
+            if dist(ends[i], ends[j]) < 12 { return false }
+        }
+    }
+    true
+}
+
+priv fn spans_cross(a: i64, b: i64, c: i64, d: i64) -> bool {
+    std.num.max(std.num.min(a, b), std.num.min(c, d)) < std.num.min(std.num.max(a, b), std.num.max(c, d))
+}
+
+priv fn collinear(a: Point, b: Point, c: Point, d: Point) -> bool {
+    let flat = a.y == b.y && c.y == d.y && dist(a.y.value, c.y.value) < 3
+        && spans_cross(a.x.value, b.x.value, c.x.value, d.x.value)
+    let upright = a.x == b.x && c.x == d.x && dist(a.x.value, c.x.value) < 3
+        && spans_cross(a.y.value, b.y.value, c.y.value, d.y.value)
+    flat || upright
+}
+
+priv fn runs_apart(layout: FigureLayout) -> bool {
+    let segments: Vec<(u64, Point, Point)> = []
+    for i in 0..layout.strokes.len() {
+        let points = layout.strokes[i].points.clone()
+        for k in 1..points.len() { segments.push((i, points[k - 1], points[k])) }
+    }
+    for i in 0..segments.len() {
+        for j in i + 1..segments.len() {
+            let first = segments[i]
+            let second = segments[j]
+            if first.0 != second.0 && collinear(first.1, first.2, second.1, second.2) { return false }
+        }
+    }
+    true
+}
+
+priv fn gathers_apart(diagram: DataflowDiagram) -> bool fails { DiagramError } {
+    for width in widths()? {
+        let layout = DataflowDiagram.layout(diagram, width)?
+        let ends = ends_on(layout, box_of(layout, .Card, "hub"))
+        if ends.len() != diagram.cases[0].lines.len() { return false }
+        if !ends_apart(ends) || !runs_apart(layout) || !figure_clean(layout) { return false }
+    }
+    true
+}
+
+test "the most lines gathering on one store keep their ends apart" {
+    assert gathers_apart(fx_gathering(.Store, MAX_DATAFLOW_NODES - 1, MAX_DATAFLOW_LINES, false)?)?
+}
+
+test "incoming and outgoing lines on one element keep their ends apart" {
+    assert gathers_apart(fx_gathering(.Store, 10, 20, true)?)?
+    assert gathers_apart(fx_gathering(.Store, MAX_DATAFLOW_NODES - 1, MAX_DATAFLOW_LINES, true)?)?
+    assert gathers_apart(fx_gathering(.External, MAX_DATAFLOW_NODES - 1, MAX_DATAFLOW_LINES, true)?)?
+}
+
+test "the spoken text of a data flow diagram names the lines that bypass every process" {
+    let case = fx_link_case(false)?
+    case.lines.push(fx_flow("direct", "accountant", "claims", "修正した申請")?)
+    let diagram = DataflowDiagram { cases: [case], shown: 0, focus: [], bypassing: [NodeId.new("direct")?] }
+    let svg = drawn_svg(DataflowDiagram.layout(diagram, FigureWidth.new(760)?)?)?
+    assert svg.contains("外部実体「経理」 から データの保存先「経費申請」 へ「修正した申請」（処理を通らない）")
+    assert !svg.contains("へ「仕訳データ」（処理を通らない）")
+}
+
+priv fn shuffled_dataflow(seed: u64, nodes: u64, lines: u64, cases: u64) -> DataflowDiagram fails { DiagramError } {
+    let shapes: [DataflowShape; 3] = [.External, .Process, .Store]
+    let state = (seed * 2654435761 + 12345) % 2147483648
+    let pool: Vec<DataflowNode> = []
+    for i in 0..nodes {
+        state = (state * 1103515245 + 12345) % 2147483648
+        let text = if state % 3 == 0 { "延長できるかどうかを確かめて結果を記録する" } else { "貸出" }
+        let shape: DataflowShape = if i < 3 { .Process } else { shapes[(state / 65536) % 3] }
+        pool.push(fx_flow_node("n$i", shape, text)?)
+    }
+    let drawn: Vec<DataflowCase> = []
+    for c in 0..cases {
+        let case = DataflowCase { nodes: [], lines: [] }
+        for i in 0..nodes {
+            if i % (cases + 1) != c { case.nodes.push(fx_flow_node("n$i", pool[i].shape, pool[i].label.text().to_owned())?) }
+        }
+        let count = case.nodes.len()
+        for i in 0..lines {
+            state = (state * 1103515245 + 12345) % 2147483648
+            let from = (state / 65536) % count
+            state = (state * 1103515245 + 12345) % 2147483648
+            let to = (state / 65536) % (count - 1)
+            if to >= from { to += 1 }
+            if case.nodes[from].shape != .Process && case.nodes[to].shape != .Process { continue }
+            let data = if i % 3 == 0 { "確認が終わった経費の申請の内容" } else { "申請" }
+            case.lines.push(fx_flow("f${c}x$i", case.nodes[from].id.text().to_owned(), case.nodes[to].id.text().to_owned(), data)?)
+        }
+        drawn.push(case)
+    }
+    DataflowDiagram { cases: drawn, shown: seed % cases, focus: [] }
+}
+
+test "shuffled data flow diagrams keep names off lines and shapes" {
+    for seed in 0..40u64 {
+        for width in widths()? {
+            assert figure_clean(DataflowDiagram.layout(shuffled_dataflow(seed, 9, 14, 1 + seed % 3)?, width)?)
+        }
+    }
+}
+
+test "a data flow diagram refuses broken references and too many elements" {
+    let unknown = DataflowDiagram {
+        cases: [DataflowCase { nodes: [fx_flow_node("a", .Process, "処理")?], lines: [fx_flow("f", "a", "b", "値")?] }],
+        shown: 0,
+        focus: [],
+    }
+    let .Some(found) = (try DataflowDiagram.layout(unknown, FigureWidth.new(760)?)).err() else { assert false; return }
+    let .UnknownEnd { .. } = found else { assert false; return }
+    let many = DataflowDiagram { cases: [DataflowCase { nodes: [], lines: [] }], shown: 0, focus: [] }
+    for i in 0..=MAX_DATAFLOW_NODES { many.cases[0].nodes.push(fx_flow_node("n$i", .Process, "処理")?) }
+    let .Some(crowded) = (try DataflowDiagram.layout(many, FigureWidth.new(760)?)).err() else { assert false; return }
+    let .TooMany { .. } = crowded else { assert false; return }
+}

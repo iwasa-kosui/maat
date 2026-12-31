@@ -1,0 +1,75 @@
+namespace maat.views
+
+priv const LINKED_CORE: str = "requirement close \"経費を会計に反映したい\" {\n}\n\nquestion link \"連携方法をどれにするか\" {\n  requirement close\n  option csv \"CSVの手渡し\"\n  option api \"API連携\"\n}\n"
+
+priv const LINKED: str = "figures\ndfd accounting \"会計への連携\" {\n  compare link\n  focus journal\n  process journal \"仕訳を作成\"\n  store claims \"経費申請\"\n  flow read claims journal \"確認済みの申請\"\n  variant csv {\n    external accountant \"経理\"\n    flow send journal accountant \"仕訳のCSV\"\n  }\n  variant api {\n    external software \"会計ソフト\"\n    flow register journal software \"仕訳の登録要求\"\n  }\n}\n"
+
+priv fn linked_workspace(figures: str) -> maat.workspace.Workspace fails { maat.workspace.SourceFault } {
+    let sources = maat.history.Sources.new(
+        maat.dsl.lexer.Source.from_str(LINKED_CORE),
+        maat.dsl.lexer.Source.from_str(""),
+        maat.dsl.lexer.Source.from_str(""),
+        maat.dsl.lexer.Source.from_str(figures),
+    )
+    let manuscript = maat.workspace.Manuscript.read(sources)?
+    manuscript.workspace().to_owned()
+}
+
+priv fn linked(option: Option<str>) -> FigureDrawing
+    fails { maat.workspace.SourceFault, maat.figure.InvalidFigureId, maat.core.InvalidId, maat.diagram.DiagramError, ViewError }
+{
+    let wanted: Option<maat.core.OptionId> = .None
+    if option is .Some(raw) { wanted = .Some(maat.core.OptionId.parse(raw)?) }
+    let prefix = maat.diagram.IdPrefix.new("figure")?
+    figure_drawing(linked_workspace(LINKED)?, maat.figure.FigureId.parse("accounting")?, [], wanted, 732, prefix)?
+}
+
+test "a data flow diagram draws the chosen option and highlights what varies" {
+    let csv = linked(.None)?
+    let .Some(comparison) = csv.comparison else { assert false; return }
+    assert comparison.shown.as_str() == "csv"
+    let svg = csv.svg.text()
+    assert svg.contains("データフロー図")
+    assert svg.contains("外部実体: 経理（仮説）（案によって変わる）")
+    assert svg.contains("処理: 仕訳を作成（仮説）（注目）")
+    assert svg.contains("データの流れ「仕訳のCSV」: 仕訳を作成 から 経理（仮説）（案によって変わる）")
+    assert svg.contains("class=\"mt-changed-pane")
+    assert svg.contains("class=\"mt-changed-flow")
+    assert !svg.contains("会計ソフト")
+    assert csv.absent == ["会計ソフト", "データの流れ「仕訳の登録要求」"]
+    let api = linked(.Some("api"))?
+    assert api.svg.text().contains("会計ソフト")
+    assert api.absent == ["経理", "データの流れ「仕訳のCSV」"]
+}
+
+test "the sizes the domain accepts match what a data flow diagram can draw" {
+    for (count, drawable) in [(maat.diagram.MAX_DATAFLOW_NODES, true), (maat.diagram.MAX_DATAFLOW_NODES + 1, false)] {
+        let text = "figures\ndfd wide \"多い\" {\n"
+        for i in 0..count { text.push("  external e$i \"外部\"\n") }
+        text.push("}\n")
+        let workspace = linked_workspace(text)?
+        assert workspace.inconsistencies().is_empty() == drawable
+        let prefix = maat.diagram.IdPrefix.new("figure")?
+        let drawn = try figure_drawing(workspace, maat.figure.FigureId.parse("wide")?, [], .None, 732, prefix)
+        assert drawn.is_ok() == drawable
+    }
+}
+
+test "a saved flow that bypasses every process is drawn as a warning" {
+    let figures = "figures\ndfd accounting \"連携\" {\n  external vendor \"取引先\"\n  store books \"仕訳帳\"\n  flow entry vendor books \"手入力の仕訳\"\n}\n"
+    let prefix = maat.diagram.IdPrefix.new("figure")?
+    let drawn = figure_drawing(linked_workspace(figures)?, maat.figure.FigureId.parse("accounting")?, [], .None, 732, prefix)?
+    let svg = drawn.svg.text()
+    assert svg.contains("class=\"mt-warn-edge")
+    assert svg.contains("（処理を通らない）")
+    assert !linked(.None)?.svg.text().contains("処理を通らない")
+}
+
+test "the list of inconsistencies names a process without input or output" {
+    let figures = "figures\ndfd accounting \"連携\" {\n  process journal \"仕訳を作成\"\n  store claims \"経費申請\"\n  flow read claims journal \"申請\"\n}\n"
+    let .Listing(entries) = (inconsistencies(linked_workspace(figures)?)?) else { assert false; return }
+    assert entries.any({ e =>
+        e.title == "データの流れに不整合がある図: 連携"
+            && e.detail == "処理「仕訳を作成」（journal）に出力のデータの流れがありません。この処理からのデータの流れを追加してください"
+    })
+}
