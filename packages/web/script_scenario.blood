@@ -1,0 +1,128 @@
+namespace maat.web
+
+priv const SCENARIO_JS: str = r##"import { h } from "./dom.js";
+import { evaluate, reconcile, restore, turn, turned, valuesOf } from "./estimate.js";
+
+const STEP_MARKS = [["changed", "変わる手順"], ["exception", "例外の場合"]];
+const UNCOMPUTABLE = "計算できません";
+
+const written = (value, unit) => value.toLocaleString("ja-JP") + unit;
+const guessMark = (guess) => guess && h("small", { class: "guess", title: "未検証" }, "仮説");
+const grounds = (source, id) => source && h("p", { class: "grounds", id }, "根拠: " + source);
+
+function stepItem(step, index) {
+  const marks = STEP_MARKS.filter(([name]) => step[name]);
+  return h("li", { class: marks.map(([name]) => name).join(" ") },
+    h("span", { class: "number", "aria-hidden": "true" }, String(index + 1)),
+    h("div", {},
+      h("span", {}, step.name),
+      step.by && h("small", {}, step.by),
+      marks.map(([name, word]) => h("small", { class: "step-mark " + name }, word))));
+}
+
+function measure(content, metric, found, constants, updates) {
+  const value = h("span", { class: "measured" });
+  const guess = guessMark(found?.guess && content.computable);
+  if (found?.kind === "text") value.textContent = found.text;
+  else if (found?.kind !== "formula") value.append(h("span", { "aria-hidden": "true" }, "—"), h("span", { class: "sr" }, "値がありません"));
+  else if (!content.computable) value.textContent = UNCOMPUTABLE;
+  else updates.push((values) => {
+    const result = evaluate(found.formula, { ...constants, ...values });
+    value.textContent = result === null ? UNCOMPUTABLE : written(result, metric.unit);
+    if (guess) guess.hidden = result === null;
+  });
+  return h("div", { class: "measure" }, h("dt", {}, metric.name), h("dd", {}, value, guess));
+}
+
+function knob(content, figure, input, sheet, update, updates) {
+  const id = `knob-${figure}-${input.id}`;
+  const shown = h("span", { class: "knob-value", "aria-hidden": "true" });
+  const slider = h("input", {
+    type: "range", id, "data-key": "knob:" + input.id, min: String(input.min), max: String(input.max), step: content.computable ? String(input.step) : "any",
+    value: String(valuesOf(sheet.read(), figure, content.inputs)[input.id]), disabled: !content.computable,
+    "aria-describedby": input.source ? id + "-grounds" : null,
+    oninput: (event) => {
+      sheet.write(turn(sheet.read(), figure, content.inputs, input.id, Number(event.target.value)));
+      update();
+    },
+  });
+  updates.push((values) => {
+    const text = written(values[input.id], input.unit);
+    shown.textContent = text;
+    slider.setAttribute("aria-valuetext", text);
+    if (Number(slider.value) !== values[input.id]) slider.value = String(values[input.id]);
+  });
+  const bound = (name, value) => h("span", {}, h("span", { class: "sr" }, name), written(value, input.unit));
+  return h("div", { class: "knob" },
+    h("div", { class: "knob-head" }, h("label", { for: id }, input.name), guessMark(input.guess), shown),
+    slider,
+    h("div", { class: "knob-bounds" }, bound("最小値", input.min), bound("最大値", input.max)),
+    grounds(input.source, id + "-grounds"));
+}
+
+function quantities(content, figure, sheet, update, updates) {
+  if (!content.inputs.length && !content.constants.length) return null;
+  const inputs = content.inputs.length
+    ? h("div", { class: "knobs", role: "group", "aria-label": "入力値" }, content.inputs.map((input) => knob(content, figure, input, sheet, update, updates)))
+    : null;
+  const reset = h("button", {
+    type: "button", class: "button scenario-reset", "data-key": "knob-reset",
+    onclick: () => {
+      sheet.write(restore(sheet.read(), figure));
+      update();
+      inputs.querySelector("input").focus({ preventScroll: true });
+    },
+  }, "既定値に戻す");
+  updates.push((values) => { reset.hidden = !content.computable || !turned(content.inputs, values); });
+  const constants = content.constants.length
+    ? h("div", { role: "group", "aria-label": "固定値" }, h("dl", { class: "scenario-constants" }, content.constants.map((found) =>
+        h("div", {}, h("dt", {}, found.name, guessMark(found.guess)), h("dd", {}, written(found.value, found.unit)), grounds(found.source)))))
+    : null;
+  return h("div", { class: "quantities" }, inputs, constants, reset);
+}
+
+export function scenario(content, query, sheet, frame) {
+  const figure = new URLSearchParams(query).get("id") || "";
+  sheet.write(reconcile(sheet.read(), figure, content.inputs));
+  const constants = Object.fromEntries(content.constants.map((found) => [found.id, found.value]));
+  const updates = [];
+  const update = () => {
+    const values = valuesOf(sheet.read(), figure, content.inputs);
+    for (const apply of updates) apply(values);
+  };
+  const columns = content.options.map((option) => {
+    const plan = content.plans.find((found) => found.option === option.id) || { steps: [], values: [] };
+    return h("section", { class: "scenario-plan", "data-option": option.id, "aria-label": option.label },
+      h("h3", {}, h("span", {}, option.label), option.barred && h("small", { class: "barred-mark" }, "制約に違反")),
+      h("ol", { class: "scenario-steps" }, plan.steps.map(stepItem)),
+      h("dl", { class: "scenario-measures" }, content.metrics.map((metric) =>
+        measure(content, metric, plan.values.find((value) => value.metric === metric.id), constants, updates))));
+  });
+  const rows = Math.max(1, content.metrics.length);
+  const style = `--columns: ${Math.max(1, columns.length)}; --metrics: ${rows}; --rows: ${rows + 2}`;
+  const node = h("div", { class: "scenario", style },
+    content.failure && h("p", { class: "lost", role: "alert" }, content.failure),
+    !content.computable && h("p", { class: "uncomputable" }, "数値の指定に誤りがあるため、試算できません"),
+    frame(content.title, h("div", { class: "scenario-plans" }, columns)),
+    quantities(content, figure, sheet, update, updates));
+  update();
+  return node;
+}
+
+export function mark(container, option) {
+  const scroller = container.querySelector(".plans-scroll");
+  for (const column of container.querySelectorAll(".scenario-plan")) {
+    const on = column.getAttribute("data-option") === option;
+    if (on === column.classList.contains("on")) continue;
+    column.classList.toggle("on", on);
+    if (!on) {
+      column.removeAttribute("aria-current");
+      continue;
+    }
+    column.setAttribute("aria-current", "true");
+    const view = scroller.getBoundingClientRect();
+    const found = column.getBoundingClientRect();
+    if (found.left < view.left || found.right > view.right) scroller.scrollLeft += found.left - view.left - (view.width - found.width) / 2;
+  }
+}
+"##
