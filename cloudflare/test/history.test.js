@@ -144,3 +144,45 @@ test("対話の適用の途中で保存に失敗したら、履歴もファイ�
     await model.stop();
   }
 });
+
+function rewrite(storage, numbers, change) {
+  const rows = storage.db.prepare("SELECT id, body FROM lines WHERE name = 'history.jsonl' ORDER BY id").all();
+  const update = storage.db.prepare("UPDATE lines SET body = ? WHERE id = ?");
+  for (const number of numbers) {
+    const { id, body } = rows[number - 1];
+    update.run(JSON.stringify(change(JSON.parse(body))), id);
+  }
+  return rows;
+}
+
+const broken = (record) => ({ ...record, rdra: "これは壊れている {" });
+
+test("解析できなかった版は控えず、解析できるようになったら差分を表示する", { skip: !JSPI }, async () => {
+  const storage = await oldHistory(4);
+  const original = rewrite(storage, [2], broken);
+  const { request } = await openWorkshop(storage);
+  const summaries = async () => (await workspace(request)).agent.unrecorded.map(({ summary }) => summary);
+  const [first, second, third] = await summaries();
+  assert.deepEqual([first, second], ["内容の変更なし", "内容の変更なし"]);
+  assert.notEqual(third, "内容の変更なし");
+  const noted = () => storage.db.prepare("SELECT name FROM files WHERE name LIKE 'notes/%' ORDER BY name").all().map(({ name }) => name);
+  assert.deepEqual(noted().filter((name) => name.startsWith("notes/change/")), ["notes/change/2/4"]);
+  assert.match(noted().join("\n"), /^notes\/[0-9a-f]{16}\/unreadable\/2$/m);
+
+  storage.db.prepare("UPDATE lines SET body = ? WHERE id = ?").run(original[1].body, original[1].id);
+  storage.db.exec("UPDATE files SET name = 'notes/0000000000000000/unreadable/2' WHERE name LIKE 'notes/%/unreadable/2'");
+  assert.ok((await summaries()).every((summary) => summary !== "内容の変更なし"));
+});
+
+test("解析できない版が多くても、2回目以降の要求が読む本文は増えない", { skip: !JSPI }, async () => {
+  const storage = await oldHistory(40);
+  rewrite(storage, Array.from({ length: 38 }, (_, index) => index + 2), broken);
+  const { request } = await openWorkshop(storage);
+  await workspace(request);
+  const counter = countingBodies(storage);
+  await workspace(request);
+  assert.equal(counter.read, 1);
+  const restarted = await openWorkshop(storage);
+  await workspace(restarted.request);
+  assert.equal(counter.read, 2);
+});

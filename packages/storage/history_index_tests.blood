@@ -30,6 +30,33 @@ priv layer CountReads: std.sys.Fs needs { std.sys.Fs, ReadCount } {
     ..
 }
 
+priv layer ReplaceWhileReading(path: str, next: str, times: u64): std.sys.Fs needs { std.sys.Fs } {
+    let replaced: std.sync.Shared<std.sync.Mutex<u64>> = std.sync.Shared.new_mutex<u64>(0)
+
+    fn read_at(fd: std.os.Fd, at: u64, len: u64, mut into: std.bytes.Bytes) -> u64 fails { std.sys.IoError } {
+        let read = std.sys.Fs.read_at(fd, at, len, mut into)?
+        if std.sync.Shared.with_mutex(replaced, { mut r => {
+            r += 1
+            r
+        } }) <= times {
+            std.sys.Fs.write(path, std.bytes.of_str(next))?
+        }
+        read
+    }
+    ..
+}
+
+priv layer ReplaceBeforeAppend(path: str, next: str): std.sys.Fs needs { std.sys.Fs } {
+    fn open_mode_os(target: std.path.OsPath, how: std.sys.OpenHow, mode: u32) -> std.os.Fd fails { std.sys.IoError } {
+        if how == .Append && target.ends_with_bytes(std.bytes.of_str("history.jsonl")) {
+            std.sys.Fs.write("$path.next", std.bytes.of_str(next))?
+            std.sys.Fs.rename("$path.next", path)?
+        }
+        std.sys.Fs.open_mode_os(target, how, mode)?
+    }
+    ..
+}
+
 priv fn member(name: str) -> maat.workspace.ChangeSet fails {
     maat.core.InvalidId,
     maat.core.BlankText,
@@ -101,6 +128,63 @@ test "the bodies read by an operation do not grow with 600 records" {
                 let start = ReadCount.read_so_far()
                 let _ = maat.app.decide(at_version(600), question_id()?, resolution()?)?
                 assert ReadCount.read_so_far() - start < 2 * line
+            }
+        }
+    }
+}
+
+test "a history replaced while it is being indexed is indexed again" {
+    provide { std.sys.Host } {
+        let dir = std.r#test.TempDir.with_prefix("maat-storage")?
+        defer dir.close()?
+        let root = dir.path()
+        seed(root)?
+        let path = "$root/history.jsonl"
+        let whole = text_of(path)?
+        put(path, "${whole.split("\n")[0]}\n")?
+        provide { ReplaceWhileReading(path.clone(), whole.clone(), 1) } {
+            provide { maat.storage.Directory(root) } {
+                assert maat.app.HistoryStore.trail()?.version() == at_version(2)
+                assert maat.app.HistoryStore.sources_at(at_version(2))?.decisions().as_str().contains("待ち時間を優先する")
+            }
+        }
+    }
+}
+
+test "a history that keeps changing while it is being indexed is reported" {
+    provide { std.sys.Host } {
+        let dir = std.r#test.TempDir.with_prefix("maat-storage")?
+        defer dir.close()?
+        let root = dir.path()
+        seed(root)?
+        let path = "$root/history.jsonl"
+        let whole = text_of(path)?
+        provide { ReplaceWhileReading(path.clone(), whole.clone(), 1_000) } {
+            provide { maat.storage.Directory(root) } {
+                let outcome = try maat.app.HistoryStore.trail()
+                let .Some(error) = outcome.err() else { assert false; return }
+                let .Unavailable { .. } = error else { assert false; return }
+            }
+        }
+        assert text_of(path)? == whole
+    }
+}
+
+test "a history replaced just before an append is indexed again" {
+    provide { std.sys.Host } {
+        let dir = std.r#test.TempDir.with_prefix("maat-storage")?
+        defer dir.close()?
+        let root = dir.path()
+        seed(root)?
+        let path = "$root/history.jsonl"
+        let replaced = text_of(path)?.replace("決めたい", "詰めたい")
+        provide { ReplaceBeforeAppend(path.clone(), replaced.clone()) } {
+            provide { maat.storage.Directory(root), FixedTime } {
+                let _ = maat.app.apply_change_set(at_version(2), member("利用者")?)?
+                let trail = maat.app.HistoryStore.trail()?
+                assert trail.version() == at_version(3)
+                let .ChangeSet { utterance, .. } = trail.headings()[0].action() else { assert false; return }
+                assert utterance.as_str() == "延長の扱いを\n詰めたい"
             }
         }
     }

@@ -1,5 +1,6 @@
 import { DurableObject } from "cloudflare:workers";
 import module from "../build/maat.wasm";
+import revision from "../build/revision.js";
 import { CLAIMS_HEADER } from "./access.js";
 import { Feed } from "./feed.js";
 import { plain, SECURITY } from "./reply.js";
@@ -14,6 +15,8 @@ const FORWARDED = ["content-type", "authorization", "mcp-protocol-version"];
 const DROPPED = new Set(["connection", "content-length", "date", "keep-alive", "transfer-encoding"]);
 const BROKEN = "maat の内部でエラーが発生しました。もう一度操作してください";
 const FORBIDDEN = "この要求は受け付けられません";
+
+const scoped = (name) => (name.startsWith("unreadable/") ? `notes/${revision}/${name}` : name);
 
 const full = (error) => Response.json({ error: error.message, code: "storage-full" }, { status: 507, headers: SECURITY });
 
@@ -133,8 +136,8 @@ export class Workshop extends DurableObject {
   #ports() {
     const zone = this.env.MAAT_TIME_ZONE || "Asia/Tokyo";
     return {
-      read: (name) => this.#shelf.read(name),
-      write: (name, body) => this.#shelf.write(name, body),
+      read: (name) => this.#shelf.read(scoped(name)),
+      write: (name, body) => this.#shelf.write(scoped(name), body),
       append: (name, line) => this.#shelf.append(name, line),
       line: (name, number) => this.#shelf.line(name, number),
       reserve: () => {
