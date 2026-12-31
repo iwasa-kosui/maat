@@ -20,7 +20,7 @@ const sending = d.dispatch(idle, open, message, asked);
 const accepted = d.accept(sending);
 const offline = d.reject(sending, new Error("サーバーに接続できません"));
 const stored = d.reject(sending, Object.assign(new Error("保存できません"), { status: 503, code: "store-busy" }));
-const refused = d.reject(sending, Object.assign(new Error("論点が変わりました"), { code: "question-changed" }));
+const refused = d.reject(sending, Object.assign(new Error("論点が変わりました"), { status: 409, code: "question-changed" }));
 const editing = d.startEdit(offline, open, false);
 const states = { idle, sending, accepted, offline, refused, editing };
 for (const [name, state] of Object.entries(states)) states["halted-" + name] = d.halt(state);
@@ -120,30 +120,31 @@ assert.equal(d.reconcile(lost, recordedAfter, true).kind, "idle");
 assert.equal(d.reconcile(lost, [before], true), lost);
 for (const messages of [[before], [before, { id: "m2", speaker: "agent", text: "本文" }], [{ id: "m9", speaker: "person", text: "本文" }], []]) {
   const found = d.reconcile(lost, messages, false);
-  assert.deepEqual([found.kind, found.resendable, found.interrupted, found.after], ["failed", true, true, "m1"]);
+  assert.deepEqual([found.kind, found.resendable, found.unanswered, found.after], ["failed", true, true, "m1"]);
   assert.equal(d.reconcile(found, messages, false), found);
   assert.equal(d.reconcile(found, recordedAfter, false).kind, "idle");
 }
 const first = d.restore(d.pack(d.dispatch(idle, open, { ...message, after: "" }, asked)));
 assert.equal(d.reconcile(first, [before], false).kind, "idle");
-for (const state of [idle, sending, offline, editing]) assert.equal(d.reconcile(state, recordedAfter, false), state);
+for (const state of [idle, sending, accepted]) assert.equal(d.reconcile(state, recordedAfter, false), state);
+assert.equal(d.reconcile(offline, recordedAfter, true).kind, "idle");
+for (const busy of [true, false]) assert.equal(d.reconcile(offline, [], busy), offline);
 
-assert.equal(d.resend(offline, open, asked, "m2").after, "m2");
+assert.equal(d.resend(stored, open, asked, "m2").after, "m2");
 const reloaded = (state) => d.restore(JSON.parse(JSON.stringify(d.pack(state))));
 for (const state of [stored, d.startEdit(stored, open, false)]) assert.deepEqual(reloaded(state), state);
-for (const state of [offline, refused]) {
-  const found = reloaded(state);
-  assert.deepEqual([found.kind, found.body, found.reason, found.resendable, found.interrupted], ["failed", state.body, state.reason, state.resendable, true]);
-  assert.equal(d.reconcile(found, recordedAfter, false).kind, "idle");
-  assert.equal(d.reconcile(state, recordedAfter, false), state);
-}
-assert.equal(reloaded(editing).failure.interrupted, true);
+const reread = reloaded(offline);
+assert.deepEqual([reread.kind, reread.body, reread.reason, reread.resendable, reread.unanswered], ["failed", offline.body, offline.reason, true, true]);
+for (const state of [offline, reread]) assert.equal(d.reconcile(state, recordedAfter, false).kind, "idle");
+for (const state of [stored, refused]) assert.equal(d.reconcile(reloaded(state), recordedAfter, false).kind, "failed");
+for (const state of [stored, refused]) assert.equal(d.reconcile(state, recordedAfter, false), state);
+assert.equal(reloaded(editing).failure.unanswered, true);
 
 const unchecked = reloaded(offline);
 assert.equal(unchecked.unchecked, true);
 assert.equal(d.reconcile(unchecked, [], true), unchecked);
 const verified = d.reconcile(unchecked, [], false);
-assert.deepEqual([verified.kind, verified.interrupted, "unchecked" in verified], ["failed", true, false]);
+assert.deepEqual([verified.kind, verified.unanswered, "unchecked" in verified], ["failed", true, false]);
 assert.equal(d.reconcile(verified, [], false), verified);
 
 const revised = reloaded(d.startEdit(offline, open, false));
@@ -159,7 +160,8 @@ for (const busy of [true, false]) {
 assert.equal(d.reconcile(revised, [], true), revised);
 const still = d.reconcile(revised, [], false);
 assert.deepEqual([still.kind, "unchecked" in still.failure], ["editing", false]);
-assert.equal(d.reconcile(editing, recordedAfter, false), editing);
+assert.deepEqual({ ...d.reconcile(editing, recordedAfter, false) }, { kind: "idle", halted: false, delivered: "本文" });
+assert.equal(d.reconcile(editing, [], false), editing);
 for (const broken of [null, {}, { kind: "failed" }, { ...message, kind: "failed" }, { ...message, kind: "editing" }, { ...message, kind: "other" }]) {
   assert.equal(d.restore(broken).kind, "idle");
 }
@@ -171,6 +173,29 @@ assert.equal(d.reconcile(unreadable, [], false, false), unreadable);
 assert.equal(d.reconcile(unreadable, recordedAfter, false).kind, "idle");
 assert.equal(d.reconcile(revised, recordedAfter, false, false), revised);
 assert.equal(d.canSend(revised, open), false);
+
+const failedWith = (status, code) => d.reject(dated, Object.assign(new Error("失敗"), { status, code }));
+for (const status of [500, 502, 503, 504, 524]) assert.equal(failedWith(status, undefined).unanswered, true, String(status));
+for (const [status, code] of [[500, "storage"], [503, "store-busy"], [409, "busy"], [403, undefined]]) {
+  assert.equal("unanswered" in failedWith(status, code), false, status + " " + code);
+}
+
+const doubted = failedWith(502, undefined);
+const again = d.resend(doubted, open, asked, "m2");
+assert.deepEqual([again.kind, again.unanswered, again.after], ["sending", true, "m1"]);
+assert.equal(d.pack(d.accept(again)), null);
+const turned = d.reject(again, Object.assign(new Error("応答中です"), { status: 409, code: "busy" }));
+assert.deepEqual([turned.kind, turned.unanswered, turned.after, turned.reason], ["failed", true, "m1", "応答中です"]);
+for (const state of [turned, reloaded(turned), reloaded(again)]) assert.equal(d.reconcile(state, recordedAfter, false).kind, "idle");
+const elsewhere = d.resend(failedWith(409, "busy"), open, asked, "m2");
+assert.deepEqual([elsewhere.after, "unanswered" in elsewhere], ["m2", false]);
+
+const unchanged = d.dispatch(d.startEdit(doubted, open, false), open, { ...message, after: "m2" }, asked);
+assert.deepEqual([unchanged.unanswered, unchanged.after], [true, "m1"]);
+const rewritten = d.dispatch(d.startEdit(doubted, open, false), open, { ...message, body: "直した本文", after: "m2" }, asked);
+assert.deepEqual([rewritten.after, "unanswered" in rewritten], ["m2", false]);
+
+assert.deepEqual([idle, doubted, again, d.startEdit(doubted, open, false), failedWith(409, "busy"), refused].map(d.unsettled), [false, true, true, true, false, false]);
 
 const followed = d.followOn(idle, message, asked, "");
 assert.deepEqual([followed.kind, followed.body], ["sending", "本文"]);

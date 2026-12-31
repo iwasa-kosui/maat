@@ -9,6 +9,7 @@ const RELOADS = {
   interruptedRecorded: "interrupted", interruptedLost: "interruptedAgain", interruptedBusy: "interruptedWhileBusy", listReloaded: "listRows",
   otherProject: "otherProjectLeft", unconfirmedElsewhere: "unconfirmedLeft", editingRecorded: "editingLeft", editingLost: "editingLeftLost",
   unreadableKept: "unreadableLeft", unreadableOffline: "unreadableOfflineLeft", unreadableEditing: "unreadableEditingLeft",
+  typedEarly: "typedEarlyLeft", typedEarlyEditing: "typedEarlyEditingLeft", typedBeforeSwitch: "typedBeforeSwitchLeft",
 };
 const SESSION = `session-${RELOADS[NAME] || NAME}.json`;
 const stored = new Map(fs.existsSync(SESSION) ? Object.entries(JSON.parse(fs.readFileSync(SESSION, "utf8"))) : []);
@@ -1003,6 +1004,72 @@ const scenarios = {
     await press("confirm-drafts");
     check("the confirmation answers the outside review", followUp()?.posed === "q1");
   },
+  async gatewayFailed() {
+    server.answers["/api/messages"] = [{ status: 502, data: {} }];
+    await type("中継で失敗した発言");
+    server.conversation = [person("p1", "中継で失敗した発言")];
+    await submit();
+    check("a recorded utterance is not offered again", panel() === "");
+  },
+  async refusedResend() {
+    await sendOffline();
+    server.answers["/api/messages"] = [refusedWith(409, "busy", "別のチャットが応答しています")];
+    await press("unsent-resend");
+    check("the refusal shows", panel().includes("別のチャットが応答しています"));
+    server.conversation = [person("p1", "届いたか分からない発言")];
+    await emit("applied");
+    check("the first send is still checked", panel() === "");
+  },
+  async startedAfterUnknown() {
+    await sendOffline();
+    server.conversation = [person("p1", "届いたか分からない発言")];
+    server.busy = true;
+    await emit("started", { conversation: "main" });
+    check("the record is checked when a response starts", panel() === "");
+  },
+  async fetchedAfterUnknown() {
+    await sendOffline();
+    server.conversation = [person("p1", "届いたか分からない発言")];
+    await emit("applied");
+    check("the record is checked on the next fetch", panel() === "");
+    check("nothing is sent again", posted().length === 0);
+  },
+  async closedListElsewhere() {
+    await listInBothChats();
+    await press("close-review");
+    await choose("main");
+    check("a list closed in another chat does not return", !byKey("confirm-drafts"));
+  },
+  async decidedListElsewhere() {
+    await listInBothChats();
+    await press("later:other");
+    server.answers["/api/confirm"] = [{ status: 200, data: {}, wait: Promise.resolve().then(() => { server.drafts = [drafts[1]]; server.posed = null; }) }];
+    await press("confirm-drafts");
+    await choose("main");
+    check("a list decided in another chat does not return", !byKey("confirm-drafts"));
+  },
+  typedEarlyLeft: () => type("保存していた長い文"),
+  async typedEarly() {
+    await type("早く入力した文");
+    await releaseFirstFetch();
+    check("the saved text and the typed text both stay", composed() === "保存していた長い文\n早く入力した文");
+    check("both are saved", JSON.parse(stored.get("maat.chats:p1")).main.draft === "保存していた長い文\n早く入力した文");
+  },
+  typedEarlyEditingLeft: leaveEditing,
+  async typedEarlyEditing() {
+    await type("足した文");
+    await releaseFirstFetch();
+    check("the edited text and the typed text both stay", composed() === "直した文\n足した文" && panel().includes("編集中"));
+  },
+  typedBeforeSwitchLeft: () => type("保存していた長い文"),
+  async typedBeforeSwitch() {
+    await type("早く入力した文");
+    server.holding = false;
+    await choose("b");
+    check("the typed text does not follow to another chat", composed() === "");
+    await choose("main");
+    check("the text typed before a switch stays", composed() === "保存していた長い文\n早く入力した文");
+  },
   async chatRequests() {
     check("the first chat is fetched", server.loads[0] === "/api/workspace?conversation=main");
     server.partner = "claude";
@@ -1518,7 +1585,7 @@ const scenarios = {
     check("an unreadable chat shows the reason", rowText("lost").includes("このチャットの記録を読み取れません。turns.jsonl が壊れています"));
     const time = byKey("chat:b").querySelector("time");
     check("the time of today is machine readable", /^\d{4}-\d\d-\d\dT/.test(time.getAttribute("datetime")) && /^\d\d:\d\d$/.test(time.textContent));
-    check("an older chat shows its date", byKey("chat:old").querySelector("time").textContent.includes("1月1日"));
+    check("an older chat shows its date", byKey("chat:old").querySelector("time").textContent.includes("1970/1/1"));
     check("a chat without any time has none", !byKey("chat:lost").querySelector("time"));
     check("the open chat is marked without words", byKey("chat:main").getAttribute("aria-current") === "true" && !byKey("chat:b").getAttribute("aria-current") && !rowText("main").includes("選択中"));
     check("the edit button names its chat", byKey("rename:main").getAttribute("aria-label") === "「題名main」の題名を変更");
@@ -2033,6 +2100,27 @@ async function decideHeld(answer = { status: 200, data: {} }) {
   return { decided };
 }
 
+async function sendOffline() {
+  server.down = true;
+  await type("届いたか分からない発言");
+  await submit();
+  server.down = false;
+}
+
+async function listInBothChats() {
+  addChat();
+  server.drafts = drafts.slice(0, 2);
+  await offer(question("q1", "決定案を確認しますか", { choices: [], review: { drafts: ["scope", "other"], next: "設計" } }));
+  await choose("b");
+  check("the other chat shows the same list", Boolean(byKey("confirm-drafts")));
+}
+
+const releaseFirstFetch = async () => {
+  server.holding = false;
+  server.held[0]();
+  await flush();
+};
+
 async function leaveInterrupted() {
   server.answers["/api/messages"] = [{ status: 202, data: {}, wait: gate().wait }];
   await type("結果の分からない発言");
@@ -2100,6 +2188,9 @@ const PRESETS = {
   unreadableEditing: () => { server.unreadable = true; },
   unconfirmedElsewhere: () => addChat(),
   editingRecorded: () => { server.conversation = [person("p1", "元の発言")]; },
+  typedEarly: () => { server.holding = true; },
+  typedEarlyEditing: () => { server.holding = true; },
+  typedBeforeSwitch: () => { server.holding = true; addChat(); },
   missingChat: () => stored.set("maat.chat:p1", "gone").set("maat.chats:p1", JSON.stringify({ gone: { draft: "消えたチャットの文" } })),
 };
 PRESETS[process.argv[2]]?.();
@@ -2152,7 +2243,7 @@ test "the screen keeps unsent utterances and follows the outside question the se
         let root = temp.path()
         defer std.r#test.TempDir.close_quiet(move temp)
         write_screen(root)?
-        for scenario in ["offline", "resend", "done", "confirming", "reviewing", "footer", "bulk", "closing", "reloaded", "unstored", "unreadable", "overflowing", "narrow", "discarding", "restart", "reasons", "halted", "closed", "order", "waiting", "announced", "figure", "discardedReview", "decidedReview", "discardedFooter", "decidedFooter", "replacedReview", "replacedFooter", "emptiedReview", "emptiedFooter", "dismissing", "redismissed", "unset", "redismissedUnset", "uncovering", "locked", "footerAside", "footerTyping", "footerOverReview", "vacant", "recorded", "answeredElsewhereReview", "answeredElsewhereFooter", "decidedBothReview", "decidedBothFooter", "changedChatReview", "changedChatFooter", "confirmedAfterChange", "decidedInEmptyChat", "discardedInEmptyChat", "answeredInAnotherTab", "typedToChat", "typedToOutside", "typedBesideResumption", "typedOnEmptyScreen", "typedAway", "typedBeforePaint", "repliedBesideQuestion", "repliedBesideReview", "decidedThenAsked", "decidedOnSameQuestion", "confirmedListThenAsked", "confirmedList", "reopenedList", "questionBehindFooterList", "resentToSame", "editedToSame", "closedList", "closedListReplaced", "closedListBehindOutside", "closedListOverOutside", "figureOfQuestion", "figureOfReply", "figureOfSameReply", "figuresOfReply", "figureShownWithQuestion", "figureShownWithQuestionOverLater"] {
+        for scenario in ["offline", "resend", "done", "confirming", "reviewing", "footer", "bulk", "closing", "reloaded", "unstored", "unreadable", "overflowing", "narrow", "discarding", "restart", "reasons", "halted", "closed", "order", "waiting", "announced", "figure", "discardedReview", "decidedReview", "discardedFooter", "decidedFooter", "replacedReview", "replacedFooter", "emptiedReview", "emptiedFooter", "dismissing", "redismissed", "unset", "redismissedUnset", "uncovering", "locked", "footerAside", "footerTyping", "footerOverReview", "vacant", "recorded", "answeredElsewhereReview", "answeredElsewhereFooter", "decidedBothReview", "decidedBothFooter", "changedChatReview", "changedChatFooter", "confirmedAfterChange", "decidedInEmptyChat", "discardedInEmptyChat", "answeredInAnotherTab", "typedToChat", "typedToOutside", "typedBesideResumption", "typedOnEmptyScreen", "typedAway", "typedBeforePaint", "repliedBesideQuestion", "repliedBesideReview", "decidedThenAsked", "decidedOnSameQuestion", "confirmedListThenAsked", "confirmedList", "reopenedList", "questionBehindFooterList", "resentToSame", "editedToSame", "closedList", "closedListReplaced", "closedListBehindOutside", "closedListOverOutside", "figureOfQuestion", "figureOfReply", "figureOfSameReply", "figuresOfReply", "figureShownWithQuestion", "figureShownWithQuestionOverLater", "gatewayFailed", "refusedResend", "startedAfterUnknown", "fetchedAfterUnknown"] {
             assert screen_output(root, scenario)? == "$scenario: passed\n"
         }
     }
@@ -2164,7 +2255,7 @@ test "the screen keeps what belongs to each chat apart while the chats are switc
         let root = temp.path()
         defer std.r#test.TempDir.close_quiet(move temp)
         write_screen(root)?
-        for scenario in ["chatRequests", "chatEvents", "chatDelivery", "chatSending", "chatScreen", "chatWhileFetching", "chatStaleFetch", "decidedAcrossChats", "confirmedAcrossChats", "followUpRefusedAway", "chatHalted", "chatLeaving", "chatReloaded", "interrupted", "interruptedRecorded", "interruptedAgain", "interruptedLost", "interruptedWhileBusy", "interruptedBusy", "missingChat"] {
+        for scenario in ["chatRequests", "chatEvents", "chatDelivery", "chatSending", "chatScreen", "chatWhileFetching", "chatStaleFetch", "decidedAcrossChats", "confirmedAcrossChats", "followUpRefusedAway", "chatHalted", "chatLeaving", "chatReloaded", "interrupted", "interruptedRecorded", "interruptedAgain", "interruptedLost", "interruptedWhileBusy", "interruptedBusy", "missingChat", "closedListElsewhere", "decidedListElsewhere"] {
             assert screen_output(root, scenario)? == "$scenario: passed\n"
         }
     }
@@ -2200,7 +2291,7 @@ test "the screen lists the chats and restores what was left in them" {
         let root = temp.path()
         defer std.r#test.TempDir.close_quiet(move temp)
         write_screen(root)?
-        for scenario in ["listRows", "listReloaded", "listSwitch", "listNarrow", "listCreate", "listRename", "listUnsent", "listOrder", "listHold", "confirmKept", "heardKept", "unaskedChat", "otherProjectLeft", "otherProject", "projectReplaced", "keptReview", "keptFooterList", "keptDismissal", "keptComparison", "missedDone", "unconfirmedLeft", "unconfirmedElsewhere", "decideRefusedAway", "confirmRefusedAway", "markedRow", "renameWhileSaving", "editingLeft", "editingLeftLost", "editingRecorded", "editingLost"] {
+        for scenario in ["listRows", "listReloaded", "listSwitch", "listNarrow", "listCreate", "listRename", "listUnsent", "listOrder", "listHold", "confirmKept", "heardKept", "unaskedChat", "otherProjectLeft", "otherProject", "projectReplaced", "keptReview", "keptFooterList", "keptDismissal", "keptComparison", "missedDone", "unconfirmedLeft", "unconfirmedElsewhere", "decideRefusedAway", "confirmRefusedAway", "markedRow", "renameWhileSaving", "editingLeft", "editingLeftLost", "editingRecorded", "editingLost", "typedEarlyLeft", "typedEarly", "typedEarlyEditingLeft", "typedEarlyEditing", "typedBeforeSwitchLeft", "typedBeforeSwitch"] {
             assert screen_output(root, scenario)? == "$scenario: passed\n"
         }
     }
