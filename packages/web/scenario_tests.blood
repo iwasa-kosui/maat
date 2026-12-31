@@ -1,0 +1,73 @@
+namespace maat.web
+
+priv const SCENARIO_CORE: str = "requirement extend \"紙を減らしたい\" {\n}\n\nquestion scope \"紙をいつ廃棄するか\" {\n  requirement extend\n  option after \"確認の後\"\n  option later \"月末\"\n  evidence log \"経理の記録\"\n}\n"
+
+priv const SCENARIO_FIGURE: str = "figures\nscenario disposal \"紙の量\" {\n  compare scope\n  focus held\n  input receipts \"領収書\" unit \"枚\" range 100 2000 step 50 default 600\n  input days \"日数\" unit \"営業日\" range 1 20 step 1 default 3 evidence log\n  constant workdays \"営業日数\" unit \"日\" value 20\n  metric held \"保管する紙\" unit \"枚\" round nearest\n  metric retake \"撮り直し\"\n  plan after {\n    step shoot \"撮影する\" by \"社員\"\n    step shred \"廃棄する\" mark change when exception\n    value held \"receipts / workdays * days\"\n    text retake \"できる\"\n  }\n  plan later {\n  }\n}\n"
+
+priv fn scenario_workspace(figures: str) -> maat.workspace.Workspace fails { maat.workspace.SourceFault } {
+    let sources = maat.history.Sources.new(
+        maat.dsl.lexer.Source.from_str(SCENARIO_CORE),
+        maat.dsl.lexer.Source.from_str(""),
+        maat.dsl.lexer.Source.from_str(""),
+        maat.dsl.lexer.Source.from_str(figures),
+    )
+    let manuscript = maat.workspace.Manuscript.read(sources)?
+    manuscript.workspace().to_owned()
+}
+
+test "a scenario reaches the screen as values, postfix formulas and estimates" {
+    let asked = figure_query("view=figure&id=disposal&option=later&width=390")?
+    let .Some(view) = scenario_view(scenario_workspace(SCENARIO_FIGURE)?, asked) else { assert false; return }
+    let inputs = "[{\"id\":\"receipts\",\"name\":\"領収書\",\"unit\":\"枚\",\"min\":100,\"max\":2000,\"step\":50,\"default\":600,\"guess\":true,\"source\":null},{\"id\":\"days\",\"name\":\"日数\",\"unit\":\"営業日\",\"min\":1,\"max\":20,\"step\":1,\"default\":3,\"guess\":false,\"source\":\"経理の記録\"}]"
+    let constants = "[{\"id\":\"workdays\",\"name\":\"営業日数\",\"unit\":\"日\",\"value\":20,\"definition\":false,\"guess\":true,\"source\":null}]"
+    let metrics = "[{\"id\":\"held\",\"name\":\"保管する紙\",\"unit\":\"枚\",\"round\":\"nearest\"},{\"id\":\"retake\",\"name\":\"撮り直し\",\"unit\":\"\",\"round\":null}]"
+    let steps = "[{\"id\":\"shoot\",\"name\":\"撮影する\",\"by\":\"社員\",\"changed\":false,\"exception\":false},{\"id\":\"shred\",\"name\":\"廃棄する\",\"by\":\"\",\"changed\":true,\"exception\":true}]"
+    let formula = "[{\"op\":\"load\",\"name\":\"receipts\"},{\"op\":\"load\",\"name\":\"workdays\"},{\"op\":\"div\",\"name\":null},{\"op\":\"load\",\"name\":\"days\"},{\"op\":\"mul\",\"name\":null}]"
+    let computed = "{\"metric\":\"held\",\"kind\":\"formula\",\"formula\":$formula,\"value\":90,\"guess\":true,\"text\":\"\"}"
+    let written = "{\"metric\":\"retake\",\"kind\":\"text\",\"formula\":[],\"value\":null,\"guess\":false,\"text\":\"できる\"}"
+    let absent = "{\"metric\":\"held\",\"kind\":\"missing\",\"formula\":[],\"value\":null,\"guess\":false,\"text\":\"\"},{\"metric\":\"retake\",\"kind\":\"missing\",\"formula\":[],\"value\":null,\"guess\":false,\"text\":\"\"}"
+    let plans = "[{\"option\":\"after\",\"steps\":$steps,\"values\":[$computed,$written]},{\"option\":\"later\",\"steps\":[],\"values\":[$absent]}]"
+    let options = "[{\"id\":\"after\",\"label\":\"確認の後\",\"barred\":false},{\"id\":\"later\",\"label\":\"月末\",\"barred\":false}]"
+    assert std.json.encode(view) == "{\"title\":\"紙の量\",\"kind\":\"scenario\",\"options\":$options,\"option\":\"later\",\"focus\":[\"held\"],\"inputs\":$inputs,\"constants\":$constants,\"metrics\":$metrics,\"plans\":$plans,\"computable\":true}"
+    let other = figure_query("view=figure&id=nothing")?
+    assert scenario_view(scenario_workspace(SCENARIO_FIGURE)?, other).is_none()
+    let broken = scenario_workspace(SCENARIO_FIGURE.replace("step 50 default 600", "step 300 default 600"))?
+    let .Some(shown) = scenario_view(broken, asked) else { assert false; return }
+    assert std.json.encode(shown).ends_with("\"computable\":false}")
+}
+
+test "a defined value reaches the screen without the mark of a guess and shows in the list of changes" {
+    let defined = SCENARIO_FIGURE.replace("value 20\n", "value 20 definition\n")
+    let asked = figure_query("view=figure&id=disposal")?
+    let .Some(view) = scenario_view(scenario_workspace(defined)?, asked) else { assert false; return }
+    let shown = std.json.encode(view)
+    assert shown.contains("\"value\":20,\"definition\":true,\"guess\":false,\"source\":null}")
+    let today = maat.plan.Date.parse("2027-01-20")?
+    let found = differences(scenario_workspace(SCENARIO_FIGURE)?, scenario_workspace(defined)?, today)
+    assert ["${i.action} ${i.kind} ${i.name}: ${i.detail}" for i in found].contains("changed 固定値 営業日数: 根拠を「定義値」に変更")
+}
+
+test "the list of changes names the values, metrics, steps and formulas of a scenario" {
+    let before = scenario_workspace(SCENARIO_FIGURE)?
+    let today = maat.plan.Date.parse("2027-01-20")?
+    let after = scenario_workspace(SCENARIO_FIGURE
+        .replace("default 600", "default 700")
+        .replace("value 20", "value 21")
+        .replace("metric retake \"撮り直し\"", "metric retake \"紙の撮り直し\"")
+        .replace("    step shred \"廃棄する\" mark change when exception\n", "    step shred \"廃棄する\"\n    step file \"保管する\"\n")
+        .replace("receipts / workdays * days", "receipts / workdays")
+        .replace("  plan later {\n  }\n", "  plan later {\n    value held \"receipts\"\n  }\n"))?
+    let found = differences(before, after, today)
+    let details: Vec<str> = ["${i.action} ${i.kind} ${i.name}: ${i.detail}" for i in found]
+    assert details.contains("changed 入力値 領収書: 既定値を「700」に変更")
+    assert details.contains("changed 固定値 営業日数: 値を「21」に変更")
+    assert details.contains("changed 比較項目 紙の撮り直し: 名称を「撮り直し」から変更")
+    assert details.contains("changed 案 確認の後: 手順の順番を「撮影する、廃棄する、保管する」に変更")
+    assert details.contains("changed 手順 廃棄する: 印「変わる手順」を削除、実施する場合「例外の場合」を削除")
+    assert found.any({ i => i.action == "added" && i.kind == "手順" && i.name == "保管する" })
+    assert details.contains("changed 比較項目の値 保管する紙: 式を「receipts / workdays」に変更")
+    assert found.any({ i => i.action == "added" && i.kind == "比較項目の値" && i.detail.contains("案「月末」") })
+    let removed = differences(before, scenario_workspace("")?, today)
+    assert removed.any({ i => i.action == "removed" && i.kind == "案の流れと試算" })
+    assert differences(before, before, today).is_empty()
+}

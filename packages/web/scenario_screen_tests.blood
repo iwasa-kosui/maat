@@ -1,0 +1,347 @@
+namespace maat.web
+
+priv const ESTIMATE_RUN: str = r##"
+import assert from "node:assert/strict";
+import fs from "node:fs";
+const e = await import("./estimate.js");
+
+const cases = JSON.parse(fs.readFileSync("cases.json", "utf8"));
+const found = cases.map((one) => e.evaluate(one.formula, one.values));
+assert.ok(found.every((value) => !Object.is(value, -0)));
+console.log(JSON.stringify(found));
+
+const inputs = [{ id: "a", name: "甲", unit: "枚", min: 0, max: 10, step: 1, default: 5 }];
+const first = e.turn(e.untouched, "f", inputs, "a", 7);
+assert.deepEqual(e.valuesOf(e.untouched, "f", inputs), { a: 5 });
+assert.deepEqual(e.valuesOf(first, "f", inputs), { a: 7 });
+assert.deepEqual(e.valuesOf(first, "other", inputs), { a: 5 });
+assert.equal(e.turned(inputs, e.valuesOf(first, "f", inputs)), true);
+assert.equal(e.turned(inputs, e.valuesOf(e.untouched, "f", inputs)), false);
+for (const state of [e.untouched, first, first.f, first.f.values]) assert.ok(Object.isFrozen(state));
+assert.equal(e.reconcile(first, "f", inputs), first);
+for (const changed of [{ default: 6 }, { min: 1 }, { max: 11 }, { step: 5 }, { unit: "件" }, { name: "乙" }]) {
+  const next = [{ ...inputs[0], ...changed }];
+  assert.deepEqual(e.valuesOf(first, "f", next), { a: next[0].default });
+  assert.deepEqual({ ...e.reconcile(first, "f", next) }, {});
+}
+assert.deepEqual({ ...e.restore(first, "f") }, {});
+assert.equal(e.restore(first, "other"), first);
+"##
+
+priv const SCENARIO_RUN: str = r##"
+const fetchedFigure = JSON.parse(fs.readFileSync("figure.json", "utf8"));
+let figure = structuredClone(fetchedFigure);
+let failing = false;
+const requests = [];
+const base = globalThis.fetch;
+globalThis.fetch = async (path, options) => {
+  if (!path.startsWith("/api/view")) return base(path, options);
+  requests.push(path);
+  if (failing) return respond(500, { error: "読み取れません" });
+  return respond(200, structuredClone(figure));
+};
+
+const choice = (label, option) => ({ label, note: "", draft: { option, reason: "理由", accepted: "代償" } });
+const asking = () => ({
+  ...question("", "いつ廃棄しますか"), said: undefined, posed: undefined, key: "r1", open: true, topic: "scope",
+  choices: [choice("確認の後", "after"), choice("月末", "later")], figure: "view=figure&id=disposal", highlight: [],
+});
+const column = (id, area = "figure") => $(area).querySelector(`.scenario-plan[data-option="${id}"]`);
+const values = (id, area) => column(id, area).querySelectorAll(".measured").map((node) => node.textContent).join("|");
+const slide = async (id, value) => {
+  const slider = byKey("knob:" + id);
+  slider.value = String(value);
+  slider.fire("input");
+  await flush();
+};
+const show = async () => {
+  server.asked = asking();
+  await emit("applied");
+};
+const refetch = async () => {
+  server.version++;
+  await emit("applied");
+};
+
+const scenarios = {
+  async laid() {
+    figure.options[1].barred = true;
+    await show();
+    check("the columns follow the options", $("figure").querySelectorAll(".scenario-plan").map((node) => node.getAttribute("data-option")).join() === "after,later");
+    check("the estimate at the defaults", values("after") === "90枚|できる");
+    check("a metric without a value is told", values("later") === "—値がありません|—値がありません");
+    check("the dash is hidden from assistive technology", column("later").querySelector(".measured [aria-hidden]")?.textContent === "—");
+    const steps = column("after").querySelectorAll(".scenario-steps li");
+    check("the steps are numbered", steps.map((step) => step.querySelector(".number").textContent).join() === "1,2");
+    check("a step shows its actor", steps[0].textContent === "1撮影する社員");
+    check("the changed and exceptional step says so", steps[1].textContent === "2廃棄する変わる手順例外の場合");
+    check("the changed and exceptional step looks different", steps[1].classList.contains("changed") && steps[1].classList.contains("exception"));
+    check("a guessed estimate is marked", column("after").querySelectorAll(".guess").length === 1);
+    check("guessed inputs and constants are marked", $("figure").querySelectorAll(".knob .guess").length === 1 && $("figure").querySelectorAll(".scenario-constants .guess").length === 1);
+    check("the grounds of an input show", $("figure").textContent.includes("根拠: 経理の記録"));
+    check("the constant shows its value and unit", $("figure").querySelector(".scenario-constants").textContent === "営業日数仮説20日");
+    check("the barred option is marked", column("later").querySelector("h3").textContent === "月末制約に違反");
+    check("there are no tabs", !$("figure").querySelector(".swap"));
+    check("there is no enlargement", !byKey("enlarge"));
+    const slider = byKey("knob:receipts");
+    check("the slider has a label", $("figure").querySelector(`[for="${slider.getAttribute("id")}"]`)?.textContent === "領収書");
+    check("the slider states its value", slider.getAttribute("aria-valuetext") === "600枚");
+    check("the slider has its range", slider.getAttribute("min") === "100" && slider.getAttribute("max") === "2000" && slider.getAttribute("step") === "50");
+    check("the range is written", $("figure").querySelector(".knob-bounds").textContent === "最小値100枚最大値2,000枚");
+    check("nothing is restored yet", byKey("knob-reset").hidden === true);
+    check("the options are not fetched one by one", requests.length === 1 && !requests[0].includes("option="));
+    const areas = $("figure").querySelector(".scenario").elements.map((node) => node.getAttribute("class"));
+    check("the sliders come before the plans", areas.join() === "quantities,frame plans-frame");
+    check("a plan shows its name, values and steps in order", column("after").elements.map((node) => node.tag).join() === "h3,dl,ol");
+    const headings = $("figure").querySelectorAll(".quantities h3").map((node) => node.textContent);
+    check("the inputs and the constants have headings", headings.join() === "入力値,固定値");
+    const group = $("figure").querySelector(".knobs");
+    check("the sliders are named by the heading", $("figure").querySelector(`[id="${group.getAttribute("aria-labelledby")}"]`)?.textContent === "入力値");
+    check("rows are kept for every step", $("figure").querySelector(".scenario").getAttribute("style") === "--columns: 2; --metrics: 2; --steps: 2; --rows: 5");
+  },
+  async numbered() {
+    figure.inputs[0].unit = "1000件あたりの件数";
+    figure.constants[0].unit = "１００人あたりの人数";
+    figure.metrics[0].unit = "1000件あたりの件数";
+    await show();
+    check("an estimate keeps a space before a unit that starts with a digit", values("after") === "90 1000件あたりの件数|できる");
+    check("a full width digit is also separated", $("figure").querySelector(".scenario-constants").textContent === "営業日数仮説20 １００人あたりの人数");
+    const slider = byKey("knob:receipts");
+    const shown = () => $("figure").querySelectorAll(".knob-value").map((node) => node.textContent).join("|");
+    check("the shown value and a unit that starts with a digit are separated", shown() === "600 1000件あたりの件数|3営業日");
+    check("the slider states the separated value", slider.getAttribute("aria-valuetext") === "600 1000件あたりの件数");
+    check("the slider states a unit without a digit as written", byKey("knob:days").getAttribute("aria-valuetext") === "3営業日");
+    check("the range is separated", $("figure").querySelector(".knob-bounds").textContent === "最小値100 1000件あたりの件数最大値2,000 1000件あたりの件数");
+    await slide("receipts", 1200);
+    check("a new value stays separated", slider.getAttribute("aria-valuetext") === "1,200 1000件あたりの件数" && values("after") === "180 1000件あたりの件数|できる");
+  },
+  async attending() {
+    figure.focus = ["receipts", "workdays", "held", "shred"];
+    figure.constants[0].definition = true;
+    figure.constants[0].guess = false;
+    await show();
+    const attended = (selector) => $("figure").querySelectorAll(selector).map((node) => node.textContent);
+    check("the focused input is emphasized and told", attended(".knob.attended .knob-name").join() === "領収書（注目）仮説");
+    check("the focused constant is emphasized and told", attended(".constant.attended dt").join() === "営業日数（注目）定義値");
+    check("the focused metric is emphasized in every plan", attended(".measure.attended dt").join() === "保管する紙（注目）,保管する紙（注目）");
+    check("the focused step is emphasized and told", attended(".scenario-steps li.attended > div > span").join() === "廃棄する（注目）");
+    check("a defined value is not marked as a guess", !$("figure").querySelector(".scenario-constants .guess"));
+    check("no column is emphasized by the focus", !column("after").classList.contains("on") && !column("later").classList.contains("on"));
+    const slider = byKey("knob:receipts");
+    await slide("receipts", 1200);
+    check("an emphasized slider keeps its value", byKey("knob:receipts") === slider && slider.value === "1200" && values("after") === "180枚|できる");
+    byKey("choice:1").fire("pointermove", { pointerType: "mouse" });
+    await flush();
+    check("the column emphasis is separate", column("later").classList.contains("on") && attended(".measure.attended dt").length === 2);
+    await refetch();
+    check("an unchanged figure keeps the value and the focus", byKey("knob:receipts") === slider && attended(".knob.attended .knob-name").length === 1);
+    figure.focus = ["days"];
+    await refetch();
+    check("a changed focus moves the emphasis", attended(".knob.attended .knob-name").join() === "日数（注目）" && attended(".measure.attended dt").length === 0);
+    check("the value stays after the emphasis moves", byKey("knob:receipts").value === "1200");
+  },
+  async sliding() {
+    figure.plans[1] = { ...figure.plans[1], values: [{ metric: "held", kind: "formula", formula: [{ op: "load", name: "receipts" }], value: 600, guess: true, text: "" }] };
+    await show();
+    const slider = byKey("knob:receipts");
+    const node = column("after");
+    await slide("receipts", 1200);
+    check("every plan is computed again", values("after") === "180枚|できる" && values("later") === "1,200枚|—値がありません");
+    check("the slider and the columns are not drawn again", byKey("knob:receipts") === slider && column("after") === node);
+    check("the slider states the new value", slider.getAttribute("aria-valuetext") === "1,200枚");
+    check("the defaults can be restored", byKey("knob-reset").hidden === false);
+    await refetch();
+    check("an unchanged figure keeps its controls", byKey("knob:receipts") === slider);
+    $("main").clientWidth = 500;
+    await refetch();
+    check("a change of width keeps the controls", byKey("knob:receipts") === slider);
+    figure.title = "紙の量の比較";
+    await refetch();
+    check("a changed figure is drawn again", byKey("knob:receipts") !== slider);
+    check("the redrawn figure keeps the value", byKey("knob:receipts").value === "1200" && values("after") === "180枚|できる");
+    await press("knob-reset");
+    check("the defaults come back", byKey("knob:receipts").value === "600" && values("after") === "90枚|できる" && byKey("knob-reset").hidden === true);
+    check("the focus moves to a slider", focused === byKey("knob:receipts"));
+    await slide("receipts", 1200);
+    figure.inputs[0].default = 800;
+    await refetch();
+    check("a changed definition returns to the default", byKey("knob:receipts").value === "800" && values("after") === "120枚|できる");
+    check("the new default is not reported as changed", byKey("knob-reset").hidden === true);
+  },
+  async pointing() {
+    await show();
+    check("no column is emphasized at first", !column("after").classList.contains("on") && !column("later").classList.contains("on"));
+    await slide("receipts", 1200);
+    const slider = byKey("knob:receipts");
+    byKey("choice:1").fire("pointermove", { pointerType: "mouse" });
+    await flush();
+    check("pointing emphasizes the column", column("later").classList.contains("on") && !column("after").classList.contains("on"));
+    check("the emphasis is told", column("later").getAttribute("aria-current") === "true" && column("after").getAttribute("aria-current") === null);
+    byKey("choice:0").matches = () => true;
+    byKey("choice:0").fire("focus");
+    await flush();
+    check("focusing emphasizes the column", column("after").classList.contains("on") && !column("later").classList.contains("on"));
+    check("the figure is not drawn again", byKey("knob:receipts") === slider && slider.value === "1200");
+    check("nothing is fetched again", requests.length === 1);
+    await refetch();
+    check("the emphasis stays after a refetch", column("after").classList.contains("on") && requests.length === 2);
+    await press("choice:1");
+    check("choosing still opens the confirmation", Boolean($("question").querySelector(".confirm")));
+    check("the confirmed option stays emphasized", column("later").classList.contains("on"));
+  },
+  async failing() {
+    await show();
+    await slide("receipts", 1200);
+    const slider = byKey("knob:receipts");
+    failing = true;
+    await refetch();
+    check("the previous figure stays", values("after") === "180枚|できる" && byKey("knob:receipts").value === "1200");
+    check("the failure is told", $("figure").querySelector(".lost")?.textContent === "図を取得できませんでした。表示中の図は更新前の内容です。");
+    check("there are no tabs after a failure", !$("figure").querySelector(".swap"));
+    failing = false;
+    const before = requests.length;
+    byKey("choice:1").fire("pointermove", { pointerType: "mouse" });
+    await flush();
+    check("pointing fetches the stale figure again", requests.length === before + 1);
+    check("the failure leaves", !$("figure").querySelector(".lost") && column("later").classList.contains("on"));
+    check("the value stays", byKey("knob:receipts").value === "1200" && slider !== null);
+  },
+  async uncomputable() {
+    figure.computable = false;
+    await show();
+    check("the reason is told", $("figure").textContent.includes("数値の指定に誤りがあるため、試算できません"));
+    check("the sliders are disabled", byKey("knob:receipts").disabled && byKey("knob:days").disabled);
+    check("numbers are not estimated", values("after") === "計算できません|できる");
+    check("a value that is not computed has no mark", !column("after").querySelector(".measure .guess"));
+    check("the disabled sliders keep the declared values", byKey("knob:receipts").getAttribute("step") === "any" && byKey("knob:receipts").value === "600");
+    check("the steps stay", column("after").querySelectorAll(".scenario-steps li").length === 2);
+    check("nothing can be restored", byKey("knob-reset").hidden === true);
+  },
+  async dividing() {
+    figure.constants[0].value = 0;
+    await show();
+    check("a divisor of zero gives no value", values("after") === "計算できません|できる");
+    check("a missing estimate has no mark", column("after").querySelector(".measure .guess").hidden === true);
+  },
+  async opened() {
+    await show();
+    await slide("receipts", 1200);
+    await emit("shown", { query: "view=figure&id=disposal" });
+    check("the figure opens in the center", values("after", "stage") === "180枚|できる");
+    check("the center has no tabs", !$("stage").querySelector(".swap"));
+    check("the figure above the question leaves", !$("figure").querySelector(".scenario"));
+    const slider = byKey("knob:receipts");
+    await slide("receipts", 800);
+    check("the sliders work in the center", values("after", "stage") === "120枚|できる");
+    failing = true;
+    await refetch();
+    check("the center keeps the figure after a failure", values("after", "stage") === "120枚|できる" && Boolean($("stage").querySelector(".lost")));
+    failing = false;
+    await refetch();
+    check("the center recovers", !$("stage").querySelector(".lost") && byKey("knob:receipts").value === "800" && slider !== null);
+    $("return").fire("click");
+    await flush();
+    check("the value follows the figure back", byKey("knob:receipts").value === "800" && values("after") === "120枚|できる");
+  },
+};
+
+await import("./main.js");
+await flush();
+await scenarios[NAME]();
+if (!failures) console.log(NAME + ": passed");
+process.exit();
+"##
+
+priv fn node_output(root: str, script: str, argument: str) -> str
+    needs { std.sys.Process }
+    fails { std.sys.IoError, std.sys.Nonzero }
+{
+    let command = std.sys.command("node")
+    std.sys.arg(mut command, script)
+    std.sys.arg(mut command, argument)
+    std.sys.in_dir(mut command, root)
+    let output = std.sys.Process.run(command)?
+    output.stdout.clone()
+}
+
+test "the screen computes the same estimates as the domain" {
+    provide { std.sys.Host } {
+        let temp = std.r#test.TempDir.with_prefix("maat-estimate")?
+        let root = temp.path()
+        defer std.r#test.TempDir.close_quiet(move temp)
+        let cases = ""
+        let expected: Vec<Option<i64>> = []
+        for (written, assigned) in [
+            ("a + b * c", "a=2,b=3,c=4"),
+            ("(a + b) * c", "a=2,b=3,c=4"),
+            ("a - b - c", "a=10,b=3,c=4"),
+            ("a - (b - c)", "a=10,b=3,c=4"),
+            ("a / b * c", "a=7,b=2,c=3"),
+            ("a / b", "a=5,b=2"),
+            ("(a - b) / c", "a=0,b=5,c=2"),
+            ("a / b", "a=7,b=3"),
+            ("(a - b) / c", "a=0,b=8,c=3"),
+            ("a / b", "a=-1,b=3"),
+            ("a * b", "a=-4,b=0"),
+            ("a + b", "a=9007199254740990,b=1"),
+            ("a + b", "a=9007199254740990,b=2"),
+            ("a * b", "a=94906265,b=94906265"),
+            ("a * b", "a=94906266,b=94906266"),
+            ("a / b", "a=9007199254740991,b=2"),
+            ("a / b", "a=-9007199254740991,b=2"),
+            ("a / b", "a=9007199254740990,b=9007199254740991"),
+            ("a - b", "a=-9007199254740991,b=1"),
+            ("a / b / c", "a=1,b=3000000000,c=4000000"),
+            ("a / b + c / d", "a=1,b=3,c=1,d=6"),
+            ("a / b", "a=1,b=0"),
+            ("a / b", "a=1,b=-2"),
+            ("a + ghost", "a=1"),
+            ("a * r / p + b * r / p + c * r / p", "a=1000,b=2000,c=3000,r=25000,p=1000000"),
+            ("x / p / q + y / p", "x=9000000000000,y=5000000,p=1000000,q=3000000"),
+            ("x / p / q - y / p", "x=9000000000000,y=5000000,p=1000000,q=3000000"),
+            ("x / p / p - y / p", "x=9000000000000,y=5000000,p=1000000"),
+            ("(x / p + y * z / p) / p - z / p", "x=9000000000000,y=5000000,z=7,p=1000000"),
+            ("a / p * (a / p) + a / p", "a=6,p=2"),
+            ("a / p + a / q + a / r", "a=1,p=1000000,q=1000000,r=1000000"),
+        ] {
+            let formula = maat.figure.Formula.parse(written)?
+            let values: Vec<maat.figure.QuantityValue> = []
+            let members = ""
+            for pair in assigned.split(",") {
+                let parts = pair.split("=")
+                values.push(maat.figure.QuantityValue.new(maat.figure.QuantityName.parse(parts[0])?, maat.figure.Quantity.parse(parts[1])?))
+                if !members.is_empty() { members.push(",") }
+                members.push("\"${parts[0]}\":${parts[1]}")
+            }
+            let found: Option<i64> = .None
+            if (try formula.evaluate(values, .Nearest)).ok() is .Some(amount) { found = .Some(amount.to_i64()) }
+            expected.push(found)
+            let terms: Vec<WireScenarioTerm> = [wire_scenario_term(t) for t in formula.terms()]
+            if !cases.is_empty() { cases.push(",") }
+            cases.push("{\"formula\":${std.json.encode(terms)},\"values\":{$members}}")
+        }
+        let exact = "[14,20,3,11,11,3,-3,2,-3,0,0,9007199254740991,null,9007199136250225,null,4503599627370496,-4503599627370496,1,null,null,1,null,null,null,150,8,-2,4,9,12,null]"
+        assert std.json.encode(expected) == exact
+        std.sys.write_text("$root/package.json", "{\"type\":\"module\"}")?
+        std.sys.write_text("$root/estimate.js", ESTIMATE_JS)?
+        std.sys.write_text("$root/cases.json", "[$cases]")?
+        std.sys.write_text("$root/run.js", ESTIMATE_RUN)?
+        assert node_output(root, "run.js", "estimate")? == "$exact\n"
+    }
+}
+
+test "the screen compares the plans of a scenario and computes them from the sliders" {
+    provide { std.sys.Host } {
+        let temp = std.r#test.TempDir.with_prefix("maat-scenario")?
+        let root = temp.path()
+        defer std.r#test.TempDir.close_quiet(move temp)
+        write_screen(root)?
+        std.sys.write_text("$root/run.js", "$SCREEN_STUB$SCENARIO_RUN")?
+        let asked = figure_query("view=figure&id=disposal")?
+        let .Some(view) = scenario_view(scenario_workspace(SCENARIO_FIGURE)?, asked) else { assert false; return }
+        std.sys.write_text("$root/figure.json", std.json.encode(view))?
+        for scenario in ["laid", "numbered", "attending", "sliding", "pointing", "failing", "uncomputable", "dividing", "opened"] {
+            assert node_output(root, "run.js", scenario)? == "$scenario: passed\n"
+        }
+    }
+}

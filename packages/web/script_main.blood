@@ -11,6 +11,7 @@ import { heading, renderList, renderMenu, renderPhases } from "./menu.js";
 import { editOf, reviewDrafts } from "./review.js";
 import { deviationsOf, forgetReasons, importRequest, renderConstraints } from "./constraints.js";
 import { planActions, renderPlanHead, renderPlanNotices, renderPlanStage, startPlan } from "./plan.js";
+import { untouched } from "./estimate.js";
 
 const $ = (id) => document.getElementById(id);
 const PAGES = ["questions", "constraints", "models", "phase", "records", "history"];
@@ -97,6 +98,7 @@ const ui = {
   importForm: { source: "", preview: null, choices: new Map() },
   figure: { key: "", option: "", query: "", content: null },
   compare: { query: "", option: "" },
+  sliders: untouched,
 };
 
 function resetForm() {
@@ -319,7 +321,7 @@ function paintScreen() {
   } else {
     renderHead($("title"), $("tabs"), state, ui, actions);
     renderReview($("review"), state, plan, ui, actions);
-    renderStage($("stage"), content, state, actions);
+    renderStage($("stage"), content, state, actions, ui.view.query);
     highlight($("stage"), ui.pick);
     renderCard($("card"), state, plan, ui, actions);
   }
@@ -381,17 +383,22 @@ function getFigure(query, room, option) {
   if (!found) {
     found = getView(url);
     fetched.set(url, found);
-    found.then((view) => view.kind === "drawing" || fetched.delete(url), () => fetched.delete(url));
+    found.then((view) => view.kind === "drawing" || view.kind === "scenario" || fetched.delete(url), () => fetched.delete(url));
   }
   return found;
 }
 
 function settle(shown, answer, chosen, outdated) {
+  const plans = shown?.kind === "scenario";
   const switching = Boolean(chosen) && chosen !== shown?.option;
-  const tabs = shown?.options && (switching || shown.kind !== "drawing") ? { options: shown.options, option: chosen || shown.option } : {};
+  const tabs = !plans && shown?.options && (switching || shown.kind !== "drawing") ? { options: shown.options, option: chosen || shown.option } : {};
   if (answer.view) {
     if (answer.view.kind !== "empty") return { status: "fetched", content: answer.view };
     return { status: "unavailable", content: { ...answer.view, ...tabs } };
+  }
+  if (plans) {
+    const note = outdated ? "表示中の図は更新前の内容です。" : "";
+    return { status: "refresh-failed", content: { ...shown, stale: outdated, failure: `図を取得できませんでした。${note}` } };
   }
   if (shown?.kind !== "drawing" || !shown.options?.length) return { status: "unavailable", content: { kind: "empty", message: answer.error.message, ...tabs } };
   const status = outdated || !switching ? "refresh-failed" : "switch-failed";
@@ -410,7 +417,7 @@ async function prepare() {
   const room = figureRoom();
   const key = figure ? `${figure.query}|${room}|${state.version}` : "";
   const option = figure && ui.compare.query === figure.query ? ui.compare.option : "";
-  if (key === ui.figure.key && option === ui.figure.option) {
+  if (key === ui.figure.key && (option === ui.figure.option || ui.figure.content?.kind === "scenario")) {
     figures++;
     if (ui.figure.content?.stale) ui.figure = { ...ui.figure, content: { ...ui.figure.content, stale: false, failure: undefined } };
     return;
@@ -428,13 +435,13 @@ async function prepare() {
   const shown = figure && ui.figure.query === figure.query ? ui.figure.content : null;
   const settled = answer ? settle(shown, answer, option, key !== ui.figure.key) : { status: "fetched", content: null };
   if (retained(settled)) {
-    ui.compare = { query: figure.query, option: ui.figure.option };
+    if (settled.content.kind !== "scenario") ui.compare = { query: figure.query, option: ui.figure.option };
     ui.figure = { ...ui.figure, content: settled.content };
     return;
   }
   const next = settled.content;
   ui.figure = { key, option, query: figure?.query || "", content: next };
-  if (settled.status !== "fetched") return;
+  if (settled.status !== "fetched" || next?.kind === "scenario") return;
   for (const found of (next?.options || []).slice(0, 4)) {
     if (found.id !== next.option) getFigure(figure.query, room, found.id).catch(() => {});
   }
@@ -637,6 +644,7 @@ async function transmit(next) {
 }
 
 const actions = {
+  sliders: { read: () => ui.sliders, write: (next) => { ui.sliders = next; } },
   ...planActions({ ui, show, paint, operate, content: $("main"), latest: (id) => plan?.tasks.find((task) => task.id === id) }),
   organize(title) {
     const box = $("message");
@@ -669,6 +677,13 @@ const actions = {
     const shown = custom ? content : ui.figure.content;
     if (!shown?.options?.some((found) => found.id === option)) return;
     const query = custom ? ui.view.query : ui.figure.query;
+    if (shown.kind === "scenario") {
+      if (!shown.stale && ui.compare.query === query && ui.compare.option === option) return;
+      ui.compare = { query, option };
+      if (shown.stale) await refresh();
+      else paint();
+      return;
+    }
     const wanted = custom ? ui.view.option || shown.option : ui.compare.query === query ? ui.compare.option || shown.option : shown.option;
     const retry = shown.stale && option === shown.option;
     if (!retry && shown.failure && option === shown.option) {

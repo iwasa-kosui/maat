@@ -1,0 +1,145 @@
+namespace maat.web
+
+priv const SCENARIO_JS: str = r##"import { h } from "./dom.js";
+import { evaluate, reconcile, restore, turn, turned, valuesOf } from "./estimate.js";
+
+const STEP_MARKS = [["changed", "変わる手順"], ["exception", "例外の場合"]];
+const UNCOMPUTABLE = "計算できません";
+
+const written = (value, unit) => value.toLocaleString("ja-JP") + (/^\p{Nd}/u.test(unit) ? " " : "") + unit;
+const guessMark = (guess) => guess && h("small", { class: "guess", title: "未検証" }, "仮説");
+const definitionMark = (definition) => definition && h("small", { class: "defined" }, "定義値");
+const attendedNote = (attended) => attended && h("span", { class: "sr" }, "（注目）");
+const emphasized = (name, attended) => (attended ? name + " attended" : name);
+const grounds = (source, id) => source && h("p", { class: "grounds", id }, "根拠: " + source);
+
+function stepItem(step, index, attended) {
+  const marks = STEP_MARKS.filter(([name]) => step[name]);
+  const classes = marks.map(([name]) => name).join(" ");
+  return h("li", { class: emphasized(classes, attended) },
+    h("span", { class: "number", "aria-hidden": "true" }, String(index + 1)),
+    h("div", {},
+      h("span", {}, step.name, attendedNote(attended)),
+      step.by && h("small", {}, step.by),
+      marks.map(([name, word]) => h("small", { class: "step-mark " + name }, word))));
+}
+
+function measure(content, metric, found, constants, updates, attended) {
+  const value = h("span", { class: "measured" });
+  const guess = guessMark(found?.guess && content.computable);
+  if (found?.kind === "text") value.textContent = found.text;
+  else if (found?.kind !== "formula") value.append(h("span", { "aria-hidden": "true" }, "—"), h("span", { class: "sr" }, "値がありません"));
+  else if (!content.computable) value.textContent = UNCOMPUTABLE;
+  else updates.push((values) => {
+    const result = evaluate(found.formula, { ...constants, ...values });
+    value.textContent = result === null ? UNCOMPUTABLE : written(result, metric.unit);
+    if (guess) guess.hidden = result === null;
+  });
+  return h("div", { class: emphasized("measure", attended) }, h("dt", {}, metric.name, attendedNote(attended)), h("dd", {}, value, guess));
+}
+
+function knob(content, figure, input, sheet, update, updates, attended) {
+  const id = `knob-${figure}-${input.id}`;
+  const shown = h("span", { class: "knob-value", "aria-hidden": "true" });
+  const slider = h("input", {
+    type: "range", id, "data-key": "knob:" + input.id, min: String(input.min), max: String(input.max), step: content.computable ? String(input.step) : "any",
+    value: String(valuesOf(sheet.read(), figure, content.inputs)[input.id]), disabled: !content.computable,
+    "aria-describedby": input.source ? id + "-grounds" : null,
+    oninput: (event) => {
+      sheet.write(turn(sheet.read(), figure, content.inputs, input.id, Number(event.target.value)));
+      update();
+    },
+  });
+  updates.push((values) => {
+    const text = written(values[input.id], input.unit);
+    shown.textContent = text;
+    slider.setAttribute("aria-valuetext", text);
+    if (Number(slider.value) !== values[input.id]) slider.value = String(values[input.id]);
+  });
+  const bound = (name, value) => h("span", {}, h("span", { class: "sr" }, name), written(value, input.unit));
+  return h("div", { class: emphasized("knob", attended) },
+    h("div", { class: "knob-name" }, h("label", { for: id }, input.name, attendedNote(attended)), guessMark(input.guess)),
+    slider,
+    h("div", { class: "knob-bounds" }, bound("最小値", input.min), bound("最大値", input.max)),
+    shown,
+    grounds(input.source, id + "-grounds"));
+}
+
+function quantities(content, figure, sheet, update, updates, attended) {
+  if (!content.inputs.length && !content.constants.length) return null;
+  const inputsTitle = `inputs-${figure}`;
+  const constantsTitle = `constants-${figure}`;
+  const inputs = content.inputs.length
+    ? h("div", { class: "knobs", role: "group", "aria-labelledby": inputsTitle },
+        content.inputs.map((input) => knob(content, figure, input, sheet, update, updates, attended.has(input.id))))
+    : null;
+  const reset = h("button", {
+    type: "button", class: "button scenario-reset", "data-key": "knob-reset",
+    onclick: () => {
+      sheet.write(restore(sheet.read(), figure));
+      update();
+      inputs.querySelector("input").focus({ preventScroll: true });
+    },
+  }, "既定値に戻す");
+  updates.push((values) => { reset.hidden = !content.computable || !turned(content.inputs, values); });
+  const constants = content.constants.length
+    ? h("div", { class: "fixed", role: "group", "aria-labelledby": constantsTitle },
+        h("h3", { id: constantsTitle }, "固定値"),
+        h("dl", { class: "scenario-constants" }, content.constants.map((found) =>
+          h("div", { class: emphasized("constant", attended.has(found.id)) },
+            h("dt", {}, found.name, attendedNote(attended.has(found.id)), guessMark(found.guess), definitionMark(found.definition)),
+            h("dd", {}, written(found.value, found.unit)),
+            grounds(found.source)))))
+    : null;
+  const head = inputs && h("div", { class: "quantities-head" }, h("h3", { id: inputsTitle }, "入力値"), reset);
+  return h("div", { class: "quantities" }, head, inputs, constants);
+}
+
+export function scenario(content, query, sheet, frame) {
+  const figure = new URLSearchParams(query).get("id") || "";
+  sheet.write(reconcile(sheet.read(), figure, content.inputs));
+  const constants = Object.fromEntries(content.constants.map((found) => [found.id, found.value]));
+  const updates = [];
+  const update = () => {
+    const values = valuesOf(sheet.read(), figure, content.inputs);
+    for (const apply of updates) apply(values);
+  };
+  const attended = new Set(content.focus);
+  const planOf = (option) => content.plans.find((found) => found.option === option.id) || { steps: [], values: [] };
+  const columns = content.options.map((option) => {
+    const plan = planOf(option);
+    return h("section", { class: "scenario-plan", "data-option": option.id, "aria-label": option.label },
+      h("h3", {}, h("span", {}, option.label), option.barred && h("small", { class: "barred-mark" }, "制約に違反")),
+      h("dl", { class: "scenario-measures" }, content.metrics.map((metric) =>
+        measure(content, metric, plan.values.find((value) => value.metric === metric.id), constants, updates, attended.has(metric.id)))),
+      h("ol", { class: "scenario-steps" }, plan.steps.map((step, index) => stepItem(step, index, attended.has(step.id)))));
+  });
+  const metrics = Math.max(1, content.metrics.length);
+  const steps = Math.max(1, ...content.options.map((option) => planOf(option).steps.length));
+  const style = `--columns: ${Math.max(1, columns.length)}; --metrics: ${metrics}; --steps: ${steps}; --rows: ${metrics + steps + 1}`;
+  const node = h("div", { class: "scenario", style },
+    content.failure && h("p", { class: "lost", role: "alert" }, content.failure),
+    !content.computable && h("p", { class: "uncomputable" }, "数値の指定に誤りがあるため、試算できません"),
+    quantities(content, figure, sheet, update, updates, attended),
+    frame(content.title, h("div", { class: "scenario-plans" }, columns)));
+  update();
+  return node;
+}
+
+export function mark(container, option) {
+  const scroller = container.querySelector(".plans-scroll");
+  for (const column of container.querySelectorAll(".scenario-plan")) {
+    const on = column.getAttribute("data-option") === option;
+    if (on === column.classList.contains("on")) continue;
+    column.classList.toggle("on", on);
+    if (!on) {
+      column.removeAttribute("aria-current");
+      continue;
+    }
+    column.setAttribute("aria-current", "true");
+    const view = scroller.getBoundingClientRect();
+    const found = column.getBoundingClientRect();
+    if (found.left < view.left || found.right > view.right) scroller.scrollLeft += found.left - view.left - (view.width - found.width) / 2;
+  }
+}
+"##

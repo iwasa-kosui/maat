@@ -1,0 +1,301 @@
+namespace maat.spec.scenario
+
+priv const CORE: str = "requirement extend \"紙を減らしたい\" {\n}\n\nquestion disposal-timing \"紙をいつ廃棄するか\" {\n  requirement extend\n  option after-check \"確認の後\"\n  option month-end \"月末\"\n  evidence log \"経理の記録\"\n}\n\nquestion other \"別の論点\" {\n  requirement extend\n  option yes \"する\"\n}\n"
+
+priv const FIGURE: str = "figures\n\nscenario disposal \"廃棄までの流れと紙の量\" {\n  compare disposal-timing\n  focus held\n  input receipts \"1か月の領収書\" unit \"枚\" range 100 2000 step 50 default 600 guess\n  # 経理の感覚\n  input days \"確認までの日数\" unit \"営業日\" range 1 20 step 1 default 3 guess\n  constant workdays \"1か月の営業日数\" unit \"日\" value 20 guess\n  metric held \"社員が保管する紙\" unit \"枚\" round nearest\n  metric retake \"紙からの撮り直し\"\n  metric margin \"余裕\" round nearest\n  plan after-check {\n    step shoot \"領収書を撮影して登録\" by \"社員\"\n    step check \"画像と申請を確認\" by \"経理\" # 翌営業日\n    step shred \"紙を廃棄\" by \"社員\" mark change\n    step redo \"紙から撮り直して再登録\" by \"社員\" when exception\n    value held \"receipts / workdays * days\"\n    text retake \"できる\"\n    value margin \"receipts - (days - workdays) * days\"\n  }\n  plan month-end {\n    step shoot \"領収書を撮影して登録\"\n    value held \"receipts\"\n    # 紙が残らない\n  }\n}\n"
+
+priv fn sources(figures: str) -> maat.history.Sources {
+    maat.history.Sources.new(
+        maat.dsl.lexer.Source.from_str(CORE),
+        maat.dsl.lexer.Source.from_str(""),
+        maat.dsl.lexer.Source.from_str(""),
+        maat.dsl.lexer.Source.from_str(figures),
+    )
+}
+
+priv fn read(figures: str) -> maat.workspace.Manuscript fails { maat.workspace.SourceFault } {
+    maat.workspace.Manuscript.read(sources(figures))?
+}
+
+priv fn workspace_of(figures: str) -> maat.workspace.Workspace fails { maat.workspace.SourceFault } {
+    let manuscript = read(figures)?
+    manuscript.workspace().to_owned()
+}
+
+priv fn refused(figures: str) -> maat.workspace.SourceFault fails { NotFound } {
+    let outcome = try read(figures)
+    let .Some(fault) = outcome.err() else { fail NotFound {} }
+    fault.clone()
+}
+
+priv fn violation(figures: str) -> maat.figure.FigureViolation fails { NotFound } {
+    let fault = refused(figures)?
+    let .Figures(found) = fault.reason else { fail NotFound {} }
+    found.clone()
+}
+
+priv fn disposal() -> maat.figure.FigureId fails { maat.figure.InvalidFigureId } { maat.figure.FigureId.parse("disposal")? }
+
+priv fn drawn(figures: str) -> maat.figure.Figure fails { maat.workspace.SourceFault, maat.figure.InvalidFigureId, NotFound } {
+    let workspace = workspace_of(figures)?
+    let .Some(figure) = workspace.figures().figure(disposal()?) else { fail NotFound {} }
+    figure.clone()
+}
+
+priv fn scenario(figures: str) -> maat.figure.Scenario fails { maat.workspace.SourceFault, maat.figure.InvalidFigureId, NotFound } {
+    let figure = drawn(figures)?
+    let .Scenario(found) = figure.content() else { fail NotFound {} }
+    found.clone()
+}
+
+priv fn question() -> maat.core.QuestionId fails { maat.core.InvalidId } { maat.core.QuestionId.parse("disposal-timing")? }
+
+priv fn option(raw: str) -> maat.core.OptionId fails { maat.core.InvalidId } { maat.core.OptionId.parse(raw)? }
+
+priv fn amount(raw: str) -> maat.figure.Quantity fails { maat.figure.InvalidQuantity } { maat.figure.Quantity.parse(raw)? }
+
+priv fn applied(
+    operations: Vec<maat.workspace.Operation>,
+    before: maat.workspace.Workspace,
+) -> Option<maat.workspace.OperationFault> fails { maat.core.BlankText, maat.workspace.ChangeSetRefusal } {
+    let reason = maat.core.Prose.parse("整理")?
+    let change = maat.workspace.ChangeSet.new(operations.clone(), reason.clone(), reason)?
+    let outcome = try before.apply(change, maat.core.Timestamp.from_millis(1))
+    match outcome.err() {
+        .Some(refusal) => .Some(refusal.fault.clone()),
+        .None => .None,
+    }
+}
+
+priv fn single(lines: str) -> str {
+    "figures\nscenario disposal \"紙の量\" {\n  compare disposal-timing\n$lines\n}\n"
+}
+
+priv fn counted(lines: str) -> str {
+    single("  input a \"甲\" unit \"枚\" range 1 10 step 1 default 5\n  constant b \"乙\" unit \"日\" value 2\n$lines")
+}
+
+test "a scenario is read and written in the same form" {
+    let manuscript = read(FIGURE)?
+    let written = manuscript.write()
+    assert written.figures().as_str().to_owned() == FIGURE
+}
+
+test "a formula is written with only the parentheses its order needs" {
+    for (written, normalized) in [
+        ("(a / b) * c", "a / b * c"),
+        ("(a + b) * c", "(a + b) * c"),
+        ("a + (b * c)", "a + b * c"),
+        ("a - (b - c)", "a - (b - c)"),
+        ("(a - b) - c", "a - b - c"),
+        ("a + (b + c)", "a + (b + c)"),
+        ("a * (b / c)", "a * (b / c)"),
+        ("a * (b * c) / a", "a * (b * c) / a"),
+        ("((a))", "a"),
+        ("(a + b) / c + a * (b - c)", "(a + b) / c + a * (b - c)"),
+    ] {
+        let parsed = maat.figure.Formula.parse(written)?
+        let text = parsed.text()
+        assert text.as_str().to_owned() == normalized
+        assert maat.figure.Formula.parse(normalized)? == parsed
+    }
+}
+
+test "the parts of a scenario are items of the figure and a step id may repeat across plans" {
+    let figure = drawn(FIGURE)?
+    assert [i.as_str().to_owned() for i in figure.item_ids()] == [
+        "receipts", "days", "workdays", "held", "retake", "margin", "shoot", "check", "shred", "redo",
+    ]
+    assert figure.comparison().to_owned() == .Some(question()?)
+    assert figure.element_refs().is_empty()
+    assert figure.content().kind() == .Scenario
+}
+
+test "a number or a formula that cannot be read is a syntax error at its place" {
+    let number = refused(FIGURE.replace("range 100 2000", "range 百 2000"))?
+    let .Syntax(error) = number.reason else { assert false; return }
+    assert error.expected == .Integer
+    assert number.span.line.to_u64() == 6
+    let formula = refused(FIGURE.replace("receipts / workdays * days", "receipts / 20"))?
+    let .Syntax(wrong) = formula.reason else { assert false; return }
+    assert wrong.expected == .Formula
+    assert refused(FIGURE.replace("round nearest", "round up"))?.reason is .Syntax(_)
+    assert refused(FIGURE.replace("mark change", "mark drop"))?.reason is .Syntax(_)
+    assert refused(FIGURE.replace("when exception", "when always"))?.reason is .Syntax(_)
+    assert refused(FIGURE.replace("input receipts", "input 100"))?.reason is .Syntax(_)
+    assert refused(FIGURE.replace("unit \"枚\" range", "range"))?.reason is .Syntax(_)
+}
+
+test "a scenario without a comparison, a plan, or a known option is refused" {
+    let bare = violation(FIGURE.replace("  compare disposal-timing\n", ""))?
+    let .ScenarioWithoutComparison(_) = bare else { assert false; return }
+    let empty = violation(single("  metric retake \"撮り直し\""))?
+    let .NoScenarioPlan(_) = empty else { assert false; return }
+    let unknown = violation(FIGURE.replace("compare disposal-timing", "compare ghost"))?
+    let .Unknown(.Question { .. }) = unknown else { assert false; return }
+    let ghost = refused(FIGURE.replace("plan month-end", "plan ghost"))?
+    let .Figures(.Unknown(.Plan { .. })) = ghost.reason else { assert false; return }
+    assert ghost.span.line.to_u64() == 22
+    let twice = refused(FIGURE.replace("plan month-end", "plan after-check"))?
+    let .Figures(.Duplicate(.Plan { .. })) = twice.reason else { assert false; return }
+    assert twice.span.line.to_u64() == 22
+    assert (try read(FIGURE.replace("  plan month-end {\n    step shoot \"領収書を撮影して登録\"\n    value held \"receipts\"\n    # 紙が残らない\n  }\n", ""))).is_ok()
+}
+
+test "repeated ids and unknown references in a scenario are refused" {
+    let quantity = violation(FIGURE.replace("constant workdays", "constant days"))?
+    let .Duplicate(.Item { .. }) = quantity else { assert false; return }
+    let shared = violation(FIGURE.replace("step shred", "step held"))?
+    let .Duplicate(.Item { .. }) = shared else { assert false; return }
+    let step = refused(FIGURE.replace("step check", "step shoot"))?
+    let .Figures(.Duplicate(.PlanItem { .. })) = step.reason else { assert false; return }
+    assert step.span.line.to_u64() == 15
+    let value = violation(FIGURE.replace("text retake \"できる\"", "value held \"days\""))?
+    let .Duplicate(.PlanItem { .. }) = value else { assert false; return }
+    let metric = violation(FIGURE.replace("value held \"receipts\"", "value ghost \"receipts\""))?
+    let .Unknown(.PlanItem { .. }) = metric else { assert false; return }
+    let focus = violation(FIGURE.replace("focus held", "focus ghost"))?
+    let .Unknown(.Item { .. }) = focus else { assert false; return }
+    let evidence = violation(FIGURE.replace("default 600 guess", "default 600 evidence ghost"))?
+    let .Unknown(.Evidence(_)) = evidence else { assert false; return }
+}
+
+test "a reading that does not match the kind of its metric is refused" {
+    let words = violation(FIGURE.replace("value held \"receipts\"", "text held \"多い\""))?
+    let .MismatchedReading { .. } = words else { assert false; return }
+    let number = violation(FIGURE.replace("text retake \"できる\"", "value retake \"days\""))?
+    let .MismatchedReading { .. } = number else { assert false; return }
+}
+
+test "numbers that break the rules are refused on add and replace and only reported when read" {
+    let base = workspace_of("")?
+    let sound = workspace_of(FIGURE)?
+    for (from, to) in [
+        ("default 600", "default 2001"),
+        ("default 600", "default 99"),
+        ("range 100 2000", "range 2000 100"),
+        ("step 50", "step 0"),
+        ("step 50", "step -1"),
+        ("step 50", "step 300"),
+        ("receipts / workdays * days", "receipts / ghost"),
+        ("receipts / workdays * days", "receipts + held"),
+        ("value 20 guess", "value 0 guess"),
+        ("range 1 20 step 1 default 3", "range 0 20 step 1 default 3"),
+        ("range 100 2000", "range 100 9007199254740991"),
+    ] {
+        let text = FIGURE.replace(from, to).replace("receipts - (days - workdays) * days", "receipts / days")
+        let workspace = workspace_of(text)?
+        let found = workspace.inconsistencies()
+        assert !found.is_empty()
+        let .Numbers(_) = found[0] else { assert false; return }
+        let figure = drawn(text)?
+        let added = applied([.AddFigure(figure.clone())], base)?
+        let .Some(.Figures(.Miscalculated(_))) = added else { dbg(added); assert false; return }
+        let replaced = applied([.ReplaceFigure(figure)], sound)?
+        let .Some(.Figures(.Miscalculated(_))) = replaced else { dbg(replaced); assert false; return }
+    }
+    assert sound.inconsistencies().is_empty()
+    assert applied([.AddFigure(drawn(FIGURE)?)], base)?.is_none()
+}
+
+test "the number of values, metrics and steps is limited" {
+    let base = workspace_of("")?
+    let quantities = ""
+    for i in 0..6 { quantities.push("  constant c$i \"値\" unit \"日\" value 1\n") }
+    let metrics = ""
+    for i in 0..8 { metrics.push("  metric m$i \"項目\"\n") }
+    let steps = ""
+    for i in 0..12 { steps.push("    step s$i \"手順\"\n") }
+    let full = counted("$quantities$metrics  plan month-end {\n$steps  }")
+    assert workspace_of(full)?.inconsistencies().is_empty()
+    assert applied([.AddFigure(drawn(full)?)], base)?.is_none()
+    for over in [
+        full.replace("  metric m0 \"項目\"\n", "  constant extra \"値\" unit \"日\" value 1\n  metric m0 \"項目\"\n"),
+        full.replace("  plan month-end", "  metric extra \"項目\"\n  plan month-end"),
+        full.replace("    step s0 \"手順\"\n", "    step s0 \"手順\"\n    step extra \"手順\"\n"),
+    ] {
+        assert workspace_of(over)?.inconsistencies().len() == 1
+        let added = applied([.AddFigure(drawn(over)?)], base)?
+        let .Some(.Figures(.OutOfRange(_))) = added else { dbg(added); assert false; return }
+    }
+}
+
+test "an option that a plan refers to is removed only after the figure is replaced" {
+    let workspace = workspace_of(FIGURE)?
+    let remove: maat.workspace.Operation = .RemoveAlternative { question: question()?, alternative: option("month-end")? }
+    let alone = applied([remove.clone()], workspace)?
+    let .Some(.Figures(.InUse { .. })) = alone else { dbg(alone); assert false; return }
+    let without = FIGURE.replace("  plan month-end {\n    step shoot \"領収書を撮影して登録\"\n    value held \"receipts\"\n    # 紙が残らない\n  }\n", "")
+    assert applied([.ReplaceFigure(drawn(without)?), remove], workspace)?.is_none()
+}
+
+test "a prompt may show a scenario only for its own question" {
+    let workspace = workspace_of(FIGURE)?
+    let attached: maat.workspace.Attachment = .Figure { figure: disposal()?, focus: [maat.figure.FigureItemId.parse("receipts")?] }
+    let asked = maat.core.Prose.parse("どちらですか。")?
+    let own = maat.workspace.Prompt.new(.Definition, asked.clone(), [], .Some(attached.clone()), .Some(question()?), .None)?
+    assert (try own.check(workspace, .None)).is_ok()
+    let other = maat.core.QuestionId.parse("other")?
+    let foreign = maat.workspace.Prompt.new(.Definition, asked, [], .Some(attached), .Some(other), .None)?
+    let .Some(found) = (try foreign.check(workspace, .None)).err() else { assert false; return }
+    let .FigureForAnotherQuestion(_) = found else { assert false; return }
+}
+
+test "the estimate at the default values is computed and marked when it uses a guess" {
+    let found = scenario(FIGURE)?
+    let appraised = found.appraise(found.plans[0])
+    let .Computed { estimate, certainty, .. } = appraised[0].appraisal else { assert false; return }
+    assert estimate == .Some(amount("90")?)
+    assert certainty == .Guessed
+    let grounded = scenario(FIGURE.replace("default 600 guess", "default 600 evidence log").replace("default 3 guess", "default 3 source \"経理の回答\"").replace("value 20 guess", "value 20 source \"就業規則\""))?
+    let .Computed { certainty: sure, .. } = grounded.appraise(grounded.plans[0])[0].appraisal else { assert false; return }
+    assert sure == .Grounded
+    let partly = scenario(FIGURE.replace("default 600 guess", "default 600 evidence log"))?
+    let .Computed { certainty: receipts_only, .. } = partly.appraise(partly.plans[1])[0].appraisal else { assert false; return }
+    assert receipts_only == .Grounded
+    let .Computed { certainty: divided, .. } = partly.appraise(partly.plans[0])[0].appraisal else { assert false; return }
+    assert divided == .Guessed
+}
+
+test "a metric without a value and a metric with words are told apart" {
+    let found = scenario(FIGURE)?
+    let first = found.appraise(found.plans[0])
+    assert [a.metric.as_str().to_owned() for a in first] == ["held", "retake", "margin"]
+    assert first[1].appraisal == .Written(maat.core.Prose.parse("できる")?)
+    let second = found.appraise(found.plans[1])
+    assert second[1].appraisal == .Missing
+    assert second[2].appraisal == .Missing
+}
+
+test "a formula that cannot be computed has no estimate" {
+    let found = scenario(FIGURE.replace("value held \"receipts\"", "value held \"ghost\""))?
+    let .Computed { estimate, .. } = found.appraise(found.plans[1])[0].appraisal else { assert false; return }
+    assert estimate.is_none()
+}
+
+test "a constant defined by the plan is written back and is not treated as a guess" {
+    let text = FIGURE.replace("value 20 guess", "value 20 definition")
+    let manuscript = read(text)?
+    let written = manuscript.write()
+    assert written.figures().as_str().to_owned() == text
+    let found = scenario(text.replace("default 600 guess", "default 600 evidence log"))?
+    assert found.constants[0].grounding == .Definition
+    assert found.constants[0].grounding.certainty() == .Grounded
+    let .Computed { certainty, .. } = found.appraise(found.plans[1])[0].appraisal else { assert false; return }
+    assert certainty == .Grounded
+    let guessed = scenario(text)?
+    let .Computed { certainty: still, .. } = guessed.appraise(guessed.plans[0])[0].appraisal else { assert false; return }
+    assert still == .Guessed
+    let sourced = scenario(FIGURE.replace("value 20 guess", "value 20 source \"就業規則\""))?
+    assert sourced.constants[0].grounding == .Stated(.Source(maat.core.Prose.parse("就業規則")?))
+    let evidenced = drawn(FIGURE.replace("value 20 guess", "value 20 evidence log"))?
+    assert evidenced.evidence_refs() == [maat.core.EvidenceId.parse("log")?]
+    assert drawn(text)?.evidence_refs().is_empty()
+}
+
+test "an input cannot be a defined value" {
+    let fault = refused(FIGURE.replace("default 600 guess", "default 600 definition"))?
+    let .Syntax(_) = fault.reason else { assert false; return }
+    assert fault.span.line.to_u64() == 6
+    assert refused(FIGURE.replace("value 20 guess", "value 20 definition guess"))?.reason is .Syntax(_)
+}

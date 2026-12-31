@@ -1,0 +1,86 @@
+namespace maat.litellm
+
+priv const PROPOSED: str = r#"{"reason":"r","operations":[{"op":"add_scenario","scenario":{"id":"disposal","title":"廃棄までの流れと紙の量","compare":"disposal-timing","inputs":[{"id":"receipts","name":"1か月の領収書","unit":"枚","min":100,"max":2000,"step":50,"default":600}],"constants":[{"id":"workdays","name":"1か月の営業日数","unit":"日","value":20,"source":"就業規則"}],"metrics":[{"id":"held","name":"社員が保管する紙","unit":"枚","round":"nearest"},{"id":"retake","name":"紙からの撮り直し"}],"plans":[{"option_id":"after-check","steps":[{"id":"shoot","name":"領収書を撮影して登録","by":"社員"},{"id":"shred","name":"紙を廃棄","mark":"change","when":"exception"}],"values":[{"metric_id":"held","formula":"receipts / workdays"},{"metric_id":"retake","text":"できる"}]}]}}]}"#
+
+priv fn explained(arguments: str) -> str fails { NotFound } {
+    let .Unreadable { detail, .. } = request_of("propose_changes", arguments) else { fail NotFound {} }
+    detail.clone()
+}
+
+test "a scenario is converted with its values, metrics and plans" {
+    let .Propose { operations, .. } = request_of("propose_changes", PROPOSED) else { assert false; return }
+    let .AddFigure(figure) = operations[0] else { assert false; return }
+    assert figure.comparison().to_owned() == .Some(maat.core.QuestionId.parse("disposal-timing")?)
+    let .Scenario(scenario) = figure.content() else { assert false; return }
+    assert scenario.inputs.len() == 1
+    assert scenario.inputs[0].id.as_str() == "receipts"
+    assert scenario.inputs[0].least.to_i64() == 100
+    assert scenario.inputs[0].most.to_i64() == 2000
+    assert scenario.inputs[0].step.to_i64() == 50
+    assert scenario.inputs[0].initial.to_i64() == 600
+    assert scenario.inputs[0].grounding == .Guess
+    assert scenario.constants[0].value.to_i64() == 20
+    assert scenario.constants[0].grounding == .Stated(.Source(maat.core.Prose.parse("就業規則")?))
+    assert scenario.metrics[0].rounding == .Some(.Nearest)
+    assert scenario.metrics[1].rounding.is_none()
+    assert scenario.metrics[1].unit.is_none()
+    let plan = scenario.plans[0].clone()
+    assert plan.option.as_str() == "after-check"
+    assert plan.steps[0].mark.is_none() && plan.steps[0].occasion.is_none()
+    assert plan.steps[1].mark == .Some(.Change)
+    assert plan.steps[1].occasion == .Some(.Exception)
+    assert plan.outcomes[0].reading == .Formula(maat.figure.Formula.parse("receipts / workdays")?)
+    assert plan.outcomes[1].reading == .Text(maat.core.Prose.parse("できる")?)
+    let replaced = request_of("propose_changes", PROPOSED.replace("add_scenario", "replace_scenario"))
+    let .Unreadable { detail, .. } = replaced else { assert false; return }
+    assert detail.contains("focus, elements, requirements")
+}
+
+test "a scenario that cannot be converted is explained" {
+    for (from, to, expected) in [
+        ("receipts / workdays", "receipts / 20", "比較項目 held の式「receipts / 20」を読み取れません。式に数値は書けません"),
+        ("\"formula\":\"receipts / workdays\"", "\"formula\":\"receipts\",\"text\":\"多い\"", "formula と text のどちらか1つ"),
+        (",\"formula\":\"receipts / workdays\"", "", "formula と text のどちらか1つ"),
+        ("\"id\":\"receipts\"", "\"id\":\"100\"", "数字だけにしないでください"),
+        ("\"max\":2000", "\"max\":9007199254740992", "max が不正です"),
+        ("\"round\":\"nearest\"", "\"round\":\"up\"", "round が不正です"),
+        ("\"mark\":\"change\"", "\"mark\":\"drop\"", "mark が不正です"),
+        ("\"when\":\"exception\"", "\"when\":\"always\"", "when が不正です"),
+        ("\"compare\":\"disposal-timing\",", "", "図 disposal には compare がありません"),
+        ("\"metric_id\":\"retake\",\"text\":\"できる\"", "\"metric_id\":\"held\",\"formula\":\"receipts\"", "案の項目 held が重複しています"),
+        ("\"metric_id\":\"retake\"", "\"metric_id\":\"ghost\"", "案の項目 ghost は存在しません"),
+        ("\"text\":\"できる\"", "\"formula\":\"receipts\"", "値の種類が合いません"),
+    ] {
+        let detail = explained(PROPOSED.replace(from, to))?
+        assert detail.contains(expected)
+    }
+}
+
+test "the schema of a scenario requires a comparison and offers formulas and texts" {
+    let added = operation_schema(.AddScenario)
+    let _ = std.json.format_pretty(added)?
+    assert added.contains(r#""required":["id","title","compare","plans"]"#)
+    assert added.contains("\"formula\":")
+    assert added.contains("\"text\":")
+    assert added.contains("\"enum\":[\"nearest\"]")
+    assert added.contains("\"definition\":{\"type\":\"boolean\"")
+    assert operation_schema(.ReplaceScenario)
+        .contains(r#""required":["id","title","focus","elements","requirements","compare","inputs","constants","metrics","plans"]"#)
+}
+
+test "a constant may be a defined value and an input may not" {
+    let defined = request_of("propose_changes", PROPOSED.replace("\"source\":\"就業規則\"", "\"definition\":true"))
+    let .Propose { operations, .. } = defined else { assert false; return }
+    let .AddFigure(figure) = operations[0] else { assert false; return }
+    let .Scenario(scenario) = figure.content() else { assert false; return }
+    assert scenario.constants[0].grounding == .Definition
+    let undefined = request_of("propose_changes", PROPOSED.replace("\"source\":\"就業規則\"", "\"definition\":false"))
+    let .Propose { operations: kept, .. } = undefined else { assert false; return }
+    let .AddFigure(guessed) = kept[0] else { assert false; return }
+    let .Scenario(found) = guessed.content() else { assert false; return }
+    assert found.constants[0].grounding == .Stated(.Guess)
+    let input = explained(PROPOSED.replace("\"default\":600", "\"default\":600,\"definition\":true"))?
+    assert input.contains("入力値 receipts は定義値にできません")
+    let both = explained(PROPOSED.replace("\"source\":\"就業規則\"", "\"source\":\"就業規則\",\"definition\":true"))?
+    assert both.contains("固定値 workdays の definition は、evidence と source と同時に指定できません")
+}
