@@ -1,0 +1,125 @@
+namespace maat.spec.plan
+
+priv const AIMED: str = "plan\n\nepic extension \"延長をオンラインで受け付ける\"\n\nsprint one \"第1スプリント\" active {\n  goal \"延長の処理を公開する\"\n  # 先に終える\n  goal-target task extend-api by person at 100 # 中心\n  goal-target epic extension by agent at 200\n  goal-target question extension-scope by agent \"session-1\" at 300\n  goal-target task notify\n  start 2027-01-04\n  end 2027-01-15\n}\n\nsprint two \"第2スプリント\" {\n  goal-target task extend-api\n  start 2027-01-18\n  end 2027-01-29\n}\n\ntask extend-api \"延長の処理を追加する\" {\n  sprint one\n}\n\ntask notify \"会員に案内する\"\n"
+
+priv fn extension() -> maat.plan.EpicId fails { maat.plan.InvalidPlanId } { maat.plan.EpicId.parse("extension")? }
+
+priv fn scoped() -> maat.core.QuestionId fails { maat.core.InvalidId } { maat.core.QuestionId.parse("extension-scope")? }
+
+priv fn confirmation(by: maat.core.Actor, millis: u64) -> Option<maat.core.Attribution> {
+    .Some(maat.core.Attribution.new(by.clone(), maat.core.Timestamp.from_millis(millis)))
+}
+
+priv fn targets_of(plan: maat.plan.Plan, raw: str) -> Vec<maat.plan.GoalTarget> fails { maat.plan.InvalidPlanId, NotFound } {
+    let .Some(found) = plan.sprint(sprint(raw)?) else { fail NotFound {} }
+    found.targets().to_owned()
+}
+
+priv fn aimed_at(plan: maat.plan.Plan, raw: str) -> Vec<maat.plan.GoalSubject> fails { maat.plan.InvalidPlanId, NotFound } {
+    [t.subject().to_owned() for t in targets_of(plan, raw)?]
+}
+
+priv fn unconfirmed(subject: maat.plan.GoalSubject) -> maat.plan.GoalTarget { maat.plan.GoalTarget.new(subject.clone(), .None) }
+
+priv fn one_sprint(lines: str) -> str {
+    "plan\nsprint one \"1\" {\n$lines\n  start 2027-01-04\n  end 2027-01-15\n}\ntask a \"A\"\n"
+}
+
+test "goal targets of each kind are read with their confirmers and printed back" {
+    assert normalized(AIMED)? == AIMED
+    let found = targets_of(load(AIMED)?, "one")?
+    let session = maat.core.AgentSession.parse("session-1")?
+    assert found == [
+        maat.plan.GoalTarget.new(.Task(task("extend-api")?), confirmation(.Person, 100)),
+        maat.plan.GoalTarget.new(.Epic(extension()?), confirmation(.Agent(.None), 200)),
+        maat.plan.GoalTarget.new(.Question(scoped()?), confirmation(.Agent(.Some(session)), 300)),
+        unconfirmed(.Task(task("notify")?)),
+    ]
+}
+
+test "a plan without goal targets is printed without a goal target line" {
+    let plain = one_sprint("  goal \"公開する\"")
+    assert !normalized(plain)?.contains("goal-target")
+    let plan = load(plain)?
+    let added = plan.clone().add_goal_target(sprint("one")?, unconfirmed(.Task(task("a")?)))?
+    assert added.remove_goal_target(sprint("one")?, .Task(task("a")?))? == plan
+}
+
+test "a repeated or undefined goal target is refused at its line or name" {
+    let repeated = one_sprint("  goal-target task a\n  goal-target task a by person at 1")
+    let twice = rejected(repeated)?
+    assert twice.violation == .Duplicate(.GoalTarget { sprint: sprint("one")?, subject: .Task(task("a")?) })
+    assert twice.span.line.to_u64() == 4
+    assert maat.dsl.assembler.plan_repeats(maat.dsl.parser.parse_plan(maat.dsl.lexer.Source.from_str(repeated))?).len() == 1
+    let missing = rejected(one_sprint("  goal-target task ghost"))?
+    assert missing.violation == .Unknown(.Task(task("ghost")?))
+    assert missing.span.line.to_u64() == 3 && missing.span.column.to_u64() == 20
+    let epic = rejected(one_sprint("  goal-target epic ghost"))?
+    assert epic.violation == .Unknown(.Epic(maat.plan.EpicId.parse("ghost")?))
+    assert epic.span.line.to_u64() == 3
+    let tree = maat.dsl.parser.parse_plan(maat.dsl.lexer.Source.from_str(one_sprint("  goal-target question ghost")))?
+    let document = maat.dsl.assembler.assemble_plan(tree)?
+    let outcome = try maat.dsl.assembler.require_known_references(tree, document.model().to_owned(), decisions()?)
+    let .Some(unknown) = outcome.err() else { assert false; return }
+    assert unknown.violation == .Unknown(.Question(maat.core.QuestionId.parse("ghost")?))
+    assert unknown.span.line.to_u64() == 3
+}
+
+test "a goal target with an unknown kind or confirmer is a syntax error" {
+    for line in [
+        "  goal-target theme a",
+        "  goal-target a",
+        "  goal-target task",
+        "  goal-target task a by robot at 1",
+        "  goal-target task a by person",
+    ] {
+        assert (try maat.dsl.parser.parse_plan(maat.dsl.lexer.Source.from_str(one_sprint(line)))).is_err()
+    }
+}
+
+test "a goal target is added once to an existing sprint and removed only while it is there" {
+    let plan = load(AIMED)?
+    let one = sprint("one")?
+    let two = sprint("two")?
+    let added = plan.clone().add_goal_target(two.clone(), unconfirmed(.Epic(extension()?)))?
+    assert aimed_at(added, "two")? == [.Task(task("extend-api")?), .Epic(extension()?)]
+    assert refused(try plan.clone().add_goal_target(one.clone(), unconfirmed(.Task(task("extend-api")?))))? ==
+        .Duplicate(.GoalTarget { sprint: one.clone(), subject: .Task(task("extend-api")?) })
+    assert refused(try plan.clone().add_goal_target(one.clone(), unconfirmed(.Task(task("ghost")?))))? ==
+        .Unknown(.Task(task("ghost")?))
+    assert refused(try plan.clone().add_goal_target(one.clone(), unconfirmed(.Epic(maat.plan.EpicId.parse("ghost")?))))? ==
+        .Unknown(.Epic(maat.plan.EpicId.parse("ghost")?))
+    assert refused(try plan.clone().add_goal_target(sprint("ghost")?, unconfirmed(.Task(task("notify")?))))? ==
+        .Unknown(.Sprint(sprint("ghost")?))
+    assert refused(try plan.clone().remove_goal_target(sprint("ghost")?, .Task(task("notify")?)))? ==
+        .Unknown(.Sprint(sprint("ghost")?))
+    assert refused(try plan.clone().remove_goal_target(two.clone(), .Task(task("notify")?)))? ==
+        .Unknown(.GoalTarget { sprint: two.clone(), subject: .Task(task("notify")?) })
+    let removed = plan.remove_goal_target(one, .Epic(extension()?))?
+    assert aimed_at(removed, "one")? == [.Task(task("extend-api")?), .Question(scoped()?), .Task(task("notify")?)]
+}
+
+test "goal targets stay through a change of the sprint's content, start and completion" {
+    let plan = load(AIMED)?
+    let one = sprint("one")?
+    let before = targets_of(plan, "one")?
+    let .Some(found) = plan.sprint(one) else { assert false; return }
+    let content = found.content().to_owned()
+    content.goal = .Some(maat.core.Prose.parse("通知まで公開する")?)
+    let revised = plan.clone().replace_sprint(content)?
+    assert targets_of(revised, "one")? == before
+    let done = revised.complete_sprint(one.clone(), date("2027-01-15")?, .None)?
+    assert targets_of(done, "one")? == before
+    let edited = done.clone().remove_goal_target(one.clone(), .Epic(extension()?))?
+    assert aimed_at(edited, "one")?.len() == 3
+    assert aimed_at(done.start_sprint(sprint("two")?)?, "two")? == [.Task(task("extend-api")?)]
+}
+
+test "removing a task or an epic removes it from the goal targets of every sprint" {
+    let plan = load(AIMED)?
+    let without = plan.clone().remove_task(task("extend-api")?)?
+    assert aimed_at(without, "one")? == [.Epic(extension()?), .Question(scoped()?), .Task(task("notify")?)]
+    assert aimed_at(without, "two")? == []
+    assert aimed_at(plan.remove_epic(extension()?)?, "one")? ==
+        [.Task(task("extend-api")?), .Question(scoped()?), .Task(task("notify")?)]
+}

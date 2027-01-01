@@ -1,0 +1,77 @@
+namespace maat.app
+
+priv fn read_factory() -> Factory needs { HistoryStore } fails { AppError } {
+    HistoryStore.factory() catch {
+        error => fail AppError.Store(error.clone()),
+    }
+}
+
+priv fn keep_ledger(read: Factory, next: maat.factory.Ledger) needs { HistoryStore } fails { AppError } {
+    if next == read.ledger() { return }
+    HistoryStore.keep_factory(read.revision().to_owned(), .Ledger(next.clone())) catch {
+        error => fail AppError.Store(error.clone()),
+    }
+}
+
+priv fn record_revision(
+    before: maat.plan.Plan,
+    after: maat.plan.Plan,
+    editor: maat.factory.Editor,
+    at: maat.core.Timestamp,
+) needs { HistoryStore } fails { AppError } {
+    if before == after { return }
+    let read = read_factory()?
+    let next = read.ledger().to_owned().revise(before, after, editor, at) catch {
+        refused => fail AppError.FactoryRefused { task: refused.task.clone(), refusal: refused.refusal },
+    }
+    keep_ledger(read, next)?
+}
+
+priv fn reconcile_ledger(
+    read: Factory,
+    move plan: maat.plan.Plan,
+    at: maat.core.Timestamp,
+) -> maat.plan.Plan needs { HistoryStore } fails { AppError } {
+    let settled = read.ledger().to_owned().reconcile(move plan, at) catch {
+        violation => fail plan_rejection(violation),
+    }
+    keep_ledger(read, settled.ledger)?
+    settled.plan.clone()
+}
+
+priv fn reconciled(move session: Session) -> Session needs { ModelStore, HistoryStore, Timekeeper } fails { AppError } {
+    let read = read_factory()?
+    if read.ledger().tasks().is_empty() { return session }
+    let at = Timekeeper.now()
+    let plan = reconcile_ledger(read, session.manuscript.workspace().plan().to_owned(), at)?
+    reflect_plan(move session, move plan, at)?
+}
+
+priv fn reflect_plan(
+    move session: Session,
+    move plan: maat.plan.Plan,
+    at: maat.core.Timestamp,
+) -> Session needs { ModelStore, HistoryStore } fails { AppError } {
+    let workspace = session.manuscript.workspace().to_owned()
+    if plan == workspace.plan() { return session }
+    let tasks = maat.plan.Plan.transitions(workspace.plan(), plan, at)
+    let next = session.manuscript.clone().with_workspace(workspace.with_plan(move plan))
+    let after = next.write()
+    let record = session.trail.next_record(at, .FactoryRun, session.sources, after.clone(), [], tasks)
+    let trail = persist(session.trail.clone(), session.sources, record) catch {
+        error => fail unreflected(error),
+    }
+    Session { trail, sources: after, manuscript: next, absorbed: session.absorbed.clone() }
+}
+
+priv fn unreflected(error: AppError) -> AppError {
+    if error is .CommittedButNotWritten { cause, .. } { return .Store(cause.clone()) }
+    error.clone()
+}
+
+priv fn plan_rejection(violation: maat.plan.PlanViolation) -> AppError {
+    .Rejected(maat.workspace.ApplyRefusal {
+        operation: maat.workspace.OperationNumber.from_u64(1),
+        fault: .Plan(violation.clone()),
+    })
+}
