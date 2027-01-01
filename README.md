@@ -71,6 +71,7 @@ maat は、起動時に指定されたディレクトリへ次のファイルを
 
 - `decisions.maat` と `rdra.maat` と `plan.maat` と `figures.maat`: モデルと計画と図の内容の正本です。利用者はこの4つを git に含めます。maat は、図がない間は `figures.maat` を作りません。
 - `history.jsonl`: 変更履歴の正本です。
+- `factory.jsonl`: Software Factory の占有と実行の記録です。
 - `conversation.jsonl` と `turns.jsonl`: 最初のチャットの履歴です。
 - `conversation-<識別子>.jsonl` と `turns-<識別子>.jsonl`: 追加したチャットの履歴です。
 - `conversation-index.jsonl`: チャットの一覧です。
@@ -81,6 +82,7 @@ maat は、起動時に指定されたディレクトリへ次のファイルを
 
 ```
 history.jsonl
+factory.jsonl
 conversation.jsonl
 conversation-*.jsonl
 turns.jsonl
