@@ -145,9 +145,16 @@ pub enum Resumed {
 
 @derive(std.Eq, std.Show)
 pub enum Removal {
+    Counted(CountedRemoval),
     Ended(Ended),
     HumanWaiting(HumanWaiting),
     Stopped(Stopped),
+}
+
+@derive(std.Eq, std.Show)
+pub enum CountedRemoval {
+    Ended(Ended),
+    HumanWaiting(HumanWaiting),
 }
 
 pub fn Running.claim(
@@ -198,21 +205,13 @@ pub fn Running.submit(
 
 pub fn Running.time_out(move state: Running, id: OccupancyId, at: maat.core.Timestamp) -> HumanWaiting fails { Refusal } {
     state.occupancy.require_timed_out(id, at)?
-    HumanWaiting {
-        log: closed(state.log.clone(), state.occupancy.clone(), at, .TimedOut),
-        cause: .TimeLimit,
-        stage: .Start,
-    }
+    held_execution(move state, .TimeLimit, .TimedOut, at)
 }
 
 pub fn Running.lapse(move state: Running, attempts: Attempts, at: maat.core.Timestamp) -> Option<RunningRelease> {
     match state.occupancy.lease(at) {
         .Held => .None,
-        .TimedOut => .Some(.HumanWaiting(HumanWaiting {
-            log: closed(state.log.clone(), state.occupancy.clone(), at, .TimedOut),
-            cause: .TimeLimit,
-            stage: .Start,
-        })),
+        .TimedOut => .Some(.HumanWaiting(held_execution(move state, .TimeLimit, .TimedOut, at))),
         .Expired => .Some(relinquished_execution(move state, .Expired, attempts, at)),
     }
 }
@@ -492,7 +491,7 @@ pub fn Open.cancel(move open: Open, at: maat.core.Timestamp) -> Ended {
     Ended { log: abandoned(open, .UserCancelled, at), at, ending: .Dropped }
 }
 
-pub fn Open.remove(move open: Open, at: maat.core.Timestamp) -> Removal {
+pub fn Open.remove(move open: Open, attempts: Attempts, at: maat.core.Timestamp) -> Removal {
     match open {
         .HumanWaiting(state) => .HumanWaiting(state.clone()),
         .Stopped(state) => .Stopped(state.clone()),
@@ -500,9 +499,34 @@ pub fn Open.remove(move open: Open, at: maat.core.Timestamp) -> Removal {
             let acceptance = state.acceptance().to_owned()
             .Stopped(Stopped { log: abandoned(open, .Removed, at), stage: .Merge(acceptance) })
         },
-        .Running(_) | .AwaitingReview(_) | .Reviewing(_) | .AwaitingRerun(_) => {
-            .Ended(Ended { log: abandoned(open, .Removed, at), at, ending: .Requeued })
+        .Running(state) => {
+            if state.occupancy.lease(at) == .TimedOut {
+                return .HumanWaiting(held_execution(state.clone(), .TimeLimit, .TimedOut, at))
+            }
+            .Counted(counted_removal(abandoned(open, .Removed, at), .Start, attempts, at))
         },
+        .AwaitingReview(state) => {
+            let stage: Stage = .Review(state.submission.clone())
+            .Counted(counted_removal(abandoned(open, .Removed, at), move stage, attempts, at))
+        },
+        .Reviewing(state) => {
+            if state.occupancy.lease(at) == .TimedOut {
+                return .HumanWaiting(held_review(state.clone(), .TimeLimit, .TimedOut, at))
+            }
+            let stage: Stage = .Review(state.submission.clone())
+            .Counted(counted_removal(abandoned(open, .Removed, at), move stage, attempts, at))
+        },
+        .AwaitingRerun(_) => .Ended(Ended { log: abandoned(open, .Removed, at), at, ending: .Requeued }),
+    }
+}
+
+pub fn Removal.run(removal: Removal) -> Run {
+    match removal {
+        .Counted(.Ended(state)) => .Ended(state.clone()),
+        .Counted(.HumanWaiting(state)) => .HumanWaiting(state.clone()),
+        .Ended(state) => .Ended(state.clone()),
+        .HumanWaiting(state) => .HumanWaiting(state.clone()),
+        .Stopped(state) => .Stopped(state.clone()),
     }
 }
 
@@ -611,6 +635,17 @@ priv fn sent_back(move log: RunLog, attempts: Attempts) -> SentBack {
         .Left => .AwaitingRerun(AwaitingRerun { log }),
         .Spent => .HumanWaiting(HumanWaiting { log, cause: .AttemptLimit, stage: .Start }),
     }
+}
+
+priv fn counted_removal(move log: RunLog, move stage: Stage, attempts: Attempts, at: maat.core.Timestamp) -> CountedRemoval {
+    match attempts.allowance() {
+        .Left => .Ended(Ended { log, at, ending: .Requeued }),
+        .Spent => .HumanWaiting(HumanWaiting { log, cause: .AttemptLimit, stage }),
+    }
+}
+
+priv fn held_execution(move state: Running, cause: Cause, move outcome: Outcome, at: maat.core.Timestamp) -> HumanWaiting {
+    HumanWaiting { log: closed(state.log.clone(), state.occupancy.clone(), at, move outcome), cause, stage: .Start }
 }
 
 priv fn held_review(move state: Reviewing, cause: Cause, move outcome: Outcome, at: maat.core.Timestamp) -> HumanWaiting {
