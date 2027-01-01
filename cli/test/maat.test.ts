@@ -47,6 +47,7 @@ const run = {
   run: "run-1",
   state: "running",
   cause: "",
+  reason: "",
   attempts: 0,
   repository: REPOSITORY,
   branch: "",

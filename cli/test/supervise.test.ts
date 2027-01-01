@@ -155,6 +155,7 @@ const run = (state: string, expiresAt: number) =>
           run: "run-1",
           state,
           cause: "",
+          reason: "",
           attempts: 0,
           repository: REPOSITORY,
           branch: "",

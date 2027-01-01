@@ -314,7 +314,7 @@ maatctl factory supervise <プロジェクト> --config <パス>
 
 ```json
 {
-  "url": "http://127.0.0.1:8787",
+  "url": "http://127.0.0.1:47871",
   "project": "library",
   "repository": "https://github.com/iwasa-kosui/maat-factory-sandbox",
   "maxParallel": 2,
