@@ -64,6 +64,7 @@ type RunShape = Readonly<{
   run: Text;
   state: Text;
   cause: Text;
+  reason: Text;
   attempts: Natural;
   repository: Text;
   branch: Text;
@@ -137,6 +138,7 @@ const run = record<RunShape, Run>({
   run: Text.parse,
   state: Text.parse,
   cause: Text.parse,
+  reason: Text.parse,
   attempts: Natural.parse,
   repository: Text.parse,
   branch: Text.parse,
