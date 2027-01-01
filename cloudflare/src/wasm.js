@@ -78,6 +78,8 @@ export function instantiate(module, host) {
       free();
     },
     admit: (head) => call("maat_admit", head),
+    version: () => call("maat_version"),
+    expect: (expected) => call("maat_expect", expected),
     abandon: (reason) => call("maat_abandon", reason),
     async converse(setting) {
       const { args, free } = lend([setting]);
