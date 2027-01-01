@@ -1,0 +1,167 @@
+namespace maat.app.spec
+
+priv fn library() -> maat.factory.RepositoryUrl fails { maat.factory.InvalidValue } {
+    maat.factory.RepositoryUrl.parse("https://github.com/example/library")?
+}
+
+priv fn head() -> maat.factory.CommitSha fails { maat.factory.InvalidValue } {
+    maat.factory.CommitSha.parse("0123456789abcdef0123456789abcdef01234567")?
+}
+
+priv fn result_of_work() -> maat.factory.Submission fails { maat.factory.InvalidValue, maat.core.BlankText } {
+    maat.factory.Submission {
+        branch: maat.factory.BranchName.parse("factory/extend-api")?,
+        pull_request: maat.factory.PullRequestUrl.parse("https://github.com/example/library/pull/1")?,
+        verification: prose("テストを実行した")?,
+    }
+}
+
+priv fn prepare() -> () needs { maat.app.ModelStore, maat.app.HistoryStore, maat.app.Timekeeper } fails {
+    maat.app.AppError,
+    maat.core.BlankText,
+    maat.factory.InvalidValue,
+    maat.plan.InvalidPlanId,
+    maat.workspace.ChangeSetRefusal,
+} {
+    let _ = maat.app.apply_change_set(at_version(0), delivery()?)?
+    let _ = maat.app.configure_factory(.DesignateTask(maat.factory.TaskDesignation {
+        task: task_id("extend-api")?,
+        designation: .Repository(library()?),
+    }))?
+}
+
+priv fn assign(
+    session: str,
+    occupancy: str,
+) -> Option<maat.factory.Holding> needs { maat.app.ModelStore, maat.app.HistoryStore, maat.app.Timekeeper } fails {
+    maat.app.AppError,
+    maat.factory.InvalidValue,
+} {
+    let claimant = maat.factory.Claimant {
+        occupancy: maat.factory.OccupancyId.parse(occupancy)?,
+        session: maat.factory.SessionId.parse(session)?,
+        environment: .Local,
+    }
+    maat.app.claim_next(claimant, maat.factory.RunId.parse("run-$occupancy")?)?
+}
+
+priv fn assigned(
+    session: str,
+    occupancy: str,
+) -> maat.factory.Holding needs { maat.app.ModelStore, maat.app.HistoryStore, maat.app.Timekeeper } fails {
+    maat.app.AppError,
+    maat.factory.InvalidValue,
+    NotFound,
+} {
+    let .Some(holding) = assign(session, occupancy)? else { fail NotFound {} }
+    holding
+}
+
+priv fn progress() -> maat.plan.Progress needs { maat.app.ModelStore, maat.app.HistoryStore, maat.app.Timekeeper } fails {
+    maat.app.AppError,
+    maat.plan.InvalidPlanId,
+    NotFound,
+} {
+    task_of(maat.app.open()?)?.progress().clone()
+}
+
+test "a run goes from claim to completion and a resent result or completion succeeds" {
+    provide { Probe.Memory } {
+        prepare()?
+        let task = task_id("extend-api")?
+        let execution = assigned("executor", "exec-1")?
+        assert execution.brief is .Execute(_)
+        assert progress()? == .InProgress
+        maat.app.submit_result(task, execution.occupancy.id().to_owned(), result_of_work()?)?
+        maat.app.submit_result(task, execution.occupancy.id().to_owned(), result_of_work()?)?
+        let review = assigned("reviewer", "review-1")?
+        assert review.brief is .Review(_)
+        maat.app.accept_result(task, review.occupancy.id().to_owned(), head()?, .Passed)?
+        maat.app.complete_run(task, review.occupancy.id().to_owned(), head()?)?
+        let records = Probe.records().len()
+        maat.app.complete_run(task, review.occupancy.id().to_owned(), head()?)?
+        assert recorded_run()? is .Done(_)
+        assert progress()? == .Done(date("2027-01-20")?)
+        assert Probe.records().len() == records
+    }
+}
+
+test "the same session gets the same occupancy when it claims again" {
+    provide { Probe.Memory } {
+        prepare()?
+        let first = assigned("executor", "exec-1")?
+        assert assigned("executor", "exec-2")? == first
+    }
+}
+
+test "a lapsed occupancy stays reclaimed when no task can be assigned" {
+    provide { Probe.Memory } {
+        prepare()?
+        let _ = assigned("executor", "exec-1")?
+        let _ = maat.app.configure_factory(.UnlinkTask(task_id("extend-api")?))?
+        Probe.elapse(600000)
+        assert assign("other", "exec-2")?.is_none()
+        assert recorded_run()? is .Ended(_)
+        assert Probe.records().len() == 3
+        assert progress()? == .NotStarted
+    }
+}
+
+test "a retry of the same session recovers a plan that was not written after the claim" {
+    provide { Probe.Memory } {
+        prepare()?
+        Probe.break_append(true)
+        let claimant = maat.factory.Claimant {
+            occupancy: maat.factory.OccupancyId.parse("exec-1")?,
+            session: maat.factory.SessionId.parse("executor")?,
+            environment: .Local,
+        }
+        let run = maat.factory.RunId.parse("run-1")?
+        let .Some(error) = (try maat.app.claim_next(claimant, run)).err() else { fail NotFound {} }
+        assert error is .Store(_)
+        assert recorded_run()? is .Running(_)
+        Probe.break_append(false)
+        assert assigned("executor", "exec-2")?.occupancy.id() == maat.factory.OccupancyId.parse("exec-1")?
+        assert progress()? == .InProgress
+    }
+}
+
+test "runs are stopped one by one or all at once and resumed" {
+    provide { Probe.Memory } {
+        prepare()?
+        let task = task_id("extend-api")?
+        let _ = assigned("executor", "exec-1")?
+        maat.app.stop_run(task)?
+        assert recorded_run()? is .Stopped(_)
+        maat.app.resume_run(task)?
+        assert progress()? == .NotStarted
+        let _ = assigned("executor", "exec-2")?
+        maat.app.stop_all_runs()?
+        assert recorded_run()? is .Stopped(_)
+        maat.app.resume_run(task)?
+        assert assign("executor", "exec-3")?.is_none()
+        maat.app.lift_halt()?
+        assert assigned("executor", "exec-3")?.brief is .Execute(_)
+    }
+}
+
+test "the repositories and the parallel limit are configured" {
+    provide { Probe.Memory } {
+        let task = task_id("extend-api")?
+        let epic = maat.plan.EpicId.parse("renewal")?
+        let limit = maat.factory.ParallelLimit.from_u64(1)?
+        let link = maat.factory.EpicRepository { epic: epic.clone(), repository: library()? }
+        let excluded = maat.factory.TaskDesignation { task: task.clone(), designation: .Excluded }
+        let _ = maat.app.configure_factory(.Limit(limit))?
+        let _ = maat.app.configure_factory(.LinkEpic(link.clone()))?
+        let linked = maat.app.configure_factory(.DesignateTask(excluded.clone()))?
+        assert linked.limit() == limit
+        assert linked.epics() == [link.clone()]
+        assert linked.tasks() == [excluded.clone()]
+        assert maat.app.factory_state()?.settings() == linked
+        let _ = maat.app.configure_factory(.UnlinkEpic(epic))?
+        let unlinked = maat.app.configure_factory(.UnlinkTask(task))?
+        assert unlinked.epics().is_empty()
+        assert unlinked.tasks().is_empty()
+    }
+}
