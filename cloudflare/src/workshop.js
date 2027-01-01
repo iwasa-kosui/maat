@@ -87,7 +87,8 @@ export class Workshop extends DurableObject {
   #exchange(method, target, headers, claims, body = new Uint8Array(0)) {
     let answered;
     try {
-      answered = this.#transact(method, target, headers, claims, body);
+      answered = this.#transact((instance) =>
+        instance.exchange(this.#setting(), JSON.stringify({ method, target, headers, claims }), body));
     } catch (error) {
       console.error("maat: 要求の処理に失敗しました", error);
       if (error instanceof StorageFull) return full(error);
@@ -104,7 +105,7 @@ export class Workshop extends DurableObject {
   }
 
   // 途中で失敗したら、保存と対話の状態を要求の前に戻す
-  #transact(method, target, headers, claims, body) {
+  #transact(invoke) {
     const events = [];
     const before = { desk: this.#desk, reserved: this.#reserved };
     let answered = null;
@@ -114,7 +115,7 @@ export class Workshop extends DurableObject {
     };
     try {
       return this.ctx.storage.transactionSync(() => {
-        this.#requests(host).exchange(this.#setting(), JSON.stringify({ method, target, headers, claims }), body);
+        invoke(this.#requests(host));
         if (!answered) throw new Error("wasm が応答を返しませんでした");
         return answered;
       });
@@ -124,6 +125,17 @@ export class Workshop extends DurableObject {
       this.#desk = before.desk;
       this.#reserved = before.reserved;
       throw error;
+    }
+  }
+
+  // 履歴を読めなくても書き出せるように、版を読めない場合は null を返す
+  #version() {
+    try {
+      const { headers } = this.#transact((instance) => instance.version());
+      return headers.find(({ name }) => name === "maat-version")?.value ?? null;
+    } catch (error) {
+      console.error("maat: 版の読み取りに失敗しました", error);
+      return null;
     }
   }
 
@@ -218,7 +230,9 @@ export class Workshop extends DurableObject {
   async #sources(request, claims) {
     if (request.method === "GET") {
       const found = SOURCES.map((name) => [name, this.#shelf.read(name)]).filter(([, body]) => body !== null);
-      return Response.json(Object.fromEntries(found), { headers: SECURITY });
+      const version = this.#version();
+      const headers = version === null ? SECURITY : { ...SECURITY, "Maat-Version": version };
+      return Response.json(Object.fromEntries(found), { headers });
     }
     if (request.method !== "PUT") return plain("この方法では要求できません", 405);
     const bytes = await request.arrayBuffer();
@@ -234,25 +248,37 @@ export class Workshop extends DurableObject {
     if (!names.length || names.some((name) => !SOURCES.includes(name) || typeof given[name] !== "string")) {
       return plain(`指定できるファイルは ${SOURCES.join("・")} です`, 400);
     }
-    return this.#replaceSources(given, claims);
+    return this.#replaceSources(given, request.headers.get("Maat-Expected-Version"), claims);
   }
 
   // 手作業の編集として取り込ませ、読み取れない内容なら元に戻す
-  #replaceSources(given, claims) {
+  #replaceSources(given, expected, claims) {
     let checked;
+    let refused;
+    let version;
     const undo = new Error("undo");
     try {
       this.ctx.storage.transactionSync(() => {
+        if (expected !== null) {
+          const answered = this.#transact((instance) => instance.expect(expected));
+          if (answered.status !== 204) {
+            const headers = { ...SECURITY, ...Object.fromEntries(answered.headers.map(({ name, value }) => [name, value])) };
+            refused = new Response(answered.body, { status: answered.status, headers });
+            throw undo;
+          }
+        }
         for (const [name, body] of Object.entries(given)) this.#shelf.write(name, body);
         checked = this.#exchange("GET", "/api/workspace", this.#headers(new Request("https://maat"), null), claims);
         if (!checked.ok) throw undo;
+        version = this.#version();
       });
     } catch (error) {
       if (error instanceof StorageFull) return full(error);
       if (error !== undo) throw error;
       this.#desktop = null;
-      return new Response(checked.body, { status: checked.status === 507 ? 507 : 422, headers: checked.headers });
+      return refused ?? new Response(checked.body, { status: checked.status === 507 ? 507 : 422, headers: checked.headers });
     }
+    if (version !== null) checked.headers.set("Maat-Version", version);
     return checked;
   }
 }

@@ -103,3 +103,4 @@ applied
 - [docs/glossary.md](docs/glossary.md): 画面の用語と DSL のキーワードの対応
 - [docs/dsl.md](docs/dsl.md): モデルを書く DSL
 - [docs/content-mapper.md](docs/content-mapper.md): TypeScript から `.maat` を参照する手順
+- [cli/README.md](cli/README.md): 動作中の maat を操作する CLI `maatctl`
