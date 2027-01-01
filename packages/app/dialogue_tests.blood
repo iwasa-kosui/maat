@@ -2,7 +2,11 @@ namespace maat.app.spec
 
 test "a proposed change set is applied, reported to the agent and saved with the conversation" {
     provide { Probe.Memory, maat.app.AgentDesk.Live, Stage.Memory } {
-        Stage.script([[.Text("整理"), .Text("します。"), proposing(setup()?), .Finished], answering("登録しました。")])
+        Stage.script([
+            [.Text("整理"), .Text("します。"), proposing(setup()?), .Finished],
+            calling(called("read_model", reading("extend", 0)?)),
+            answering("登録しました。"),
+        ])
         let turn = maat.app.converse(main_talk(), prose("延長の扱いを決めたい")?)?
         assert turn.applied() == [at_version(1)]
         assert turn.failure().is_none()
@@ -18,9 +22,11 @@ test "a proposed change set is applied, reported to the agent and saved with the
         let requests = Stage.requests()
         assert requests[0].history.len() == 1
         assert requests[0].tools == maat.app.ToolKind.all()
-        assert !requests[0].model.decisions().as_str().contains("会員は延長したい")
-        assert requests[1].model.decisions().as_str().contains("会員は延長したい")
+        assert requests[0].charter == maat.core.Charter.empty()
+        assert requests[0].today == date("2027-01-20")?
         assert result_of(requests[1], 0).contains("版は 1")
+        assert result_of(requests[1], 0).contains("適用した変更: ")
+        assert result_of(requests[2], 1).contains("会員は延長したい")
         let .ChangeSet { utterance, .. } = Probe.records()[0].action() else { assert false; return }
         assert utterance.as_str() == "延長の扱いを決めたい"
     }
@@ -169,15 +175,30 @@ test "the dialogue reads the items it names" {
 test "after a version conflict the agent remakes the change from the latest model" {
     provide { Probe.Memory, maat.app.AgentDesk.Live, Stage.Memory, maat.app.AgentDesk.Racing } {
         Stage.race(1)
-        Stage.script([calling(proposing(setup()?)), calling(proposing(setup()?)), answering("登録しました。")])
+        let renaming: maat.workspace.Operation = .ReplaceElement(maat.rdra.Element.new(
+            maat.core.ElementRef.parse("side-0")?,
+            label("来館者")?,
+            .None,
+            .Actor,
+        ))
+        let base = setup()?
+        let operations = base.operations().to_owned()
+        operations.push(renaming)
+        Stage.script([
+            calling(proposing(setup()?)),
+            calling(called("read_model", reading("side-0", 0)?)),
+            calling(proposing(change(operations)?)),
+            answering("登録しました。"),
+        ])
         let turn = maat.app.converse(main_talk(), prose("整理して")?)?
         assert turn.applied() == [at_version(2)]
         assert turn.failure().is_none()
         assert Probe.records().len() == 2
         let told = result_of(Stage.requests()[1], 0)
-        assert told.contains("冒頭のモデル")
-        assert !told.contains("RDRA の DSL") && !told.contains("side-0")
-        assert Stage.requests()[1].model.rdra().as_str().contains("side-0")
+        assert told.contains("適用していません") && told.contains("read_model で読み直してから")
+        assert !told.contains("side-0") && !told.contains("横入り")
+        assert result_of(Stage.requests()[2], 1).contains("横入り0")
+        assert Probe.files().rdra().as_str().contains("来館者")
     }
 }
 
@@ -286,7 +307,7 @@ test "a manual edit that was not written is not taken for the agent's change" {
         let _ = maat.app.apply_change_set(at_version(0), setup()?)?
         let _ = maat.app.decide(at_version(1), question_id()?, resolution()?)?
         Stage.edit_by_hand(with_actor_renamed(Probe.files()))
-        Stage.script([calling(proposing(rename("来館者")?))])
+        Stage.script([calling(called("read_model", reading("member", 0)?)), calling(proposing(rename("来館者")?))])
         let turn = maat.app.converse(main_talk(), prose("整理して")?)?
         assert turn.applied().is_empty()
         assert turn.failure().is_some()
@@ -299,16 +320,21 @@ test "a change a person made while the agent answered is not overwritten" {
     provide { Probe.Memory, maat.app.AgentDesk.Live, Stage.Memory, maat.app.AgentDesk.Racing } {
         let _ = maat.app.apply_change_set(at_version(0), setup()?)?
         Stage.interfere(rename("人の呼び方")?)
-        Stage.script([calling(proposing(rename("利用者")?)), answering("確認します。")])
+        Stage.script([
+            calling(called("read_model", reading("member", 0)?)),
+            calling(proposing(rename("利用者")?)),
+            calling(called("read_model", reading("member", 0)?)),
+            answering("確認します。"),
+        ])
         let turn = maat.app.converse(main_talk(), prose("整理して")?)?
         assert turn.applied().is_empty()
         assert turn.failure().is_none()
         assert Probe.records().len() == 2
         assert Probe.files().rdra().as_str().contains("人の呼び方")
-        let told = result_of(Stage.requests()[1], 0)
+        let told = result_of(Stage.requests()[2], 1)
         assert told.contains("適用していません")
-        assert !told.contains("RDRA の DSL") && !told.contains("人の呼び方")
-        assert Stage.requests()[1].model.rdra().as_str().contains("人の呼び方")
+        assert told.contains("read_model で読み直してから") && !told.contains("人の呼び方")
+        assert Stage.requests()[3].rounds[2].exchanges[0].result.contains("人の呼び方")
     }
 }
 
@@ -326,7 +352,7 @@ test "proposals of one outdated answer spend one remake" {
         assert turn.failure().is_none()
         assert replied()? == "登録しました。"
         let second = Stage.requests()[1].rounds[0].exchanges[1].result.clone()
-        assert second.contains("冒頭のモデル") && !second.contains("直前の結果")
+        assert second.contains("read_model で読み直してから") && !second.contains("直前の結果")
     }
 }
 

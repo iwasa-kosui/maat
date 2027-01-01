@@ -257,7 +257,7 @@ priv fn within_budget(
         .Ok(budget) => next.budget = budget,
         .Err(_) => return (halted(move next), refused("ツールの呼び出しが上限に達しました。ツールを呼ばずに、応答を終えてください。")),
     }
-    if access == .ReadOnly && next.budget.read_allowance() == .Exhausted { return (next, refused(READ_EXHAUSTED)) }
+    if access == .ReadOnly && allowance_for(next, invocation.request) == .Exhausted { return (next, refused(READ_EXHAUSTED)) }
     let (after, outcome) = run_tool(move next, invocation, .Some(utterance.clone()))
     if access == .Change { return (after, outcome.clone()) }
     (receiving(move after, outcome.text), outcome.clone())
@@ -266,7 +266,7 @@ priv fn within_budget(
 priv fn refused(text: str) -> ToolOutcome { ToolOutcome { text: text.clone(), failed: true } }
 
 pub fn session_call(invocation: ToolInvocation) -> ToolOutcome needs { AgentDesk, ReplyFeed, Backoff, Timekeeper } {
-    let (_, outcome) = run_tool(begun(), invocation, .None)
+    let (_, outcome) = run_tool(unwatched(begun()), invocation, .None)
     outcome.clone()
 }
 
@@ -280,12 +280,9 @@ priv fn run_tool(
         .Read(query) => read_tool(move turn, query),
         .Propose { reason, operations } => {
             let .Some(version) = invocation.version else {
-                return (proposal_refused(move turn), refused("version に、読み込んだモデルの版を指定してください。版は、冒頭の内容と read_model の結果と、何も指定しない find_model の結果にあります。"))
+                return (attempted(move turn, .Failed), refused("version に、読み込んだモデルの版を指定してください。版は、最初の入力と read_model の結果と、何も指定しない find_model の結果にあります。"))
             }
-            let applied = turn.applied.len()
-            let unchanged = turn.unchanged
-            let (next, outcome) = propose_tool(move turn, version, reason, operations, utterance ?? reason.clone())
-            (proposal_settled(move next, applied, unchanged), outcome.clone())
+            propose_tool(move turn, version, reason, operations, utterance ?? reason.clone())
         },
         .Show(_) => {
             let before = turn.views.len()
@@ -294,7 +291,7 @@ priv fn run_tool(
             finished(move next, text, failed)
         },
         .Ask { .. } => {
-            if turn.unrepaired { return (turn, refused(UNREPAIRED)) }
+            if turn.repair.since_latest() == .Blocked { return (turn, refused(UNREPAIRED)) }
             let (next, text) = handle(move turn, invocation.request, utterance ?? placeholder())
             let failed = next.asked.is_none()
             // 外部のセッションには回答が届かないことを伝える
@@ -307,7 +304,6 @@ priv fn run_tool(
         },
         .Unreadable { .. } | .Unoffered => {
             let (next, text) = handle(move turn, invocation.request, utterance ?? placeholder())
-            if invocation.request is .Unreadable { kind: .ProposeChanges, .. } { next = proposal_refused(move next) }
             finished(move next, text, true)
         },
     }
@@ -353,9 +349,11 @@ priv fn read_tool(move turn: Turn, query: ReadQuery) -> (Turn, ToolOutcome) need
     match move found {
         .Ok(sight) => {
             let version = sight.0.version()
-            let text = read_report(sight.0, query)
+            let admission = turn.sight.admit(turn.budget.read_allowance(), sight.0.workspace().to_owned(), query.selection)
+            let .Some(reading) = read_report(sight.0, query, admission) else { return (turn, refused(READ_EXHAUSTED)) }
+            let text = reading.text.clone()
             if overtaken(turn, version) { text = "$OVERTAKEN\n\n$text" }
-            let next = delivering(observing(move turn, version), version)
+            let next = sighting(delivering(observing(move turn, version), version), reading.excerpt)
             (next, ToolOutcome { text, failed: false })
         },
         .Err(error) => {
@@ -372,9 +370,9 @@ priv fn propose_tool(
     operations: Vec<maat.workspace.Operation>,
     utterance: maat.core.Prose,
 ) -> (Turn, ToolOutcome) needs { AgentDesk, ReplyFeed, Backoff, Timekeeper } {
-    let found = try patient_sight()
-    let (before, today) = match move found {
-        .Ok(sight) => sight,
+    let found = try patient_look()
+    let before = match move found {
+        .Ok(snapshot) => snapshot,
         .Err(error) => {
             let cause = error_text(error)
             return (broken(move turn, cause), refused(cause))
@@ -387,31 +385,34 @@ priv fn propose_tool(
             next = outdated(observing(move next, before.version()), "プロジェクトの内容が同時に更新され続けたため、変更を適用できません")
             next = noting_stale(move next, version)
         }
-        let report = model_report(before, today)
-        return (next, refused("版が一致しないため、この変更は適用していません。次の最新のモデルをもとに作り直してください。\n\n$report"))
+        next = attempted(move next, .Failed)
+        return (next, refused("版が一致しないため、この変更は適用していません。同じ変更を送り直さないでください。\n${reread_guidance(before.version())}"))
     }
     let applied = turn.applied.len()
     let unchanged = turn.unchanged
     let (proposed, result) = propose(observing(move turn, version), reason, operations, utterance)
     let (next, text) = match result {
         .Told(told) => (proposed, told.clone()),
-        .Conflicted(cause) => refreshed(move proposed, cause),
+        .Conflicted(cause) => superseded(move proposed, cause),
     }
     if next.applied.len() == applied {
         let failed = next.unchanged == unchanged
         return finished(move next, text, failed)
     }
-    let after = try patient_look()
-    let report = match move after {
-        .Ok(snapshot) => applied_report(before, snapshot, operations, today),
-        .Err(error) => "適用した内容を読み直せません。${error_text(error)}",
-    }
     let seen = next.seen
     next = carrying(move next, version, seen)
-    let lead = text.clone()
-    // 適用の後で保存に失敗した場合は、結果の文章の代わりに理由を返す
-    if lead.is_empty() && next.failure is .Some(cause) { lead = cause.clone() }
-    finished(move next, "$lead\n$report", false)
+    finished(move next, text, false)
+}
+
+priv fn superseded(move turn: Turn, reason: str) -> (Turn, str) needs { AgentDesk, ReplyFeed, Backoff } {
+    let found = try patient_look()
+    match move found {
+        .Ok(snapshot) => {
+            let text = "モデルが更新されたため、この変更は適用していません。同じ変更を送り直さないでください。\n${reread_guidance(snapshot.version())}"
+            (outdated(move turn, reason), text)
+        },
+        .Err(error) => (broken(move turn, error_text(error)), ""),
+    }
 }
 
 priv fn patient_sight() -> (Snapshot, maat.plan.Date) needs { AgentDesk, Backoff, Timekeeper } fails { AppError } {
@@ -438,8 +439,10 @@ pub fn respond_hosted(
 {
     let utterance = prompt.text().to_owned()
     let turns = kept_turns(id)?
-    let history = recounted(conversation(id)?, turns, (try AgentDesk.trail()).ok())
+    let messages = conversation(id)?
+    let trail = (try AgentDesk.trail()).ok()
     let (snapshot, today) = patient_sight()?
+    let history = recounted(messages, turns, trail, snapshot.workspace().decisions())
     let seed = Identifiers.next_message_id() catch {
         error => fail AppError.Store(error.clone()),
     }
