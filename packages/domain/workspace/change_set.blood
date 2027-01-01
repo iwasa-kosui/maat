@@ -44,6 +44,15 @@ pub fn ChangeSet.utterance(change: ChangeSet) -> view maat.core.Prose { change.u
 pub struct ApplyRefusal {
     pub operation: OperationNumber
     pub fault: OperationFault
+    pub occupant: Option<Occupant> = .None
+    pub others: Vec<Problem> = []
+}
+
+@derive(std.Eq, std.Show)
+pub struct Problem {
+    pub operation: OperationNumber
+    pub fault: OperationFault
+    pub occupant: Option<Occupant> = .None
 }
 
 pub fn Workspace.apply(
@@ -53,12 +62,130 @@ pub fn Workspace.apply(
 ) -> (Workspace, Vec<maat.core.HistoryRecord>) fails { ApplyRefusal } {
     let next = workspace.clone()
     for index in 0..change.operations.len() {
-        next = perform(move next, change.operations[index]) catch {
+        next = performed(workspace, move next, change.operations[index]) catch {
             fault => fail ApplyRefusal { operation: OperationNumber { value: index + 1 }, fault: fault.clone() },
-        }
-        workspace.decisions.upholds(next.decisions) catch {
-            violation => fail ApplyRefusal { operation: OperationNumber { value: index + 1 }, fault: .Decisions(violation.clone()) },
         }
     }
     Workspace.absorb(workspace, move next, at)
+}
+
+pub fn Workspace.propose(
+    workspace: Workspace,
+    change: ChangeSet,
+    at: maat.core.Timestamp,
+) -> (Workspace, Vec<maat.core.HistoryRecord>) fails { ApplyRefusal } {
+    let next = workspace.clone()
+    let problems: Vec<Problem> = []
+    let dropped: Vec<Problem> = []
+    let skipped: Vec<Operation> = []
+    let stopped = for index in 0..change.operations.len() {
+        let number = OperationNumber { value: index + 1 }
+        let attempted = try performed(workspace, next.clone(), change.operations[index])
+        match move attempted {
+            .Ok(done) => {
+                if namesake(next, change.operations[index]) is .Some(found) {
+                    problems.push(Problem { operation: number, fault: .NameTaken(found.clone()) })
+                }
+                for draft in workspace.decisions.unjudged_new_drafts(done.decisions) {
+                    problems = noted(move problems, number, draft)
+                }
+                dropped = still_dropped(dropped, number, workspace.decisions.dropped_judgements(done.decisions))
+                next = done
+            },
+            .Err(fault) => {
+                let repeated = repeats(fault)
+                if repeated || skipped.is_empty() {
+                    problems.push(Problem {
+                        operation: number,
+                        fault: fault.clone(),
+                        occupant: occupant(next, change.operations[index], fault),
+                    })
+                }
+                if repeated {
+                    skipped.push(change.operations[index].clone())
+                } else if skipped.is_empty() {
+                    break true
+                }
+            },
+        }
+    } else {
+        false
+    }
+    if !stopped {
+        for problem in dropped { problems.push(problem.clone()) }
+    }
+    problems.retain { problem => !rests_on(problem.fault, skipped) }
+    if !problems.is_empty() { fail refusal_of(problems) }
+    Workspace.absorb(workspace, move next, at)
+}
+
+priv fn repeats(fault: OperationFault) -> bool {
+    match fault {
+        .Decisions(violation) => violation is .Duplicate(_),
+        .Elements(violation) => violation is .DuplicateElement(_) || violation is .DuplicateRelation { .. },
+        .Plan(violation) => violation is .Duplicate(_),
+        .Figures(violation) => violation is .Duplicate(_),
+        .NameTaken(_) => true,
+    }
+}
+
+priv fn rests_on(fault: OperationFault, skipped: Vec<Operation>) -> bool {
+    match fault {
+        .Decisions(.ConstraintUnjudged(draft)) | .Decisions(.JudgementDropped(draft)) =>
+            skipped.any({ operation => supplies(operation, draft) }),
+        _ => false,
+    }
+}
+
+priv fn supplies(operation: Operation, draft: maat.core.UnjudgedDraft) -> bool {
+    match operation {
+        .AddQuestion(question) => question.id() == draft.question,
+        .AddAlternative { question, alternative } => question == draft.question && alternative.id() == draft.option,
+        _ => false,
+    }
+}
+
+priv fn noted(move problems: Vec<Problem>, number: OperationNumber, draft: maat.core.UnjudgedDraft) -> Vec<Problem> {
+    let next = move problems
+    for index in 0..next.len() {
+        let .Decisions(.ConstraintUnjudged(earlier)) = next[index].fault else { continue }
+        if earlier.question != draft.question || earlier.option != draft.option { continue }
+        let joined = earlier.clone().joined(draft)
+        next[index] = Problem { operation: next[index].operation, fault: .Decisions(.ConstraintUnjudged(joined)) }
+        return next
+    }
+    next.push(Problem { operation: number, fault: .Decisions(.ConstraintUnjudged(draft.clone())) })
+    next
+}
+
+priv fn still_dropped(earlier: Vec<Problem>, number: OperationNumber, drafts: Vec<maat.core.UnjudgedDraft>) -> Vec<Problem> {
+    let found: Vec<Problem> = []
+    for draft in drafts {
+        let since = number
+        for problem in earlier {
+            let .Decisions(.JudgementDropped(before)) = problem.fault else { continue }
+            if before.question == draft.question { since = problem.operation }
+        }
+        found.push(Problem { operation: since, fault: .Decisions(.JudgementDropped(draft.clone())) })
+    }
+    found
+}
+
+priv fn refusal_of(problems: Vec<Problem>) -> ApplyRefusal {
+    let others: Vec<Problem> = []
+    for index in 1..problems.len() { others.push(problems[index].clone()) }
+    ApplyRefusal {
+        operation: problems[0].operation,
+        fault: problems[0].fault.clone(),
+        occupant: problems[0].occupant.clone(),
+        others,
+    }
+}
+
+priv fn performed(before: Workspace, move next: Workspace, operation: Operation) -> Workspace fails { OperationFault } {
+    let after = perform(move next, operation)?
+    before.decisions.upholds(after.decisions) catch {
+        violation => fail OperationFault.Decisions(violation.clone()),
+    }
+    after
 }
