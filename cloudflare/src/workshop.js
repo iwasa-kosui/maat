@@ -14,7 +14,7 @@ const MAX_SOURCES_BYTES = 4 * MAX_BODY_BYTES;
 const KEEP_ALIVE_MS = 30_000;
 const FORWARDED = ["content-type", "authorization", "mcp-protocol-version"];
 const DROPPED = new Set(["connection", "content-length", "date", "keep-alive", "transfer-encoding"]);
-const BROKEN = "maat の内部でエラーが発生しました。もう一度操作してください";
+const BROKEN = "maat の内部でエラーが発生しました。再度操作してください";
 const FORBIDDEN = "この要求は受け付けられません";
 
 const scoped = (name) => (name.startsWith("unreadable/") ? `notes/${revision}/${name}` : name);
@@ -52,7 +52,7 @@ export class Workshop extends DurableObject {
     }
     if (url.pathname === "/api/sources") return this.#sources(request, claims);
     const body = new Uint8Array(await request.arrayBuffer());
-    if (body.length > MAX_BODY_BYTES) return plain("入力が長すぎます", 413);
+    if (body.length > MAX_BODY_BYTES) return plain("入力が文字数の上限を超えています", 413);
     return this.#exchange(request.method, url.pathname + url.search, this.#headers(request, origin), claims, body);
   }
 
@@ -237,7 +237,7 @@ export class Workshop extends DurableObject {
     }
     if (request.method !== "PUT") return plain("この方法では要求できません", 405);
     const bytes = await request.arrayBuffer();
-    if (bytes.byteLength > MAX_SOURCES_BYTES) return plain("入力が長すぎます", 413);
+    if (bytes.byteLength > MAX_SOURCES_BYTES) return plain("入力が文字数の上限を超えています", 413);
     const text = new TextDecoder().decode(bytes);
     let given;
     try {

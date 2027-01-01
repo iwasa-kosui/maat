@@ -142,7 +142,7 @@ export function pullRefusalText(plan: Exclude<PullPlan, { kind: "apply" }>) {
     return `このディレクトリには別の接続先かプロジェクトの記録があります（${target.origin} の ${project}）。別のディレクトリを指定してください`;
   }
   if (plan.kind === "touched") {
-    return `実行中に手元のファイルが変更されました: ${names(plan.names)}。何も書き込まずに中止しました。変更内容を確認してから、もう一度実行してください`;
+    return `実行中に手元のファイルが変更されました: ${names(plan.names)}。何も書き込まずに中止しました。変更内容を確認してから、再度実行してください`;
   }
   return `手元で変更されたファイルか記録のないファイルがあります: ${names(plan.conflicts)}。何も書き込まずに中止しました。上書きするには --force を指定してください`;
 }
