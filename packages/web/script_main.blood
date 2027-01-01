@@ -1,6 +1,6 @@
 namespace maat.web
 
-priv const MAIN_JS: str = r##"import { BASE, getAgent, getChats, getInfoList, getInfoOutline, getPlan, getProjects, getState, getView, post } from "./api.js";
+priv const MAIN_JS: str = r##"import { BASE, getAgent, getChats, getDecisionList, getInfoList, getInfoOutline, getPlan, getProjects, getState, getView, post } from "./api.js";
 import { icon, render } from "./dom.js";
 import { fit, highlight, renderHead, renderReview, renderStage } from "./center.js";
 import { renderCard, renderHistory, renderRecords } from "./chat.js";
@@ -12,13 +12,15 @@ import { holdOf, listOf, markOf, noChats, refusedTitle, retitle, rowsOf, savingT
 import { renderHold } from "./sidebar.js";
 import { openedAt, renderSide, renderSwitch, Side, sideGroups } from "./side.js";
 import { heading, renderList, renderPhases, renderProject } from "./menu.js";
+import { renderDecisionList, renderPhaseFilter } from "./decision-list.js";
 import { editOf, reviewDrafts } from "./review.js";
 import { deviationsOf, forgetReasons, importRequest, renderConstraints } from "./constraints.js";
 import { planActions, renderPlanHead, renderPlanNotices, renderPlanStage, startPlan } from "./plan.js";
 import { Drafts } from "./detail.js";
 import { Backlog } from "./backlog.js";
 import { Drawer } from "./drawer.js";
-import { Narrowing, NoticeList, Outline, Pending, Scale } from "./roadmap.js";
+import { Browsing } from "./attention.js";
+import { Narrowing, Outline, Pending, Scale } from "./roadmap.js";
 import { untouched } from "./estimate.js";
 import { createFigures } from "./panel.js";
 import { aimCharter, charterUnset, loadCharter, renderCharter, startCharter } from "./charter.js";
@@ -40,6 +42,7 @@ let loaded = "";
 let project = "";
 let plan = null;
 let outline = null;
+let decisionPhases = [];
 let content = { kind: "loading" };
 let contentVersion = -1;
 let loads = 0;
@@ -117,6 +120,7 @@ const ui = {
   createFault: "",
   questionId: "",
   view: { kind: "focus" },
+  decisionPhase: "",
   pick: null,
   reason: "",
   accepted: "",
@@ -136,12 +140,12 @@ const ui = {
   cancelReason: "",
   drafts: new Map(),
   allNotices: false,
-  noticeList: NoticeList.initial,
   outline: Outline.initial,
   scale: Scale.initial,
   narrowing: Narrowing.initial,
   periods: Pending.initial,
   detail: Drawer.closed,
+  browsing: Browsing.initial,
   backlog: Backlog.initial,
   items: Drafts.initial,
   filtersOpen: false,
@@ -475,12 +479,15 @@ function paintScreen() {
   } else if (PAGES.includes(kind)) {
     const text = heading(state, ui.view);
     render($("title"), text, () => [document.createTextNode(text)]);
-    for (const id of ["attention", "tabs", "review", "card"]) render($(id), "none", () => []);
+    for (const id of ["attention", "review", "card"]) render($(id), "none", () => []);
+    if (kind === "questions") renderPhaseFilter($("tabs"), decisionPhases, ui.decisionPhase, actions.filterPhase);
+    else render($("tabs"), "none", () => []);
     if (kind === "history") renderHistory($("stage"), state.conversation, actions, "history", "会話履歴はありません");
     else if (kind === "records") infoDetail.host($("stage"), (area) => renderRecords(area, state, ui, actions));
     else if (kind === "constraints") infoDetail.host($("stage"), (area) => renderConstraints(area, state, ui, actions));
     else if (kind === "charter") renderCharter($("stage"), state.version, ui.view.field);
     else if (kind === "info-list") infoDetail.render($("stage"), content);
+    else if (kind === "questions") renderDecisionList($("stage"), content, plan, actions.selectQuestion);
     else renderList($("stage"), state, ui.view, actions);
   } else {
     renderHead($("title"), $("tabs"), state, ui, actions);
@@ -656,8 +663,24 @@ async function loadInfoList() {
   infoDetail.reload();
 }
 
+async function loadDecisionList() {
+  const ticket = ++views;
+  const view = ui.view;
+  let found;
+  try {
+    found = await getDecisionList(view.list || "questions", ui.decisionPhase);
+  } catch (error) {
+    found = { failure: error.message };
+  }
+  if (ticket !== views || view !== ui.view) return;
+  content = found;
+  decisionPhases = found.phases || decisionPhases;
+  paint();
+}
+
 async function loadView() {
   if (ui.view.kind === "info-list") return loadInfoList();
+  if (ui.view.kind === "questions") return loadDecisionList();
   if (ui.view.kind === "constraints" || ui.view.kind === "records") return infoDetail.reload();
   if (ui.view.kind === "focus" || PAGES.includes(ui.view.kind)) return;
   const ticket = ++views;
@@ -812,6 +835,7 @@ function vacate() {
 }
 
 function enter(id) {
+  actions.leaveScreen({ kind: "focus" });
   take(id);
   loaded = "";
   Object.assign(ui, cleared(), recovered(recallOf(memory, id), ui.closedQuestions));
@@ -847,7 +871,7 @@ function abandon(chat, error) {
 async function visit(id, view) {
   const chat = ui.conversation;
   ui.drafts.clear();
-  leaveView();
+  leaveView(view);
   const before = { view: ui.view, content };
   ui.questionId = id;
   ui.view = view;
@@ -864,13 +888,14 @@ async function visit(id, view) {
   return false;
 }
 
-function leaveView() {
+function leaveView(next) {
   const anchor = ui.view.kind === "focus" ? anchorOf($("main"), $("now")) : null;
   ui.side = Side.visited(ui.side, { view: actions.captured(), question: ui.questionId, anchor });
+  actions.leaveScreen(next);
 }
 
 function show(view) {
-  leaveView();
+  leaveView(view);
   ui.view = view;
   ui.drafts.clear();
   content = { kind: "loading" };
@@ -1170,6 +1195,13 @@ const actions = {
     paint();
   },
   showList: (kind) => open({ kind }),
+  showDecisions: (list) => open({ kind: "questions", list }),
+  filterPhase(phase) {
+    ui.decisionPhase = phase;
+    content = { kind: "loading" };
+    paint();
+    loadView();
+  },
   showInfoList: (list) => open({ kind: "info-list", list }),
   showCharter(field) {
     ui.projectsOpen = false;
