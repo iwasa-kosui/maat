@@ -275,6 +275,39 @@ const LISTS = {
     listItem("buc", "extension-flow", "貸出を延長する", [listItem("activity", "request-extension", "延長を申し出る")]),
   ])] }],
 };
+const named = (...pairs) => pairs.map(([id, name]) => ({ id, name }));
+const requirementRow = (id, name, extra = {}) => ({
+  id, name, purpose: { kind: "unset", id: null }, questions: { state: "open", open: 1, total: 1 }, actors: [], businesses: [], externals: [], delivery: { state: "unset", name: "未登録" }, epics: [], unfinishedTasks: 0,
+  due: null, near: false, lacksEvidence: false, rank: null, sources: [], questionTitles: [], ...extra,
+});
+const MEMBER = ["member", "会員"];
+const COUNTER = ["counter-staff", "窓口担当"];
+const RESERVATION = ["reservation-service", "予約と受け取り"];
+const REQUIREMENTS = {
+  rows: [
+    requirementRow("extend-without-visit", "会員は、来館せずに貸出を延長したい", {
+      purpose: { kind: "serves", id: "less-desk-work" }, epics: named(["online-extension", "貸出の延長をオンラインで受け付ける"]), due: "2027-01-15", near: true, rank: 2,
+      sources: [{ name: "会員" }], questionTitles: ["延長をどこで受け付けるか"],
+    }),
+    requirementRow("fair-turn", "予約した会員は、見込みに近い時期に本を受け取りたい", {
+      questions: { state: "open", open: 1, total: 2 }, actors: named(MEMBER, COUNTER, ["system-staff", "システム担当"]),
+      businesses: named(["lending-service", "貸出と返却"], RESERVATION), externals: named(["mail-gateway", "メール配信サービス"]), delivery: { state: "partial", name: "一部提供" }, due: "2027-01-22", near: true, rank: 3,
+      sources: [{ name: "会員" }], questionTitles: ["予約できる冊数の上限を何冊にするか"],
+    }),
+    requirementRow("pickup-outside-hours", "平日に働く会員は、開館時間の外でも予約の本を受け取りたい", {
+      questions: { state: "settled", open: 0, total: 1 }, actors: named(MEMBER), businesses: named(RESERVATION), delivery: { state: "delivered", name: "提供済み" }, sources: [{ name: "会員" }],
+    }),
+    requirementRow("reach-every-member", "パソコンを使わない会員も、予約を続けられるようにしたい", {
+      actors: named(MEMBER, COUNTER), businesses: named(RESERVATION), lacksEvidence: true, rank: 4, sources: [{ name: "窓口担当" }],
+    }),
+    requirementRow("less-desk-work", "窓口の職員は、手作業の連絡を減らしたい", {
+      purpose: { kind: "topmost", id: null }, questions: { state: "open", open: 2, total: 3 }, actors: named(MEMBER, COUNTER), businesses: named(RESERVATION),
+      due: "2026-12-25", near: true, rank: 1, sources: [{ name: "窓口担当" }],
+    }),
+    requirementRow("look-back", "会員は、以前に借りた本をあとから確かめたい", { questions: { state: "none", open: 0, total: 0 }, sources: [{ name: "会員" }] }),
+  ],
+  purposes: named(["less-desk-work", "窓口の職員は、手作業の連絡を減らしたい"]),
+};
 const detailOf = (id, typeLabel, name, type, related) => ({
   kind: "element", id, type, typeLabel, name, description: null, attributes: [], questions: [], requirements: [], constraints: [], tasks: [],
   related: [{ type: related[0], label: related[1], items: [{ id: related[2], name: related[3], missing: false }] }],
@@ -361,6 +394,7 @@ globalThis.fetch = async (url, options) => {
   if (route === "/api/agent") return respond(200, { partner: server.partner, label: "", destination: "", notice: "", hint: "" });
   if (route === "/api/charter") return respond(200, structuredClone(server.charter));
   if (route === "/api/info/outline") return respond(200, OUTLINE);
+  if (route === "/api/info/requirements") return respond(200, structuredClone(REQUIREMENTS));
   if (route === "/api/info/detail") {
     const answer = server.answers[route]?.shift();
     if (answer?.wait) await answer.wait;
@@ -3659,6 +3693,186 @@ const scenarios = {
     await press("info-link:requirement:renew");
     check("a requirement below opens its detail", heading() === "延長したい");
   },
+  async requirementConditions() {
+    const { arrange, Conditions, countedOptions, countedViews, groupRows, matching, readRequirements, sortRows, VIEWS } = await import("./requirement-conditions.js");
+    const data = readRequirements(REQUIREMENTS);
+    const ids = (rows) => rows.map((row) => row.id).join();
+    const picked = (...choices) => choices.reduce((conditions, [field, key]) => Conditions.toggled(conditions, field, key), Conditions.initial);
+    const found = (conditions) => ids(matching(data, conditions));
+    check("the choices of one kind are joined by OR", found(picked(["actor", "system-staff"], ["actor", "-"])) === "extend-without-visit,fair-turn,look-back");
+    check("the kinds are joined by AND", found(picked(["actor", "member"], ["status", "decided"])) === "pickup-outside-hours");
+    const counted = (conditions, field) => countedOptions(data, conditions, field).map((option) => `${option.key}:${option.count}`).join();
+    check("the count of a choice follows the other kinds", counted(picked(["status", "open"]), "actor") === "member:3,counter-staff:3,system-staff:1,-:1");
+    check("the count of a choice ignores its own kind", counted(picked(["status", "open"]), "status") === "open:4,none:1,decided:1");
+    check("each list counts its rows", countedViews(data).map((view) => view.count).join() === "6,4,1,3,1,0,1,4,2");
+    check("rows without a value come last in the ascending order", ids(sortRows(data.rows, { column: "due", direction: "asc" })) === "less-desk-work,extend-without-visit,fair-turn,reach-every-member,pickup-outside-hours,look-back");
+    check("rows without a value come last in the descending order", ids(sortRows(data.rows, { column: "due", direction: "desc" })) === "fair-turn,extend-without-visit,less-desk-work,reach-every-member,pickup-outside-hours,look-back");
+    const grouped = (by) => groupRows(sortRows(data.rows, null), by, data).map((group) => `${group.name}=${ids(group.rows)}`);
+    check("the purpose leads its group and the rows without one come last", grouped("goal").join("/") === "窓口の職員は、手作業の連絡を減らしたい=less-desk-work,extend-without-visit/上位の目的なし=fair-turn,reach-every-member,pickup-outside-hours,look-back");
+    check("a row with several actors is in each group", grouped("actor").join("/") === "会員=less-desk-work,fair-turn,reach-every-member,pickup-outside-hours/窓口担当=less-desk-work,fair-turn,reach-every-member/システム担当=fair-turn/未登録=extend-without-visit,look-back");
+    check("the total counts a requirement once", arrange(data, Conditions.grouped(Conditions.initial, "actor")).count === 6);
+    check("the search takes the width and the case as the same", found(Conditions.searched(Conditions.initial, "ＦＡＩＲ－ｔｕｒｎ")) === "fair-turn");
+    check("the words of the search are joined by AND", found(Conditions.searched(Conditions.initial, "予約\u3000上限")) === "fair-turn");
+    const kept = Conditions.displayed(Conditions.searched(Conditions.toggled(Conditions.viewed(Conditions.initial, VIEWS[3]), "actor", "member"), "予約"), "id", true);
+    const within = (column, text, from = Conditions.initial) => Conditions.searchedWithin(from, column, text);
+    check("a column searches its own values", found(within("external", "メール")) === "fair-turn" && found(within("actor", "メール")) === "");
+    check("a column finds the missing values by their label", found(within("delivery", "未登録")) === "extend-without-visit,reach-every-member,less-desk-work,look-back");
+    check("the questions are searched by their titles", found(within("open", "上限")) === "fair-turn");
+    check("the searches of the columns are joined by AND", found(within("delivery", "提供済み", within("business", "予約"))) === "pickup-outside-hours");
+    check("the delivery is ordered from delivered to undelivered", ids(sortRows(data.rows, { column: "delivery", direction: "asc" })).startsWith("pickup-outside-hours,fair-turn,"));
+    check("the searches of the columns are read back from the text", JSON.stringify(Conditions.decode(Conditions.encode(within("actor", "会員")))) === JSON.stringify(within("actor", "会員")));
+    check("the conditions are read back from the text", JSON.stringify(Conditions.decode(Conditions.encode(kept))) === JSON.stringify(kept));
+    check("unknown values of the text are dropped", JSON.stringify(Conditions.decode("g=nothing&sub=nothing&s=nothing.asc")) === JSON.stringify(Conditions.initial));
+  },
+  async requirementTable() {
+    OUTLINE.sections.unshift({ id: "requirements", label: "要求", items: [outlined("requirements", "要求一覧")] });
+    DETAILS["fair-turn"] = { kind: "requirement", id: "fair-turn", type: "requirement", typeLabel: "要求", name: "予約した会員は、見込みに近い時期に本を受け取りたい", description: null, attributes: [], questions: [], related: [], requirements: [], constraints: [], tasks: [] };
+    await emit("applied");
+    await press("section:info");
+    await press("side:requirements");
+    const items = () => $("stage").querySelectorAll(".rt-item");
+    const shown = () => items().map((row) => row.getAttribute("data-id")).join();
+    const columns = () => $("stage").querySelectorAll("th").map((cell) => cell.getAttribute("data-col")).filter(Boolean).join();
+    const table = () => $("stage").querySelector(".rt");
+    const search = async (value) => {
+      byKey("rt-search").value = value;
+      byKey("rt-search").fire("input");
+      await flush();
+    };
+    const ALL = "less-desk-work,extend-without-visit,fair-turn,reach-every-member,pickup-outside-hours,look-back";
+    const searchWithin = async (column, value, event = {}) => {
+      byKey("within:" + column).value = value;
+      byKey("within:" + column).fire("input", event);
+      await flush();
+    };
+    check("the list reads the table of the requirements", server.requested.includes("/api/info/requirements") && !server.requested.includes("/api/info/list?view=requirements"));
+    check("the rows are listed by the rank", $("title").textContent === "要求一覧" && shown() === ALL && byKey("view:all").textContent === "すべて6");
+    check("the table shows the purpose, the questions, the delivery and the related elements", columns() === "rank,title,goal,open,delivery,business,actor,external");
+
+    byKey("within:external").focus();
+    byKey("within:external").fire("compositionstart");
+    await searchWithin("external", "メ", { isComposing: true });
+    await emit("applied");
+    check("the search of a column waits for the composition", shown() === ALL && byKey("within:external").value === "メ");
+    byKey("within:external").value = "メール";
+    byKey("within:external").fire("compositionend");
+    await flush();
+    check("the search of a column narrows the rows and keeps the focus", shown() === "fair-turn" && document.activeElement === byKey("within:external") && Boolean(byKey("chip:within:external")));
+    await searchWithin("business", "該当なし");
+    check("the fields of the columns stay when nothing matches", !items().length && Boolean(byKey("within:business")));
+    await press("chip:within:business");
+    await press("chip:within:external");
+    check("a chip releases the search of a column", shown() === ALL && byKey("within:external").value === "");
+    await searchWithin("open", "上限");
+    check("the question that matched is shown", items()[0].textContent.includes("論点: 予約できる冊数の上限を何冊にするか"));
+    await press("clear-all");
+
+    byKey("rt-search").focus();
+    await search("上限");
+    check("the search narrows the rows and keeps the focus", shown() === "fair-turn" && document.activeElement === byKey("rt-search") && Boolean(byKey("chip:query")));
+    await press("clear-all");
+    check("clearing the conditions empties the search", shown() === ALL && byKey("rt-search").value === "" && !byKey("chip:query"));
+
+    await press("menu:filter");
+    check("the filter opens with the focus inside", document.activeElement === byKey("fm:actor"));
+    await press("opt:actor:system-staff");
+    await press("opt:actor:-");
+    check("the filter narrows the rows", shown() === "extend-without-visit,fair-turn,look-back" && byKey("menu:filter").textContent === "絞り込み2");
+    table().fire("keydown", { key: "Escape", target: document.activeElement });
+    await flush();
+    check("Escape closes the filter and returns to its button", !$("stage").querySelector(".rt-popup") && document.activeElement === byKey("menu:filter"));
+    await press("chip:actor:-");
+    check("a chip releases its condition", shown() === "fair-turn");
+    await press("clear-all");
+
+    await press("view:near");
+    check("a list sets the order and no group", shown() === "less-desk-work,extend-without-visit,fair-turn" && byKey("view:near").getAttribute("aria-pressed") === "true");
+    const ordered = () => byKey("sort:due").parentElement.getAttribute("aria-sort");
+    check("the header tells the order", ordered() === "ascending");
+    await press("sort:due");
+    check("the header reverses the order", ordered() === "descending" && shown() === "fair-turn,extend-without-visit,less-desk-work");
+    await press("sort:due");
+    check("the third press releases the order", ordered() === null && !byKey("chip:sort"));
+    await press("view:all");
+
+    await press("menu:group");
+    await press("group-by:goal");
+    await onDocument("pointerdown", {});
+    check("the column of the purpose is hidden while it groups", !columns().split(",").includes("goal") && shown() === ALL);
+    await press("toggle:goal:less-desk-work");
+    check("a group closes", shown() === "fair-turn,reach-every-member,pickup-outside-hours,look-back" && byKey("toggle:goal:less-desk-work").getAttribute("aria-expanded") === "false");
+    await press("all-groups");
+    check("all groups close", shown() === "" && byKey("all-groups").textContent === "すべて展開");
+    await press("all-groups");
+    check("all groups open", shown() === ALL);
+    await press("menu:group");
+    await press("group-by:none");
+    await onDocument("pointerdown", {});
+
+    await search("受け取り");
+    const narrowed = shown();
+    const key = () => items().find((row) => row.getAttribute("data-id") === "fair-turn").getAttribute("data-key");
+    await press(key());
+    check("a row opens its detail on the panel", recordName() === "予約した会員は、見込みに近い時期に本を受け取りたい" && byKey(key()).getAttribute("aria-current") === "true");
+    await escape();
+    await flush();
+    check("closing the detail keeps the conditions and returns to the row", !shownDetail() && shown() === narrowed && byKey("rt-search").value === "受け取り" && document.activeElement === byKey(key()));
+    await press("side:businesses");
+    check("the other lists stay as they are", !table() && Boolean($("stage").querySelector(".tree-business")) && $("stage").textContent.includes("延長を申し出る"));
+    await press("side:requirements");
+    check("the conditions are kept across screens", shown() === narrowed && byKey("rt-search").value === "受け取り");
+    await emit("applied");
+    check("the conditions are kept after reading again", shown() === narrowed);
+
+    await search("蔵書点検");
+    check("no match is told", !items().length && $("stage").textContent.includes("該当する要求はありません"));
+    await press("clear-empty");
+    check("the conditions are cleared from the empty list", shown() === ALL);
+
+    const focusedRow = () => document.activeElement.getAttribute("data-id");
+    check("only one row is in the tab order", items().filter((row) => row.getAttribute("tabindex") === "0").length === 1);
+    await keyIn(items()[0], "ArrowDown");
+    check("the arrow moves to the next row", focusedRow() === "extend-without-visit");
+    await keyIn(items()[1], "End");
+    check("End moves to the last row", focusedRow() === "look-back");
+    await keyIn(items()[5], "ArrowUp");
+    check("the arrow moves to the previous row", focusedRow() === "pickup-outside-hours");
+    await keyIn(items()[4], "Home");
+    check("Home moves to the first row", focusedRow() === "less-desk-work");
+    await keyIn(items()[2], "Enter");
+    check("Enter opens the detail", recordName() === "予約した会員は、見込みに近い時期に本を受け取りたい");
+    await escape();
+    await flush();
+    await onDocument("keydown", { key: "/" });
+    check("the slash moves to the search", document.activeElement === byKey("rt-search"));
+
+    await press("menu:cols");
+    await press("col:id");
+    check("a column is added", columns().split(",").includes("id"));
+    await press("menu:group");
+    await press("group-by:actor");
+    check("the rows are grouped by the actor", items().length === 10 && new Set(shown().split(",")).size === 6 && byKey("menu:group").textContent === "グループ: アクター");
+    check("the column of the group is hidden", !columns().split(",").includes("actor"));
+    await onDocument("pointerdown", {});
+    check("a press outside closes the menu", !$("stage").querySelector(".rt-popup"));
+  },
+  async listNarrowRequirements() {
+    OUTLINE.sections.unshift({ id: "requirements", label: "要求", items: [outlined("requirements", "要求一覧")] });
+    await emit("applied");
+    await press("section:info");
+    await press("side:requirements");
+    const cards = () => $("stage").querySelectorAll(".rt-card").map((card) => card.getAttribute("data-id")).join();
+    const sheet = () => $("stage").querySelector("dialog.rt-sheet");
+    check("a narrow screen lists cards", cards().split(",").length === 6 && !$("stage").querySelector("table") && !byKey("menu:filter"));
+    await press("menu:panel");
+    check("the conditions open in a modal sheet", sheet().open && sheet().modal);
+    await press("opt:actor:system-staff");
+    check("the sheet tells the number of the results", byKey("panel-done").textContent === "結果を表示（1件）");
+    await press("panel-done");
+    check("closing the sheet shows the narrowed cards", !sheet().open && cards() === "fair-turn" && document.activeElement === byKey("menu:panel"));
+    await widen();
+    check("a wide screen shows the table with the same conditions", $("stage").querySelectorAll(".rt-item").length === 1 && Boolean(byKey("menu:filter")));
+  },
   async infoFigureDetail() {
     drawBoxes([["mt-node", "request-extension"], ["mt-node", "request-extension"]]);
     await press("section:info");
@@ -5699,6 +5913,8 @@ priv fn write_screen(root: str) needs { std.sys.Fs } fails { std.sys.IoError } {
     std.sys.write_text("$root/side-plan.js", SIDE_PLAN_JS)?
     std.sys.write_text("$root/side-info.js", SIDE_INFO_JS)?
     std.sys.write_text("$root/info-list.js", INFO_LIST_JS)?
+    std.sys.write_text("$root/requirement-conditions.js", REQUIREMENT_CONDITIONS_JS)?
+    std.sys.write_text("$root/requirement-table.js", REQUIREMENT_TABLE_JS)?
     std.sys.write_text("$root/decision-list.js", DECISION_LIST_JS)?
     std.sys.write_text("$root/info-detail.js", INFO_DETAIL_JS)?
     std.sys.write_text("$root/question-detail.js", QUESTION_DETAIL_JS)?
@@ -5841,6 +6057,18 @@ test "the screen opens the detail of an item from the information list and goes 
         defer std.r#test.TempDir.close_quiet(move temp)
         write_screen(root)?
         for scenario in ["infoDetail", "infoTalk", "infoRequirementDetail"] {
+            assert screen_output(root, scenario)? == "$scenario: passed\n"
+        }
+    }
+}
+
+test "the screen narrows, orders and groups the table of the requirements" {
+    provide { std.sys.Host } {
+        let temp = std.r#test.TempDir.with_prefix("maat-screen-requirements")?
+        let root = temp.path()
+        defer std.r#test.TempDir.close_quiet(move temp)
+        write_screen(root)?
+        for scenario in ["requirementConditions", "requirementTable", "listNarrowRequirements"] {
             assert screen_output(root, scenario)? == "$scenario: passed\n"
         }
     }
