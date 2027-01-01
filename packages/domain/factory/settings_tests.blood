@@ -1,0 +1,107 @@
+namespace maat.spec.factory
+
+priv fn excluded() -> maat.factory.Settings fails { maat.factory.InvalidValue, maat.plan.InvalidPlanId } {
+    settings()?.designate_task(maat.factory.TaskDesignation { task: task("extend-api")?, designation: .Excluded })
+}
+
+priv fn relocated() -> maat.factory.Settings fails { maat.factory.InvalidValue, maat.plan.InvalidPlanId } {
+    settings()?.designate_task(maat.factory.TaskDesignation {
+        task: task("extend-api")?,
+        designation: .Repository(repository("https://github.com/example/library-api")?),
+    })
+}
+
+priv fn linked(links: maat.factory.Settings, name: str) -> Option<maat.factory.RepositoryUrl> fails {
+    maat.dsl.lexer.SyntaxError,
+    maat.dsl.assembler.PlanRejection,
+    maat.plan.InvalidPlanId,
+    NotFound,
+} {
+    let .Some(found) = plan_of(library())?.task(task(name)?) else { fail NotFound {} }
+    links.repository(found.content().to_owned())
+}
+
+priv fn claimed_with(world: World, links: maat.factory.Settings, id: str, at: maat.core.Timestamp) -> maat.factory.Handover fails {
+    maat.dsl.lexer.SyntaxError,
+    maat.dsl.assembler.Rejection,
+    maat.factory.InvalidValue,
+    maat.factory.Refusal,
+    maat.plan.InvalidDate,
+    maat.plan.InvalidPlanId,
+    maat.plan.PlanViolation,
+} {
+    let started = world.ledger.clone().claim_new(
+        world.plan.clone(), decisions()?, links, task("extend-api")?, run_id("run-$id")?, claimant(id, "second")?, today()?, at,
+    )?
+    started.handover.clone()
+}
+
+test "a link is removed, and removing an absent one changes nothing" {
+    let without_epic = settings()?.unlink_epic(maat.plan.EpicId.parse("online-extension")?)
+    assert linked(without_epic, "extend-api")?.is_none()
+    assert without_epic.clone().unlink_epic(maat.plan.EpicId.parse("online-extension")?) == without_epic
+    let without_task = settings()?.unlink_task(task("notify")?)
+    assert linked(without_task, "notify")?.is_none()
+    assert without_task.clone().unlink_task(task("notify")?) == without_task
+    assert settings()?.unlink_task(task("unknown")?) == settings()?
+}
+
+test "an excluded task is not started although its epic has a repository" {
+    assert linked(excluded()?, "extend-api")?.is_none()
+    let world = fresh()?
+    let refused = try {
+        let _ = claimed_with(world.clone(), excluded()?, "exec-1", minutes(0))?
+        false
+    } catch { maat.factory.Refusal.NoRepository => true, _ => ? }
+    assert refused
+    assert world.ledger.next_assignment(world.plan.clone(), decisions()?, excluded()?, today()?) == .Some(.Start(task("notify")?))
+    let restored = excluded()?.unlink_task(task("extend-api")?)
+    assert linked(restored, "extend-api")? == .Some(repository("https://github.com/example/library")?)
+}
+
+test "a run keeps the repository it was claimed with whatever the settings become" {
+    let sent = returned(reviewing()?, "extend-api", "review-1", minutes(3))?
+    let emptied = maat.factory.Settings.standard()
+    assert sent.ledger.next_assignment(sent.plan.clone(), decisions()?, emptied.clone(), today()?) == .Some(.Rerun(task("extend-api")?))
+    let again = sent.ledger.clone().claim_rerun(sent.plan.clone(), emptied.clone(), task("extend-api")?, claimant("exec-2", "second")?, minutes(4))?
+    assert again.handover.repository == repository("https://github.com/example/library")?
+    assert again.handover.work == .Some(opened("feat/extend-loan", "https://github.com/example/library/pull/1")?)
+    let waiting_again = submitted(World { ledger: again.ledger.clone(), plan: sent.plan.clone() }, "extend-api", "exec-2", minutes(5))?
+    let plan = waiting_again.plan.clone()
+    for links in [emptied, excluded()?, relocated()?] {
+        assert waiting_again.ledger.next_assignment(plan, decisions()?, links.clone(), today()?) == .Some(.Review(task("extend-api")?))
+        let review = waiting_again.ledger.clone().claim_review(
+            plan, links.clone(), task("extend-api")?, claimant("review-2", "reviewer")?, minutes(6),
+        )?
+        assert review.handover.repository == repository("https://github.com/example/library")?
+    }
+}
+
+test "a new run on another repository takes over no earlier branch or pull request" {
+    let recorded_work = running()?.ledger.clone().record_work(
+        task("extend-api")?, occupancy("exec-1")?, opened("feat/extend-loan", "https://github.com/example/library/pull/1")?, minutes(1),
+    )?
+    let expired = reclaimed(World { ledger: recorded_work, plan: running()?.plan.clone() }, minutes(10))?
+    let elsewhere = claimed_with(expired.clone(), relocated()?, "exec-2", minutes(11))?
+    assert elsewhere.repository == repository("https://github.com/example/library-api")?
+    assert elsewhere.work.is_none()
+    let same = claimed_with(expired, settings()?, "exec-2", minutes(11))?
+    assert same.work == .Some(opened("feat/extend-loan", "https://github.com/example/library/pull/1")?)
+}
+
+test "a run of a task that is not in the plan is not claimed again" {
+    let removed = plan_of("plan\ntask notify \"延長の結果を会員に案内する\"\n")?
+    let sent = returned(reviewing()?, "extend-api", "review-1", minutes(3))?
+    let rerunning = try {
+        let _ = sent.ledger.clone().claim_rerun(removed.clone(), settings()?, task("extend-api")?, claimant("exec-2", "second")?, minutes(4))?
+        false
+    } catch { maat.factory.Refusal.NotInPlan => true, _ => ? }
+    assert rerunning
+    let world = waiting()?
+    let reviewing_removed = try {
+        let _ = world.ledger.clone().claim_review(removed.clone(), settings()?, task("extend-api")?, claimant("review-1", "reviewer")?, minutes(4))?
+        false
+    } catch { maat.factory.Refusal.NotInPlan => true, _ => ? }
+    assert reviewing_removed
+    assert world.ledger.next_assignment(removed, decisions()?, settings()?, today()?) == .Some(.Start(task("notify")?))
+}

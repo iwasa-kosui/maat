@@ -1,0 +1,210 @@
+namespace maat.spec.factory
+
+priv fn stopped(world: World, at: maat.core.Timestamp) -> World fails { maat.factory.Refusal, maat.plan.InvalidPlanId } {
+    World { ledger: world.ledger.clone().stop(task("extend-api")?, at)?, plan: world.plan.clone() }
+}
+
+priv fn resumed(world: World, at: maat.core.Timestamp) -> World fails {
+    maat.factory.Refusal,
+    maat.plan.InvalidPlanId,
+    maat.plan.PlanViolation,
+} {
+    let settled = world.ledger.clone().resume(world.plan.clone(), task("extend-api")?, at)?
+    World { ledger: settled.ledger.clone(), plan: settled.plan.clone() }
+}
+
+test "running, waiting, reviewing, merge waiting and rerun waiting runs can be stopped" {
+    let rerunning = returned(reviewing()?, "extend-api", "review-1", minutes(3))?
+    for world in [running()?, waiting()?, reviewing()?, accepted()?, unattended()?, rerunning] {
+        let halted = stopped(world, minutes(14))?
+        assert latest(halted, "extend-api")? is .Stopped(_)
+        assert halted.ledger.intake() == .Accepting
+        assert status(halted, "extend-api")? == .InProgress
+        assert (try halted.ledger.clone().stop(task("extend-api")?, minutes(15))).err() == .Some(.NotStoppable)
+    }
+    let escalated = judged(reviewing()?, "extend-api", "review-1", .Missing, .Decided, minutes(3))?
+    assert (try escalated.ledger.clone().stop(task("extend-api")?, minutes(4))).err() == .Some(.NotStoppable)
+}
+
+test "stopping all runs leaves no slot occupied and ends every occupancy" {
+    let world = claimed(submitted(running()?, "extend-api", "exec-1", minutes(1))?, "notify", "exec-2", "second", minutes(2))?
+    let halted = World { ledger: world.ledger.clone().stop_all(minutes(3)), plan: world.plan.clone() }
+    assert latest(halted, "extend-api")? is .Stopped(_)
+    assert latest(halted, "notify")? is .Stopped(_)
+    assert latest(halted, "notify")?.history()[0].outcome() == .Stopped
+    let late = try halted.ledger.clone().submit(task("notify")?, occupancy("exec-2")?, submission()?, minutes(4))
+    assert late.err() == .Some(.NotRunning)
+}
+
+test "nothing new is assigned after all runs are stopped until a person lifts the halt" {
+    let world = claimed(submitted(running()?, "extend-api", "exec-1", minutes(1))?, "notify", "exec-2", "second", minutes(2))?
+    let halted = World { ledger: world.ledger.clone().stop_all(minutes(3)), plan: world.plan.clone() }
+    assert halted.ledger.intake() == .Halted
+    assert halted.ledger.next_assignment(halted.plan.clone(), decisions()?, settings()?, today()?) == .None
+    let refused = try {
+        let _ = claimed(halted, "shelf", "exec-3", "third", minutes(4))?
+        false
+    } catch { maat.factory.Refusal.Halted => true, _ => ? }
+    assert refused
+    let open = World { ledger: halted.ledger.clone().lift_halt(), plan: halted.plan.clone() }
+    assert open.ledger.intake() == .Accepting
+    assert latest(open, "extend-api")? is .Stopped(_)
+    assert open.ledger.next_assignment(open.plan.clone(), decisions()?, settings()?, today()?) == .Some(.Start(task("shelf")?))
+    assert claimed(open, "shelf", "exec-3", "third", minutes(4))?.ledger.latest(task("shelf")?) is .Some(.Running(_))
+}
+
+test "no occupancy is issued for a rerun, a review or a merge while halted" {
+    let rerunning = returned(reviewing()?, "extend-api", "review-1", minutes(3))?
+    let halted = World { ledger: rerunning.ledger.clone().stop_all(minutes(4)), plan: rerunning.plan.clone() }
+    let settled = halted.ledger.clone().resume(halted.plan.clone(), task("extend-api")?, minutes(5))?
+    assert settled.ledger.intake() == .Halted
+    let claim = try {
+        let _ = claimed(World { ledger: settled.ledger.clone(), plan: settled.plan.clone() }, "extend-api", "exec-2", "second", minutes(6))?
+        false
+    } catch { maat.factory.Refusal.Halted => true, _ => ? }
+    assert claim
+    let sent = World { ledger: rerunning.ledger.clone().stop_all(minutes(4)), plan: rerunning.plan.clone() }
+    let again = try sent.ledger.clone().claim_rerun(sent.plan.clone(), settings()?, task("extend-api")?, claimant("exec-2", "second")?, minutes(5))
+    assert again.err() == .Some(.Halted)
+    for world in [waiting()?, unattended()?] {
+        let closed = World { ledger: world.ledger.clone().stop_all(minutes(13)), plan: world.plan.clone() }
+        let back = closed.ledger.clone().resume(closed.plan.clone(), task("extend-api")?, minutes(14))?
+        assert back.ledger.next_assignment(back.plan.clone(), decisions()?, settings()?, today()?) == .None
+        let review = try back.ledger.clone().claim_review(back.plan.clone(), settings()?, task("extend-api")?, claimant("review-2", "other")?, minutes(15))
+        assert review.err() == .Some(.Halted)
+        let merge = try back.ledger.clone().claim_merge(back.plan.clone(), settings()?, task("extend-api")?, claimant("merge-2", "other")?, minutes(15))
+        assert merge.err() == .Some(.Halted)
+    }
+}
+
+test "expired occupancies are reclaimed and a person still acts while halted" {
+    let world = claimed(running()?, "notify", "exec-2", "second", minutes(0))?
+    let halted = World { ledger: world.ledger.clone().stop(task("notify")?, minutes(1))?.stop_all(minutes(2)), plan: world.plan.clone() }
+    let lost = reclaimed(halted, minutes(20))?
+    assert lost.ledger.intake() == .Halted
+    let finished = halted.ledger.clone().complete_by_user(halted.plan.clone(), task("extend-api")?, today()?, minutes(3))?
+    assert finished.ledger.latest(task("extend-api")?) is .Some(.Done(_))
+    assert finished.ledger.intake() == .Halted
+}
+
+test "resuming closes the run, puts the task back and clears the attempts" {
+    let sent = returned(reviewing()?, "extend-api", "review-1", minutes(3))?
+    let open = resumed(stopped(sent, minutes(4))?, minutes(5))?
+    assert latest(open, "extend-api")? is .Ended(_)
+    assert status(open, "extend-api")? == .NotStarted
+    assert attempts(open, "extend-api")? == 0
+    assert latest(claimed(open, "extend-api", "exec-2", "second", minutes(6))?, "extend-api")? is .Running(_)
+}
+
+test "resuming an accepted run returns it to the merge wait with the task still in progress" {
+    let failed = merge_failed(accepted()?, "review-1", minutes(4))?
+    for halted in [failed, stopped(accepted()?, minutes(4))?, stopped(unattended()?, minutes(13))?] {
+        assert status(halted, "extend-api")? == .InProgress
+        let again = resumed(halted, minutes(15))?
+        let .AwaitingMerge(waiting) = latest(again, "extend-api")? else { assert false; continue }
+        assert waiting is .Unattended(_)
+        assert waiting.acceptance().head() == head()?
+        assert status(again, "extend-api")? == .InProgress
+        assert attempts(again, "extend-api")? == 0
+    }
+}
+
+test "only a run waiting for a person or stopped can be resumed" {
+    let world = running()?
+    let refused = try {
+        let _ = world.ledger.clone().resume(world.plan.clone(), task("extend-api")?, minutes(1))?
+        false
+    } catch { maat.factory.Refusal.NotResumable => true, _ => ? }
+    assert refused
+}
+
+test "a person can complete or cancel an unfinished run" {
+    let escalated = judged(reviewing()?, "extend-api", "review-1", .Missing, .Decided, minutes(3))?
+    for world in [running()?, escalated, accepted()?, unattended()?] {
+        let finished = world.ledger.clone().complete_by_user(world.plan.clone(), task("extend-api")?, today()?, minutes(14))?
+        let done = World { ledger: finished.ledger.clone(), plan: finished.plan.clone() }
+        assert latest(done, "extend-api")? is .Done(_)
+        assert status(done, "extend-api")? == .Done
+        let dropped = world.ledger.clone().cancel_by_user(world.plan.clone(), task("extend-api")?, prose("窓口で対応します")?, minutes(14))?
+        let cancelled = World { ledger: dropped.ledger.clone(), plan: dropped.plan.clone() }
+        assert latest(cancelled, "extend-api")? is .Ended(_)
+        assert status(cancelled, "extend-api")? == .Cancelled
+    }
+    let untouched = fresh()?
+    let nothing = try {
+        let _ = untouched.ledger.clone().complete_by_user(untouched.plan.clone(), task("notify")?, today()?, minutes(0))?
+        false
+    } catch { maat.factory.Refusal.NoOpenRun => true, _ => ? }
+    assert nothing
+}
+
+test "while a run is unfinished only a person's completion or cancellation changes the task" {
+    let world = running()?
+    let done: maat.plan.Progress = .Done(today()?)
+    for (to, editor) in [(done.clone(), maat.factory.Editor.Agent), (.NotStarted, .User), (.NotStarted, .Agent)] {
+        let refused = try {
+            let _ = world.ledger.clone().revise_task(world.plan.clone(), task("extend-api")?, to.clone(), editor, minutes(1))?
+            false
+        } catch { maat.factory.Refusal.RunOpen => true, _ => ? }
+        assert refused
+    }
+    let finished = world.ledger.clone().revise_task(world.plan.clone(), task("extend-api")?, done, .User, minutes(1))?
+    assert finished.ledger.latest(task("extend-api")?) is .Some(.Done(_))
+    let other = world.ledger.clone().revise_task(world.plan.clone(), task("notify")?, .InProgress, .Agent, minutes(1))?
+    assert other.ledger.task_runs(task("notify")?).is_none()
+}
+
+test "resuming a run that waits for a person without a result to review starts the task over" {
+    let first = broken(running()?, "exec-1", "起動に失敗しました", minutes(1))?
+    let second = broken(claimed(first, "extend-api", "exec-2", "second", minutes(2))?, "exec-2", "起動に失敗しました", minutes(3))?
+    let third = broken(claimed(second, "extend-api", "exec-3", "third", minutes(4))?, "exec-3", "起動に失敗しました", minutes(5))?
+    let open = resumed(third, minutes(6))?
+    assert latest(open, "extend-api")? is .Ended(_)
+    assert status(open, "extend-api")? == .NotStarted
+}
+
+test "a finished run cannot be cancelled" {
+    let world = fresh()?
+    let nothing = try {
+        let _ = world.ledger.clone().cancel_by_user(world.plan.clone(), task("notify")?, prose("不要")?, minutes(0))?
+        false
+    } catch { maat.factory.Refusal.NoOpenRun => true, _ => ? }
+    assert nothing
+    let passed = accepted()?
+    let settled = passed.ledger.clone().complete(passed.plan.clone(), task("extend-api")?, occupancy("review-1")?, head()?, today()?, minutes(4))?
+    let finished = try {
+        let _ = settled.ledger.clone().cancel_by_user(settled.plan.clone(), task("extend-api")?, prose("不要")?, minutes(5))?
+        false
+    } catch { maat.factory.Refusal.NoOpenRun => true, _ => ? }
+    assert finished
+}
+
+test "resuming returns a result that was never rejected to review" {
+    let lapsed = reclaimed(reviewing()?, minutes(12))?
+    let again = reclaimed(reviewed(lapsed, "extend-api", "review-2", "reviewer", minutes(13))?, minutes(23))?
+    let spent = reclaimed(reviewed(again, "extend-api", "review-3", "reviewer", minutes(24))?, minutes(34))?
+    let long = reviewing()?
+    let ledger = long.ledger.clone()
+    for at in [11u64, 20, 29, 38, 47, 52] { ledger = ledger.extend(task("extend-api")?, occupancy("review-1")?, minutes(at))? }
+    let timed_out = World { ledger: ledger.time_out(task("extend-api")?, occupancy("review-1")?, minutes(62))?, plan: long.plan.clone() }
+    for halted in [stopped(waiting()?, minutes(4))?, stopped(reviewing()?, minutes(4))?, spent, timed_out] {
+        let open = resumed(halted, minutes(70))?
+        let .AwaitingReview(state) = latest(open, "extend-api")? else { assert false; continue }
+        assert state.submission() == submission()?
+        assert status(open, "extend-api")? == .InProgress
+        assert attempts(open, "extend-api")? == 0
+    }
+}
+
+test "resuming a run whose result was sent back starts the task over" {
+    let first = returned(reviewing()?, "extend-api", "review-1", minutes(3))?
+    let second = returned(reviewed(submitted(rerun(first, "extend-api", "exec-2", "second", minutes(4))?, "extend-api", "exec-2", minutes(5))?, "extend-api", "review-2", "reviewer", minutes(6))?, "extend-api", "review-2", minutes(7))?
+    let third = returned(reviewed(submitted(rerun(second, "extend-api", "exec-3", "third", minutes(8))?, "extend-api", "exec-3", minutes(9))?, "extend-api", "review-3", "reviewer", minutes(10))?, "extend-api", "review-3", minutes(11))?
+    let retrying = rerun(first, "extend-api", "exec-2", "second", minutes(4))?
+    for halted in [stopped(first, minutes(12))?, stopped(retrying, minutes(12))?, third] {
+        let open = resumed(halted, minutes(13))?
+        assert latest(open, "extend-api")? is .Ended(_)
+        assert status(open, "extend-api")? == .NotStarted
+        assert attempts(open, "extend-api")? == 0
+    }
+}

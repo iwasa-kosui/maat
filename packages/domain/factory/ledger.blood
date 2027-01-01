@@ -1,0 +1,251 @@
+namespace maat.factory
+
+@derive(std.Eq, std.Show)
+pub struct TaskRuns {
+    priv task: maat.plan.TaskId
+    priv runs: Vec<Run>
+    priv attempts: Attempts
+    priv progress: maat.plan.Progress
+    priv work: Option<RepositoryWork>
+}
+
+pub fn TaskRuns.task(found: TaskRuns) -> view maat.plan.TaskId { found.task }
+
+pub fn TaskRuns.runs(found: TaskRuns) -> view Vec<Run> { found.runs }
+
+pub fn TaskRuns.attempts(found: TaskRuns) -> Attempts { found.attempts }
+
+pub fn TaskRuns.progress(found: TaskRuns) -> view maat.plan.Progress { found.progress }
+
+pub fn TaskRuns.work(found: TaskRuns) -> view Option<RepositoryWork> { found.work }
+
+@derive(std.Eq, std.Show)
+pub struct Reasons {
+    pub returned: Option<maat.core.Prose>
+    pub failed: Option<maat.core.Prose>
+}
+
+@derive(Copy, std.Eq, std.Show)
+pub enum Intake {
+    Accepting,
+    Halted,
+}
+
+@derive(std.Eq, std.Show)
+pub struct Ledger {
+    priv tasks: Vec<TaskRuns>
+    priv intake: Intake
+}
+
+@derive(std.Eq, std.Show)
+pub struct Settled {
+    pub ledger: Ledger
+    pub plan: maat.plan.Plan
+}
+
+pub fn Ledger.empty() -> Ledger { Ledger { tasks: [], intake: .Accepting } }
+
+pub fn Ledger.intake(ledger: Ledger) -> Intake { ledger.intake }
+
+pub fn Ledger.lift_halt(move ledger: Ledger) -> Ledger {
+    let next = move ledger
+    next.intake = .Accepting
+    next
+}
+
+pub fn Ledger.tasks(ledger: Ledger) -> view Vec<TaskRuns> { ledger.tasks }
+
+pub fn Ledger.task_runs(ledger: Ledger, task: maat.plan.TaskId) -> Option<TaskRuns> {
+    for found in ledger.tasks {
+        if found.task == task { return .Some(found.clone()) }
+    }
+    .None
+}
+
+pub fn Ledger.admit_new_task(ledger: Ledger, task: maat.plan.TaskId) fails { Refusal } {
+    if position(ledger, task).is_some() { fail Refusal.RecordedTaskId }
+}
+
+pub fn Ledger.latest(ledger: Ledger, task: maat.plan.TaskId) -> Option<Run> {
+    let .Some(found) = ledger.task_runs(task) else { return .None }
+    latest_of(found)
+}
+
+pub fn Reasons.none() -> Reasons { Reasons { returned: .None, failed: .None } }
+
+pub fn Ledger.reasons(ledger: Ledger, task: maat.plan.TaskId) -> Reasons {
+    let reasons = Reasons.none()
+    for past in live_history(ledger, task) {
+        match past.outcome() {
+            .Returned(text) => reasons.returned = .Some(text.clone()),
+            .Conflicted(text) => reasons.returned = .Some(text.clone()),
+            .Failed(text) => {
+                if past.occupancy().role() == .Executor { reasons.failed = .Some(text.clone()) }
+            },
+            .Submitted(_)
+                | .Completed
+                | .BasisUndecided
+                | .ChecksMissing
+                | .MergeFailed(_)
+                | .TimedOut
+                | .Expired
+                | .Stopped
+                | .UserCompleted
+                | .UserCancelled
+                | .Removed => {},
+        }
+    }
+    reasons
+}
+
+pub fn Ledger.review_setback(ledger: Ledger, task: maat.plan.TaskId) -> Option<maat.core.Prose> {
+    let setback: Option<maat.core.Prose> = .None
+    for past in live_history(ledger, task) {
+        match past.outcome() {
+            .Failed(text) => {
+                if past.occupancy().role() == .Reviewer { setback = .Some(text.clone()) }
+            },
+            .MergeFailed(text) => setback = .Some(text.clone()),
+            .Returned(_)
+                | .Conflicted(_)
+                | .Submitted(_)
+                | .Completed
+                | .BasisUndecided
+                | .ChecksMissing
+                | .TimedOut
+                | .Expired
+                | .Stopped
+                | .UserCompleted
+                | .UserCancelled
+                | .Removed => {},
+        }
+    }
+    setback
+}
+
+priv fn live_history(ledger: Ledger, task: maat.plan.TaskId) -> Vec<PastOccupancy> {
+    let history: Vec<PastOccupancy> = []
+    let .Some(found) = ledger.task_runs(task) else { return history }
+    for run in found.runs {
+        for past in run.history() { history.push(past.clone()) }
+        if closes_task(run) { history = [] }
+    }
+    history
+}
+
+priv fn latest_of(found: TaskRuns) -> Option<Run> {
+    if found.runs.is_empty() { return .None }
+    .Some(found.runs[found.runs.len() - 1].clone())
+}
+
+priv fn open_of(ledger: Ledger, task: maat.plan.TaskId) -> Option<Open> {
+    let .Some(run) = ledger.latest(task) else { return .None }
+    run.open()
+}
+
+priv fn position(ledger: Ledger, task: maat.plan.TaskId) -> Option<u64> {
+    ledger.tasks.find_index { found => found.task == task }
+}
+
+priv fn occupied_count(ledger: Ledger) -> u64 {
+    let count: u64 = 0
+    for found in ledger.tasks {
+        if latest_of(found) is .Some(run) && run.occupancy().is_some() { count += 1 }
+    }
+    count
+}
+
+priv fn with_started_run(move ledger: Ledger, move task: maat.plan.TaskId, move run: Run) -> Ledger {
+    let next = move ledger
+    let .Some(at) = position(next, task) else {
+        next.tasks.push(TaskRuns {
+            task,
+            runs: [run],
+            attempts: Attempts.none(),
+            progress: .InProgress,
+            work: .None,
+        })
+        return next
+    }
+    next.tasks[at].runs.push(run)
+    next.tasks[at].progress = .InProgress
+    next
+}
+
+priv fn with_run(move ledger: Ledger, task: maat.plan.TaskId, move run: Run) -> Ledger {
+    let progress: maat.plan.Progress = match run {
+        .Done(state) => .Done(state.on().to_owned()),
+        .Ended(_) => .NotStarted,
+        .Running(_)
+            | .AwaitingReview(_)
+            | .Reviewing(_)
+            | .AwaitingMerge(_)
+            | .AwaitingRerun(_)
+            | .HumanWaiting(_)
+            | .Stopped(_) => .InProgress,
+    }
+    let next = move ledger
+    let .Some(at) = position(next, task) else { return next }
+    let last = next.tasks[at].runs.len() - 1
+    next.tasks[at].runs[last] = run
+    next.tasks[at].progress = progress
+    next
+}
+
+priv fn with_closing_run(
+    move ledger: Ledger,
+    task: maat.plan.TaskId,
+    move run: Run,
+    move progress: maat.plan.Progress,
+) -> Ledger {
+    let closed = with_run(move ledger, task, move run)
+    let tracked = with_progress(move closed, task, move progress)
+    with_cleared_attempts(move tracked, task)
+}
+
+priv fn with_progress(move ledger: Ledger, task: maat.plan.TaskId, move progress: maat.plan.Progress) -> Ledger {
+    let next = move ledger
+    let .Some(at) = position(next, task) else { return next }
+    next.tasks[at].progress = progress
+    next
+}
+
+priv fn with_closed_task(move ledger: Ledger, task: maat.plan.TaskId) -> Ledger {
+    let cleared = with_cleared_attempts(move ledger, task)
+    let .Some(run) = cleared.latest(task) else { return cleared }
+    let .Ended(state) = run else { return cleared }
+    let .Some(at) = position(cleared, task) else { return cleared }
+    let next = move cleared
+    let last = next.tasks[at].runs.len() - 1
+    next.tasks[at].runs[last] = .Ended(state.clone().close_task())
+    next
+}
+
+priv fn with_counted_attempt(move ledger: Ledger, task: maat.plan.TaskId) -> Ledger {
+    let next = move ledger
+    let .Some(at) = position(next, task) else { return next }
+    next.tasks[at].attempts = next.tasks[at].attempts.counted()
+    next
+}
+
+priv fn with_cleared_attempts(move ledger: Ledger, task: maat.plan.TaskId) -> Ledger {
+    let next = move ledger
+    let .Some(at) = position(next, task) else { return next }
+    next.tasks[at].attempts = Attempts.none()
+    next
+}
+
+priv fn with_work(move ledger: Ledger, task: maat.plan.TaskId, move work: Work) -> Ledger {
+    let next = move ledger
+    let .Some(at) = position(next, task) else { return next }
+    let .Some(run) = latest_of(next.tasks[at]) else { return next }
+    let recorded = RepositoryWork { repository: run.repository().to_owned(), work }
+    if next.tasks[at].work is .Some(held)
+        && same_repository(held.repository, recorded.repository)
+        && held.work.branch == recorded.work.branch
+        && recorded.work.pull_request.is_none() {
+        recorded.work.pull_request = held.work.pull_request.clone()
+    }
+    next.tasks[at].work = .Some(recorded)
+    next
+}
