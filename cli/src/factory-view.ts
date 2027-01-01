@@ -1,4 +1,4 @@
-import type { Holding, Run, RunList } from "./domain/factory.ts";
+import type { Holding, Intake, Run, RunList } from "./domain/factory.ts";
 import type { ProjectId } from "./domain/project-id.ts";
 import type { Origin } from "./domain/target.ts";
 import { cell, DECISION_STATUS, table, time, word } from "./view.ts";
@@ -23,6 +23,7 @@ const CAUSE: Readonly<Record<string, string>> = {
   "basis-undecided": "根拠の論点が未決",
   "merge-failed": "merge の失敗",
   "checks-missing": "CI の検査がない",
+  "permission-required": "許可されていない操作が必要",
 };
 const NEXT_ACTIONS: Readonly<Record<string, readonly string[]>> = {
   execute: ["submit --branch <ブランチ> --pull-request <URL> --verification <検証の内容>"],
@@ -69,7 +70,8 @@ export function claimText(holding: Holding | undefined, project: ProjectId, orig
 
 export function writtenText(run: Run) {
   const reason = run.state === "human-waiting" ? `理由: ${cause(run.cause)}\n` : "";
-  return `状態: ${word(STATE, run.state)}\n${reason}`;
+  const detail = run.reason === "" ? "" : `詳細: ${cell(run.reason)}\n`;
+  return `状態: ${word(STATE, run.state)}\n${reason}${detail}`;
 }
 
 export function runsText(found: RunList) {
@@ -80,12 +82,17 @@ export function runsText(found: RunList) {
     cell(run.name),
     word(STATE, run.state),
     cause(run.cause),
+    cell(run.reason),
     run.attempts,
     run.occupancy === undefined ? "-" : word(ROLE, run.occupancy.role),
     cell(run.occupancy?.session ?? ""),
     run.occupancy === undefined ? "-" : time(run.occupancy.expires_at),
   ]);
-  return `${halted}${table([["タスク", "名称", "状態", "理由", "回数", "役割", "セッション", "期限"], ...rows])}`;
+  return `${halted}${table([["タスク", "名称", "状態", "理由", "詳細", "回数", "役割", "セッション", "期限"], ...rows])}`;
+}
+
+export function switchedText(intake: Intake) {
+  return intake.halted ? "全体の停止中です。新しい割り当てはありません\n" : "全体の停止を解除しました\n";
 }
 
 export function configuredText() {

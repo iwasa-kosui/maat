@@ -86,7 +86,7 @@ Worker は Cloudflare Access の検証済みのクレームから、操作の主
 - プロジェクトの一覧の取得
 - `POST /p/<ID>/mcp` による MCP の接続
 - `GET /p/<ID>/api/sources` による `.maat` の書き出し
-- [Software Factory の API](#software-factory-の-api) によるタスクの割り当てと結果の記録
+- [Software Factory の API](#software-factory-の-api) によるタスクの割り当てと経過と結果の記録
 
 Worker は、サービスによる次の操作を 403 で拒否します。
 
@@ -97,6 +97,8 @@ Worker は、サービスによる次の操作を 403 で拒否します。
 - 適用外の判断
 - そのほかの画面の編集
 - Software Factory のリポジトリの対応と並列数の上限の設定
+- Software Factory の実行の停止と再開と全体の停止の解除
+- Software Factory の利用者によるタスクの完了と中止
 - `PUT /p/<ID>/api/sources` による `.maat` の取り込み
 
 MCP に接続したサービスは、`propose_changes` で要件の変更と決定案の作成を実行できます。サービスは、決定を確定できません。
@@ -107,7 +109,7 @@ MCP の接続と書き出しと Software Factory の API には、サービス�
 
 ## Software Factory の API
 
-エージェントは、この API でタスクの割り当てを受け取り、結果を記録します。経路は全て `/p/<ID>/api/factory/` の下です。
+エージェントと利用者は、この API でタスクの占有と実行を操作します。経路は全て `/p/<ID>/api/factory/` の下です。
 
 | 経路 | 内容 |
 | --- | --- |
@@ -120,6 +122,18 @@ MCP の接続と書き出しと Software Factory の API には、サービス�
 | `POST complete` | merge 後の完了の記録 |
 | `POST fail` | 失敗の報告 |
 | `POST settings` | リポジトリの対応と並列数の上限の設定 |
+| `POST branch` | 作業ブランチと PR の記録 |
+| `POST merge-failed` | merge の失敗の記録 |
+| `POST conflict` | 競合の報告 |
+| `POST head-change` | PR の head の変更の報告 |
+| `POST time-out` | 時間の上限への到達の記録 |
+| `POST need-person` | 許可されていない操作が必要なことの記録 |
+| `POST stop` | 実行の停止 |
+| `POST stop-all` | 全ての実行の停止 |
+| `POST lift-halt` | 全体の停止の解除 |
+| `POST resume` | 実行の再開 |
+| `POST complete-by-user` | 利用者によるタスクの完了 |
+| `POST cancel` | 利用者によるタスクの中止 |
 
 操作の手順は、[`maatctl` の説明](../cli/README.md)に記載します。設計は、[Software Factory の設計](../docs/factory.md)に記載します。
 
