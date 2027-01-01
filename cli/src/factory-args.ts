@@ -8,7 +8,8 @@ export type Operation =
   | Readonly<{ kind: "runs" }>
   | Readonly<{ kind: "extend"; task: TaskId; occupancy: OccupancyId; keep: boolean }>
   | Readonly<{ kind: "record"; action: RunAction; body: Readonly<Record<string, string>> }>
-  | Readonly<{ kind: "configure"; change: SettingsChange }>;
+  | Readonly<{ kind: "configure"; change: SettingsChange }>
+  | Readonly<{ kind: "supervise"; config: string }>;
 
 export type FactoryCommand = Readonly<{
   name: "factory";
@@ -31,7 +32,8 @@ type TextOption =
   | "merged"
   | "epic"
   | "task"
-  | "repository";
+  | "repository"
+  | "config";
 export type Values = Readonly<{ [K in TextOption]?: string | undefined }> &
   Readonly<{ json?: boolean | undefined; keep?: boolean | undefined }>;
 
@@ -45,7 +47,8 @@ export const FACTORY_HELP = `  maatctl factory claim <プロジェクト> [--ses
   maatctl factory runs <プロジェクト> [--json]
   maatctl factory link <プロジェクト> (--epic <ID> | --task <ID>) --repository <URL> [--json]
   maatctl factory unlink <プロジェクト> (--epic <ID> | --task <ID>) [--json]
-  maatctl factory limit <プロジェクト> <数> [--json]`;
+  maatctl factory limit <プロジェクト> <数> [--json]
+  maatctl factory supervise <プロジェクト> --config <パス>`;
 
 const REPORTS: Readonly<Record<RunAction, Readonly<Record<string, TextOption>>>> = {
   submit: { branch: "branch", pull_request: "pull-request", verification: "verification" },
@@ -132,6 +135,12 @@ export function parseFactory(values: Values, positionals: readonly string[]): Re
       return allows("session") && takes(2) ? built({ kind: "claim", session: values.session }) : wrong;
     case "runs":
       return allows() && takes(2) ? built({ kind: "runs" }) : wrong;
+    case "supervise": {
+      const { config, url, json } = values;
+      // 接続先は設定ファイルで固定する
+      if (!allows("config") || !takes(2) || !config || url !== undefined || json) return wrong;
+      return built({ kind: "supervise", config });
+    }
     case "extend":
       if (!allows("occupancy", "keep")) return wrong;
       return occupied((task, occupancy) => Result.ok({ kind: "extend", task, occupancy, keep: values.keep === true }));

@@ -6,6 +6,8 @@ import { Result } from "./result.ts";
 
 export type Directory = Brand<string, "Directory">;
 export type Rule = Brand<string, "Rule">;
+export type ToolList = Brand<string, "ToolList">;
+export type NodeOptions = Brand<string, "NodeOptions">;
 export type Workspace = Brand<Readonly<{ tree: Directory; run: Directory; runtime: Directory }>, "Workspace">;
 export type Settings = Brand<
   Readonly<{
@@ -29,7 +31,8 @@ export type Settings = Brand<
   "Settings"
 >;
 
-const DIRECTORY = /^(?:\/[^/*?()[\]{}\\\n]+)+$/;
+// NODE_OPTIONS は空白で分割されるので、作業場所のパスに空白を含めない
+const DIRECTORY = /^(?:\/[^/*?()[\]{}\\\s]+)+$/;
 
 const DENIED = [
   "Agent",
@@ -67,13 +70,24 @@ export const Workspace = {
 };
 
 export const Permission = {
+  tools(role: AgentRole): ToolList {
+    return (role === "reviewer" ? "Read,Glob,Grep,Bash" : "Read,Edit,Write,Glob,Grep,Bash") as ToolList;
+  },
+
+  // sandbox はテストから keychain の操作を止めないので、node の権限モデルで子プロセスの起動を止める
+  nodeOptions(role: AgentRole, workspace: Workspace): NodeOptions {
+    const { tree } = workspace;
+    const write = role === "reviewer" ? [] : [`--allow-fs-write=${tree}`];
+    return ["--permission", `--allow-fs-read=${tree}`, ...write, "--test-isolation=none"].join(" ") as NodeOptions;
+  },
+
   settings(role: AgentRole, workspace: Workspace, checks: readonly CheckCommand[]): Settings {
     const { tree, run, runtime } = workspace;
     const reviewing = role === "reviewer";
     const allow = [
       `Read(/${tree}/**)`,
       ...(reviewing ? [] : [`Edit(/${tree}/**)`]),
-      ...checks.flatMap((check) => [`Bash(${check})`, `Bash(${check} *)`]),
+      ...checks.map((check) => `Bash(${check})`),
     ];
     const deny = [...DENIED, ...PROTECTED.map((path) => `Edit(/${tree}/${path})`), ...(reviewing ? ["Edit", "Write"] : [])];
     const denyWrite = [`${run}/git`, `${run}/settings.json`, ...(reviewing ? [tree] : [])];

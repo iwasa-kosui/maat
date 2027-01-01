@@ -4,6 +4,7 @@ import {
   CommitSha,
   Delivery,
   FactoryBranch,
+  PullRequestText,
   PullRequestUrl,
   Repository,
   type Change,
@@ -12,6 +13,7 @@ import {
   type Push,
 } from "./delivery.ts";
 import { SlotId, type FactoryConfig, type Parallel } from "./factory-config.ts";
+import { FleetRecord } from "./fleet-record.ts";
 import type { AssignmentKind, Holding, OccupancyId, SessionId, TaskId } from "./factory.ts";
 import { Instant, Span } from "./instant.ts";
 import { Natural, type Flag, type Malformed, type Text } from "./json.ts";
@@ -77,7 +79,7 @@ export type Command = Readonly<
   | { kind: "stop-agent"; slot: SlotId; agent: AgentProcess }
   | { kind: "extend"; slot: SlotId; task: TaskId; occupancy: OccupancyId }
   | { kind: "inspect-changes"; slot: SlotId; base: Claimed }
-  | { kind: "publish"; slot: SlotId; base: Claimed; push: Push; summary: Reason; verification: Reason }
+  | { kind: "publish"; slot: SlotId; base: Claimed; push: Push; text: PullRequestText }
   | { kind: "observe-pull-request"; slot: SlotId; pullRequest: PullRequestUrl }
   | { kind: "merge"; slot: SlotId; merge: Merge }
   | { kind: "record"; slot: SlotId; task: TaskId; occupancy: OccupancyId; outcome: Outcome }
@@ -384,6 +386,12 @@ export const AgentProcess = {
 };
 
 export const Slot = {
+  id: slotIdOf,
+
+  expectsAgent(current: Slot) {
+    return current.kind === "starting" || current.kind === "working";
+  },
+
   decide(current: Slot, event: SlotEvent, now: Instant): Decision {
     switch (event.kind) {
       case "claimed":
@@ -431,7 +439,9 @@ export const Slot = {
         const push = Delivery.push(base.repository, base.branch, event.changes);
         if (push.ok) {
           const { summary, verification } = current.report;
-          return stay(current, [{ kind: "publish", slot: base.slot, base, push: push.value, summary, verification }]);
+          const text = PullRequestText.of(base.task, base.holding.name, summary, verification);
+          if (!text.ok) return needPerson(base, "PR の本文に秘密の値らしい文字列があります");
+          return stay(current, [{ kind: "publish", slot: base.slot, base, push: push.value, text: text.value }]);
         }
         const { error } = push;
         if (error.reason === "no-change") return fail(base, "変更がありません");
@@ -485,6 +495,7 @@ export type Fleet = Brand<
   "Fleet"
 >;
 export type FleetDecision = Readonly<{ next: Fleet; commands: readonly Command[] }>;
+export type FleetSnapshot = Brand<Readonly<{ pause: Pause; slots: readonly Slot[] }>, "FleetSnapshot">;
 
 const fleetWith = (fleet: Fleet, change: Partial<Pick<Fleet, "slots" | "halted" | "pause">>) =>
   ({ ...fleet, ...change }) as Fleet;
@@ -507,6 +518,19 @@ export const Fleet = {
       halted: false as unknown as Flag,
       pause: { kind: "none" } as Pause,
     } as Fleet;
+  },
+
+  snapshot(fleet: Fleet): FleetSnapshot {
+    return { pause: fleet.pause, slots: fleet.slots } as FleetSnapshot;
+  },
+
+  restore(config: FactoryConfig, body: unknown): Result<Fleet, Malformed> {
+    const parsed = FleetRecord.parse(body, config.repository);
+    if (!parsed.ok) return parsed;
+    const { pause, slots } = parsed.value;
+    // ログインし直した後の再起動で claim を再開する
+    const resumed = pause.kind === "manual" ? ({ kind: "none" } as Pause) : pause;
+    return Result.ok(fleetWith(Fleet.start(config), { slots, pause: resumed }));
   },
 
   halt(fleet: Fleet, halted: Flag): Fleet {

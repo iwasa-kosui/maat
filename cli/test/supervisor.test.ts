@@ -12,7 +12,7 @@ function must<T>(result: Readonly<{ ok: true; value: T }> | Readonly<{ ok: false
   return result.value;
 }
 
-const REPOSITORY = "https://github.com/example/library";
+const REPOSITORY = "https://github.com/iwasa-kosui/maat-factory-sandbox";
 const PULL = `${REPOSITORY}/pull/1`;
 const TASK = "choose-delivery-days";
 const BRANCH = `factory/${TASK}-1`;
@@ -160,7 +160,7 @@ describe("監督の一連", () => {
     const [merge] = factory.send(pulled("SUCCESS"));
     assert.ok(merge?.kind === "merge");
     assert.deepEqual({ repository: merge.merge.repository, number: merge.merge.number, head: merge.merge.head }, {
-      repository: "example/library",
+      repository: "iwasa-kosui/maat-factory-sandbox",
       number: 1,
       head: HEAD,
     });

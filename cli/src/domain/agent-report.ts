@@ -30,6 +30,8 @@ export type AgentExit = Brand<
   "AgentExit"
 >;
 
+export type ReportSchema = Brand<Readonly<Record<PropertyKey, unknown>>, "ReportSchema">;
+
 const MAX_REASON_CHARS = 1000;
 const UNAUTHENTICATED = /not logged in|\/login\b|authentication_error|invalid api key/i;
 
@@ -106,6 +108,29 @@ const REPORTS: Readonly<Record<AgentRole, (output: unknown) => AgentExit>> = {
     if (String(verdict) === "fail") return exit({ kind: "rejected", reason: Reason.of(reason) });
     if (String(verdict) === "blocked") return exit({ kind: "blocked", reason: Reason.of(reason) });
     return String(verdict) === "needs-permission" ? permission(needed_operation) : unreadable();
+  },
+};
+
+const text = { type: "string" };
+const schema = (key: PropertyKey, answers: readonly unknown[], fields: readonly PropertyKey[]) => ({
+  type: "object",
+  properties: Object.fromEntries([
+    [key, { type: "string", enum: answers }],
+    ...fields.map((field) => [field, text]),
+    ["needed_operation", text],
+  ]),
+  required: [key, ...fields],
+  additionalProperties: false,
+});
+
+const SCHEMAS: Readonly<Record<AgentRole, unknown>> = {
+  executor: schema("outcome", ["done", "blocked", "needs-permission"], ["summary", "verification"]),
+  reviewer: schema("verdict", ["pass", "fail", "blocked", "needs-permission"], ["reason"]),
+};
+
+export const ReportSchema = {
+  of(role: AgentRole): ReportSchema {
+    return SCHEMAS[role] as ReportSchema;
   },
 };
 

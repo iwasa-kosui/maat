@@ -24,7 +24,7 @@ const parse = (url: unknown, project: string, repository: unknown, maxParallel: 
     "library",
   );
 const LOCAL = "http://127.0.0.1:8787";
-const REPOSITORY = "https://github.com/example/library";
+const REPOSITORY = "https://github.com/iwasa-kosui/maat-factory-sandbox";
 
 describe("監督の設定", () => {
   it("承認の範囲の外の設定を拒否する", () => {
@@ -34,10 +34,11 @@ describe("監督の設定", () => {
       parse(LOCAL, "demo", REPOSITORY, 2),
       parse(LOCAL, "library", REPOSITORY, 3),
       parse(LOCAL, "library", [REPOSITORY, "https://github.com/example/other"], 2),
+      parse(LOCAL, "library", "https://github.com/example/other", 2),
     ];
     assert.deepEqual(
       rejected.map((result) => !result.ok && result.error),
-      ["remote-target", "project", "parallel", "malformed"],
+      ["remote-target", "project", "parallel", "malformed", "repository"],
     );
   });
 });
@@ -47,6 +48,25 @@ describe("役割ごとの権限の設定", () => {
   const workspace = must(
     Workspace.parse({ tree: "/work/runs/1/tree", run: "/work/runs/1", runtime: "/opt/node" }),
   );
+
+  it("検証のコマンドは引数なしだけを許可する", () => {
+    const { allow } = Permission.settings("executor", workspace, checks).permissions;
+    assert.deepEqual(allow.filter((rule) => rule.startsWith("Bash")), ["Bash(node --test)"]);
+  });
+
+  it("テストから子プロセスを起動できず、検収者は書き込めない NODE_OPTIONS を作る", () => {
+    const tree = "/work/runs/1/tree";
+    const executor = `--permission --allow-fs-read=${tree} --allow-fs-write=${tree} --test-isolation=none`;
+    assert.equal(String(Permission.nodeOptions("executor", workspace)), executor);
+    assert.equal(
+      String(Permission.nodeOptions("reviewer", workspace)),
+      `--permission --allow-fs-read=${tree} --test-isolation=none`,
+    );
+  });
+
+  it("空白を含むパスは作業場所にできない", () => {
+    assert.ok(!Workspace.parse({ tree: "/work dir/tree", run: "/work dir", runtime: "/opt/node" }).ok);
+  });
 
   it("検収者には編集を許可しない", () => {
     const executor = Permission.settings("executor", workspace, checks).permissions;

@@ -1,3 +1,4 @@
+import type { AgentRole } from "./agent-report.ts";
 import type { Brand } from "./brand.ts";
 import { record } from "./catalog.ts";
 import { Repository } from "./delivery.ts";
@@ -41,6 +42,7 @@ type ConfigShape = Readonly<{
 }>;
 
 const APPROVED_PROJECT = "library";
+const APPROVED_REPOSITORY = "https://github.com/iwasa-kosui/maat-factory-sandbox";
 const SLOTS = [1, 2] as const;
 const APPROVED_CHECKS = new Set<unknown>(["node --test"]);
 const EFFORTS = new Set<unknown>(["low", "medium", "high"]);
@@ -68,6 +70,10 @@ export const SlotId = {
 };
 
 export const FactoryConfig = {
+  agent(config: FactoryConfig, role: AgentRole): AgentModel {
+    return role === "reviewer" ? config.reviewer : config.executor;
+  },
+
   parse(body: unknown, requested: unknown): Result<FactoryConfig, ConfigRejection> {
     const json = Json.parse(body);
     const parsed: Result<ConfigShape, Malformed> = json.ok ? shape(json.value) : json;
@@ -81,7 +87,7 @@ export const FactoryConfig = {
     const maxParallel = SLOTS.find((slot) => slot === Number(given.maxParallel));
     if (maxParallel === undefined) return Result.err("parallel");
     const repository = Repository.parse(given.repository);
-    if (!repository.ok) return Result.err("repository");
+    if (!repository.ok || !Repository.matches(repository.value, APPROVED_REPOSITORY)) return Result.err("repository");
     if (given.checks.length === 0 || !given.checks.every((check) => APPROVED_CHECKS.has(check))) return Result.err("checks");
     if (!given.claude.startsWith("/")) return Result.err("claude");
     const executor = agentModel(given.executor);

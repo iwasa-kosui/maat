@@ -1,9 +1,11 @@
+import type { Reason } from "./agent-report.ts";
 import type { Brand } from "./brand.ts";
 import { list, optional, record } from "./catalog.ts";
 import type { TaskId } from "./factory.ts";
 import type { SlotId } from "./factory-config.ts";
 import { Fields, Flag, Json, Natural, Text, type Malformed } from "./json.ts";
 import { Result } from "./result.ts";
+import { DisplayText } from "./text.ts";
 
 export type Owner = Brand<string, "Owner">;
 export type RepositoryName = Brand<string, "RepositoryName">;
@@ -17,6 +19,9 @@ export type PullRequestUrl = Brand<string, "PullRequestUrl">;
 export type PullNumber = Brand<number, "PullNumber">;
 export type CommitSha = Brand<string, "CommitSha">;
 export type RepoPath = Brand<string, "RepoPath">;
+export type PullTitle = Brand<string, "PullTitle">;
+export type PullBody = Brand<string, "PullBody">;
+export type PullRequestText = Brand<Readonly<{ title: PullTitle; body: PullBody }>, "PullRequestText">;
 
 export type Push = Brand<Readonly<{ remote: RemoteUrl; refspec: Refspec }>, "Push">;
 export type Change = Brand<Readonly<{ path: RepoPath; link: Text | undefined; added: Text }>, "Change">;
@@ -50,6 +55,7 @@ const REPOSITORY = /^https:\/\/github\.com\/([A-Za-z0-9-]+)\/([A-Za-z0-9._-]+?)(
 const BRANCH = /^factory\/[a-z0-9]+(?:-[a-z0-9]+)*$/;
 const SHA = /^(?:[0-9a-f]{40}|[0-9a-f]{64})$/;
 const BASE = "main";
+const MAX_TITLE_CHARS = 200;
 
 const FORBIDDEN_DIRECTORIES = new Set([".github", ".claude", ".git", ".factory"]);
 const FORBIDDEN_FILES = new Set(["claude.md", ".mcp.json", ".gitattributes", ".gitmodules"]);
@@ -79,6 +85,10 @@ export const Repository = {
     const parsed = Repository.parse(input);
     return parsed.ok && sameText(slugOf(parsed.value), slugOf(repository));
   },
+  slug: slugOf,
+  remote(repository: Repository): RemoteUrl {
+    return `https://github.com/${slugOf(repository)}.git` as RemoteUrl;
+  },
 };
 
 export const FactoryBranch = {
@@ -96,6 +106,38 @@ export const PullRequestUrl = {
     const prefix = `https://github.com/${slugOf(repository)}/pull/`;
     const inside = sameText(value.slice(0, prefix.length), prefix) && /^[0-9]+$/.test(value.slice(prefix.length));
     return inside ? Result.ok(value as PullRequestUrl) : Result.err("foreign");
+  },
+  listed(repository: Repository, body: unknown): Result<PullRequestUrl | undefined, Malformed> {
+    const json = Json.parse(body);
+    const parsed = json.ok ? Json.list(json.value, listedPull) : json;
+    if (!parsed.ok) return parsed;
+    for (const { url, isCrossRepository } of parsed.value) {
+      const own = PullRequestUrl.within(repository, url);
+      if (!isCrossRepository && own.ok) return own;
+    }
+    return Result.ok(undefined);
+  },
+};
+
+export const PullRequestText = {
+  of(task: TaskId, name: Text, summary: Reason, verification: Reason): Result<PullRequestText, "secret"> {
+    const heading = DisplayText.line(name).trim().slice(0, MAX_TITLE_CHARS);
+    const title = heading === "" ? String(task) : heading;
+    const body = [
+      "🤖 maat の Software Factory が作成した PR です。",
+      "",
+      `タスク: ${task}`,
+      "",
+      "## 概要",
+      "",
+      summary,
+      "",
+      "## 検証",
+      "",
+      verification,
+    ].join("\n");
+    if (SECRETS.some((secret) => secret.test(`${title}\n${body}`))) return Result.err("secret");
+    return Result.ok({ title, body } as PullRequestText);
   },
 };
 
@@ -119,6 +161,9 @@ const checkState = (value: unknown): Result<CheckState, Malformed> => {
 
 const pullState = (value: unknown): Result<PullState, Malformed> =>
   value === "OPEN" || value === "CLOSED" || value === "MERGED" ? Result.ok(value as PullState) : Result.err("malformed");
+
+type ListedShape = Readonly<{ url: Text; isCrossRepository: Flag }>;
+const listedPull = record<ListedShape, ListedShape>({ url: Text.parse, isCrossRepository: Flag.parse });
 
 type PullShape = Readonly<{
   url: Text;
@@ -220,7 +265,7 @@ export const Delivery = {
       if (found !== undefined) return Result.err(found);
     }
     return Result.ok({
-      remote: `https://github.com/${slugOf(repository)}.git` as RemoteUrl,
+      remote: Repository.remote(repository),
       refspec: `HEAD:refs/heads/${branch}` as Refspec,
     } as Push);
   },
