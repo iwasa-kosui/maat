@@ -8,15 +8,23 @@ const DAY = 86400000;
 const SHOWN_DAYS = Object.freeze({ past: 730, future: 1095 });
 
 export const Outline = Object.freeze({
-  initial: Object.freeze({ chosen: null, unfinishedOnly: false }),
-  opened: (outline, epics) => outline.chosen ?? (epics.length === 1 ? epics : []),
-  choosing: (outline, epics) => Object.freeze({ ...outline, chosen: Object.freeze([...epics]) }),
-  toggled: (outline, epics, epic) => {
-    const opened = Outline.opened(outline, epics);
-    return Outline.choosing(outline, opened.includes(epic) ? opened.filter((id) => id !== epic) : [...opened, epic]);
+  initial: Object.freeze({ chosen: null, overrides: Object.freeze({}), unfinishedOnly: false }),
+  opened: (outline, epics, matched) => {
+    const kept = outline.chosen ?? (epics.length === 1 ? epics : []);
+    return matched ? epics.filter((id) => outline.overrides[id] ?? (kept.includes(id) || matched.includes(id))) : kept;
   },
-  expanded: (outline, epics, targets) => Outline.choosing(outline, new Set([...Outline.opened(outline, epics), ...targets])),
-  collapsed: (outline, epics, targets) => Outline.choosing(outline, Outline.opened(outline, epics).filter((id) => !targets.includes(id))),
+  choosing: (outline, epics) => Object.freeze({ ...outline, chosen: Object.freeze([...epics]) }),
+  overriding: (outline, targets, open) =>
+    Object.freeze({ ...outline, overrides: Object.freeze({ ...outline.overrides, ...Object.fromEntries(targets.map((id) => [id, open])) }) }),
+  released: (outline) => Object.freeze({ ...outline, overrides: Object.freeze({}) }),
+  toggled: (outline, epics, epic, matched) =>
+    (Outline.opened(outline, epics, matched).includes(epic) ? Outline.collapsed : Outline.expanded)(outline, epics, [epic], matched),
+  expanded: (outline, epics, targets, matched) => matched
+    ? Outline.overriding(outline, targets, true)
+    : Outline.choosing(outline, new Set([...Outline.opened(outline, epics), ...targets])),
+  collapsed: (outline, epics, targets, matched) => matched
+    ? Outline.overriding(outline, targets, false)
+    : Outline.choosing(outline, Outline.opened(outline, epics).filter((id) => !targets.includes(id))),
   limited: (outline, unfinishedOnly) => Object.freeze({ ...outline, unfinishedOnly }),
 });
 
@@ -165,7 +173,7 @@ function scale(plan, axis, milestones) {
   };
 }
 
-function select(plan, narrowing) {
+function select(plan, narrowing, outline) {
   const portions = [["theme", narrowing.theme], ["milestone", narrowing.milestone]]
     .filter(([, id]) => id)
     .map(([kind, id]) => plan.scopes.find((found) => found.key === `${kind}=${id}`));
@@ -188,7 +196,10 @@ function select(plan, narrowing) {
     && (!Narrowing.active(narrowing) || epics.some((epic) => epic.theme?.id === theme.id)));
   const milestones = plan.milestones.filter((found) => within("milestones", found.id));
   const expandable = epics.filter((epic) => listed.some((task) => task.epic?.id === epic.id)).map((epic) => epic.id);
-  return { themes, epics, tasks, milestones, expandable };
+  const matched = byTask || text
+    ? epics.filter((epic) => rowsOf(tasks, epic.id, outline).some((task) => byTask || matches(task.name))).map((epic) => epic.id)
+    : null;
+  return { themes, epics, tasks, milestones, expandable, matched };
 }
 
 const ordered = (tasks) => [
@@ -263,7 +274,7 @@ function epicRows(epic, found, plan, axis, opened, ui, actions) {
       h("div", { class: "rm-label" },
         toggles ? h("button", {
           type: "button", class: "rm-toggle", "data-key": "expand:" + epic.id, "aria-expanded": String(open), "aria-controls": open ? list : null,
-          "aria-label": `「${epic.name}」のタスク`, onclick: () => actions.toggleEpic(plan.epics.map((one) => one.id), epic.id),
+          "aria-label": `「${epic.name}」のタスク`, onclick: () => actions.toggleEpic(plan.epics.map((one) => one.id), epic.id, found.matched),
         }, icon("down", 14)) : h("span", { class: "rm-toggle" }),
         nameButton("epic:" + epic.id, epic.name, () => actions.openEpic(epic.id)),
         epic.total
@@ -299,7 +310,7 @@ function tools(found, plan, axis, opened, ui, actions) {
     h("div", { class: "segment", role: "group", "aria-label": "時間軸の単位" }, Object.entries(UNITS).map(([unit, { label }]) =>
       h("button", { type: "button", class: "tab", "data-key": "zoom:" + unit, "aria-pressed": String(ui.scale.unit === unit), onclick: () => actions.zoom(unit) }, label))),
     h("button", { type: "button", class: "button", "data-key": "today", onclick: actions.today }, "今日へ移動"),
-    press("expand-all", "タスクを表示", all, () => actions.unfold(plan.epics.map((epic) => epic.id), found.expandable, !all)),
+    press("expand-all", "タスクを表示", all, () => actions.unfold(plan.epics.map((epic) => epic.id), found.expandable, !all, found.matched)),
     press("unfinished-only", "未完了のみ", ui.outline.unfinishedOnly, actions.toggleUnfinished),
     h("span", { class: "rm-legend" },
       h("span", {}, h("i", { class: "rm-swatch" }), "予定期間"),
@@ -321,10 +332,10 @@ export function roadmap(plan, ui, actions, room) {
   if (![plan.themes, plan.epics, plan.tasks, plan.milestones].some((items) => items.length)) {
     return h("div", { class: "empty" }, "計画はありません。チャットで追加できます。");
   }
-  const found = select(plan, ui.narrowing);
+  const found = select(plan, ui.narrowing, ui.outline);
   if (!found) return missing();
   const axis = axisOf(plan, ui.scale.unit, room);
-  const opened = Outline.opened(ui.outline, plan.epics.map((epic) => epic.id));
+  const opened = Outline.opened(ui.outline, plan.epics.map((epic) => epic.id), found.matched);
   const { head, lines } = scale(plan, axis, found.milestones);
   const section = (name, epics) => group(axis, name, extent(epics), epics.map((epic) => epicRows(epic, found, plan, axis, opened, ui, actions)));
   const themeless = found.epics.filter((epic) => !epic.theme);
