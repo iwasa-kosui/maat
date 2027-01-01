@@ -1,0 +1,182 @@
+namespace maat.web
+
+@derive(std.Json)
+priv struct WireQuestionDetail {
+    id: str
+    title: str
+    status: str
+    phase: Option<WireDecisionPhase>
+    decision: Option<WireDetailDecision>
+    cause: Option<str>
+    withdrawn: Option<str>
+    requirements: Vec<WireDetailNamed>
+    constraints: Vec<WireDetailNamed>
+    evidence: Vec<WireDetailEvidence>
+    assumptions: Vec<WireAssumption>
+    options: Vec<WireDetailOption>
+    related: Vec<WireDetailGroup>
+    tasks: Vec<WireDetailProgress>
+}
+
+@derive(std.Json)
+priv struct WireDetailDecision {
+    adopted: Option<str>
+    reason: str
+    accepts: Option<str>
+}
+
+@derive(std.Json)
+priv struct WireDetailEvidence {
+    id: str
+    name: str
+    supports: Vec<str>
+}
+
+@derive(std.Json)
+priv struct WireDetailOption {
+    id: str
+    label: str
+    assessments: Vec<str>
+    adopted: bool
+}
+
+priv fn question_detail_reply(query: str) -> http.Response
+    needs { maat.app.ModelStore, maat.app.HistoryStore, maat.app.Timekeeper, std.sys.Clock }
+    fails { Refusal }
+{
+    let id = question_detail_target(query)?
+    let loaded = try current()
+    let snapshot = match move loaded {
+        .Ok(found) => found,
+        .Err(error) => fail app_refusal(error),
+    }
+    let workspace = snapshot.workspace().to_owned()
+    let trail = try read_trail()
+    let history = match move trail {
+        .Ok(found) => found,
+        .Err(error) => fail app_refusal(error),
+    }
+    let traced = try past_names(workspace, history, entry_of(workspace, id))
+    let past = match move traced {
+        .Ok(found) => found,
+        .Err(error) => fail app_refusal(error),
+    }
+    json_reply(200, std.json.encode(wire_question_detail(workspace, past, id)?))
+}
+
+priv fn question_detail_target(query: str) -> maat.core.QuestionId fails { Refusal } {
+    let id = ""
+    let .Some(pairs) = query_pairs(query) else { fail bad_detail() }
+    for pair in pairs {
+        if pair.0 != "id" { fail bad_detail() }
+        id = pair.1.clone()
+    }
+    maat.core.QuestionId.parse(id) catch { _invalid => fail bad_detail() }
+}
+
+priv fn entry_of(workspace: maat.workspace.Workspace, id: maat.core.QuestionId) -> Option<maat.core.Entry> {
+    for entry in workspace.decisions().entries() {
+        if entry.question().id() == id { return .Some(entry.clone()) }
+    }
+    .None
+}
+
+priv fn wire_question_detail(
+    workspace: maat.workspace.Workspace,
+    past: Map<str, str>,
+    id: maat.core.QuestionId,
+) -> WireQuestionDetail fails { Refusal } {
+    let sought = try workspace.question_detail(id)
+    let found = match move sought {
+        .Ok(detail) => detail,
+        .Err(failure) => fail detail_refusal(failure),
+    }
+    let decision: Option<WireDetailDecision> = .None
+    let cause: Option<str> = .None
+    let withdrawn: Option<str> = .None
+    match found.decision {
+        .Considering => {},
+        .Drafted(content) => decision = .Some(wire_proposed(content)),
+        .Decided(content) => decision = .Some(wire_settled(content)),
+        .NeedsReview { cause: change, previous } => {
+            decision = .Some(wire_settled(previous))
+            if entry_of(workspace, id) is .Some(entry) {
+                cause = .Some(cause_text(workspace, past, entry.question(), change))
+            }
+        },
+        .Withdrawn(reason) => withdrawn = .Some(reason.as_str().to_owned()),
+    }
+    WireQuestionDetail {
+        id: found.id.as_str().to_owned(),
+        title: found.title.as_str().to_owned(),
+        status: status_code(found.status),
+        phase: wire_badge(found.phase),
+        decision,
+        cause,
+        withdrawn,
+        requirements: [
+            WireDetailNamed { id: r.id.as_str().to_owned(), name: r.statement.as_str().to_owned() }
+            for r in found.requirements
+        ],
+        constraints: [
+            WireDetailNamed { id: c.id.as_str().to_owned(), name: c.statement.as_str().to_owned() }
+            for c in found.constraints
+        ],
+        evidence: [
+            WireDetailEvidence {
+                id: e.id().as_str().to_owned(),
+                name: e.summary().as_str().to_owned(),
+                supports: [o.as_str().to_owned() for o in e.supports()],
+            }
+            for e in found.evidence
+        ],
+        assumptions: [
+            WireAssumption {
+                statement: a.statement().as_str().to_owned(),
+                status: assumption_code(a.status()),
+                word: assumption_word(a.status()),
+            }
+            for a in found.assumptions
+        ],
+        options: [wire_detail_option(o) for o in found.options],
+        related: [detail_group(g) for g in found.related],
+        tasks: [
+            WireDetailProgress { id: t.id.as_str().to_owned(), title: t.name.as_str().to_owned(), status: task_status_code(t.status) }
+            for t in found.tasks
+        ],
+    }
+}
+
+priv fn wire_proposed(content: maat.workspace.ProposedContent) -> WireDetailDecision {
+    let accepts: Option<str> = match content.accepts {
+        .Unheard => .None,
+        .Stated(text) => .Some(text.as_str().to_owned()),
+    }
+    WireDetailDecision { adopted: wire_adopted(content.adopted), reason: content.reason.as_str().to_owned(), accepts }
+}
+
+priv fn wire_settled(content: maat.workspace.SettledContent) -> WireDetailDecision {
+    WireDetailDecision {
+        adopted: wire_adopted(content.adopted),
+        reason: content.reason.as_str().to_owned(),
+        accepts: .Some(content.accepts.as_str().to_owned()),
+    }
+}
+
+priv fn wire_adopted(name: Option<maat.core.DisplayName>) -> Option<str> {
+    let .Some(found) = name else { return .None }
+    .Some(found.as_str().to_owned())
+}
+
+priv fn wire_detail_option(option: maat.workspace.DetailOption) -> WireDetailOption {
+    let adopted = match option.adoption {
+        .Adopted => true,
+        .NotAdopted => false,
+    }
+    WireDetailOption {
+        id: option.id.as_str().to_owned(),
+        label: option.label.as_str().to_owned(),
+        assessments: [a.statement().as_str().to_owned() for a in option.assessments],
+        adopted,
+    }
+}
