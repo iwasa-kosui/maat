@@ -10,6 +10,12 @@ priv struct Answer {
     failure: Option<str>
 }
 
+priv struct Past {
+    messages: Vec<Message>
+    turns: Vec<TurnRecord>
+    trail: Option<maat.history.Trail>
+}
+
 priv enum ProposeResult {
     Told(str),
     Conflicted(str),
@@ -79,10 +85,10 @@ pub fn respond(
 {
     let utterance = prompt.text().to_owned()
     let turns = kept_turns(id)?
-    let history = recounted(conversation(id)?, turns, (try AgentDesk.trail()).ok())
     let turn = standing_at(begun(), standing_phase(turns))
+    let past = Past { messages: conversation(id)?, turns: move turns, trail: (try AgentDesk.trail()).ok() }
     while !turn.closed {
-        turn = advance(move turn, history, utterance)
+        turn = advance(move turn, past, utterance)
     }
     concluded(id, move turn, prompt, utterance)
 }
@@ -121,10 +127,10 @@ priv fn unsaved(turn: Turn, move failure: Option<maat.core.Prose>, cause: StoreE
 
 priv fn advance(
     move turn: Turn,
-    history: Vec<Message>,
+    past: Past,
     utterance: maat.core.Prose,
 ) -> Turn needs { Agent, AgentDesk, ReplyFeed, Backoff, Timekeeper } {
-    let asked = try ask(history, turn)
+    let asked = try ask(past, turn)
     let answer = match move asked {
         .Ok(answer) => answer,
         .Err(error) => return broken(move turn, error_text(error)),
@@ -192,15 +198,13 @@ priv fn attempts_ask(request: ToolRequest) -> bool {
     false
 }
 
-priv fn ask(history: Vec<Message>, turn: Turn) -> Answer needs { Agent, AgentDesk, ReplyFeed, Backoff, Timekeeper } fails { AppError } {
+priv fn ask(past: Past, turn: Turn) -> Answer needs { Agent, AgentDesk, ReplyFeed, Backoff, Timekeeper } fails { AppError } {
     let snapshot = patient_look()?
     let today = current_day()?
     let request = AgentRequest {
-        history: history.clone(),
+        history: recounted(past.messages, past.turns, past.trail.clone(), snapshot.workspace().decisions()),
         rounds: turn.rounds.clone(),
-        model: sources_of(snapshot),
-        inconsistencies: snapshot.workspace().inconsistencies(),
-        attentions: attentions_of(snapshot, today),
+        charter: snapshot.workspace().decisions().charter().to_owned(),
         today: today.clone(),
         tools: ToolKind.all(),
     }
@@ -279,7 +283,7 @@ priv fn handle(
             match result {
                 .Told(text) => (next, text.clone()),
                 .Conflicted(cause) => {
-                    let text = "モデルが更新されたため、この変更は適用していません。最新の内容は冒頭のモデルに反映しています。同じ変更を送り直さず、内容を確認して作り直してください。"
+                    let text = "モデルが更新されたため、この変更は適用していません。同じ変更を送り直さず、変更する項目を read_model で読み直してから作り直してください。"
                     (outdated(move next, cause), text)
                 },
             }
@@ -326,16 +330,16 @@ priv fn propose(
     reason: maat.core.Prose,
     operations: Vec<maat.workspace.Operation>,
     utterance: maat.core.Prose,
-) -> (Turn, ProposeResult) needs { AgentDesk, ReplyFeed, Backoff } {
+) -> (Turn, ProposeResult) needs { AgentDesk, ReplyFeed, Backoff, Timekeeper } {
     let built = try maat.workspace.ChangeSet.new(operations.clone(), reason.clone(), utterance.clone())
     let change = match move built {
         .Ok(change) => change,
         .Err(refusal) => return (rejected(move turn), .Told(change_set_text(refusal))),
     }
-    if turn.outdated { return (turn, .Told("この変更は適用していません。冒頭のモデルにある最新の内容をもとに作り直してください。")) }
-    let found = try patient_look()
-    let before = match move found {
-        .Ok(snapshot) => snapshot,
+    if turn.outdated { return (turn, .Told("この変更は適用していません。変更する項目を read_model で読み直してから作り直してください。")) }
+    let found = try patient_sight()
+    let (before, today) = match move found {
+        .Ok(sight) => sight,
         .Err(error) => return (broken(move turn, error_text(error)), .Told("")),
     }
     if before.version() == turn.seen {
@@ -353,7 +357,9 @@ priv fn propose(
             }
             ReplyFeed.publish(.Applied(snapshot.version()))
             let drafts = snapshot.workspace().decisions().unjudged_drafts(snapshot.transitions().to_owned())
-            (applying(move next, snapshot.version()), .Told(applied_text(snapshot.version(), drafts)))
+            let report = applied_report(before, snapshot, operations, today)
+            let text = bounded("${applied_text(snapshot.version(), drafts)}\n$report")
+            (applying(move next, snapshot.version()), .Told(text))
         },
         .Err(error) => match error {
             .Rejected(refusal) => {
@@ -362,22 +368,17 @@ priv fn propose(
             },
             .CommittedButNotWritten { version, .. } => {
                 ReplyFeed.publish(.Applied(version))
-                (broken(applying(move turn, version), error_text(error)), .Told(""))
+                let cause = error_text(error)
+                let after = try patient_look()
+                let report = match move after {
+                    .Ok(snapshot) => applied_report(before, snapshot, operations, today),
+                    .Err(failure) => "適用した内容を読み直せません。${error_text(failure)}",
+                }
+                (broken(applying(move turn, version), cause), .Told("$cause\n$report"))
             },
             .Conflict { .. } => (turn, .Conflicted(error_text(error))),
             _ => (broken(move turn, error_text(error)), .Told("")),
         },
-    }
-}
-
-priv fn refreshed(move turn: Turn, reason: str) -> (Turn, str) needs { AgentDesk, ReplyFeed, Backoff, Timekeeper } {
-    let found = try read_model()
-    match move found {
-        .Ok(model) => {
-            let text = "モデルが更新されたため、この変更は適用していません。同じ変更を送り直さず、次の最新のモデルをもとに作り直してください。\n\n$model"
-            (outdated(move turn, reason), text)
-        },
-        .Err(error) => (broken(move turn, error_text(error)), ""),
     }
 }
 
@@ -454,12 +455,6 @@ priv fn patient_apply(
     }
 }
 
-priv fn read_model() -> str needs { AgentDesk, Backoff, Timekeeper } fails { AppError } {
-    let snapshot = patient_look()?
-    let today = current_day()?
-    describe_model(sources_of(snapshot), snapshot.workspace().inconsistencies(), attentions_of(snapshot, today), today)
-}
-
 priv fn current_day() -> maat.plan.Date needs { Timekeeper } fails { AppError } {
     Timekeeper.today() catch {
         error => fail AppError.Store(error.clone()),
@@ -468,17 +463,4 @@ priv fn current_day() -> maat.plan.Date needs { Timekeeper } fails { AppError } 
 
 priv fn attentions_of(snapshot: Snapshot, today: maat.plan.Date) -> Vec<maat.plan.Attention> {
     snapshot.workspace().plan().attentions(snapshot.workspace().decisions(), today)
-}
-
-priv fn sources_of(snapshot: Snapshot) -> maat.history.Sources {
-    let decisions = maat.dsl.Document.new(snapshot.workspace().decisions().to_owned(), [])
-    let elements = maat.dsl.Document.new(snapshot.workspace().elements().to_owned(), [])
-    let plan = maat.dsl.Document.new(snapshot.workspace().plan().to_owned(), [])
-    let figures = maat.dsl.Document.new(snapshot.workspace().figures().to_owned(), [])
-    maat.history.Sources.new(
-        maat.dsl.printer.render(decisions),
-        maat.dsl.printer.render_rdra(elements),
-        maat.dsl.printer.render_plan(plan),
-        maat.dsl.printer.render_figures(figures),
-    )
 }

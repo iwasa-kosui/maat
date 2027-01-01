@@ -83,7 +83,10 @@ test "claude code reads the latest content after a version conflict even when re
         for _ in 0..30 { assert !hosted_call(token, session_of(reading("member", 0)?))?.failed }
         assert hosted_call(token, session_of(reading("member", 0)?))?.text == READ_REFUSED
         let _ = maat.app.apply_change_set(at_version(1), rename("利用者")?)?
-        assert hosted_call(token, proposal(1, "first")?)?.text.contains("版が一致しないため")
+        let stale = hosted_call(token, proposal(1, "first")?)?
+        assert stale.text.contains("版が一致しないため")
+        assert stale.text.contains("版: 2\n変更する項目を read_model で読み直してから")
+        assert !stale.text.contains("利用者")
         let again = hosted_call(token, session_of(reading("member", 0)?))?
         assert !again.failed
         assert again.text.contains("版: 2") && again.text.contains("利用者")
@@ -373,29 +376,76 @@ priv fn length_of(text: str) -> u64 {
     length
 }
 
-test "the first input of claude holds the whole model beyond the limit of a tool result" {
+test "the first input of claude does not grow with the model" {
     provide { Probe.Memory, maat.app.AgentDesk.Live, Stage.Memory, maat.app.HostedTurns.Live, Listening } {
         let _ = maat.app.apply_change_set(at_version(0), setup()?)?
-        for batch in 0..4 { let _ = maat.app.apply_change_set(at_version(1 + batch), many_tasks(batch, 40)?)? }
         let _ = maat.app.converse_hosted(main_talk(), prose("状況は")?)?
-        let whole = Heard.briefing()
-        assert length_of(whole) > 20_000
-        assert whole.contains("## 計画の DSL") && whole.contains("task work-3-99")
-
-        let _ = maat.app.apply_change_set(at_version(5), many_tasks(4, 1000)?)?
+        let small = Heard.briefing()
+        for batch in 0..4 { let _ = maat.app.apply_change_set(at_version(1 + batch), many_tasks(batch, 1000)?)? }
         let _ = maat.app.converse_hosted(main_talk(), prose("状況は")?)?
-        let listed = Heard.briefing()
-        assert listed.contains("モデルの一覧です")
-        assert length_of(listed) > 20_000 && length_of(listed) <= 120_000
+        let large = Heard.briefing()
+        assert length_of(large) == length_of(small)
+        assert large.starts_with("版: 5\n") && large.contains("今日の日付: 2027-01-20")
+        assert !large.contains("work-3-99") && !large.contains("会員")
+        let found = maat.app.session_call(session_of(searching("work-3-99", .None, 0)?))
+        assert found.text.contains("- work-3-99 task ")
     }
 }
 
-test "a version conflict of a session call returns the latest model in the result" {
+test "a version conflict of a session call returns the version and tells to read again" {
     provide { Probe.Memory, maat.app.AgentDesk.Live, Stage.Memory, maat.app.AgentDesk.Racing } {
         Stage.race(1)
         let outcome = maat.app.session_call(proposal(0, "first")?)
         assert outcome.failed
         assert outcome.text.contains("モデルが更新されたため")
-        assert outcome.text.contains("RDRA の DSL") && outcome.text.contains("side-0")
+        assert outcome.text.contains("版: 1\n変更する項目を read_model で読み直してから")
+        assert !outcome.text.contains("side-0") && !outcome.text.contains("横入り")
+        assert maat.app.session_call(session_of(reading("side-0", 0)?)).text.contains("横入り0")
+        assert !maat.app.session_call(proposal(1, "first")?).failed
+    }
+}
+
+priv fn adding(version: u64, id: str, name: str) -> maat.app.ToolInvocation fails {
+    maat.core.InvalidId,
+    maat.core.BlankText,
+    maat.plan.InvalidPlanId,
+    maat.plan.InvalidDate,
+} {
+    maat.app.ToolInvocation {
+        request: .Propose {
+            reason: prose("追加する")?,
+            operations: [
+                .AddElement(maat.rdra.Element.new(maat.core.ElementRef.parse(id)?, label(name)?, .None, .Actor)),
+                .AddTask(maat.plan.TaskContent { id: task_id("$id-task")?, name: label("$nameの作業")?, due: .Some(date("2027-01-10")?) }),
+            ],
+        },
+        version: .Some(at_version(version)),
+    }
+}
+
+test "the result of a change names what it added and only counts what was there" {
+    provide { Probe.Memory, maat.app.AgentDesk.Live, Stage.Memory } {
+        let first = maat.app.session_call(adding(0, "first", "司書")?)
+        assert first.text.contains("first はどこからも参照されていません（全体は1件）")
+        let second = maat.app.session_call(adding(1, "second", "館長")?)
+        assert second.text.contains("増えた不整合: second はどこからも参照されていません（全体は2件）")
+        assert second.text.contains(
+            "新しく注意が必要になったタスクと決定: タスク second-task は期限 2027-01-10 を超過しています（全体は2件）",
+        )
+        assert second.text.contains("増えた図の内容の検査の指摘: なし（全体は0件）")
+        assert !second.text.contains("first")
+    }
+}
+
+test "the dialogue is given the same report of a change as claude code" {
+    provide { Probe.Memory, maat.app.AgentDesk.Live, Stage.Memory } {
+        let made = adding(0, "first", "司書")?
+        let .Propose { reason, operations } = made.request else { assert false; return }
+        Stage.script([calling(called("propose_changes", .Propose { reason: reason.clone(), operations: operations.clone() })), answering("登録しました。")])
+        let _ = maat.app.converse(main_talk(), prose("整理して")?)?
+        let told = result_of(Stage.requests()[1], 0)
+        assert told.starts_with("変更を適用しました。版は 1 です。\n適用した変更: ")
+        assert told.contains("増えた不整合: first はどこからも参照されていません（全体は1件）")
+        assert told.split("適用した変更: ").len() == 2
     }
 }

@@ -280,7 +280,7 @@ priv fn run_tool(
         .Read(query) => read_tool(move turn, query),
         .Propose { reason, operations } => {
             let .Some(version) = invocation.version else {
-                return (proposal_refused(move turn), refused("version に、読み込んだモデルの版を指定してください。版は、冒頭の内容と read_model の結果と、何も指定しない find_model の結果にあります。"))
+                return (proposal_refused(move turn), refused("version に、読み込んだモデルの版を指定してください。版は、最初の入力と read_model の結果と、何も指定しない find_model の結果にあります。"))
             }
             let applied = turn.applied.len()
             let unchanged = turn.unchanged
@@ -373,9 +373,9 @@ priv fn propose_tool(
     operations: Vec<maat.workspace.Operation>,
     utterance: maat.core.Prose,
 ) -> (Turn, ToolOutcome) needs { AgentDesk, ReplyFeed, Backoff, Timekeeper } {
-    let found = try patient_sight()
-    let (before, today) = match move found {
-        .Ok(sight) => sight,
+    let found = try patient_look()
+    let before = match move found {
+        .Ok(snapshot) => snapshot,
         .Err(error) => {
             let cause = error_text(error)
             return (broken(move turn, cause), refused(cause))
@@ -388,31 +388,33 @@ priv fn propose_tool(
             next = outdated(observing(move next, before.version()), "モデルが同時に更新され続けたため、変更を適用できません")
             next = noting_stale(move next, version)
         }
-        let report = model_report(before, today)
-        return (next, refused("版が一致しないため、この変更は適用していません。次の最新のモデルをもとに作り直してください。\n\n$report"))
+        return (next, refused("版が一致しないため、この変更は適用していません。同じ変更を送り直さないでください。\n${reread_guidance(before.version())}"))
     }
     let applied = turn.applied.len()
     let unchanged = turn.unchanged
     let (proposed, result) = propose(observing(move turn, version), reason, operations, utterance)
     let (next, text) = match result {
         .Told(told) => (proposed, told.clone()),
-        .Conflicted(cause) => refreshed(move proposed, cause),
+        .Conflicted(cause) => superseded(move proposed, cause),
     }
     if next.applied.len() == applied {
         let failed = next.unchanged == unchanged
         return finished(move next, text, failed)
     }
-    let after = try patient_look()
-    let report = match move after {
-        .Ok(snapshot) => applied_report(before, snapshot, operations, today),
-        .Err(error) => "適用した内容を読み直せません。${error_text(error)}",
-    }
     let seen = next.seen
     next = carrying(move next, version, seen)
-    let lead = text.clone()
-    // 適用の後で保存に失敗した場合は、結果の文章の代わりに理由を返す
-    if lead.is_empty() && next.failure is .Some(cause) { lead = cause.clone() }
-    finished(move next, "$lead\n$report", false)
+    finished(move next, text, false)
+}
+
+priv fn superseded(move turn: Turn, reason: str) -> (Turn, str) needs { AgentDesk, ReplyFeed, Backoff } {
+    let found = try patient_look()
+    match move found {
+        .Ok(snapshot) => {
+            let text = "モデルが更新されたため、この変更は適用していません。同じ変更を送り直さないでください。\n${reread_guidance(snapshot.version())}"
+            (outdated(move turn, reason), text)
+        },
+        .Err(error) => (broken(move turn, error_text(error)), ""),
+    }
 }
 
 priv fn patient_sight() -> (Snapshot, maat.plan.Date) needs { AgentDesk, Backoff, Timekeeper } fails { AppError } {
@@ -439,8 +441,10 @@ pub fn respond_hosted(
 {
     let utterance = prompt.text().to_owned()
     let turns = kept_turns(id)?
-    let history = recounted(conversation(id)?, turns, (try AgentDesk.trail()).ok())
+    let messages = conversation(id)?
+    let trail = (try AgentDesk.trail()).ok()
     let (snapshot, today) = patient_sight()?
+    let history = recounted(messages, turns, trail, snapshot.workspace().decisions())
     let seed = Identifiers.next_message_id() catch {
         error => fail AppError.Store(error.clone()),
     }
