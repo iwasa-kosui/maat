@@ -99,6 +99,10 @@ export function tasksText(tasks: readonly Task[]) {
   ]);
 }
 
+export function readyTasksText(tasks: readonly Task[]) {
+  return tasks.length === 0 ? "着手できるタスクはありません\n" : tasksText(tasks);
+}
+
 const destination = (target: Target, project: string) => `接続先: ${target.origin}\nプロジェクト: ${project}\n`;
 
 export function reviewHeading(target: Target, manifest: Manifest) {

@@ -15,7 +15,7 @@ export type Command =
   | Readonly<{ name: "diff"; url: string | undefined; directory: string }>
   | Readonly<{ name: "push"; url: string | undefined; directory: string; consent: Consent }>
   | Readonly<{ name: "questions"; url: string | undefined; json: boolean; project: ProjectId; question: string | undefined }>
-  | Readonly<{ name: "tasks"; url: string | undefined; json: boolean; project: ProjectId }>;
+  | Readonly<{ name: "tasks"; url: string | undefined; json: boolean; project: ProjectId; ready: boolean }>;
 
 export const HELP = `maatctl は maat をコマンドラインから操作するツールです。
 
@@ -27,12 +27,15 @@ export const HELP = `maatctl は maat をコマンドラインから操作する
   maatctl diff [ディレクトリ]
   maatctl push [ディレクトリ] [--yes]
   maatctl questions <プロジェクト> [論点ID] [--json]
-  maatctl tasks <プロジェクト> [--json]
+  maatctl tasks <プロジェクト> [--ready] [--json]
 
 共通のオプション:
   --url <URL>   接続先。指定がなければディレクトリの記録か環境変数 MAAT_URL を使います
   --help        使い方を表示します
   --version     版を表示します
+
+tasks のオプション:
+  --ready       着手できるタスクだけを着手の順に表示します
 
 終了コード:
   0 成功  1 失敗  2 使い方の誤り  3 ログインが必要  4 競合
@@ -43,6 +46,7 @@ const OPTIONS = {
   json: { type: "boolean" },
   force: { type: "boolean" },
   yes: { type: "boolean" },
+  ready: { type: "boolean" },
   help: { type: "boolean" },
   version: { type: "boolean" },
 } as const;
@@ -114,8 +118,8 @@ export function parseCommand(argv: readonly string[]): Result<Command, Failure> 
       if (!allows("json") || !between(1, 2) || rest[1] === "") return wrong();
       return withProject((project) => ({ name: "questions", url, json, project, question: rest[1] }));
     case "tasks":
-      if (!allows("json") || !between(1, 1)) return wrong();
-      return withProject((project) => ({ name: "tasks", url, json, project }));
+      if (!allows("json", "ready") || !between(1, 1)) return wrong();
+      return withProject((project) => ({ name: "tasks", url, json, project, ready: values.ready === true }));
     default:
       return usage("指定されたコマンドはありません");
   }

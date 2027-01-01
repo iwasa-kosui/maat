@@ -28,6 +28,7 @@
 - 論点とタスクの閲覧
 
 プロジェクトの作成と取り込みの動作は、実際の Cloudflare では未確認です。
+着手できるタスクの表示の動作も、実際の Cloudflare では未確認です。
 
 ## 準備
 
@@ -154,7 +155,11 @@ maatctl projects create <プロジェクト> <名称>
 maatctl questions <プロジェクト>
 maatctl questions <プロジェクト> <論点ID>
 maatctl tasks <プロジェクト>
+maatctl tasks <プロジェクト> --ready
 ```
+
+利用者が `--ready` を指定すると、`maatctl` は着手できるタスクだけを表示します。表示の順序は、サーバーが決めた着手の順です。
+サーバーが着手できるタスクの表示に対応していない場合、`maatctl` は失敗します。
 
 一覧の出力は、タブ区切りです。利用者が `--json` を指定すると、`maatctl` は JSON を出力します。
 
