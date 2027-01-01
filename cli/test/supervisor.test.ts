@@ -140,7 +140,8 @@ describe("監督の一連", () => {
     assert.deepEqual(names(factory.send(started)), []);
     assert.deepEqual(names(factory.send(done)), ["inspect-changes"]);
     const change = must(Change.parse({ path: "docs/delivery.md", added: "火曜と金曜" }));
-    const [publish] = factory.send({ kind: "changes-inspected", changes: [change] });
+    const [confirm, publish] = factory.send({ kind: "changes-inspected", changes: [change] });
+    assert.equal(confirm?.kind, "confirm-lease");
     assert.ok(publish?.kind === "publish");
     assert.equal(publish.push.refspec, `HEAD:refs/heads/${BRANCH}`);
     assert.deepEqual(names(factory.send({ kind: "published", pullRequest: text(PULL) })), ["record:branch", "record:submit"]);
@@ -169,7 +170,8 @@ describe("監督の一連", () => {
     factory.send(started);
     assert.deepEqual(names(factory.send(passed)), ["record:accept"]);
     assert.deepEqual(names(factory.send(recorded("merging"))), ["observe-pull-request"]);
-    const [merge] = factory.send(pulled("SUCCESS"));
+    const [confirm, merge] = factory.send(pulled("SUCCESS"));
+    assert.equal(confirm?.kind, "confirm-lease");
     assert.ok(merge?.kind === "merge");
     assert.deepEqual({ repository: merge.merge.repository, number: merge.merge.number, head: merge.merge.head }, {
       repository: "iwasa-kosui/maat-factory-sandbox",
@@ -201,10 +203,10 @@ describe("監督の一連", () => {
     assert.ok(observed.kind === "pull-request-observed");
     const rejected: SlotEvent = { kind: "merge-rejected", pull: observed.pull, reason: Reason.of("Base branch was modified") };
     for (let attempt = 0; attempt < 5; attempt += 1) {
-      assert.deepEqual(names(factory.send(observed)), ["merge"]);
+      assert.deepEqual(names(factory.send(observed)), ["confirm-lease", "merge"]);
       assert.deepEqual(names(factory.send(rejected)), []);
     }
-    assert.deepEqual(names(factory.send(observed)), ["merge"]);
+    assert.deepEqual(names(factory.send(observed)), ["confirm-lease", "merge"]);
     assert.deepEqual(names(factory.send(rejected)), ["record:merge-failed"]);
   });
 
@@ -254,6 +256,33 @@ describe("実行中の監視", () => {
   it("延長が拒否されたら子を停止する", () => {
     const factory = working();
     assert.deepEqual(names(factory.send({ kind: "lease-refused", state: undefined }, 2)), ["stop-agent", "close"]);
+  });
+
+  it("実行の一覧で占有が一致しなければ、すぐに延長を送る", () => {
+    const factory = working();
+    const listed = (task: string, id: string | null): SlotEvent => {
+      const occupancy = { id, role: "executor", session: "exec-1", environment: "local", expires_at: at(10), lease: "held" };
+      const run = {
+        task,
+        name: "n",
+        planned: true,
+        run: "run-1",
+        state: "running",
+        cause: "",
+        reason: "",
+        attempts: 0,
+        repository: REPOSITORY,
+        branch: "",
+        pull_request: "",
+        occupancy: id === null ? null : occupancy,
+      };
+      const body = JSON.stringify({ halted: false, runs: [run] });
+      return { kind: "runs-observed", runs: must(Factory.runs(body)).value };
+    };
+    assert.deepEqual(names(factory.send(listed(TASK, "occupancy-1"), 1)), []);
+    for (const doubted of [listed(TASK, null), listed(TASK, "occupancy-2"), listed("another-task", "occupancy-1")]) {
+      assert.deepEqual(names(factory.send(doubted, 1)), ["extend"]);
+    }
   });
 
   it("60分で時間の超過を記録する", () => {
