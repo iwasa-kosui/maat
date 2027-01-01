@@ -1,16 +1,27 @@
 namespace maat.views
 
+priv const OTHER_CONTEXTS: str = "group:other-contexts"
+
 priv fn information_model(
     workspace: maat.workspace.Workspace,
     context: Option<maat.core.ElementRef>,
     prefix: maat.diagram.IdPrefix,
 ) -> Rendered fails { ViewError } {
     let model = workspace.elements()
+    let chart = information_chart(model, context)?
+    if context is .Some(scope) { return draw_graph(chart, "データの関連図: ${name_of(model, scope)}", prefix)? }
+    let options = render_options("データの関連図", prefix)?
+    let graph = data_relations(chart)?
+    let svg = graph.render_outlined(options) catch {
+        cause => fail .Unrenderable(cause.clone()),
+    }
+    .Drawing(svg)
+}
+
+priv fn information_chart(model: maat.rdra.Model, context: Option<maat.core.ElementRef>) -> Chart fails { ViewError } {
     let subjects: Vec<maat.core.ElementRef> = []
-    let title: str = "データの関連図"
     if context is .Some(scope) {
         subjects = children(model, scope, .Information)
-        title = "データの関連図: ${name_of(model, scope)}"
     } else {
         for node in model.nodes() {
             if node.element().kind() == .Information { subjects.push(node.element().id().to_owned()) }
@@ -23,6 +34,7 @@ priv fn information_model(
     let shown = subjects.clone()
     for candidate in ties_of(model) {
         if candidate.family != .Use || !subjects.contains(candidate.from) { continue }
+        if context is .None && candidate.expected != .Information { continue }
         if !shown.contains(candidate.to) {
             if context is .Some(_) && candidate.expected == .Information && model.resolve(candidate.to) is .Some(_) { continue }
             shown.push(candidate.to.clone())
@@ -30,7 +42,49 @@ priv fn information_model(
         }
         lines.push(line(candidate.from, candidate.to, candidate.note))
     }
-    draw_graph(Chart { cards, lines, bands: [] }, title, prefix)?
+    let bands: Vec<Band> = []
+    if context is .None { bands = context_bands(model, shown, mut cards) }
+    Chart { cards, lines, bands }
+}
+
+// `shown` holds the reference of each card, in the order of `cards`.
+priv fn context_bands(model: maat.rdra.Model, shown: Vec<maat.core.ElementRef>, mut cards: Vec<Card>) -> Vec<Band> {
+    let owners: Set<str> = Set.new()
+    for i in 0..cards.len() {
+        if model.container(shown[i], .Information) is .Some(owner) {
+            cards[i].band = owner.as_str().to_owned()
+            let _ = owners.insert(owner.as_str().to_owned())
+        }
+    }
+    let bands: Vec<Band> = []
+    let others: Set<str> = Set.new()
+    for node in model.nodes() {
+        let key = node.element().id().as_str().to_owned()
+        if !owners.contains(key) { continue }
+        if owners.len() <= maat.diagram.MAX_GROUPS || bands.len() + 1 < maat.diagram.MAX_GROUPS {
+            bands.push(Band { key, title: node.element().name().as_str().to_owned() })
+        } else {
+            let _ = others.insert(key)
+        }
+    }
+    if !others.is_empty() {
+        for i in 0..cards.len() {
+            if others.contains(cards[i].band) { cards[i].band = OTHER_CONTEXTS.clone() }
+        }
+        bands.push(Band { key: OTHER_CONTEXTS.clone(), title: "他のコンテキスト" })
+    }
+    bands
+}
+
+priv fn data_relations(chart: Chart) -> maat.diagram.Graph fails { ViewError } {
+    let fitted = fit(chart)
+    for i in 0..fitted.cards.len() {
+        // The note on what was left out is not data of any context.
+        if fitted.cards[i].kind is .Omitted { fitted.cards[i].band = "" }
+        // Every box here is the same kind, which its spoken name already says.
+        if fitted.cards[i].note == kind_word(.Information) { fitted.cards[i].note = "" }
+    }
+    graph_of(chart.bands, fitted)?
 }
 
 priv fn information_card(model: maat.rdra.Model, id: maat.core.ElementRef, expected: maat.rdra.ElementKind) -> Card {

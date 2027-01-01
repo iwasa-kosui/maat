@@ -8,6 +8,7 @@ const DAY = 86400000;
 const SHOWN_DAYS = Object.freeze({ past: 730, future: 1095 });
 const PLANNED_DAYS = 14;
 const SHORT_BAR_PX = 28;
+export const OUTSIDE = "予定期間の外の日付のタスクがあります";
 
 export const Outline = Object.freeze({
   initial: Object.freeze({ chosen: null, overrides: Object.freeze({}), unfinishedOnly: false }),
@@ -70,7 +71,7 @@ export function day(plan, iso) {
   return year === Number(plan.today.slice(0, 4)) ? short : `${year}年${short}`;
 }
 
-function short(plan, iso) {
+export function short(plan, iso) {
   const [year, month, date] = iso.split("-").map(Number);
   return (year === Number(plan.today.slice(0, 4)) ? "" : year + "/") + month + "/" + date;
 }
@@ -135,23 +136,26 @@ export const Pending = Object.freeze({
   },
   edited: (pending, id, base, next) => {
     const last = Pending.last(pending, id);
-    if (last && (last.phase === "editing" || last.phase === "ready")) {
+    if (last && (last.phase === "editing" || last.phase === "ready") && (!base.awaits?.length || last.awaits.length)) {
       return Pending.holding(pending, pending.changes.map((change) => (change === last ? { ...change, next, phase: "editing" } : change)));
     }
-    const seen = last ? last.next : base.saved;
-    const before = last ? last.next : base.shown;
-    return Pending.holding(pending, [...pending.changes, { id, seen, before, next, phase: "editing" }]);
+    const awaits = base.awaits ?? Object.freeze([]);
+    const origin = base.origin ?? base.saved;
+    const seen = last && !awaits.length ? last.next : base.saved;
+    const before = last && !awaits.length ? last.next : base.shown;
+    return Pending.holding(pending, [...pending.changes, { id, seen, before, next, awaits, origin, phase: "editing" }]);
   },
   released: (pending, id) => Pending.holding(pending, pending.changes.flatMap((change) =>
     change.id !== id || change.phase !== "editing" ? [change] : Period.same(change.before, change.next) ? [] : [{ ...change, phase: "ready" }])),
   editing: (pending, id) => pending.changes.some((change) => change.id === id && change.phase === "editing"),
-  next: (pending) => pending.changes.find((change) => change.phase === "ready"),
-  sent: (pending, id) => Pending.holding(pending, pending.changes.map((change) =>
-    (change.id === id && change.phase === "ready" ? { ...change, phase: "sending" } : change))),
+  next: (pending, blocked) => pending.changes.find((change) => change.phase === "ready" && !blocked?.(change)),
+  sent: (pending, found) => Pending.holding(pending, pending.changes.map((change) => (change === found ? { ...change, phase: "sending" } : change))),
   saved: (pending, id, version) => Pending.holding(pending, pending.changes.flatMap((change) =>
     change.id !== id ? [change] : change.phase === "sending" ? [{ ...change, phase: "saved", version }] : change.phase === "saved" ? [] : [change])),
   refused: (pending, id) => Pending.holding(pending, pending.changes.filter((change) => change.id !== id || change.phase === "saved")),
   abandoned: (pending) => Pending.holding(pending, pending.changes.filter((change) => change.phase === "saved")),
+  ahead: (pending) => pending.changes.some((change) => change.phase !== "saved" && !change.awaits.length),
+  planned: (pending, plan, epic) => Pending.last(Pending.loaded(pending, plan.version), epic.id)?.next ?? Period.of(epic.planned_start, epic.planned_due),
   applied: (pending, plan) => {
     const current = Pending.loaded(pending, plan.version);
     return {
@@ -315,6 +319,8 @@ function warning(messages) {
 }
 
 const nameButton = (key, name, onclick, attributes) => h("button", { type: "button", class: "rm-name", "data-key": key, onclick, ...attributes }, name);
+const picked = (ui, kind, id) => ui.detail.target?.kind === kind && ui.detail.target.id === id;
+const current = (selected) => (selected ? "true" : null);
 
 const HELP = Object.freeze({
   bar: "Alt+左右キーで1日移動、Alt+Shift+左右キーで7日移動します。Enter キーで詳細を表示します",
@@ -323,22 +329,24 @@ const HELP = Object.freeze({
 });
 const scheduling = Object.freeze({ "aria-keyshortcuts": "Alt+ArrowLeft Alt+ArrowRight", "aria-describedby": "rm-help-unset" });
 
-function taskRow(task, plan, axis, actions) {
-  const open = () => actions.openTask(task.id);
+function taskRow(task, plan, axis, ui, actions) {
+  const open = (from) => () => actions.inspectTask(task.id, from);
+  const selected = picked(ui, "task", task.id);
+  const mark = selected ? " selected" : "";
   const derived = task.span.origin === "derived";
   const bar = (spot) => {
     const label = `${task.name} ${range(plan, task.span.from, task.span.to)}${derived ? "（スプリントから導出）" : ""}`;
     return h("button", {
-      type: "button", class: `rm-task-bar ${task.status}${derived ? " derived" : ""}`, "data-key": "task-bar:" + task.id,
-      "aria-label": label, title: label, style: placed(spot), onclick: open,
+      type: "button", class: `rm-task-bar ${task.status}${derived ? " derived" : ""}${mark}`, "data-key": "task-bar:" + task.id,
+      "aria-label": label, "aria-current": current(selected), title: label, style: placed(spot), onclick: open("task-bar:" + task.id),
     });
   };
-  return h("li", {}, h("div", { class: "rm-row rm-task" },
-    h("div", { class: "rm-label" }, stateMark(task.status, 14), nameButton("task:" + task.id, task.name, open), warning(task.attentions)),
+  return h("li", {}, h("div", { class: "rm-row rm-task" + mark },
+    h("div", { class: "rm-label" }, stateMark(task.status, 14), nameButton("task:" + task.id, task.name, open("task:" + task.id), { "aria-current": current(selected) }), warning(task.attentions)),
     lane(plan, axis, task, bar)));
 }
 
-function epicBar(epic, plan, axis, spot, actions) {
+function epicBar(epic, plan, axis, spot, selected, actions) {
   const { from, to, origin } = epic.span;
   const derived = origin === "derived";
   const label = `${epic.name} ${range(plan, from, to)}`;
@@ -349,10 +357,11 @@ function epicBar(epic, plan, axis, spot, actions) {
     onpointerdown: (event) => actions.pressPeriod(event, edge, epic.id), onkeydown: (event) => actions.edgeKey(event, edge, epic.id),
   }) : null;
   return h("span", {
-    class: `rm-epic-bar${derived ? " derived" : ""}${epic.saving ? " preview" : ""}${crowded(spot) ? " short" : ""}`, role: "group", tabindex: "0",
+    class: `rm-epic-bar${derived ? " derived" : ""}${epic.saving ? " preview" : ""}${crowded(spot) ? " short" : ""}${selected ? " selected" : ""}`, role: "group", tabindex: "0",
+    "aria-current": current(selected),
     "data-key": "epic-bar:" + epic.id, "data-epic": epic.id, "aria-label": label + (derived ? "（タスクから導出）" : ""), title: label,
     "aria-describedby": "rm-help-bar", "aria-keyshortcuts": "Alt+ArrowLeft Alt+ArrowRight Alt+Shift+ArrowLeft Alt+Shift+ArrowRight Enter",
-    style: placed(spot), onpointerdown: (event) => actions.pressPeriod(event, "move", epic.id),
+    style: placed(spot), onpointerdown: (event) => actions.pressPeriod(event, "move", epic.id), onclick: () => actions.openBar(epic.id),
     onkeydown: (event) => actions.barKey(event, epic.id), onfocusout: () => actions.leavePeriod(epic.id),
   },
     h("span", { class: "rm-fill", style: `width:${epic.total ? (epic.done / epic.total) * 100 : 0}%` }),
@@ -368,25 +377,26 @@ function epicRows(epic, found, plan, axis, opened, ui, actions) {
   const rows = rowsOf(found.tasks, epic.id, ui.outline);
   const messages = [
     ...epic.attentions,
-    ...(epic.containment === "exceeded" ? ["予定期間の外の日付のタスクがあります"] : []),
+    ...(epic.containment === "exceeded" ? [OUTSIDE] : []),
     ...(open ? [] : rows.flatMap((task) => task.attentions.map((message) => `${task.name}: ${message}`))),
   ];
   const unset = !dated(epic);
+  const selected = picked(ui, "epic", epic.id);
   return h("li", {},
-    h("div", { class: "rm-row rm-epic", onkeydown: unset ? (event) => actions.unsetKey(event, epic.id) : null },
+    h("div", { class: "rm-row rm-epic" + (selected ? " selected" : ""), onkeydown: unset ? (event) => actions.unsetKey(event, epic.id) : null },
       h("div", { class: "rm-label" },
         toggles ? h("button", {
           type: "button", class: "rm-toggle", "data-key": "expand:" + epic.id, "aria-expanded": String(open), "aria-controls": open ? list : null,
           "aria-label": `「${epic.name}」のタスク`, onclick: () => actions.toggleEpic(plan.epics.map((one) => one.id), epic.id, found.matched),
         }, icon("down", 14)) : h("span", { class: "rm-toggle" }),
-        nameButton("epic:" + epic.id, epic.name, () => actions.openEpic(epic.id), unset ? scheduling : null),
+        nameButton("epic:" + epic.id, epic.name, () => actions.inspectEpic(epic.id, "epic:" + epic.id), { ...(unset ? scheduling : null), "aria-current": current(selected) }),
         epic.total
           ? h("span", { class: "rm-count", role: "img", "aria-label": `${epic.total}件中${epic.done}件完了` }, `${epic.done}/${epic.total}`)
           : h("span", { class: "rm-count" }, "タスクなし"),
         warning(messages)),
-      lane(plan, axis, epic, (spot) => epicBar(epic, plan, axis, spot, actions), (event) => actions.pressPeriod(event, "draw", epic.id))),
+      lane(plan, axis, epic, (spot) => epicBar(epic, plan, axis, spot, selected, actions), (event) => actions.pressPeriod(event, "draw", epic.id))),
     open ? h("ul", { id: list, "aria-label": `「${epic.name}」のタスク` },
-      rows.map((task) => taskRow(task, plan, axis, actions))) : null);
+      rows.map((task) => taskRow(task, plan, axis, ui, actions))) : null);
 }
 
 function group(axis, name, span, rows) {
@@ -421,15 +431,16 @@ function tools(found, plan, axis, opened, ui, actions) {
       axis.beyond ? h("span", {}, "表示範囲外の日付があります") : null));
 }
 
-function unscheduled(plan, epics, actions) {
+function unscheduled(plan, epics, ui, actions) {
   const rest = epics.filter((epic) => !dated(epic));
   if (!rest.length || rest.length === epics.length) return null;
   return h("section", { class: "rm-unset", "aria-label": "期間未定のエピック" },
     h("h2", {}, "期間未定", h("span", {}, `${rest.length}件`)),
     h("ul", {}, rest.map((epic) => h("li", {
+      class: picked(ui, "epic", epic.id) ? "selected" : null,
       onpointerdown: (event) => actions.pressPeriod(event, "place", epic.id), onkeydown: (event) => actions.unsetKey(event, epic.id),
     }, h("div", {},
-      nameButton("unset:" + epic.id, epic.name, () => actions.openUnset(epic.id), scheduling),
+      nameButton("unset:" + epic.id, epic.name, () => actions.openUnset(epic.id), { ...scheduling, "aria-current": current(picked(ui, "epic", epic.id)) }),
       h("small", {}, `${epic.theme?.name || "テーマなし"}・${epic.total}件`))))));
 }
 
@@ -447,7 +458,7 @@ export function roadmap(saved, ui, actions, room) {
   const themeless = found.epics.filter((epic) => !epic.theme);
   const loose = rowsOf(found.tasks, "", ui.outline);
   const none = Narrowing.active(ui.narrowing) && !found.epics.length && !loose.length;
-  const aside = unscheduled(plan, found.epics, actions);
+  const aside = unscheduled(plan, found.epics, ui, actions);
   const wide = plan.epics.filter(dated).length * 2 < plan.epics.length;
   return h("div", { class: "roadmap" + (aside ? "" : " rm-sole") + (wide ? " rm-wide" : "") },
     tools(found, plan, axis, opened, ui, actions),
@@ -460,7 +471,7 @@ export function roadmap(saved, ui, actions, room) {
           head,
           found.themes.map((theme) => section(theme.name, found.epics.filter((epic) => epic.theme?.id === theme.id))),
           themeless.length ? section("テーマなし", themeless) : null,
-          loose.length ? group(axis, "エピックなし", null, loose.map((task) => taskRow(task, plan, axis, actions))) : null,
+          loose.length ? group(axis, "エピックなし", null, loose.map((task) => taskRow(task, plan, axis, ui, actions))) : null,
           none ? h("p", { class: "rm-none", role: "status" }, "該当する項目はありません") : null,
           h("div", { class: "rm-rest", "aria-hidden": "true" }, h("i", {})),
           lines))),
