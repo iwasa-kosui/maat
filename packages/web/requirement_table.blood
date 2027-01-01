@@ -1,0 +1,198 @@
+namespace maat.web
+
+@derive(std.Json)
+priv struct WireRequirementTable {
+    rows: Vec<WireRequirementRow>
+    purposes: Vec<WireDetailNamed>
+}
+
+@derive(std.Json)
+priv struct WireRequirementRow {
+    id: str
+    name: str
+    purpose: WireRequirementPurpose
+    questions: WireQuestionState
+    actors: Vec<WireDetailNamed>
+    businesses: Vec<WireDetailNamed>
+    epics: Vec<WireDetailNamed>
+    unfinishedTasks: u64
+    due: Option<str>
+    near: bool
+    lacksEvidence: bool
+    rank: Option<u64>
+    sources: Vec<WireRequirementSource>
+    questionTitles: Vec<str>
+}
+
+@derive(std.Json)
+priv struct WireRequirementPurpose {
+    kind: str
+    id: Option<str>
+}
+
+@derive(std.Json)
+priv struct WireQuestionState {
+    state: str
+    open: u64
+    total: u64
+}
+
+@derive(std.Json)
+priv struct WireRequirementSource {
+    @std.Json(omit_empty) id: Option<str>
+    name: str
+}
+
+@derive(std.Json)
+priv struct WireRequirementActors {
+    actors: Vec<WireRequirementActor>
+}
+
+@derive(std.Json)
+priv struct WireRequirementActor {
+    id: str
+    name: str
+    paths: Vec<WireActorPath>
+}
+
+@derive(std.Json)
+priv struct WireActorPath {
+    question: WireDetailNamed
+    option: WireDetailNamed
+    usecase: WireDetailNamed
+    step: WireDetailNamed
+}
+
+priv fn requirement_table_reply(query: str) -> http.Response
+    needs { maat.app.ModelStore, maat.app.HistoryStore, maat.app.Timekeeper, std.sys.Clock }
+    fails { Refusal }
+{
+    require_requirement_view(query)?
+    let loaded = try current()
+    let snapshot = match move loaded {
+        .Ok(found) => found,
+        .Err(error) => fail app_refusal(error),
+    }
+    let today = maat.app.Timekeeper.today() catch {
+        error => fail app_refusal(.Store(error.clone())),
+    }
+    json_reply(200, std.json.encode(wire_requirement_table(snapshot.workspace().to_owned(), today)))
+}
+
+priv fn require_requirement_view(query: str) fails { Refusal } {
+    let .Some(pairs) = query_pairs(query) else { fail bad_list() }
+    for pair in pairs {
+        if pair.0 != "view" || pair.1 != list_code(.Requirements) { fail bad_list() }
+    }
+}
+
+priv fn wire_requirement_table(workspace: maat.workspace.Workspace, today: maat.plan.Date) -> WireRequirementTable {
+    let rows = workspace.requirement_table(today)
+    WireRequirementTable {
+        rows: [wire_requirement_row(row) for row in rows],
+        purposes: [
+            WireDetailNamed { id: upper.id.as_str().to_owned(), name: upper.statement.as_str().to_owned() }
+            for upper in rows if rows.any({ r => r.purpose == .Serves(upper.id.clone()) })
+        ],
+    }
+}
+
+priv fn wire_requirement_row(row: maat.workspace.RequirementRow) -> WireRequirementRow {
+    let due: Option<str> = .None
+    if row.due is .Some(date) { due = .Some(date.as_str().to_owned()) }
+    let rank: Option<u64> = .None
+    if row.rank is .Some(found) { rank = .Some(found.to_u64()) }
+    WireRequirementRow {
+        id: row.id.as_str().to_owned(),
+        name: row.statement.as_str().to_owned(),
+        purpose: wire_requirement_purpose(row.purpose),
+        questions: wire_question_state(row.questions),
+        actors: wire_named_elements(row.actors),
+        businesses: wire_named_elements(row.businesses),
+        epics: [WireDetailNamed { id: e.id.as_str().to_owned(), name: e.name.as_str().to_owned() } for e in row.epics],
+        unfinishedTasks: row.unfinished_tasks.to_u64(),
+        due,
+        near: row.proximity == .Near,
+        lacksEvidence: row.evidence == .Lacking,
+        rank,
+        sources: [wire_requirement_source(s) for s in row.sources],
+        questionTitles: [t.as_str().to_owned() for t in row.question_titles],
+    }
+}
+
+priv fn wire_requirement_purpose(purpose: maat.workspace.RequirementPurpose) -> WireRequirementPurpose {
+    match purpose {
+        .Serves(upper) => WireRequirementPurpose { kind: "serves", id: .Some(upper.as_str().to_owned()) },
+        .Topmost => WireRequirementPurpose { kind: "topmost", id: .None },
+        .Unset => WireRequirementPurpose { kind: "unset", id: .None },
+    }
+}
+
+priv fn wire_question_state(state: maat.workspace.QuestionState) -> WireQuestionState {
+    match state {
+        .Unsettled { open, total } => WireQuestionState { state: "open", open: open.to_u64(), total: total.to_u64() },
+        .Settled { total } => WireQuestionState { state: "settled", open: 0, total: total.to_u64() },
+        .Unasked => WireQuestionState { state: "none", open: 0, total: 0 },
+    }
+}
+
+priv fn wire_named_elements(elements: Vec<maat.workspace.DetailElement>) -> Vec<WireDetailNamed> {
+    [WireDetailNamed { id: e.id.as_str().to_owned(), name: e.name.as_str().to_owned() } for e in elements]
+}
+
+priv fn wire_requirement_source(source: maat.workspace.InfoSource) -> WireRequirementSource {
+    let id: Option<str> = .None
+    if source is .Undefined(missing) { id = .Some(missing.as_str().to_owned()) }
+    WireRequirementSource { id, name: list_source(source) }
+}
+
+priv fn requirement_actors_reply(query: str) -> http.Response
+    needs { maat.app.ModelStore, maat.app.HistoryStore, maat.app.Timekeeper, std.sys.Clock }
+    fails { Refusal }
+{
+    let id = requirement_actors_target(query)?
+    let loaded = try current()
+    match move loaded {
+        .Ok(snapshot) => json_reply(200, std.json.encode(wire_requirement_actors(snapshot.workspace().to_owned(), id)?)),
+        .Err(error) => fail app_refusal(error),
+    }
+}
+
+priv fn requirement_actors_target(query: str) -> maat.core.RequirementId fails { Refusal } {
+    let id = ""
+    let .Some(pairs) = query_pairs(query) else { fail bad_detail() }
+    for pair in pairs {
+        if pair.0 != "id" { fail bad_detail() }
+        id = pair.1.clone()
+    }
+    maat.core.RequirementId.parse(id) catch { _invalid => fail bad_detail() }
+}
+
+priv fn wire_requirement_actors(
+    workspace: maat.workspace.Workspace,
+    id: maat.core.RequirementId,
+) -> WireRequirementActors fails { Refusal } {
+    // 導出経路の関数は存在しない要求にも空を返すので、存在の判定は詳細の関数に任せる
+    let sought = try workspace.record_detail(.Requirement(id.clone()))
+    if move sought is .Err(failure) { fail detail_refusal(failure) }
+    WireRequirementActors {
+        actors: [wire_requirement_actor(d) for d in workspace.requirement_actor_paths(id)],
+    }
+}
+
+priv fn wire_requirement_actor(derivation: maat.workspace.ActorDerivation) -> WireRequirementActor {
+    WireRequirementActor {
+        id: derivation.actor.id.as_str().to_owned(),
+        name: derivation.actor.name.as_str().to_owned(),
+        paths: [wire_actor_path(p) for p in derivation.paths],
+    }
+}
+
+priv fn wire_actor_path(path: maat.workspace.ActorPath) -> WireActorPath {
+    WireActorPath {
+        question: WireDetailNamed { id: path.question.as_str().to_owned(), name: path.question_title.as_str().to_owned() },
+        option: WireDetailNamed { id: path.option.as_str().to_owned(), name: path.option_label.as_str().to_owned() },
+        usecase: WireDetailNamed { id: path.usecase.as_str().to_owned(), name: path.usecase_name.as_str().to_owned() },
+        step: WireDetailNamed { id: path.step.as_str().to_owned(), name: path.step_name.as_str().to_owned() },
+    }
+}
