@@ -1,0 +1,184 @@
+namespace maat.workspace
+
+@derive(Copy, std.Eq, std.Show)
+pub enum InfoListKind {
+    Requirements,
+    Stakeholders,
+    EventsAndTimers,
+    ExternalSystems,
+    ConditionsAndVariations,
+    Businesses,
+}
+
+@derive(std.Eq, std.Show)
+pub enum InfoGroupKind {
+    All,
+    Members { group: maat.core.ElementRef, name: maat.core.DisplayName },
+    Actors,
+    Externals,
+    Events,
+    Timers,
+    Conditions,
+    Variations,
+    LooseBucs,
+    LooseSteps,
+}
+
+@derive(std.Eq, std.Show)
+pub enum InfoSource {
+    Defined(maat.core.DisplayName),
+    Undefined(maat.core.ElementRef),
+}
+
+@derive(std.Eq, std.Show)
+pub enum InfoNote {
+    Unrecorded,
+    Sources(Vec<InfoSource>),
+    Description(maat.core.Prose),
+    Values(Vec<maat.rdra.VariationValue>),
+}
+
+@derive(std.Eq, std.Show)
+pub struct InfoRow {
+    pub reference: RecordRef
+    pub kind: RecordKind
+    pub title: Title
+    pub note: InfoNote
+    pub children: Vec<InfoRow>
+}
+
+@derive(std.Eq, std.Show)
+pub struct InfoGroup {
+    pub kind: InfoGroupKind
+    pub rows: Vec<InfoRow>
+}
+
+pub fn Workspace.info_list(workspace: Workspace, list: InfoListKind) -> Vec<InfoGroup> {
+    let groups: Vec<InfoGroup> = match list {
+        .Requirements => [list_group(.All, requirement_rows(workspace))],
+        .Stakeholders => stakeholder_groups(workspace),
+        .EventsAndTimers => [
+            list_group(.Events, plain_rows(list_elements(workspace, .Event))),
+            list_group(.Timers, plain_rows(list_elements(workspace, .Timer))),
+        ],
+        .ExternalSystems => [list_group(.All, described_rows(list_elements(workspace, .External)))],
+        .ConditionsAndVariations => [
+            list_group(.Conditions, plain_rows(list_elements(workspace, .Condition))),
+            list_group(.Variations, valued_rows(list_elements(workspace, .Variation))),
+        ],
+        .Businesses => business_groups(workspace),
+    }
+    [group.clone() for group in groups if !group.rows.is_empty()]
+}
+
+priv fn list_group(move kind: InfoGroupKind, move rows: Vec<InfoRow>) -> InfoGroup { InfoGroup { kind, rows } }
+
+priv fn element_row(element: maat.rdra.Element, move note: InfoNote, move children: Vec<InfoRow>) -> InfoRow {
+    InfoRow {
+        reference: .Element(element.id().to_owned()),
+        kind: .Element(element.kind()),
+        title: .Name(element.name().to_owned()),
+        note,
+        children,
+    }
+}
+
+priv fn plain_rows(elements: Vec<maat.rdra.Element>) -> Vec<InfoRow> { [element_row(e, .Unrecorded, []) for e in elements] }
+
+priv fn described_rows(elements: Vec<maat.rdra.Element>) -> Vec<InfoRow> { [element_row(e, description_note(e), []) for e in elements] }
+
+priv fn valued_rows(elements: Vec<maat.rdra.Element>) -> Vec<InfoRow> { [element_row(e, values_note(e), []) for e in elements] }
+
+priv fn description_note(element: maat.rdra.Element) -> InfoNote {
+    if element.description() is .Some(text) { return .Description(text.clone()) }
+    .Unrecorded
+}
+
+priv fn values_note(element: maat.rdra.Element) -> InfoNote {
+    let .Variation(values) = element.body() else { return .Unrecorded }
+    if values.items().is_empty() { return .Unrecorded }
+    .Values(values.items().to_owned())
+}
+
+priv fn list_elements(workspace: Workspace, kind: maat.rdra.ElementKind) -> Vec<maat.rdra.Element> {
+    [node.element().to_owned() for node in workspace.elements.nodes() if node.element().kind() == kind]
+}
+
+priv fn loose_elements(workspace: Workspace, kind: maat.rdra.ElementKind) -> Vec<maat.rdra.Element> {
+    [e.clone() for e in list_elements(workspace, kind) if workspace.elements.container(e.id(), kind).is_none()]
+}
+
+// 未定義の参照は詳細を開けないので行にせず、不整合の一覧に任せる
+priv fn contained_elements(workspace: Workspace, parent: maat.core.ElementRef) -> Vec<maat.rdra.Element> {
+    let found: Vec<maat.rdra.Element> = []
+    for node in workspace.elements.nodes() {
+        if node.element().id() != parent { continue }
+        for link in node.links() {
+            let .Contain { child, .. } = link else { continue }
+            if workspace.elements.resolve(child) is .Some(element) { found.push(element.clone()) }
+        }
+    }
+    found
+}
+
+priv fn requirement_rows(workspace: Workspace) -> Vec<InfoRow> {
+    let rows: Vec<InfoRow> = []
+    for requirement in workspace.decisions.requirements() {
+        rows.push(InfoRow {
+            reference: .Requirement(requirement.id().to_owned()),
+            kind: .Requirement,
+            title: .Statement(requirement.statement().to_owned()),
+            note: sources_note(workspace, requirement.sources().to_owned()),
+            children: [],
+        })
+    }
+    rows
+}
+
+priv fn sources_note(workspace: Workspace, ids: Vec<maat.core.ElementRef>) -> InfoNote {
+    if ids.is_empty() { return .Unrecorded }
+    .Sources([info_source(workspace, id) for id in ids])
+}
+
+priv fn info_source(workspace: Workspace, id: maat.core.ElementRef) -> InfoSource {
+    if workspace.elements.resolve(id) is .Some(element) { return .Defined(element.name().to_owned()) }
+    .Undefined(id.clone())
+}
+
+priv fn stakeholder_groups(workspace: Workspace) -> Vec<InfoGroup> {
+    let groups: Vec<InfoGroup> = []
+    for node in workspace.elements.nodes() {
+        let element = node.element()
+        if element.kind() != .ActorGroup && element.kind() != .ExternalGroup { continue }
+        let kind: InfoGroupKind = .Members { group: element.id().to_owned(), name: element.name().to_owned() }
+        groups.push(list_group(kind, plain_rows(contained_elements(workspace, element.id()))))
+    }
+    groups.push(list_group(.Actors, plain_rows(loose_elements(workspace, .Actor))))
+    groups.push(list_group(.Externals, plain_rows(loose_elements(workspace, .External))))
+    groups
+}
+
+priv fn business_groups(workspace: Workspace) -> Vec<InfoGroup> {
+    let businesses: Vec<InfoRow> = []
+    for business in list_elements(workspace, .Business) {
+        let bucs = [buc_row(workspace, buc) for buc in contained_elements(workspace, business.id())]
+        businesses.push(element_row(business, .Unrecorded, bucs))
+    }
+    let loose_steps: Vec<maat.rdra.Element> = []
+    for node in workspace.elements.nodes() {
+        let element = node.element()
+        let kind = element.kind()
+        if kind != .Activity && kind != .Scene { continue }
+        if workspace.elements.container(element.id(), kind).is_none() { loose_steps.push(element.to_owned()) }
+    }
+    [
+        list_group(.All, businesses),
+        list_group(.LooseBucs, [buc_row(workspace, buc) for buc in loose_elements(workspace, .Buc)]),
+        list_group(.LooseSteps, plain_rows(loose_steps)),
+    ]
+}
+
+// 業務フローの図と同じく、BUC に書いた順に並べる
+priv fn buc_row(workspace: Workspace, buc: maat.rdra.Element) -> InfoRow {
+    element_row(buc, .Unrecorded, plain_rows(contained_elements(workspace, buc.id())))
+}
