@@ -1,0 +1,256 @@
+namespace maat.spec.search
+
+priv const DECISIONS: str = """
+requirement extend "会員は延長したい" {
+  from member
+}
+
+constraint shelf-rule "取り置きは1週間までにする" {
+  kind internal-rule
+  source "架空の規程" section "第1条"
+  level must
+  verified
+  applies-requirement extend
+}
+
+question hold "取り置き棚の扱いを決めるか" {
+  requirement extend
+  criterion space "棚の空き"
+  option keep "今のＬＯＡＮ運用を続ける" {
+    affects loan
+    assess space "Shelf が不足する"
+  }
+  assumption busy "連休は予約が増える" unverified
+  evidence count "棚は満杯だった" { supports keep }
+}
+
+question hold-term "期間を決めるか" {
+  requirement extend
+  option week "1週間にする" { affects loan }
+}
+
+parked shelf-later "棚の増設" {
+  phase design
+  taken hold
+}
+"""
+
+priv const ELEMENTS: str = """
+method rdra
+
+actor member "会員"
+
+information loan "貸出"
+"""
+
+priv const PLAN: str = """
+plan
+
+sprint first "最初の期間" {
+  start 2027-01-04
+  end 2027-01-15
+}
+
+task measure "棚を測る" {
+  sprint first
+}
+"""
+
+priv const FIGURES: str = """
+figures
+
+blueprint counter "窓口の流れ" {
+  compare hold
+  stage apply "申し込み"
+  item ask "申し出る" {
+    stage apply
+    layer customer
+    guess
+  }
+  variant keep {
+    drop ask
+  }
+}
+"""
+
+priv fn workspace() -> maat.workspace.Workspace fails { maat.workspace.SourceFault } {
+    let sources = maat.history.Sources.new(
+        maat.dsl.lexer.Source.from_str(DECISIONS),
+        maat.dsl.lexer.Source.from_str(ELEMENTS),
+        maat.dsl.lexer.Source.from_str(PLAN),
+        maat.dsl.lexer.Source.from_str(FIGURES),
+    )
+    let manuscript = maat.workspace.Manuscript.read(sources)?
+    manuscript.workspace().to_owned()
+}
+
+priv fn name_of(reference: maat.workspace.RecordRef) -> str {
+    match reference {
+        .Requirement(id) => "requirement ${id.as_str()}",
+        .Constraint(id) => "constraint ${id.as_str()}",
+        .Question(id) => "question ${id.as_str()}",
+        .Parked(id) => "parked ${id.as_str()}",
+        .Figure(id) => "figure ${id.as_str()}",
+        .Theme(id) => "theme ${id.as_str()}",
+        .Epic(id) => "epic ${id.as_str()}",
+        .Milestone(id) => "milestone ${id.as_str()}",
+        .Sprint(id) => "sprint ${id.as_str()}",
+        .Task(id) => "task ${id.as_str()}",
+        .Element(id) => "element ${id.as_str()}",
+    }
+}
+
+priv fn searched(query: str) -> Vec<(str, maat.workspace.MatchedField)> fails {
+    maat.workspace.SourceFault,
+    maat.workspace.UnknownOrigin,
+    maat.core.BlankText,
+} {
+    let search = maat.workspace.Search { query: .Some(maat.core.Prose.parse(query)?), kind: .None, linked_to: .None }
+    let found: Vec<(str, maat.workspace.MatchedField)> = []
+    for hit in workspace()?.find(search, [])? {
+        for reason in hit.reasons {
+            if reason is .Matched(field) { found.push((name_of(hit.record.reference), field)) }
+        }
+    }
+    found
+}
+
+priv fn linked(origin: str) -> Vec<(str, maat.workspace.Bond)> fails {
+    maat.workspace.SourceFault,
+    maat.workspace.UnknownOrigin,
+    maat.core.InvalidSlug,
+} {
+    let search = maat.workspace.Search { query: .None, kind: .None, linked_to: .Some(maat.core.Slug.parse(origin)?) }
+    let found: Vec<(str, maat.workspace.Bond)> = []
+    for hit in workspace()?.find(search, [])? {
+        for reason in hit.reasons {
+            if reason is .Linked(bond) { found.push((name_of(hit.record.reference), bond)) }
+        }
+    }
+    found
+}
+
+test "a query ignores the width and the case of letters and digits" {
+    for query in ["loan運用", "ＬＯＡＮ運用", "Loan運用"] {
+        assert searched(query)? == [("question hold", maat.workspace.MatchedField.Body)]
+    }
+    assert searched("１週間")? == searched("1週間")?
+    assert searched("1週間")?.len() == 2
+    assert searched("ＳＨＥＬＦ　不足")? == [("question hold", maat.workspace.MatchedField.Body)]
+}
+
+test "every word of a query has to appear" {
+    assert searched("連休 満杯")? == [("question hold", maat.workspace.MatchedField.Body)]
+    assert searched("連休 期間を")?.is_empty()
+    assert searched("該当しない語")?.is_empty()
+}
+
+test "matches on the identifier come before the title and the body, in the order of the model" {
+    assert searched("hold")? == [
+        ("question hold", maat.workspace.MatchedField.Id),
+        ("question hold-term", .Id),
+        ("parked shelf-later", .Body),
+        ("figure counter", .Body),
+    ]
+    assert searched("棚")? == [
+        ("question hold", maat.workspace.MatchedField.Title),
+        ("parked shelf-later", .Title),
+        ("task measure", .Title),
+    ]
+}
+
+test "options, assessments, assumptions and evidence are searched" {
+    for query in ["今の", "不足する", "予約が増える", "満杯"] {
+        assert searched(query)? == [("question hold", maat.workspace.MatchedField.Body)]
+    }
+}
+
+test "the kind and the link narrow a query together" {
+    let search = maat.workspace.Search {
+        query: .Some(maat.core.Prose.parse("棚")?),
+        kind: .Some(.Only(.Task)),
+        linked_to: .Some(maat.core.Slug.parse("first")?),
+    }
+    let found = workspace()?.find(search, [])?
+    assert found.len() == 1
+    assert name_of(found[0].record.reference) == "task measure"
+    let other = maat.workspace.Search { query: search.query.clone(), kind: .Some(.Element), linked_to: .None }
+    assert workspace()?.find(other, [])?.is_empty()
+    let unknown = maat.workspace.Search { query: .None, kind: .None, linked_to: .Some(maat.core.Slug.parse("nobody")?) }
+    assert (try workspace()?.find(unknown, [])).is_err()
+}
+
+test "links are followed in both directions" {
+    let question = linked("hold")?
+    for expected in [
+        ("requirement extend", maat.workspace.Bond.QuestionRequirement),
+        ("constraint shelf-rule", .AppliedConstraint),
+        ("element loan", .Affects),
+        ("figure counter", .ComparisonFigure),
+        ("parked shelf-later", .TakenParked),
+    ] {
+        assert question.contains(expected)
+    }
+    for (origin, bond) in [
+        ("extend", maat.workspace.Bond.QuestionRequirement),
+        ("shelf-rule", .AppliedConstraint),
+        ("loan", .Affects),
+        ("counter", .ComparisonFigure),
+        ("shelf-later", .TakenParked),
+    ] {
+        assert linked(origin)?.contains(("question hold", bond))
+    }
+    assert linked("extend")?.contains(("constraint shelf-rule", .ConstraintTarget))
+    assert linked("shelf-rule")?.contains(("requirement extend", .ConstraintTarget))
+    assert linked("first")? == [("task measure", maat.workspace.Bond.Sprint)]
+    assert linked("measure")? == [("sprint first", maat.workspace.Bond.Sprint)]
+}
+
+test "reading selects items and tells which identifiers are missing" {
+    let .Some(selection) = maat.workspace.Selection.of([
+        maat.core.Slug.parse("hold")?,
+        maat.core.Slug.parse("nobody")?,
+        maat.core.Slug.parse("nobody")?,
+    ]) else {
+        assert false
+        return
+    }
+    let selected = workspace()?.select(selection)
+    assert selected.records.len() == 1
+    assert selected.records[0].body.as_str().starts_with("question hold ")
+    assert selected.missing == [maat.core.Slug.parse("nobody")?]
+    assert maat.workspace.Selection.of([]).is_none()
+}
+
+test "a notice is found by the words it says and the items it names" {
+    let notice = maat.workspace.Notice.attention(
+        .DecisionWithoutWork(maat.core.QuestionId.parse("hold")?),
+        maat.core.Prose.parse("論点 hold は決定済みです")?,
+    )
+    let named = maat.workspace.Search { query: .Some(maat.core.Prose.parse("決定済み")?), kind: .None, linked_to: .Some(maat.core.Slug.parse("hold")?) }
+    let found = workspace()?.noted(named, [notice.clone()])
+    assert found.len() == 1 && found[0].subjects.len() == 1
+    assert name_of(found[0].subjects[0].reference) == "question hold"
+    let other = maat.workspace.Search { query: .None, kind: .None, linked_to: .Some(maat.core.Slug.parse("loan")?) }
+    assert workspace()?.noted(other, [notice]).is_empty()
+}
+
+test "an identifier that only a notice names is known when notices are searched" {
+    let notice = maat.workspace.Notice.inconsistency(
+        .Elements(.Undefined {
+            source: maat.core.ElementRef.parse("loan")?,
+            target: maat.core.ElementRef.parse("my-page")?,
+        }),
+        maat.core.Prose.parse("loan が参照する my-page は定義されていません")?,
+    )
+    let search = maat.workspace.Search {
+        query: .None,
+        kind: .Some(.Notice(.Inconsistency)),
+        linked_to: .Some(maat.core.Slug.parse("my-page")?),
+    }
+    assert workspace()?.find(search, [notice.clone()])?.is_empty()
+    assert workspace()?.noted(search, [notice.clone()]).len() == 1
+    assert (try workspace()?.find(search, [])).is_err()
+    let items = maat.workspace.Search { query: .None, kind: .None, linked_to: search.linked_to.clone() }
+    assert (try workspace()?.find(items, [notice])).is_err()
+}

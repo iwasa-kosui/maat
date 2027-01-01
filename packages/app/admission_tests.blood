@@ -1,0 +1,139 @@
+namespace maat.app.spec
+
+priv fn kept_id() -> maat.core.ConstraintId fails { maat.core.InvalidId } { maat.core.ConstraintId.parse("keep")? }
+
+priv fn kept_rule() -> maat.core.ConstraintContent fails { maat.core.InvalidId, maat.core.BlankText, maat.core.Violation } {
+    let citation = maat.core.Citation.new(label("架空の条例")?, label("第1条")?, .None)
+    maat.core.ConstraintContent.new(kept_id()?, prose("記録を保存する")?, .Law, citation, .Must, [], [requirement_id()?])?
+}
+
+priv fn judged_as(move verdict: maat.core.Verdict) -> maat.workspace.Operation fails { maat.core.InvalidId } {
+    .SetCompliance { question: question_id()?, alternative: option_id()?, compliance: maat.core.Compliance.new(kept_id()?, verdict) }
+}
+
+priv fn refused_with(reason: str) -> str {
+    "operations の 1 番目（1始まり）の操作が拒否されました。理由: $reason。変更セット全体を適用していません。直して全ての操作を送り直してください。"
+}
+
+test "the agent is told which constraint to judge or which option it violates" {
+    provide { Probe.Memory, maat.app.AgentDesk.Live, Stage.Memory } {
+        let _ = maat.app.apply_change_set(at_version(0), setup()?)?
+        let _ = maat.app.edit_constraints(at_version(1), .Add(kept_rule()?))?
+        let _ = maat.app.edit_constraints(at_version(2), .Verify(kept_id()?))?
+        let drafting = draft_operation(question_id()?, .Unheard)?
+        let unjudged = maat.app.session_call(proposed([drafting.clone()], 3)?)
+        assert unjudged.failed
+        assert unjudged.text == refused_with("論点 scope の選択肢 reject は確認済みの制約への適合が未判定のため、決定案にできません。set_compliance を draft_decision より前に置いて送り直してください。制約 keep「記録を保存する」は強さが必須、出典が 架空の条例 第1条 です")
+        let excluded = maat.app.session_call(proposed([judged_as(.Violates(prose("残さない")?))?, drafting.clone()], 3)?)
+        assert excluded.failed
+        assert excluded.text.contains("選択肢 reject は確認済みの制約 keep「記録を保存する」に違反するため、決定案にも決定にもできません。出典は 架空の条例 第1条 です")
+        let fitting = maat.app.session_call(proposed([judged_as(.Satisfies(.None))?, drafting], 3)?)
+        assert !fitting.failed
+        assert !fitting.text.contains("未判定の制約があります")
+    }
+}
+
+test "an applied draft reports the constraints still to be judged" {
+    provide { Probe.Memory, maat.app.AgentDesk.Live, Stage.Memory } {
+        let _ = maat.app.apply_change_set(at_version(0), setup()?)?
+        let drafting = draft_operation(question_id()?, .Unheard)?
+        let applied = maat.app.session_call(proposed([.AddConstraint(kept_rule()?), drafting], 1)?)
+        assert !applied.failed
+        assert applied.text.contains("変更を適用しました。版は 2 です。\n未判定の制約があります。対象は論点 scope の決定案の選択肢 reject です。制約 keep「記録を保存する」は強さが必須、出典が 架空の条例 第1条 です。")
+    }
+}
+
+test "the agent is told which item holds a name or an identifier" {
+    provide { Probe.Memory, maat.app.AgentDesk.Live, Stage.Memory } {
+        let _ = maat.app.apply_change_set(at_version(0), setup()?)?
+        let other = maat.rdra.Element.new(maat.core.ElementRef.parse("patron")?, label("会 員")?, .None, .Actor)
+        let named = maat.app.session_call(proposed([.AddElement(other)], 1)?)
+        assert named.failed
+        assert named.text == refused_with("既存の actor の要素 member「会員」と名称が重複します。既存の項目を使うか、別のものであれば区別できる名称にしてください")
+        let repeated = maat.app.session_call(proposed([.AddElement(actor("利用者")?)], 1)?)
+        assert repeated.failed
+        assert repeated.text == refused_with("要素 member は既に存在します。同じ ID の既存の項目は actor の要素 member「会員」です")
+    }
+}
+
+priv fn patron(id: str, name: str) -> maat.workspace.Operation fails { maat.core.InvalidId, maat.core.BlankText } {
+    .AddElement(maat.rdra.Element.new(maat.core.ElementRef.parse(id)?, label(name)?, .None, .Actor))
+}
+
+priv fn asking_again(id: str, title: str) -> maat.core.Question fails {
+    maat.core.InvalidId,
+    maat.core.BlankText,
+    maat.core.Violation,
+} {
+    let offered = maat.core.Alternative.new(option_id()?, label("認めない")?, [], [])?
+    maat.core.Question.new(maat.core.QuestionId.parse(id)?, label(title)?, requirement_id()?, [], [offered], [], [])?
+}
+
+test "every duplicate of one change set is told in one refusal" {
+    provide { Probe.Memory, maat.app.AgentDesk.Live, Stage.Memory } {
+        let _ = maat.app.apply_change_set(at_version(0), setup()?)?
+        let again = maat.core.Requirement.new(maat.core.RequirementId.parse("extend-again")?, prose("会員は延長したい")?, [])?
+        let refused = maat.app.session_call(proposed([
+            patron("patron", "会員")?,
+            .AddRequirement(again),
+            .AddElement(actor("利用者")?),
+            .AddQuestion(asking_again("again", "延長を認めるか")?),
+            patron("guest", "会 員")?,
+        ], 1)?)
+        assert refused.failed
+        for expected in [
+            "operations の 1 番目（1始まり）の操作が拒否されました",
+            "2 番目の操作も拒否されました。理由: 既存の 要求 extend",
+            "3 番目の操作も拒否されました。理由: 要素 member は既に存在します",
+            "4 番目の操作も拒否されました。理由: 既存の 論点 scope",
+            "5 番目の操作も拒否されました。理由: 既存の actor の要素 member",
+        ] {
+            assert refused.text.contains(expected)
+        }
+    }
+}
+
+test "a long list of refusals is cut and says how many are left" {
+    provide { Probe.Memory, maat.app.AgentDesk.Live, Stage.Memory } {
+        let _ = maat.app.apply_change_set(at_version(0), setup()?)?
+        let operations: Vec<maat.workspace.Operation> = []
+        for i in 0..14u64 { operations.push(patron("patron-$i", "会員")?) }
+        let refused = maat.app.session_call(proposed(operations, 1)?)
+        assert refused.text.contains("10 番目の操作も拒否されました")
+        assert !refused.text.contains("11 番目の操作も拒否されました")
+        assert refused.text.contains("ほかに 4 件の拒否があります")
+    }
+}
+
+test "every unjudged draft of one change set is told in one refusal" {
+    provide { Probe.Memory, maat.app.AgentDesk.Live, Stage.Memory } {
+        let _ = maat.app.apply_change_set(at_version(0), setup()?)?
+        let _ = maat.app.edit_constraints(at_version(1), .Add(kept_rule()?))?
+        let _ = maat.app.edit_constraints(at_version(2), .Verify(kept_id()?))?
+        let second = maat.core.QuestionId.parse("second")?
+        let refused = maat.app.session_call(proposed([
+            draft_operation(question_id()?, .Unheard)?,
+            .AddQuestion(asking_again("second", "上限を何冊にするか")?),
+            draft_operation(second, .Unheard)?,
+        ], 3)?)
+        assert refused.failed
+        assert refused.text.contains("論点 scope の選択肢 reject")
+        assert refused.text.contains("論点 second の選択肢 reject")
+    }
+}
+
+test "the agent is told to keep or record again a judgement it took away" {
+    provide { Probe.Memory, maat.app.AgentDesk.Live, Stage.Memory } {
+        let _ = maat.app.apply_change_set(at_version(0), setup()?)?
+        let _ = maat.app.edit_constraints(at_version(1), .Add(kept_rule()?))?
+        let _ = maat.app.edit_constraints(at_version(2), .Verify(kept_id()?))?
+        let _ = maat.app.apply_change_set(at_version(3), change([
+            judged_as(.Satisfies(.None))?,
+            draft_operation(question_id()?, .Unheard)?,
+        ])?)?
+        let removal: maat.workspace.Operation = .RemoveCompliance { question: question_id()?, alternative: option_id()?, constraint: kept_id()? }
+        let refused = maat.app.session_call(proposed([removal], 4)?)
+        assert refused.failed
+        assert refused.text == refused_with("論点 scope の決定案の選択肢 reject は、この変更で確認済みの制約への適合が未判定になります。判定を残すか、set_compliance で記録し直してください。replace_option では compliances に判定を指定します。決定案を作り直す場合は、set_compliance を draft_decision より前に置きます。制約 keep「記録を保存する」は強さが必須、出典が 架空の条例 第1条 です")
+    }
+}
