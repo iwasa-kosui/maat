@@ -32,6 +32,7 @@ pub fn Figure.resolve(figure: Figure, option: Option<maat.core.OptionId>, offere
     if figure.comparison.is_none() { return untouched }
     if figure.content is .Dfd(dfd) { return resolved_dfd(figure, dfd, option, offered) }
     if figure.content is .Er(er) { return resolved_er(figure, er, option, offered) }
+    if figure.content is .Sequence(sequence) { return resolved_sequence(figure, sequence, option, offered) }
     let .Blueprint(blueprint) = figure.content else { return untouched }
     let shown = applied(blueprint, option)
     let compared: Vec<Blueprint> = [applied(blueprint, .Some(other.clone())) for other in offered]
@@ -265,6 +266,299 @@ priv fn applied_er(er: Er, option: Option<maat.core.OptionId>) -> Er {
         if !er.relations.any({ r => r.id == relation.id }) { relations.push(relation.clone()) }
     }
     Er { entities, relations, variants: [] }
+}
+
+priv fn resolved_sequence(
+    figure: Figure,
+    sequence: Sequence,
+    option: Option<maat.core.OptionId>,
+    offered: Vec<maat.core.OptionId>,
+) -> Resolved {
+    let shown = applied_sequence(sequence, option)
+    let compared: Vec<Sequence> = [applied_sequence(sequence, .Some(other.clone())) for other in offered]
+    let changed: Vec<FigureItemId> = []
+    for participant in shown.participants {
+        if compared.any({ other => !other.participants.any({ p => p.id == participant.id && p.name == participant.name }) }) {
+            changed.push(participant.id.clone())
+        }
+    }
+    let declared = declared_messages(sequence)
+    let order = [m.id.clone() for m in shown.messages]
+    let moved: Vec<FigureItemId> = []
+    for other in compared {
+        for id in displaced(declared, order, [m.id.clone() for m in other.messages]) { moved.push(id.clone()) }
+    }
+    for message in shown.messages {
+        let differs = compared.any({ other => !other.messages.any({ m => same_message(m, message) }) })
+        if differs || moved.contains(message.id) { changed.push(message.id.clone()) }
+    }
+    for frame in shown.frames {
+        if compared.any({ other => !other.frames.any({ f => same_frame(f, frame) }) }) { changed.push(frame.id.clone()) }
+    }
+    let absent = absent_from_sequence(shown, compared)
+    let ids = sequence_item_ids(shown)
+    Resolved { figure: narrowed(figure, ids, .Sequence(shown)), changed, rerouted: [], absent, rows: [] }
+}
+
+priv fn same_message(first: Message, second: Message) -> bool {
+    first.id == second.id && first.from == second.from && first.to == second.to && first.text == second.text
+        && first.kind == second.kind
+}
+
+priv fn same_frame(first: Frame, second: Frame) -> bool {
+    if first.id != second.id || first.kind() != second.kind() { return false }
+    let ours = first.branches()
+    let theirs = second.branches()
+    for i in 0..ours.len() {
+        if ours[i].condition != theirs[i].condition || ours[i].messages.len() != theirs[i].messages.len() { return false }
+        for id in ours[i].messages {
+            if !theirs[i].messages.contains(id) { return false }
+        }
+    }
+    true
+}
+
+pub fn Sequence.moved_messages(before: Sequence, after: Sequence) -> Vec<FigureItemId> {
+    let old = [m.id.clone() for m in before.messages]
+    displaced(old, [m.id.clone() for m in after.messages], old)
+}
+
+@derive(std.Eq, std.Show)
+pub enum Reordering {
+    Participants { option: Option<maat.core.OptionId>, participants: Vec<Participant> },
+    Messages { option: Option<maat.core.OptionId>, messages: Vec<Message> },
+}
+
+pub fn Sequence.reorderings(before: Sequence, after: Sequence) -> Vec<Reordering> {
+    let found: Vec<Reordering> = []
+    let seats = [p.id.clone() for p in before.participants]
+    let reseated = [p.id.clone() for p in after.participants]
+    if reordered_apart(seats, reseated, [], []) {
+        found.push(.Participants { option: .None, participants: after.participants.clone() })
+    }
+    if !Sequence.moved_messages(before, after).is_empty() {
+        found.push(.Messages { option: .None, messages: after.messages.clone() })
+    }
+    let sent = [m.id.clone() for m in before.messages]
+    let resent = [m.id.clone() for m in after.messages]
+    for option in sequence_options(before, after) {
+        let old = applied_sequence(before, .Some(option.clone()))
+        let new = applied_sequence(after, .Some(option.clone()))
+        if reordered_apart([p.id.clone() for p in old.participants], [p.id.clone() for p in new.participants], seats, reseated) {
+            found.push(.Participants { option: .Some(option.clone()), participants: new.participants.clone() })
+        }
+        if written_order(before, option) != written_order(after, option) { continue }
+        if reordered_apart([m.id.clone() for m in old.messages], [m.id.clone() for m in new.messages], sent, resent) {
+            found.push(.Messages { option: .Some(option.clone()), messages: new.messages.clone() })
+        }
+    }
+    found
+}
+
+priv fn sequence_options(before: Sequence, after: Sequence) -> Vec<maat.core.OptionId> {
+    let found: Vec<maat.core.OptionId> = [v.option.clone() for v in after.variants]
+    for variant in before.variants {
+        if !found.contains(variant.option) { found.push(variant.option.clone()) }
+    }
+    found
+}
+
+priv fn written_order(sequence: Sequence, option: maat.core.OptionId) -> Vec<FigureItemId> {
+    let found: Vec<FigureItemId> = []
+    for variant in sequence.variants {
+        if variant.option != option { continue }
+        for id in variant.order { found.push(id.clone()) }
+    }
+    found
+}
+
+priv fn reordered_apart(
+    old: Vec<FigureItemId>,
+    new: Vec<FigureItemId>,
+    body_old: Vec<FigureItemId>,
+    body_new: Vec<FigureItemId>,
+) -> bool {
+    old.any({ first =>
+        old.any({ second => swapped(old, new, first, second) && !swapped(body_old, body_new, first, second) })
+    })
+}
+
+priv fn swapped(old: Vec<FigureItemId>, new: Vec<FigureItemId>, first: FigureItemId, second: FigureItemId) -> bool {
+    old.contains(first) && old.contains(second) && new.contains(first) && new.contains(second)
+        && position(old, first) < position(old, second) && position(new, first) > position(new, second)
+}
+
+priv fn displaced(declared: Vec<FigureItemId>, shown: Vec<FigureItemId>, other: Vec<FigureItemId>) -> Vec<FigureItemId> {
+    let ours: Vec<FigureItemId> = [id.clone() for id in shown if other.contains(id)]
+    let theirs: Vec<FigureItemId> = [id.clone() for id in other if shown.contains(id)]
+    let ranks: Vec<u64> = [position(declared, id) for id in ours]
+    let at: Vec<u64> = [position(theirs, id) for id in ours]
+    let chains: Vec<Vec<u64>> = []
+    let kept: Vec<u64> = []
+    for i in 0..ours.len() {
+        let chain: Vec<u64> = []
+        for j in 0..i {
+            if at[j] < at[i] && preferred(chains[j], chain) { chain = chains[j].clone() }
+        }
+        chain.push(ranks[i])
+        chain.sort_by { a, b => a.cmp(b) }
+        if preferred(chain, kept) { kept = chain.clone() }
+        chains.push(chain)
+    }
+    [id.clone() for id in ours if !kept.contains(position(declared, id))]
+}
+
+priv fn preferred(candidate: Vec<u64>, current: Vec<u64>) -> bool {
+    if candidate.len() != current.len() { return candidate.len() > current.len() }
+    for i in 0..candidate.len() {
+        if candidate[i] != current[i] { return candidate[i] < current[i] }
+    }
+    false
+}
+
+priv fn position(ids: Vec<FigureItemId>, id: FigureItemId) -> u64 {
+    for i in 0..ids.len() {
+        if ids[i] == id { return i }
+    }
+    ids.len()
+}
+
+priv fn declared_messages(sequence: Sequence) -> Vec<FigureItemId> {
+    let found: Vec<FigureItemId> = [m.id.clone() for m in sequence.messages]
+    for variant in sequence.variants {
+        for message in variant.messages {
+            if !found.contains(message.id) { found.push(message.id.clone()) }
+        }
+    }
+    found
+}
+
+priv fn absent_from_sequence(shown: Sequence, compared: Vec<Sequence>) -> Vec<Absent> {
+    let listed = sequence_item_ids(shown)
+    let absent: Vec<Absent> = []
+    for other in compared {
+        for participant in other.participants {
+            if listed.contains(participant.id) { continue }
+            listed.push(participant.id.clone())
+            absent.push(Absent { id: participant.id.clone(), name: participant.name.clone() })
+        }
+        for message in other.messages {
+            if listed.contains(message.id) { continue }
+            listed.push(message.id.clone())
+            if message_name(other, message) is .Some(name) { absent.push(Absent { id: message.id.clone(), name: name.clone() }) }
+        }
+        for frame in other.frames {
+            if listed.contains(frame.id) { continue }
+            listed.push(frame.id.clone())
+            if frame_name(frame) is .Some(name) { absent.push(Absent { id: frame.id.clone(), name: name.clone() }) }
+        }
+    }
+    absent
+}
+
+priv fn message_name(sequence: Sequence, message: Message) -> Option<maat.core.DisplayName> {
+    let from = participant_name(sequence, message.from)
+    let to = participant_name(sequence, message.to)
+    (try maat.core.DisplayName.parse("${from}から${to}への「${message.text.as_str()}」")).ok()
+}
+
+priv fn participant_name(sequence: Sequence, id: FigureItemId) -> str {
+    for participant in sequence.participants {
+        if participant.id == id { return participant.name.as_str().to_owned() }
+    }
+    id.as_str().to_owned()
+}
+
+priv fn frame_name(frame: Frame) -> Option<maat.core.DisplayName> {
+    let branches = frame.branches()
+    (try maat.core.DisplayName.parse("「${branches[0].condition.as_str()}」の枠")).ok()
+}
+
+priv fn applied_sequence(sequence: Sequence, option: Option<maat.core.OptionId>) -> Sequence {
+    let drop: Vec<FigureItemId> = []
+    let participants_written: Vec<Participant> = []
+    let messages_written: Vec<Message> = []
+    let frames_written: Vec<Frame> = []
+    let order: Vec<FigureItemId> = []
+    for variant in sequence.variants {
+        if option != .Some(variant.option.clone()) { continue }
+        for id in variant.drop { drop.push(id.clone()) }
+        for participant in variant.participants { participants_written.push(participant.clone()) }
+        for message in variant.messages { messages_written.push(message.clone()) }
+        for frame in variant.frames { frames_written.push(frame.clone()) }
+        for id in variant.order { order.push(id.clone()) }
+    }
+    let participants: Vec<Participant> = []
+    for participant in sequence.participants {
+        if drop.contains(participant.id) { continue }
+        let kept = participant.clone()
+        for other in participants_written {
+            if other.id == participant.id { kept = other.clone() }
+        }
+        participants.push(kept)
+    }
+    for participant in participants_written {
+        if !sequence.participants.any({ p => p.id == participant.id }) { participants.push(participant.clone()) }
+    }
+    let messages: Vec<Message> = []
+    for message in sequence.messages {
+        if drop.contains(message.id) { continue }
+        if messages_written.any({ m => m.id == message.id }) {
+            for other in messages_written {
+                if other.id == message.id { messages.push(other.clone()) }
+            }
+        } else if !drop.contains(message.from) && !drop.contains(message.to) {
+            messages.push(message.clone())
+        }
+    }
+    for message in messages_written {
+        if !sequence.messages.any({ m => m.id == message.id }) { messages.push(message.clone()) }
+    }
+    let ordered = arranged(messages, order)
+    let ids = [m.id.clone() for m in ordered]
+    let frames: Vec<Frame> = []
+    for frame in sequence.frames {
+        if drop.contains(frame.id) { continue }
+        let kept = frame.clone()
+        for other in frames_written {
+            if other.id == frame.id { kept = other.clone() }
+        }
+        if framed(kept, ids) is .Some(found) { frames.push(found.clone()) }
+    }
+    for frame in frames_written {
+        if sequence.frames.any({ f => f.id == frame.id }) { continue }
+        if framed(frame, ids) is .Some(found) { frames.push(found.clone()) }
+    }
+    Sequence { participants, messages: ordered, frames, variants: [] }
+}
+
+priv fn arranged(messages: Vec<Message>, order: Vec<FigureItemId>) -> Vec<Message> {
+    let found: Vec<Message> = []
+    for id in order {
+        if found.any({ m => m.id == id }) { continue }
+        for message in messages {
+            if message.id == id { found.push(message.clone()) }
+        }
+    }
+    for message in messages {
+        if !order.contains(message.id) { found.push(message.clone()) }
+    }
+    found
+}
+
+priv fn framed(frame: Frame, order: Vec<FigureItemId>) -> Option<Frame> {
+    let shape: FrameShape = match frame.shape {
+        .Opt(branch) => .Opt(narrowed_branch(branch, order)),
+        .Loop(branch) => .Loop(narrowed_branch(branch, order)),
+        .Alt { first, otherwise } => .Alt { first: narrowed_branch(first, order), otherwise: narrowed_branch(otherwise, order) },
+    }
+    let kept = Frame { id: frame.id.clone(), shape, grounding: frame.grounding.clone() }
+    if kept.branches().all({ b => b.messages.is_empty() }) { return .None }
+    .Some(kept)
+}
+
+priv fn narrowed_branch(branch: Branch, order: Vec<FigureItemId>) -> Branch {
+    Branch { condition: branch.condition.clone(), messages: [id.clone() for id in order if branch.messages.contains(id)] }
 }
 
 priv fn shows_alike(blueprint: Blueprint, item: BlueprintItem) -> bool {

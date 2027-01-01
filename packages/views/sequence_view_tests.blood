@@ -1,0 +1,89 @@
+namespace maat.views
+
+priv const SEQUENCE_CORE: str = "requirement upload \"画像を登録したい\" {\n}\n\nquestion timing \"画像の検査をいつ実行するか\" {\n  requirement upload\n  option before \"登録の完了前\"\n  option after \"登録の完了後\"\n}\n"
+
+priv const SEQUENCE_FIGURE: str = "figures\nsequence inspect \"検査の順番\" {\n  compare timing\n  focus employee\n  participant employee \"社員\"\n  participant app \"アプリ\"\n  participant checker \"画像の検査\"\n  message m1 employee app \"画像を登録\" sync\n  message m2 app checker \"検査を依頼\" sync\n  message m3 checker app \"検査結果\" reply\n  message m4 app employee \"登録完了\" reply\n  frame f1 opt \"画像がある場合\" m2, m3\n  variant before {\n    participant audit \"監査ログ\"\n    message m5 app audit \"履歴を記録\" async\n  }\n  variant after {\n    drop f1\n    message m2 app checker \"検査を依頼\" async\n    message m3 checker app \"検査結果\" async\n    frame f2 loop \"画像の枚数だけ\" m2, m3\n    order m1, m4, m2, m3\n  }\n}\n"
+
+priv fn sequence_workspace(figures: str) -> maat.workspace.Workspace fails { maat.workspace.SourceFault } {
+    let sources = maat.history.Sources.new(
+        maat.dsl.lexer.Source.from_str(SEQUENCE_CORE),
+        maat.dsl.lexer.Source.from_str(""),
+        maat.dsl.lexer.Source.from_str(""),
+        maat.dsl.lexer.Source.from_str(figures),
+    )
+    let manuscript = maat.workspace.Manuscript.read(sources)?
+    manuscript.workspace().to_owned()
+}
+
+priv fn sequence_drawn(figures: str, option: Option<str>) -> FigureDrawing
+    fails { maat.workspace.SourceFault, maat.figure.InvalidFigureId, maat.core.InvalidId, maat.diagram.DiagramError, ViewError }
+{
+    let wanted: Option<maat.core.OptionId> = .None
+    if option is .Some(raw) { wanted = .Some(maat.core.OptionId.parse(raw)?) }
+    let prefix = maat.diagram.IdPrefix.new("figure")?
+    figure_drawing(sequence_workspace(figures)?, maat.figure.FigureId.parse("inspect")?, [], wanted, 732, prefix)?
+}
+
+test "a sequence diagram draws the chosen option in its order and highlights what varies" {
+    let before = sequence_drawn(SEQUENCE_FIGURE, .None)?
+    let .Some(comparison) = before.comparison else { assert false; return }
+    assert comparison.shown.as_str() == "before"
+    let svg = before.svg.text()
+    assert svg.contains("シーケンス図")
+    assert svg.contains("参加者: 社員（仮説）（注目）")
+    assert svg.contains("参加者: 監査ログ（仮説）（案によって変わる）")
+    assert svg.contains("メッセージ1番: 社員からアプリへの「画像を登録」（同期）（仮説）")
+    assert !svg.contains("「画像を登録」（同期）（仮説）（案によって変わる）")
+    assert svg.contains("メッセージ2番: アプリから画像の検査への「検査を依頼」（同期）（仮説）（案によって変わる）")
+    assert svg.contains("メッセージ4番: アプリから社員への「登録完了」（応答）（仮説）（案によって変わる）")
+    assert svg.contains("条件を満たす場合の枠")
+    assert svg.contains("class=\"mt-card-item mt-seq-participant\"")
+    assert svg.contains("class=\"mt-changed-pane")
+    assert svg.contains("class=\"mt-changed-flow")
+    assert before.absent == ["「画像の枚数だけ」の枠"]
+    let after = sequence_drawn(SEQUENCE_FIGURE, .Some("after"))?
+    let shown = after.svg.text()
+    assert shown.contains("メッセージ2番: アプリから社員への「登録完了」（応答）（仮説）（案によって変わる）")
+    assert shown.contains("メッセージ3番: アプリから画像の検査への「検査を依頼」（非同期）（仮説）（案によって変わる）")
+    assert shown.contains("繰り返しの枠")
+    assert !shown.contains("監査ログ")
+    assert after.absent == ["監査ログ", "アプリから監査ログへの「履歴を記録」", "「画像がある場合」の枠"]
+}
+
+test "a sequence diagram with an empty part of a branch written by hand is still drawn" {
+    let figures = "figures\nsequence inspect \"検査の順番\" {\n  compare timing\n  participant app \"アプリ\"\n  participant checker \"画像の検査\"\n  message m1 app checker \"検査を依頼\" sync\n  message m2 app checker \"再検査を依頼\" sync\n  frame f1 alt \"鮮明な場合\" m1 else \"不鮮明な場合\" m2\n  variant before {\n    drop m2\n  }\n}\n"
+    let drawn = sequence_drawn(figures, .Some("before"))?
+    assert drawn.svg.text().contains("条件「不鮮明な場合」のメッセージはなし")
+}
+
+test "the sizes the domain accepts match what a sequence diagram can draw" {
+    let limits: [(u64, u64, u64); 6] = [
+        (maat.diagram.MAX_SEQUENCE_PARTICIPANTS, 0, 0),
+        (maat.diagram.MAX_SEQUENCE_PARTICIPANTS + 1, 0, 0),
+        (2, maat.diagram.MAX_SEQUENCE_MESSAGES, 0),
+        (2, maat.diagram.MAX_SEQUENCE_MESSAGES + 1, 0),
+        (2, maat.diagram.MAX_SEQUENCE_FRAMES, maat.diagram.MAX_SEQUENCE_FRAMES),
+        (2, maat.diagram.MAX_SEQUENCE_FRAMES + 1, maat.diagram.MAX_SEQUENCE_FRAMES + 1),
+    ]
+    for i in 0..6 {
+        let (participants, messages, frames) = limits[i]
+        let drawable = i % 2 == 0
+        let text = "figures\nsequence inspect \"多い\" {\n"
+        for n in 0..participants { text.push("  participant p$n \"担当\"\n") }
+        for n in 0..messages { text.push("  message m$n p0 p1 \"依頼\" sync\n") }
+        for n in 0..frames { text.push("  frame f$n opt \"条件\" m$n\n") }
+        text.push("}\n")
+        let workspace = sequence_workspace(text)?
+        assert workspace.inconsistencies().is_empty() == drawable
+        let prefix = maat.diagram.IdPrefix.new("figure")?
+        let drawn = try figure_drawing(workspace, maat.figure.FigureId.parse("inspect")?, [], .None, 732, prefix)
+        assert drawn.is_ok() == drawable
+    }
+}
+
+test "the list of inconsistencies names a reply without its call" {
+    let figures = "figures\nsequence inspect \"検査の順番\" {\n  participant app \"アプリ\"\n  participant checker \"画像の検査\"\n  message m1 checker app \"検査結果\" reply\n}\n"
+    let .Listing(entries) = (inconsistencies(sequence_workspace(figures)?)?) else { assert false; return }
+    let details: Vec<str> = [e.detail.clone() for e in entries if e.title == "メッセージの定義に不整合がある図: 検査の順番"]
+    assert details == ["応答のメッセージ m1 に対応する同期の呼び出しがありません。より前に逆向きの同期のメッセージを指定してください"]
+}

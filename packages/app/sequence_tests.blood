@@ -1,0 +1,143 @@
+namespace maat.app
+
+priv const SEQ_APP_CORE: str = "requirement upload \"画像を登録したい\" {\n}\n\nquestion timing \"画像の検査をいつ実行しますか\" {\n  requirement upload\n  option before \"登録の完了前\"\n  option after \"登録の完了後\"\n  evidence log \"窓口の聞き取り\"\n}\n"
+
+priv const SEQ_APP_HEAD: str = "figures\n\nsequence inspect \"検査の順番\" {\n  compare timing\n"
+
+priv const SEQ_APP_BODY: str = "  participant employee \"社員\"\n  participant app \"アプリ\"\n  message m1 employee app \"画像を登録\" sync\n  message m2 app employee \"登録完了\" reply\n"
+
+priv fn seq_app_read(figures: str) -> maat.workspace.Manuscript fails { maat.workspace.SourceFault } {
+    let sources = maat.history.Sources.new(
+        maat.dsl.lexer.Source.from_str(SEQ_APP_CORE),
+        maat.dsl.lexer.Source.from_str(""),
+        maat.dsl.lexer.Source.from_str(""),
+        maat.dsl.lexer.Source.from_str(figures),
+    )
+    maat.workspace.Manuscript.read(sources)?
+}
+
+priv fn seq_app_workspace(figures: str) -> maat.workspace.Workspace fails { maat.workspace.SourceFault } {
+    let manuscript = seq_app_read(figures)?
+    manuscript.workspace().to_owned()
+}
+
+priv fn seq_app_figure(figures: str) -> maat.figure.Figure fails { maat.workspace.SourceFault, maat.figure.InvalidFigureId, NotFound } {
+    let workspace = seq_app_workspace(figures)?
+    let .Some(found) = workspace.figures().figure(maat.figure.FigureId.parse("inspect")?) else { fail NotFound {} }
+    found.clone()
+}
+
+priv fn seq_app_added(figures: str) -> Option<str>
+    fails { maat.workspace.SourceFault, maat.figure.InvalidFigureId, maat.workspace.ChangeSetRefusal, maat.core.BlankText, NotFound }
+{
+    let figure = seq_app_figure(figures)?
+    let reason = maat.core.Prose.parse("追加する")?
+    let change = maat.workspace.ChangeSet.new([.AddFigure(figure)], reason.clone(), reason)?
+    let core = seq_app_workspace("")?
+    let refusal = (try core.apply(change, maat.core.Timestamp.from_millis(1))).err()
+    let .Some(found) = refusal else { return .None }
+    let .Figures(violation) = found.fault else { fail NotFound {} }
+    .Some(figure_violation_text(violation))
+}
+
+priv fn seq_app_refused(figures: str) -> str fails { NotFound } {
+    let outcome = try seq_app_read(figures)
+    let .Some(fault) = outcome.err() else { fail NotFound {} }
+    let .Figures(violation) = fault.reason else { fail NotFound {} }
+    figure_violation_text(violation)
+}
+
+test "a broken order of messages and frames is refused when added and listed for a saved file" {
+    let cases: Vec<(str, str)> = [
+        (
+            "    order m2, m1\n",
+            "応答のメッセージ m2 に対応する同期の呼び出しがありません。より前の順番に、逆向きの sync のメッセージを指定してください",
+        ),
+        ("    order m1\n", "order にメッセージ m2 がありません。表示する全メッセージを1回ずつ指定してください"),
+        ("    order m1, m1, m2\n", "order にメッセージ m1 が複数回あります。1回だけ指定してください"),
+        ("    drop m2\n    order m1, m2\n", "order のメッセージ m2 は、この案に表示されません。order から外してください"),
+        (
+            "    message m3 app app \"保存\" async\n    frame f1 opt \"条件\" m1, m3\n",
+            "枠 f1 のメッセージが順番の上で連続していません。順番が連続するメッセージを指定してください",
+        ),
+        (
+            "    frame f1 opt \"条件\" m1, m2\n    frame f2 loop \"間\" m2\n",
+            "枠 f1 と枠 f2 が同じメッセージを含んでいます。枠は重ねず、入れ子にもしないでください",
+        ),
+        (
+            "    message m3 app app \"保存\" async\n    frame f1 alt \"条件\" m3 else \"別\" m2\n    drop m2\n",
+            "分岐の枠 f1 に、表示するメッセージがない区分があります。両方の区分にメッセージを指定してください",
+        ),
+        (
+            "    message m3 app app \"保存\" async\n    frame f1 alt \"条件\" m3 else \"別\" m2\n",
+            "分岐の枠 f1 の区分の順番が逆です。1つ目の区分のメッセージを、2つ目の区分のメッセージより前にしてください",
+        ),
+    ]
+    for (variant, fault) in cases {
+        let text = "$SEQ_APP_HEAD$SEQ_APP_BODY  variant after {\n$variant  }\n}\n"
+        if !variant.contains("    drop m2\n    order") && !variant.contains("else \"別\" m2\n    drop") {
+            let .Some(added) = seq_app_added(text)? else { assert false; return }
+            assert added == "図 inspect の選択肢 after の差分では、$fault"
+        }
+        let found = [inconsistency_text(i) for i in seq_app_workspace(text)?.inconsistencies()]
+        assert found.contains("図 inspect の選択肢 after では、$fault")
+    }
+    assert seq_app_added("$SEQ_APP_HEAD$SEQ_APP_BODY  variant after {\n    order m1, m2\n  }\n}\n")?.is_none()
+}
+
+test "references that a sequence diagram cannot resolve are explained" {
+    for (variant, expected) in [
+        ("    message m3 app ghost \"依頼\" async\n", "図 inspect の選択肢 after の差分では、メッセージ m3 の端 ghost がありません"),
+        ("    frame f1 opt \"条件\" ghost\n", "枠 f1 のメッセージ ghost がありません"),
+        ("    order ghost\n", "order のメッセージ ghost がありません"),
+        ("    drop ghost\n", "drop の ghost が本体にありません"),
+        ("    frame app opt \"条件\" m1\n", "識別子 app が参加者、メッセージ、枠のうち複数の種類に使われています"),
+        ("    message m3 app app \"応答\" reply\n", "メッセージ m3 は自身への応答です"),
+        ("    frame f1 opt \"条件\" m1, m1\n", "枠 f1 にメッセージ m1 が複数回指定されています"),
+    ] {
+        let text = seq_app_refused("$SEQ_APP_HEAD$SEQ_APP_BODY  variant after {\n$variant  }\n}\n")?
+        assert text.contains(expected)
+    }
+}
+
+test "a sequence diagram over the limits is reported" {
+    let cases: Vec<(u64, u64, u64, str)> = [
+        (9, 1, 0, "参加者は8件までです"),
+        (2, 31, 0, "メッセージは30件までです"),
+        (2, 9, 9, "枠は8件までです"),
+    ]
+    for (participants, messages, frames, expected) in cases {
+        let text = "figures\nsequence inspect \"順番\" {\n"
+        for i in 0..participants { text.push("  participant p$i \"参加者\"\n") }
+        for i in 0..messages { text.push("  message m$i p0 p1 \"内容\" async\n") }
+        for i in 0..frames { text.push("  frame f$i opt \"条件\" m$i\n") }
+        text.push("}\n")
+        let figure = seq_app_figure(text)?
+        assert (try figure.require_drawable()).is_err()
+        assert range_fault_text(figure.range_faults()[0]) == expected
+    }
+}
+
+test "an option that a sequence diagram compares cannot be removed" {
+    let workspace = seq_app_workspace("$SEQ_APP_HEAD$SEQ_APP_BODY  variant after {\n    order m1, m2\n  }\n}\n")?
+    let question = maat.core.QuestionId.parse("timing")?
+    let reason = maat.core.Prose.parse("整理")?
+    let remove: maat.workspace.Operation = .RemoveAlternative { question, alternative: maat.core.OptionId.parse("after")? }
+    let change = maat.workspace.ChangeSet.new([remove], reason.clone(), reason.clone())?
+    let .Some(refusal) = (try workspace.apply(change, maat.core.Timestamp.from_millis(1))).err() else { assert false; return }
+    let .Figures(violation) = refusal.fault else { assert false; return }
+    assert figure_violation_text(violation).contains("選択肢 after は図 inspect が参照しているため削除できません")
+}
+
+test "the instructions tell when to choose a sequence diagram and how to write it" {
+    let text = instructions()
+    for expected in [
+        "処理やメッセージのやり取りの順番、同期か非同期かを決める論点はシーケンス図にします",
+        "compare を指定できるのは blueprint と dfd と er と sequence と scenario だけです",
+        "sequence の差分で本体と同じ id の項目は全体を置き換えるので、変わらない内容と根拠も含めて全て書きます。枠の条件と含むメッセージも同じです",
+        "replace_sequence",
+        "sequence の差分で追加したメッセージは、order がない場合は末尾に置かれます。末尾以外に置く場合は、order に全てのメッセージを書きます",
+    ] {
+        assert text.contains(expected)
+    }
+}

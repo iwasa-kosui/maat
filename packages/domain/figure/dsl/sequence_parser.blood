@@ -1,0 +1,175 @@
+namespace maat.dsl.parser
+
+priv fn sequence_line(
+    mut cursor: Cursor,
+    mut notes: Vec<maat.dsl.Note<maat.figure.dsl.Anchor>>,
+    owner: maat.figure.FigureId,
+    mut lines: Lines,
+) fails { maat.dsl.lexer.SyntaxError } {
+    if at_word(cursor, "participant") {
+        lines.participants.push(sequence_participant(mut cursor, mut notes, owner, .None)?)
+    } else if at_word(cursor, "message") {
+        lines.messages.push(sequence_message(mut cursor, mut notes, owner, .None)?)
+    } else if at_word(cursor, "frame") {
+        lines.frames.push(sequence_frame(mut cursor, mut notes, owner, .None)?)
+    } else if at_word(cursor, "variant") {
+        lines.sequence_variants.push(sequence_variant(mut cursor, mut notes, owner)?)
+    } else {
+        fail unexpected(cursor, one_of(["focus", "elements", "requirements", "compare", "participant", "message", "frame", "variant", "}"]))
+    }
+}
+
+priv fn sequence_variant(
+    mut cursor: Cursor,
+    mut notes: Vec<maat.dsl.Note<maat.figure.dsl.Anchor>>,
+    owner: maat.figure.FigureId,
+) -> maat.figure.dsl.SequenceVariantBlock fails { maat.dsl.lexer.SyntaxError } {
+    let from = cursor.at
+    advance(mut cursor)
+    let option = option_id(mut cursor)?
+    open_brace(mut cursor)?
+    keep(mut notes, cursor, .VariantOpen(owner.clone(), option.value.clone()), from)
+    let block = maat.figure.dsl.SequenceVariantBlock { option, drop: [], participants: [], messages: [], frames: [], order: [] }
+    while !at_kind(cursor, .CloseBrace) {
+        let line = cursor.at
+        if block.drop.is_empty() && at_word(cursor, "drop") {
+            advance(mut cursor)
+            block.drop = item_list(mut cursor)?
+            keep(mut notes, cursor, .VariantDrop(owner.clone(), block.option.value.clone()), line)
+        } else if at_word(cursor, "participant") {
+            block.participants.push(sequence_participant(mut cursor, mut notes, owner, .Some(block.option.value.clone()))?)
+        } else if at_word(cursor, "message") {
+            block.messages.push(sequence_message(mut cursor, mut notes, owner, .Some(block.option.value.clone()))?)
+        } else if at_word(cursor, "frame") {
+            block.frames.push(sequence_frame(mut cursor, mut notes, owner, .Some(block.option.value.clone()))?)
+        } else if block.order.is_empty() && at_word(cursor, "order") {
+            advance(mut cursor)
+            block.order = item_list(mut cursor)?
+            keep(mut notes, cursor, .VariantOrder(owner.clone(), block.option.value.clone()), line)
+        } else {
+            fail unexpected(cursor, one_of(["drop", "participant", "message", "frame", "order", "}"]))
+        }
+    }
+    let close = cursor.at
+    close_brace(mut cursor, ["}"])?
+    keep(mut notes, cursor, .VariantClose(owner.clone(), block.option.value.clone()), close)
+    block
+}
+
+priv fn sequence_participant(
+    mut cursor: Cursor,
+    mut notes: Vec<maat.dsl.Note<maat.figure.dsl.Anchor>>,
+    owner: maat.figure.FigureId,
+    variant: Option<maat.core.OptionId>,
+) -> maat.figure.dsl.ParticipantBlock fails { maat.dsl.lexer.SyntaxError } {
+    let from = cursor.at
+    advance(mut cursor)
+    let id = item_id(mut cursor)?
+    let name = display_name(mut cursor)?
+    let braced = at_kind(cursor, .OpenBrace)
+    if braced { open_brace(mut cursor)? }
+    keep(mut notes, cursor, item_open(owner, variant, id.value), from)
+    let block = maat.figure.dsl.ParticipantBlock { id, name, grounding: .Guess }
+    if braced { block.grounding = sequence_grounding(mut cursor, mut notes, owner, variant, block.id.value)? }
+    block
+}
+
+priv fn sequence_message(
+    mut cursor: Cursor,
+    mut notes: Vec<maat.dsl.Note<maat.figure.dsl.Anchor>>,
+    owner: maat.figure.FigureId,
+    variant: Option<maat.core.OptionId>,
+) -> maat.figure.dsl.MessageBlock fails { maat.dsl.lexer.SyntaxError } {
+    let from = cursor.at
+    advance(mut cursor)
+    let id = item_id(mut cursor)?
+    let sender = item_id(mut cursor)?
+    let receiver = item_id(mut cursor)?
+    let text = display_name(mut cursor)?
+    let kind = sequence_message_kind(mut cursor)?
+    let braced = at_kind(cursor, .OpenBrace)
+    if braced { open_brace(mut cursor)? }
+    keep(mut notes, cursor, item_open(owner, variant, id.value), from)
+    let block = maat.figure.dsl.MessageBlock { id, from: sender, to: receiver, text, kind, grounding: .Guess }
+    if braced { block.grounding = sequence_grounding(mut cursor, mut notes, owner, variant, block.id.value)? }
+    block
+}
+
+priv fn sequence_message_kind(mut cursor: Cursor) -> maat.figure.MessageKind fails { maat.dsl.lexer.SyntaxError } {
+    for found in maat.figure.MessageKind.all() {
+        if !at_word(cursor, maat.figure.dsl.message_kind_word(found).as_str()) { continue }
+        advance(mut cursor)
+        return found
+    }
+    fail unexpected(cursor, one_of(["sync", "async", "reply"]))
+}
+
+priv fn sequence_frame(
+    mut cursor: Cursor,
+    mut notes: Vec<maat.dsl.Note<maat.figure.dsl.Anchor>>,
+    owner: maat.figure.FigureId,
+    variant: Option<maat.core.OptionId>,
+) -> maat.figure.dsl.FrameBlock fails { maat.dsl.lexer.SyntaxError } {
+    let from = cursor.at
+    advance(mut cursor)
+    let id = item_id(mut cursor)?
+    let kind = sequence_frame_kind(mut cursor)?
+    let first = sequence_branch(mut cursor)?
+    let braced = false
+    let shape: maat.figure.dsl.FrameWords = .Opt(first.clone())
+    if kind == .Alt {
+        keep(mut notes, cursor, item_open(owner, variant, id.value), from)
+        let line = cursor.at
+        keyword(mut cursor, "else")?
+        let otherwise = sequence_branch(mut cursor)?
+        braced = at_kind(cursor, .OpenBrace)
+        if braced { open_brace(mut cursor)? }
+        keep(mut notes, cursor, item_slot(owner, variant, id.value, .Else), line)
+        shape = .Alt { first: first.clone(), otherwise }
+    } else {
+        if kind == .Loop { shape = .Loop(first.clone()) }
+        braced = at_kind(cursor, .OpenBrace)
+        if braced { open_brace(mut cursor)? }
+        keep(mut notes, cursor, item_open(owner, variant, id.value), from)
+    }
+    let block = maat.figure.dsl.FrameBlock { id, shape, grounding: .Guess }
+    if braced { block.grounding = sequence_grounding(mut cursor, mut notes, owner, variant, block.id.value)? }
+    block
+}
+
+priv fn sequence_frame_kind(mut cursor: Cursor) -> maat.figure.FrameKind fails { maat.dsl.lexer.SyntaxError } {
+    for found in maat.figure.FrameKind.all() {
+        if !at_word(cursor, maat.figure.dsl.frame_kind_word(found).as_str()) { continue }
+        advance(mut cursor)
+        return found
+    }
+    fail unexpected(cursor, one_of(["opt", "loop", "alt"]))
+}
+
+priv fn sequence_branch(mut cursor: Cursor) -> maat.figure.dsl.BranchWords fails { maat.dsl.lexer.SyntaxError } {
+    let condition = display_name(mut cursor)?
+    let messages = item_list(mut cursor)?
+    maat.figure.dsl.BranchWords { condition, messages }
+}
+
+priv fn sequence_grounding(
+    mut cursor: Cursor,
+    mut notes: Vec<maat.dsl.Note<maat.figure.dsl.Anchor>>,
+    owner: maat.figure.FigureId,
+    variant: Option<maat.core.OptionId>,
+    item: maat.figure.FigureItemId,
+) -> maat.figure.dsl.GroundingLine fails { maat.dsl.lexer.SyntaxError } {
+    let grounding: maat.figure.dsl.GroundingLine = .Guess
+    if at_grounding(cursor) {
+        let line = cursor.at
+        grounding = grounding_line(mut cursor)?
+        keep(mut notes, cursor, item_slot(owner, variant, item, .Grounding), line)
+    }
+    if !at_kind(cursor, .CloseBrace) { fail unexpected(cursor, one_of(["evidence", "source", "guess", "}"])) }
+    let close = cursor.at
+    close_brace(mut cursor, ["}"])?
+    let closed: maat.figure.dsl.Anchor = .ItemClose(owner.clone(), item.clone())
+    if variant is .Some(option) { closed = .VariantItemClose(owner.clone(), option.clone(), item.clone()) }
+    keep(mut notes, cursor, closed, close)
+    grounding
+}
