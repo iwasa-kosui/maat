@@ -1,7 +1,7 @@
 import { randomUUID } from "node:crypto";
 import { AccessToken } from "../domain/auth.ts";
 import { Catalog } from "../domain/catalog.ts";
-import { Factory, type RunAction, type SessionId, type SettingsChange } from "../domain/factory.ts";
+import { Factory, type HaltAction, type RunAction, type SessionId, type SettingsChange, type TaskAction } from "../domain/factory.ts";
 import { Failure, Message, type Duration, type FailureCategory } from "../domain/failure.ts";
 import { Json, type Malformed } from "../domain/json.ts";
 import { ServerVersion, type Version } from "../domain/manifest.ts";
@@ -155,6 +155,12 @@ export function createApi(options: ApiOptions) {
       const rerunnable = action === "submit" || action === "complete";
       return read(post(project, action, body, rerunnable ? RERUN : checkRuns(project)), Factory.written);
     },
+
+    control: (project: ProjectId, action: TaskAction, body: Readonly<Record<string, string>>) =>
+      read(post(project, action, body, checkRuns(project)), Factory.written),
+
+    halt: (project: ProjectId, action: HaltAction) =>
+      read(post(project, action, {}, checkRuns(project)), Factory.switched),
 
     configure: (project: ProjectId, change: SettingsChange) =>
       read(post(project, "settings", change, checkSettings(project)), Factory.configured),

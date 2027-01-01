@@ -161,6 +161,8 @@ for (const id of ["title", "attention", "tabs", "return", "review", "stage", "ca
 for (const id of ["alert", "dock", "more", "held", "unsent", "hold", "hint"]) make(app, id);
 const chats = make(app, "chats", "aside");
 make(chats, "toggle", "button").setAttribute("data-key", "toggle");
+make(chats, "bar-title");
+make(app, "scrim");
 make(chats, "project");
 make(chats, "side-switch");
 const sideScroll = make(chats, "side-scroll");
@@ -193,10 +195,16 @@ globalThis.DOMParser = class {
     return { documentElement: root };
   }
 };
-const narrowed = NAME === "narrow" || NAME === "listNarrow" || NAME === "createRefusedNarrow" || NAME.startsWith("covered");
+const narrowed = NAME === "narrow" || NAME.startsWith("listNarrow") || NAME === "createRefusedNarrow" || NAME.startsWith("covered");
 const windowListeners = new Element("window");
+let narrowNow = narrowed;
+const widthListeners = [];
+const widen = async () => { narrowNow = false; for (const run of widthListeners) run(); await flush(); };
 globalThis.window = {
-  matchMedia: (query) => ({ matches: query === "(min-width: 1100px)" ? !narrowed : narrowed, addEventListener() {} }),
+  matchMedia: (query) => ({
+    get matches() { return query === "(min-width: 1100px)" ? !narrowNow : narrowNow; },
+    addEventListener(name, listener) { if (query === "(max-width: 760px)") widthListeners.push(listener); },
+  }),
   addEventListener: (name, listener) => windowListeners.addEventListener(name, listener),
 };
 globalThis.ResizeObserver = class { observe() {} };
@@ -887,6 +895,21 @@ const trialDrawer = async (name) => {
 };
 
 const scenarios = {
+  async earlyPlan() {
+    await press("section:plan");
+    for (const item of ["roadmap", "backlog", "tasks"]) await press("side:" + item);
+    server.holding = false;
+    for (const release of server.held.splice(0)) release();
+    await flush();
+    check("the screen pressed while loading is shown after loading", $("title").textContent === "タスク一覧" && $("stage").textContent !== "");
+  },
+  async earlyInfo() {
+    await goTo("info", "inconsistencies");
+    server.holding = false;
+    for (const release of server.held.splice(0)) release();
+    await flush();
+    check("the inconsistencies pressed while loading are shown after loading", $("title").textContent === "不整合" && $("stage").textContent !== "");
+  },
   async backlogEntry() {
     await press("section:plan");
     await press("side:backlog");
@@ -3625,25 +3648,48 @@ const scenarios = {
   async listNarrow() {
     addChat();
     await openList(chatRow("main"), chatRow("b"));
+    const covered = () => $("main").inert && $("composer").inert && !$("chats").inert && !$("scrim").inert;
+    check("the open list takes the focus and covers the rest", covered() && document.activeElement === $("toggle"));
     await onDocument("click", { target: byKey("chat:b") });
     check("a click in the list keeps it open", opened());
     await press("chat:b");
-    check("choosing a chat closes the list", !opened() && openedChat() === "b" && document.activeElement === $("main"));
+    check("choosing a chat closes the list", !opened() && openedChat() === "b" && document.activeElement === $("main") && !$("main").inert);
+    check("the bar names the chat", $("bar-title").textContent === "題名b");
     await press("toggle");
+    byKey("chat:b").focus();
     await onDocument("keydown", { key: "Escape" });
-    check("Escape closes the list", !opened() && document.activeElement === $("toggle"));
+    check("Escape closes the list", !opened() && document.activeElement === $("toggle") && !$("main").inert);
     await press("toggle");
-    await onDocument("click", { target: $("main") });
-    check("a click outside closes the list", !opened());
+    byKey("chat:b").focus();
+    await onDocument("click", { target: $("scrim") });
+    check("a press on the scrim closes the list", !opened() && document.activeElement === $("toggle") && !$("main").inert);
     await press("toggle");
     await press("section:plan");
     check("switching the section keeps the list open", opened());
     await press("side:tasks");
     check("choosing a screen closes the list", !opened() && $("title").textContent === "タスク一覧" && !stored.has("maat.sidebar"));
+    check("the bar names the screen", $("bar-title").textContent === "タスク一覧" && document.activeElement === $("main"));
     await press("toggle");
     await press("project");
     await press("charter");
     check("opening the theme from the menu closes the list", !opened() && $("title").textContent === "プロジェクトのテーマ");
+    await press("toggle");
+    await widen();
+    check("widening leaves nothing covered", opened() && !$("main").inert && !$("composer").inert);
+  },
+  async listNarrowNotices() {
+    const notices = () => [$("alert"), $("announce")];
+    const within = () => notices().every((node) => node.parentElement === $("chats")) && !$("chats").inert;
+    const returned = () => notices().every((node) => node.parentElement === $("app") && !node.inert);
+    await press("toggle");
+    server.broken = { code: "store-busy", error: "読み取れません" };
+    await emit("applied");
+    check("an error shows inside the open list", within() && !$("alert").hidden && $("alert").textContent.includes("読み取れません"));
+    await onDocument("keydown", { key: "Escape" });
+    check("closing the list returns the notices to the page", returned());
+    await press("toggle");
+    await widen();
+    check("widening returns the notices to the page", returned());
   },
   async listCreate() {
     await openList(chatRow("main"));
@@ -4841,6 +4887,8 @@ const openList = async (...listing) => {
   await settled();
 };
 const PRESETS = {
+  earlyPlan: () => { server.holding = true; server.plan = libraryPlan(); },
+  earlyInfo: () => { server.holding = true; },
   chatReloaded: () => addChat(),
   interruptedRecorded: () => { server.conversation = [person("p1", "結果の分からない発言")]; },
   interruptedBusy: () => { server.busy = true; },
@@ -5056,7 +5104,7 @@ test "the screen lists the chats and restores what was left in them" {
         let root = temp.path()
         defer std.r#test.TempDir.close_quiet(move temp)
         write_screen(root)?
-        for scenario in ["listRows", "listReloaded", "listSwitch", "listNarrow", "listCreate", "listRename", "listUnsent", "listOrder", "listHold", "confirmKept", "heardKept", "unaskedChat", "otherProjectLeft", "otherProject", "projectReplaced", "keptReview", "keptFooterList", "keptDismissal", "keptComparison", "missedDone", "unconfirmedLeft", "unconfirmedElsewhere", "decideRefusedAway", "confirmRefusedAway", "markedRow", "renameWhileSaving", "editingLeft", "editingLeftLost", "editingRecorded", "editingLost", "typedEarlyLeft", "typedEarly", "typedEarlyEditingLeft", "typedEarlyEditing", "typedBeforeSwitchLeft", "typedBeforeSwitch"] {
+        for scenario in ["listRows", "listReloaded", "listSwitch", "listNarrow", "listNarrowNotices", "listCreate", "listRename", "listUnsent", "listOrder", "listHold", "confirmKept", "heardKept", "unaskedChat", "otherProjectLeft", "otherProject", "projectReplaced", "keptReview", "keptFooterList", "keptDismissal", "keptComparison", "missedDone", "unconfirmedLeft", "unconfirmedElsewhere", "decideRefusedAway", "confirmRefusedAway", "markedRow", "renameWhileSaving", "editingLeft", "editingLeftLost", "editingRecorded", "editingLost", "typedEarlyLeft", "typedEarly", "typedEarlyEditingLeft", "typedEarlyEditing", "typedBeforeSwitchLeft", "typedBeforeSwitch"] {
             assert screen_output(root, scenario)? == "$scenario: passed\n"
         }
     }
@@ -5068,7 +5116,7 @@ test "the screen moves between the sections of the sidebar" {
         let root = temp.path()
         defer std.r#test.TempDir.close_quiet(move temp)
         write_screen(root)?
-        for scenario in ["sideSections", "sideMilestones"] {
+        for scenario in ["sideSections", "sideMilestones", "earlyPlan", "earlyInfo"] {
             assert screen_output(root, scenario)? == "$scenario: passed\n"
         }
     }
