@@ -1,0 +1,113 @@
+namespace maat.factory
+
+@derive(Copy, std.Eq, std.Show)
+pub enum Editor {
+    User,
+    Agent,
+}
+
+pub fn Ledger.stop(move ledger: Ledger, task: maat.plan.TaskId, at: maat.core.Timestamp) -> Ledger fails { Refusal } {
+    let .Some(run) = ledger.latest(task) else { fail Refusal.NotStoppable }
+    let .Some(stopped) = stopped_from(run, at) else { fail Refusal.NotStoppable }
+    with_run(move ledger, task, .Stopped(stopped))
+}
+
+pub fn Ledger.stop_all(move ledger: Ledger, at: maat.core.Timestamp) -> Ledger {
+    let next = move ledger
+    for task in [found.task().to_owned() for found in next.tasks()] {
+        let .Some(run) = next.latest(task) else { continue }
+        let .Some(stopped) = stopped_from(run, at) else { continue }
+        next = with_run(move next, task, .Stopped(stopped))
+    }
+    next.intake = .Halted
+    next
+}
+
+pub fn Ledger.resume(
+    move ledger: Ledger,
+    move plan: maat.plan.Plan,
+    task: maat.plan.TaskId,
+    at: maat.core.Timestamp,
+) -> Settled fails { Refusal, maat.plan.PlanViolation } {
+    let .Some(run) = ledger.latest(task) else { fail Refusal.NotResumable }
+    let resumed: Resumed = match run {
+        .HumanWaiting(state) => state.clone().resume(at),
+        .Stopped(state) => state.clone().resume(at),
+        .Running(_)
+            | .AwaitingReview(_)
+            | .Reviewing(_)
+            | .AwaitingMerge(_)
+            | .AwaitingRerun(_)
+            | .Done(_)
+            | .Ended(_) => fail Refusal.NotResumable,
+    }
+    require_planned(plan, task)?
+    let next: Run = match resumed {
+        .AwaitingReview(state) => .AwaitingReview(state.clone()),
+        .AwaitingMerge(state) => .AwaitingMerge(.Unattended(state.clone())),
+        .Ended(state) => .Ended(state.clone()),
+    }
+    let cleared = with_cleared_attempts(move ledger, task)
+    settled(with_run(move cleared, task, move next), move plan, task)?
+}
+
+pub fn Ledger.complete_by_user(
+    move ledger: Ledger,
+    move plan: maat.plan.Plan,
+    task: maat.plan.TaskId,
+    move on: maat.plan.Date,
+    at: maat.core.Timestamp,
+) -> Settled fails { Refusal, maat.plan.PlanViolation } {
+    let .Some(open) = open_of(ledger, task) else { fail Refusal.NoOpenRun }
+    let done = open.clone().complete(on.clone(), at)
+    settled(with_closing_run(move ledger, task, .Done(done), .Done(on)), move plan, task)?
+}
+
+pub fn Ledger.cancel_by_user(
+    move ledger: Ledger,
+    move plan: maat.plan.Plan,
+    task: maat.plan.TaskId,
+    move reason: maat.core.Prose,
+    at: maat.core.Timestamp,
+) -> Settled fails { Refusal, maat.plan.PlanViolation } {
+    let .Some(open) = open_of(ledger, task) else { fail Refusal.NoOpenRun }
+    let ended = open.clone().cancel(at)
+    settled(with_closing_run(move ledger, task, .Ended(ended), .Cancelled(reason)), move plan, task)?
+}
+
+pub fn Ledger.revise_task(
+    move ledger: Ledger,
+    move plan: maat.plan.Plan,
+    task: maat.plan.TaskId,
+    move to: maat.plan.Progress,
+    editor: Editor,
+    at: maat.core.Timestamp,
+) -> Settled fails { Refusal, maat.plan.PlanViolation } {
+    if open_of(ledger, task).is_some() {
+        if editor == .User {
+            if to is .Done(on) { return ledger.complete_by_user(move plan, task, on.clone(), at)? }
+            if to is .Cancelled(reason) { return ledger.cancel_by_user(move plan, task, reason.clone(), at)? }
+        }
+        fail Refusal.RunOpen
+    }
+    let progress = to.clone()
+    let revised = plan.advance_task(task, move to)?
+    let next = move ledger
+    if next.latest(task).is_some() {
+        let status = progress.status()
+        next = with_progress(move next, task, move progress)
+        if editor == .User && (status == .Done || status == .Cancelled) { next = with_closed_task(move next, task) }
+    }
+    Settled { ledger: next, plan: revised }
+}
+
+priv fn stopped_from(run: Run, at: maat.core.Timestamp) -> Option<Stopped> {
+    match run {
+        .Running(state) => .Some(state.clone().stop(at)),
+        .AwaitingReview(state) => .Some(state.clone().stop()),
+        .Reviewing(state) => .Some(state.clone().stop(at)),
+        .AwaitingMerge(state) => .Some(state.clone().stop(at)),
+        .AwaitingRerun(state) => .Some(state.clone().stop()),
+        .HumanWaiting(_) | .Stopped(_) | .Done(_) | .Ended(_) => .None,
+    }
+}
