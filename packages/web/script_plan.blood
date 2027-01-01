@@ -1,7 +1,9 @@
 namespace maat.web
 
 priv const PLAN_JS: str = r##"import { h, icon, render } from "./dom.js";
-import { alignToday, captionOf, crowded, day, isoOf, missing, Narrowing, NoticeList, Outline, Pending, Period, placed, positionOf, range, restorePosition, roadmap, Scale, spotOf, STATUS, stateMark } from "./roadmap.js";
+import { alignToday, captionOf, crowded, day, isoOf, missing, Narrowing, NoticeList, Outline, OUTSIDE, Pending, Period, placed, positionOf, range, restorePosition, roadmap, Scale, short, spotOf, STATUS, stateMark } from "./roadmap.js";
+import { Drafts } from "./detail.js";
+import { createDrawer, Drawer } from "./drawer.js";
 
 const DECISION = { considering: "検討中", drafted: "決定案", decided: "決定済み", "needs-review": "要見直し", withdrawn: "取り下げ" };
 const MOVES = { "not-started": "未着手に戻す", "in-progress": "進行中にする", done: "完了にする", cancelled: "中止する" };
@@ -9,6 +11,10 @@ const TIME = new Intl.DateTimeFormat("ja-JP", { dateStyle: "long", timeStyle: "s
 const SHOWN_NOTICES = 3;
 const HOLD_DELAY = 500;
 const WORKING_DELAY = 100;
+const RELOAD_AFTER = 10;
+const PATIENCE = 30;
+const HALTED = "maat の再起動が必要なため、保存していません";
+const STALE = "最新の計画を取得できないため、保存していません";
 const DRAG_START = 4;
 const SCROLL_EDGE = 48;
 const PRIORITY = { highest: "最優先", high: "高", medium: "中", low: "低" };
@@ -127,8 +133,15 @@ function steps(task, plan) {
       step.reason ? h("span", { class: "muted" }, "理由: " + step.reason) : null)));
 }
 
-function taskDetail(task, plan, state, ui, actions) {
+function elementList(touches, state, actions) {
   const names = new Set(state.elements.map((element) => element.id));
+  return h("ul", {}, touches.map((element) =>
+    h("li", {}, names.has(element.id)
+      ? link("element:" + element.id, element.name, () => actions.showImpact(element.id), h("small", {}, element.label))
+      : element.name + "（定義なし）")));
+}
+
+function taskDetail(task, plan, state, ui, actions) {
   return h("article", { class: "detail" },
     h("div", { class: "detail-head" }, statusControl(task, ui, actions), warnings(task.attentions)),
     cancelForm(task, ui, actions),
@@ -143,10 +156,7 @@ function taskDetail(task, plan, state, ui, actions) {
       task.milestone ? fact("マイルストーン", task.milestone.name) : null,
       fact("先行タスク", taskLinks("before", task.predecessors, actions)),
       fact("後続タスク", taskLinks("after", task.successors, actions)),
-      task.touches.length ? fact("対象要素", h("ul", {}, task.touches.map((element) =>
-        h("li", {}, names.has(element.id)
-          ? link("element:" + element.id, element.name, () => actions.showImpact(element.id), h("small", {}, element.label))
-          : element.name + "（定義なし）")))) : null),
+      task.touches.length ? fact("対象要素", elementList(task.touches, state, actions)) : null),
     h("section", {}, h("h2", {}, "履歴"), steps(task, plan)));
 }
 
@@ -179,9 +189,236 @@ function epicDetail(epic, plan, ui, actions) {
       tasks.length ? h("ul", { class: "tasks" }, tasks.map((task) => taskRow(task, plan, ui, actions))) : h("p", { class: "muted" }, "タスクはありません")));
 }
 
-function screen(state, plan, ui, actions, room) {
+const itemOf = (plan, { kind, id }) => (kind === "task" ? plan.tasks : plan.epics).find((found) => found.id === id);
+
+function savedValue(plan, periods, { kind, id, field }) {
+  const item = itemOf(plan, { kind, id });
+  if (kind === "epic" && (field === "start" || field === "due")) return Pending.planned(periods, plan, item)[field === "start" ? "from" : "to"];
+  if (field === "theme" || field === "epic" || (kind === "epic" && field === "milestone")) return item[field]?.id || "";
+  return item[field === "milestone" ? "own_milestone" : field];
+}
+
+const written = (value) => value || "未入力";
+const chosenText = (options) => (value) => options.find(([found]) => found === value)?.[1] ?? value;
+
+function textField(field, label, actions, tag, attributes) {
+  return h(tag, {
+    ...attributes, "data-key": field.name, "aria-label": label, value: field.shown,
+    oninput: (event) => actions.typeItem(field, event.target.value),
+    onchange: (event) => actions.commitLater(field, event.target),
+    onblur: () => actions.leaveItem(field),
+  });
+}
+
+function dateField(field, label, actions) {
+  let typing = false;
+  let touched = false;
+  const hold = (on) => {
+    typing = on;
+    actions.holdPanel(on);
+  };
+  return h("input", {
+    type: "date", min: "1970-01-01", max: "2199-12-31", "data-key": field.name, "aria-label": label, value: field.shown,
+    onkeydown: (event) => {
+      if (event.key === "Enter") {
+        typing = false;
+        if (touched) actions.readDate(field, event.target);
+        return actions.enterItem(field);
+      }
+      if (["Tab", "Escape", "Shift"].includes(event.key)) return;
+      touched = true;
+      hold(true);
+    },
+    onkeyup: (event) => { if (touched) actions.readDate(field, event.target); },
+    oninput: (event) => {
+      touched = true;
+      actions.readDate(field, event.target);
+    },
+    onchange: (event) => { if (!typing) actions.commitLater(field, event.target); },
+    onblur: (event) => actions.leaveDate(field, event.target, touched),
+  });
+}
+
+function selectField(field, label, options, choose, attributes) {
+  const select = h("select", { ...attributes, "data-key": field.name, "aria-label": label, onchange: (event) => choose(field, event.target) },
+    options.map(([value, text]) => h("option", { value }, text)));
+  select.value = field.shown;
+  return select;
+}
+
+function outcome(field, actions, shown) {
+  const phase = field.entry?.phase;
+  if (phase !== "failed" && phase !== "clash" && phase !== "incomplete") return null;
+  const choice = (name, label, act) =>
+    h("button", { type: "button", class: "button", "data-key": `${name}:${field.name}`, onclick: () => act(field) }, label);
+  if (phase === "incomplete") {
+    return h("div", { class: "item-outcome" }, h("p", { role: "alert" }, "日付の入力が不完全です"), choice("revert", "元の値に戻す", actions.revertItem));
+  }
+  return h("div", { class: "item-outcome" },
+    h("p", { role: "alert" }, phase === "failed" ? field.entry.fault : "競合しました。保存済みの値: " + shown(field.saved)),
+    phase === "failed"
+      ? [choice("retry", "再試行", actions.retryItem), choice("revert", "元の値に戻す", actions.revertItem)]
+      : [choice("overwrite", "入力した値で保存", actions.overwriteItem), choice("revert", "現在の値に戻す", actions.revertItem)]);
+}
+
+function editors(kind, id, plan, ui, actions) {
+  const at = (name) => {
+    const key = Object.freeze({ kind, id, field: name });
+    const entry = Drafts.find(ui.items, key);
+    const saved = savedValue(plan, ui.periods, key);
+    return { key, entry, saved, shown: entry ? Drafts.value(entry) : saved, name: `field:${kind}:${name}:${id}` };
+  };
+  const row = (label, field, control, shown) => fact(label, control, outcome(field, actions, shown));
+  return {
+    at,
+    title() {
+      const field = at("name");
+      const onkeydown = (event) => {
+        if (event.key !== "Enter" || event.isComposing || event.keyCode === 229) return;
+        event.preventDefault();
+        actions.commitLater(field, event.target);
+      };
+      return [textField(field, "名称", actions, "textarea", { class: "item-title", rows: "1", onkeydown }), outcome(field, actions, written)];
+    },
+    text(name, label, tag, attributes) {
+      const field = at(name);
+      return row(label, field, textField(field, label, actions, tag, attributes), written);
+    },
+    date(name, label, spoken = label) {
+      const field = at(name);
+      return row(label, field, dateField(field, spoken, actions), (value) => (value ? day(plan, value) : "未定"));
+    },
+    select(name, label, options, attributes) {
+      const field = at(name);
+      return row(label, field, selectField(field, label, options, actions.chooseItem, attributes), chosenText(options));
+    },
+  };
+}
+
+const choices = (items) => [["", "なし"], ...items.map((item) => [item.id, item.name])];
+
+const milestoneChoices = (plan, empty) =>
+  [["", empty], ...plan.milestones.map((found) => [found.id, found.due ? `${found.name}（${short(plan, found.due)}）` : found.name])];
+
+const part = (title, content, count) =>
+  h("section", { class: "item-section" }, h("h2", {}, title, count === undefined ? null : h("span", {}, `${count}件`)), content);
+
+const none = () => h("p", { class: "muted" }, "なし");
+
+const members = (tasks, actions) => (tasks.length
+  ? h("ul", { class: "item-list" }, tasks.map((task) =>
+    h("li", {}, link("detail-member:" + task.id, task.name, () => actions.inspectTask(task.id), stateMark(task.status)))))
+  : none());
+
+const unsavedNotices = (plan, ui, target, actions) => Drafts.stuck(ui.items, target).map((other) => {
+  const open = other.kind === "task" ? actions.inspectTask : actions.inspectEpic;
+  return h("p", { class: "item-unsaved", role: "alert" },
+    link(`unsaved:${other.kind}:${other.id}`, itemOf(plan, other).name, () => open(other.id)),
+    h("span", {}, "の変更を保存できませんでした"));
+});
+
+function epicItem(epic, plan, state, ui, actions) {
+  const edit = editors("epic", epic.id, plan, ui, actions);
+  const dates = [edit.at("start"), edit.at("due")];
+  const { from, to, origin } = Pending.applied(ui.periods, plan).epics.find((found) => found.id === epic.id).span;
+  const tasks = tasksOf(plan, epic.tasks);
+  const standing = STATUS[epic.standing];
+  return {
+    path: [epic.theme && h("span", {}, epic.theme.name), epic.theme && h("span", { "aria-hidden": "true" }, "/"), h("span", {}, "エピック")],
+    body: [
+      ...edit.title(),
+      h("dl", { class: "item-facts" },
+        edit.select("theme", "テーマ", choices(plan.themes)),
+        fact("状態", h("span", { class: "item-state" },
+          standing ? [h("span", { class: "state " + epic.standing }, icon(epic.standing)), h("span", {}, standing)] : "タスクなし")),
+        fact("進捗", progress(epic.done, epic.total)),
+        edit.date("start", "開始日", "予定期間の開始日"),
+        edit.date("due", "終了日", "予定期間の終了日"),
+        fact("期間",
+          h("span", {}, from || to ? range(plan, from, to) + (origin === "derived" ? "（タスクから導出）" : "") : "未定"),
+          dates.some((field) => field.shown)
+            ? h("button", { type: "button", class: "button quiet", "data-key": "detail-unplan", onclick: () => actions.clearPeriod(dates) }, "予定期間を解除")
+            : null),
+        edit.select("milestone", "マイルストーン", milestoneChoices(plan, "なし")),
+        edit.text("aim", "目的", "textarea", { rows: "2" })),
+      warnings([...epic.attentions, ...(epic.containment === "exceeded" ? [OUTSIDE] : [])]),
+      part("根拠の論点", basisList(epic.basis, actions)),
+      part("対象要素", epic.touches.length ? elementList(epic.touches, state, actions) : none()),
+      part("タスク", members(tasks, actions), tasks.length),
+    ],
+  };
+}
+
+const awaitsReason = (entry) =>
+  entry?.phase === "editing" || entry?.phase === "failed" || (entry?.phase === "sending" && entry.follow?.committed === false);
+
+function cancelFields(status, actions) {
+  return h("form", { class: "item-cancel", onsubmit: (event) => { event.preventDefault(); actions.cancelItem(status); } },
+    h("label", {}, "中止の理由", h("textarea", {
+      rows: "2", required: true, "data-key": "reason:" + status.name, value: status.entry.reason || "",
+      oninput: (event) => actions.noteItem(status, event.target.value),
+    })),
+    status.entry.phase === "failed" ? null : h("div", { class: "actions" },
+      h("button", { type: "submit", class: "button primary", "data-key": "cancel:" + status.name }, "中止する"),
+      h("button", { type: "button", class: "button", "data-key": "revert:" + status.name, onclick: () => actions.revertItem(status) }, "取消")));
+}
+
+function taskItem(task, plan, state, ui, actions) {
+  const edit = editors("task", task.id, plan, ui, actions);
+  const status = edit.at("status");
+  const statuses = [...new Set([task.status, ...task.moves, status.shown])].map((value) => [value, STATUS[value]]);
+  const cancelling = status.shown === "cancelled" && awaitsReason(status.entry);
+  const finished = plan.sprints.find((sprint) => sprint.id === task.sprint)?.status === "completed";
+  const sprints = plan.sprints.filter((sprint) => sprint.status !== "completed" || sprint.id === task.sprint);
+  const inherited = !task.own_milestone && task.milestone ? `エピックの設定（${task.milestone.name}）` : "なし";
+  return {
+    path: [
+      task.theme && h("span", {}, task.theme.name), task.theme && h("span", { "aria-hidden": "true" }, "/"),
+      task.epic && link("detail-epic:" + task.epic.id, task.epic.name, () => actions.inspectEpic(task.epic.id)),
+      task.epic && h("span", { "aria-hidden": "true" }, "/"), h("span", {}, "タスク"),
+    ],
+    body: [
+      ...edit.title(),
+      h("dl", { class: "item-facts" },
+        fact("状態", selectField(status, "状態", statuses, actions.chooseStatus),
+          cancelling ? cancelFields(status, actions) : null, outcome(status, actions, chosenText(statuses))),
+        status.shown === "cancelled" && !cancelling ? fact("中止の理由", task.status === "cancelled" ? task.reason : status.entry?.reason) : null,
+        edit.select("priority", "優先度", [["", "なし"], ...Object.entries(PRIORITY)]),
+        edit.select("sprint", "スプリント", [["", "バックログ"], ...sprints.map((sprint) => [sprint.id, sprint.name])], { disabled: finished }),
+        edit.select("epic", "エピック", choices(plan.epics)),
+        edit.text("assignee", "担当者", "input", { type: "text" }),
+        edit.date("start", "開始日"),
+        edit.date("due", "期限"),
+        edit.select("milestone", "マイルストーン", milestoneChoices(plan, inherited)),
+        edit.text("description", "説明", "textarea", { rows: "2" })),
+      warnings(task.attentions),
+      part("根拠の論点", basisList(task.basis, actions)),
+      part("先行タスク", taskLinks("detail-before", task.predecessors, { openTask: actions.inspectTask })),
+      part("後続タスク", taskLinks("detail-after", task.successors, { openTask: actions.inspectTask })),
+      part("対象要素", task.touches.length ? elementList(task.touches, state, actions) : none()),
+      part("履歴", steps(task, plan)),
+    ],
+  };
+}
+
+function detailView(state, plan, ui, actions) {
+  const { target } = ui.detail;
+  const item = target && itemOf(plan, target);
+  if (!item) return null;
+  const build = target.kind === "task" ? taskItem : epicItem;
+  return {
+    label: target.kind === "task" ? "タスクの詳細" : "エピックの詳細",
+    signature: [target, ui.items, ui.periods, plan, state.elements, ui.delivery.halted],
+    content: (modal) => {
+      const { path, body } = build(item, plan, state, ui, actions);
+      const fields = h("fieldset", { class: "item-fields", disabled: ui.delivery.halted }, body);
+      return { path, body: [...(modal ? unsavedNotices(plan, ui, target, actions) : []), fields] };
+    },
+  };
+}
+
+function screen(state, plan, ui, actions) {
   const view = ui.view;
-  if (view.screen === "roadmap") return roadmap(plan, ui, actions, room);
   if (view.screen === "tasks") return taskList(plan, ui, actions);
   if (view.screen === "task") {
     const task = plan.tasks.find((found) => found.id === view.id);
@@ -193,18 +430,33 @@ function screen(state, plan, ui, actions, room) {
 
 const roomOf = (main) => Math.ceil((main.clientWidth || 0) / 200) * 200;
 
+let area = null;
+let mounts = 0;
+
+function renderOutline(container, state, plan, ui, actions) {
+  ui.items = Drafts.loaded(ui.items, plan.version, (entry) => Boolean(itemOf(plan, entry)));
+  if (ui.detail.target && !itemOf(plan, ui.detail.target)) ui.detail = Drawer.closed;
+  if (ui.delivery.halted) ui.items = Drafts.halted(ui.items, HALTED);
+  const held = positionOf(container);
+  const room = roomOf(container.closest("main"));
+  area ||= h("div", { class: "rm-area" });
+  render(container, "outline", () => {
+    mounts += 1;
+    return [area, actions.drawer.element];
+  });
+  const signature = ["roadmap", mounts, plan, ui.narrowing, ui.outline, ui.scale, room, ui.periods, ui.detail.target];
+  if (render(area, signature, () => roadmap(plan, ui, actions, room))) {
+    restorePosition(container, held || ui.view.scroll);
+    if (!held && ui.view.scroll) container.closest("main").scrollTop = ui.view.scroll.page;
+  }
+  actions.drawer.draw(detailView(state, plan, ui, actions));
+}
+
 export function renderPlanStage(container, state, plan, ui, actions) {
   const outline = ui.view.screen === "roadmap";
   if (actions.keepsStage(outline)) return;
-  const held = outline ? positionOf(container) : null;
-  const room = outline ? roomOf(container.closest("main")) : 0;
-  const signature = outline
-    ? ["roadmap", plan, ui.narrowing, ui.outline, ui.scale, room, ui.periods]
-    : ["plan", plan, ui.view, ui.menu, ui.cancelling, ui.editing, ui.working, state.elements];
-  const changed = render(container, signature, () => screen(state, plan, ui, actions, room));
-  if (!changed || !outline) return;
-  restorePosition(container, held || ui.view.scroll);
-  if (!held && ui.view.scroll) container.closest("main").scrollTop = ui.view.scroll.page;
+  if (outline) return renderOutline(container, state, plan, ui, actions);
+  render(container, ["plan", plan, ui.view, ui.menu, ui.cancelling, ui.editing, ui.working, state.elements], () => screen(state, plan, ui, actions));
 }
 
 function heading(plan, view) {
@@ -336,7 +588,7 @@ export function unfinishedWork(question, plan, actions) {
       h("span", { class: "muted" }, `${task.assignee ? "担当 " + task.assignee : "担当 未定"}・${period(plan, task.start, task.due)}`)))));
 }
 
-function periodActions({ ui, paint, operate, planned, announce, dismiss, openEpic }) {
+function periodActions({ ui, paint, operate, planned, announce, dismiss, inspect, reload, report }) {
   const timers = new Map();
   let drag = null;
   let frame = 0;
@@ -354,11 +606,32 @@ function periodActions({ ui, paint, operate, planned, announce, dismiss, openEpi
     paint();
   };
   const current = () => Pending.loaded(ui.periods, planned()?.version);
+  const dating = (id) => Drafts.dating(ui.items, id, planned().version);
+  const baseOf = (id) => {
+    const found = Pending.base(ui.periods, epicOf(id));
+    const drafted = dating(id);
+    const last = Pending.last(ui.periods, id);
+    if (!drafted.length || (last?.awaits.length && (last.phase === "editing" || last.phase === "ready"))) return found;
+    const value = Object.fromEntries(drafted.map((entry) => [entry.field, Drafts.value(entry)]));
+    const from = value.start ?? found.saved.from;
+    const to = value.due ?? found.saved.to;
+    const shown = Period.of(from || found.shown.from, to || found.shown.to);
+    const awaits = Object.freeze(drafted.map((entry) => entry.field));
+    const origin = found.saved;
+    if (shown.from && shown.to && shown.from > shown.to) return Object.freeze({ ...found, awaits, origin });
+    return Object.freeze({ saved: Period.of(from, to), shown, awaits, origin });
+  };
+  const seenBy = ({ id, seen, awaits, origin }, epic) => {
+    const of = (field, end, planned) => (awaits.includes(field) ? Drafts.seenFor(ui.items, id, field, planned, origin[end], seen[end]) : seen[end]);
+    return epic ? Period.of(of("start", "from", epic.planned_start), of("due", "to", epic.planned_due)) : seen;
+  };
 
   const drain = async () => {
     if (saving) return;
     saving = true;
-    for (let found = Pending.next(ui.periods); found; found = Pending.next(ui.periods)) {
+    let waited = 0;
+    const blocked = (change) => change.awaits.length > 0 && dating(change.id).some((entry) => entry.phase !== "saved" || waited < PATIENCE);
+    while (Pending.next(ui.periods)) {
       if (ui.delivery.halted) {
         change(Pending.abandoned(ui.periods));
         break;
@@ -367,9 +640,25 @@ function periodActions({ ui, paint, operate, planned, announce, dismiss, openEpi
         await new Promise((done) => setTimeout(done, WORKING_DELAY));
         continue;
       }
-      const { id, seen, next } = found;
-      const name = epicOf(id)?.name;
-      ui.periods = Pending.sent(ui.periods, id);
+      const found = Pending.next(ui.periods, blocked);
+      if (!found) {
+        const sending = ui.items.entries.some((entry) => entry.phase === "queued" || entry.phase === "sending");
+        if (!sending && ++waited === RELOAD_AFTER) await reload();
+        else await new Promise((done) => setTimeout(done, WORKING_DELAY));
+        continue;
+      }
+      waited = 0;
+      const { id, next } = found;
+      const epic = epicOf(id);
+      const name = epic?.name;
+      const seen = seenBy(found, epic);
+      if (seen.from === null || seen.to === null) {
+        withdraw(id);
+        paint();
+        report(`日付を保存できなかったため、「${name}」の予定期間の変更は保存していません`);
+        continue;
+      }
+      ui.periods = Pending.sent(ui.periods, found);
       if (refusal?.id === id) dismiss(refusal.error);
       const body = { id, start: { seen: seen.from, next: next.from }, due: { seen: seen.to, next: next.to } };
       const done = await operate("/api/epic/edit", body, false, (error) => {
@@ -421,7 +710,7 @@ function periodActions({ ui, paint, operate, planned, announce, dismiss, openEpi
     const offset = x - lane.getBoundingClientRect().left;
     const pointed = { day: isoOf(axis.from + Math.floor(offset / axis.px)), days: Math.round((offset - originX) / axis.px) };
     const target = kind !== "place" || over(scroller, x, y) ? Period.dragged(kind, drag, pointed) : null;
-    drag = Object.freeze({ ...drag, target });
+    drag = Object.freeze({ ...drag, target, moved: drag.moved || Boolean(drag.bar && target && !Period.same(target, drag.shown)) });
     preview(target);
   };
   const edgesOf = (scroller) => {
@@ -455,7 +744,7 @@ function periodActions({ ui, paint, operate, planned, announce, dismiss, openEpi
     const axis = Object.freeze(Object.fromEntries(["from", "to", "px"].map((name) => [name, Number(scroller.getAttribute("data-" + name))])));
     const originX = x0 - lane.getBoundingClientRect().left;
     ui.periods = current();
-    const base = Pending.base(ui.periods, epic);
+    const base = baseOf(id);
     const tip = h("div", { class: "rm-tip", "aria-hidden": "true" });
     const ghost = bar ? null : h("span", { class: "rm-epic-bar preview ghost", "aria-hidden": "true" });
     clearTimeout(timers.get(id));
@@ -466,7 +755,7 @@ function periodActions({ ui, paint, operate, planned, announce, dismiss, openEpi
     source?.classList.add("rm-source");
     stage.setPointerCapture?.(drag.pointer);
     drag = Object.freeze({
-      ...drag, live: true, scroller, lane, bar, source, board, tip, ghost, axis, originX, base, shown: base.shown,
+      ...drag, live: true, moved: false, scroller, lane, bar, source, board, tip, ghost, axis, originX, base, shown: base.shown,
       grabbed: sideOf(x0, edgesOf(scroller)),
       anchor: isoOf(axis.from + Math.floor(originX / axis.px)), limit: Period.of(isoOf(axis.from), isoOf(axis.to - 1)),
     });
@@ -511,7 +800,8 @@ function periodActions({ ui, paint, operate, planned, announce, dismiss, openEpi
     }
     ui.periods = Pending.refused(ui.periods, id);
   };
-  const free = () => {
+  const free = (event) => {
+    if (event?.type === "change" && !event.target.matches("select")) return;
     const press = pressed;
     if (!press) return;
     setTimeout(() => {
@@ -524,7 +814,7 @@ function periodActions({ ui, paint, operate, planned, announce, dismiss, openEpi
   const step = (event) => (event.ctrlKey || event.metaKey ? 0 : ({ ArrowLeft: -1, ArrowRight: 1 }[event.key] || 0) * (event.shiftKey ? 7 : 1));
   const stack = (id, reshape) => {
     ui.periods = current();
-    const base = Pending.base(ui.periods, epicOf(id));
+    const base = baseOf(id);
     const next = reshape(base.shown, Period.reach(planned().today));
     clearTimeout(timers.get(id));
     if (!Period.same(base.shown, next)) change(Pending.edited(ui.periods, id, base, next));
@@ -545,7 +835,7 @@ function periodActions({ ui, paint, operate, planned, announce, dismiss, openEpi
       return false;
     },
     holdStage(event) {
-      if (event.button === 0 && current().changes.length) pressed = Object.freeze({});
+      if (event.button === 0 && (current().changes.length || Drafts.pending(ui.items))) pressed = Object.freeze({});
     },
     freeStage: free,
     pressPeriod(event, kind, id) {
@@ -583,12 +873,13 @@ function periodActions({ ui, paint, operate, planned, announce, dismiss, openEpi
         return;
       }
       if (!drag.lane.isConnected) return cancel();
-      const { id, kind, base, target } = drag;
+      const { id, kind, base, target, moved } = drag;
       end();
       ignoreClick();
       if (!target || Period.same(target, base.shown)) {
         change(Pending.redrawn(ui.periods));
         flush(id);
+        if (!moved && ["move", "from", "to"].includes(kind)) inspect(id, "epic-bar:" + id);
         return;
       }
       change(Pending.released(Pending.edited(ui.periods, id, base, target), id));
@@ -601,7 +892,7 @@ function periodActions({ ui, paint, operate, planned, announce, dismiss, openEpi
       if (event.key === "Enter" && event.target === event.currentTarget) {
         event.preventDefault();
         flush(id);
-        return openEpic(id);
+        return inspect(id, "epic-bar:" + id);
       }
       const days = step(event);
       if (!days || !event.altKey) return;
@@ -629,12 +920,165 @@ function periodActions({ ui, paint, operate, planned, announce, dismiss, openEpi
       }, 0);
     },
     openUnset(id) {
-      if (!dragged) openEpic(id);
+      if (!dragged) inspect(id, "unset:" + id);
+    },
+    openBar(id) {
+      if (!dragged) inspect(id, "epic-bar:" + id);
     },
   };
 }
 
-export function planActions({ ui, show, paint, operate, content, latest, planned, announce, dismiss }) {
+function itemActions({ ui, paint, operate, planned, dismiss, reload, hold }) {
+  const refusals = new Map();
+  let sending = false;
+  let floor = 0;
+  const showing = ({ kind, id }) => ui.view.kind === "plan" && ui.view.screen === "roadmap" && Drawer.shows(ui.detail, kind, id);
+  const focus = (key) => document.querySelector(`[data-key="${CSS.escape(key)}"]`)?.focus({ preventScroll: true });
+  const swap = (next) => {
+    const changed = next !== ui.items;
+    ui.items = next;
+    return changed;
+  };
+
+  const submit = async (batch) => {
+    const [first] = batch;
+    const { kind, id } = first;
+    const target = `${kind}:${id}`;
+    swap(Drafts.sent(ui.items, batch));
+    if (refusals.has(target)) dismiss(refusals.get(target));
+    refusals.delete(target);
+    let refusal = null;
+    const [path, body] = first.field === "status"
+      ? ["/api/task/status", { task: id, status: first.next, ...(first.next === "cancelled" ? { reason: first.reason || "" } : {}) }]
+      : [`/api/${kind}/edit`, { id, ...Object.fromEntries(batch.map(({ field, seen, next }) => [field, { seen, next }])) }];
+    await operate(path, body, false, (error) => { refusal = error; }, undefined, {
+      dismisses: false,
+      answered: ({ version }) => {
+        floor = Math.max(floor, version || 0);
+        swap(Drafts.saved(ui.items, batch, version));
+      },
+    });
+    if (refusal) {
+      const plan = planned();
+      swap(refusal.code === "edit-clash" && itemOf(plan, first)
+        ? Drafts.clashed(ui.items, batch, Object.fromEntries(batch.map((entry) => [entry.field, savedValue(plan, ui.periods, entry)])), refusal.message)
+        : Drafts.failed(ui.items, batch, refusal.message));
+      refusals.set(target, refusal);
+      if (showing(first)) dismiss(refusal);
+    }
+    paint();
+  };
+  const pause = () => new Promise((done) => setTimeout(done, WORKING_DELAY));
+  const behind = () =>
+    planned().version < Math.max(floor, ...ui.periods.changes.filter((change) => change.phase === "saved").map((change) => change.version || 0));
+  const caughtUp = async () => {
+    for (let tries = 0; behind(); tries++) {
+      if (tries === PATIENCE) return false;
+      if (tries === RELOAD_AFTER) await reload();
+      else await pause();
+    }
+    return true;
+  };
+  const giveUp = () => {
+    const batch = Drafts.next(ui.items);
+    if (!batch) return;
+    swap(Drafts.failed(Drafts.sent(ui.items, batch), batch, STALE));
+    paint();
+  };
+  const drain = async () => {
+    if (sending) return;
+    sending = true;
+    for (let batch = Drafts.next(ui.items); batch && !ui.delivery.halted; batch = Drafts.next(ui.items)) {
+      if (ui.working || Pending.ahead(ui.periods)) await pause();
+      else if (!behind()) await submit(batch);
+      else if (!(await caughtUp())) giveUp();
+    }
+    sending = false;
+  };
+
+  const type = (field, value) => swap(Drafts.typed(ui.items, field.key, field.shown, value));
+  const commit = (key) => {
+    if (!swap(Drafts.committed(ui.items, key))) return;
+    paint();
+    drain();
+  };
+  const commitLater = (field, element) => {
+    setTimeout(() => {
+      const active = document.activeElement;
+      if (active === element || active?.getAttribute("data-key") !== field.name) commit(field.key);
+    }, 0);
+  };
+  const act = (field, next) => {
+    swap(next);
+    paint();
+    focus(field.name);
+    drain();
+  };
+
+  const leaveItem = (field) => {
+    setTimeout(() => {
+      if (document.activeElement?.getAttribute("data-key") === field.name) return;
+      hold(false);
+      commit(field.key);
+    }, 0);
+  };
+  const readDate = (field, element) => {
+    if (element.validity?.badInput) swap(Drafts.spoiled(ui.items, field.key, field.shown));
+    else type(field, element.value);
+  };
+  const finish = (field) => {
+    hold(false);
+    commit(field.key);
+    if (Drafts.find(ui.items, field.key)?.phase === "incomplete") paint();
+  };
+  const enterItem = (field) => {
+    setTimeout(() => finish(field), 0);
+  };
+  const leaveDate = (field, element, touched) => {
+    setTimeout(() => {
+      if (document.activeElement?.getAttribute("data-key") === field.name) return;
+      if (touched && element.isConnected) readDate(field, element);
+      finish(field);
+    }, 0);
+  };
+
+  return {
+    typeItem: type,
+    commitLater,
+    readDate,
+    leaveItem,
+    leaveDate,
+    enterItem,
+    holdPanel: hold,
+    chooseItem(field, element) {
+      type(field, element.value);
+      commit(field.key);
+    },
+    chooseStatus(field, element) {
+      type(field, element.value);
+      if (element.value !== "cancelled" || field.saved === "cancelled") return commit(field.key);
+      setTimeout(() => {
+        paint();
+        focus("reason:" + field.name);
+      }, 0);
+    },
+    noteItem: (field, reason) => swap(Drafts.noted(ui.items, field.key, reason)),
+    cancelItem: (field) => act(field, Drafts.committed(ui.items, field.key)),
+    retryItem: (field) => act(field, Drafts.retried(ui.items, field.key)),
+    revertItem: (field) => act(field, Drafts.reverted(ui.items, field.key)),
+    overwriteItem: (field) => act(field, Drafts.overwritten(ui.items, field.key, field.saved)),
+    clearPeriod(fields) {
+      for (const field of fields) type(field, "");
+      act(fields[0], fields.reduce((found, field) => Drafts.committed(found, field.key), ui.items));
+    },
+    commitItems() {
+      swap(Drafts.committedAll(ui.items));
+      setTimeout(drain, 0);
+    },
+  };
+}
+
+export function planActions({ ui, show, paint, operate, content, latest, planned, announce, dismiss, reload, report }) {
   const close = () => {
     ui.menu = ui.cancelling = ui.editing = null;
   };
@@ -675,9 +1119,20 @@ export function planActions({ ui, show, paint, operate, content, latest, planned
     today();
   };
   const openEpic = (id) => open({ screen: "epic", id, from: origin() });
+  const items = itemActions({ ui, paint, operate, planned, dismiss, reload, hold: (on) => drawer.hold(on) });
+  const drawer = createDrawer({ read: () => ui.detail, write: (next) => { ui.detail = next; }, paint, fallback: content, closed: items.commitItems });
+  const inspectTask = (id, from) => drawer.open({ kind: "task", id }, from);
+  const inspectEpic = (id, from) => drawer.open({ kind: "epic", id }, from);
   return {
-    ...periodActions({ ui, paint, operate, planned, announce, dismiss, openEpic }),
     captured: origin,
+    ...periodActions({ ui, paint, operate, planned, announce, dismiss, inspect: inspectEpic, reload, report }),
+    ...items,
+    drawer,
+    inspectTask,
+    inspectEpic,
+    escapeDetail(event) {
+      if (ui.view.kind === "plan" && ui.view.screen === "roadmap") drawer.escape(event);
+    },
     showRoadmap: roadmapScreen,
     narrowRoadmap(scope) {
       ui.narrowing = Narrowing.linked(scope);
@@ -782,7 +1237,10 @@ export function startPlan(ui, actions) {
     if (ui.menu && event.target.isConnected && !event.target.closest(".state-control")) actions.closeMenu(false);
   });
   document.addEventListener("keydown", (event) => {
-    if (event.key === "Escape" && ui.menu) actions.closeMenu(true);
+    if (event.key === "Escape" && ui.menu) {
+      event.preventDefault();
+      actions.closeMenu(true);
+    }
     if (event.key === "Escape" && actions.cancelPeriod()) event.preventDefault();
   });
   document.addEventListener("pointerdown", actions.holdStage, true);
