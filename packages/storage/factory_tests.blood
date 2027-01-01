@@ -405,3 +405,66 @@ test "factory: known changes are written as the recorded lines" {
     assert lines[1] == r#"{"format":1,"check":"f222e927f1934e08d37c37b85c15ad5bb4140a4e6fc792864d291caa34ef067b","kind":"ledger","ledger":{"intake":"accepting","tasks":[{"task":"reserve-api","runs":[{"id":"run-exec-1","repository":"https://github.com/example/library","past":[{"occupancy":{"id":"exec-1","role":"executor","session":"executor","environment":"local","acquired_at":0,"expires_at":600000},"ended_at":60000,"outcome":"submitted","submission":{"branch":"feat/reserve","pull_request":"https://github.com/example/library/pull/1","verification":"全ての検査が成功しました"}}],"state":"awaiting-review","submission":{"branch":"feat/reserve","pull_request":"https://github.com/example/library/pull/1","verification":"全ての検査が成功しました"}}],"attempts":0,"progress":{"status":"in-progress"},"work":{"repository":"https://github.com/example/library","branch":"feat/reserve","pull_request":"https://github.com/example/library/pull/1"}}]}}"#
     assert lines[2] == r#"{"format":1,"check":"19f029dad39cb041a36675e54210a776cdf75650c6272d7d46bccd1feed6192c","kind":"settings","settings":{"limit":3,"epics":[{"epic":"reservation","repository":"https://github.com/example/library"}],"tasks":[{"task":"shelf","designation":"excluded"}]}}"#
 }
+
+priv fn saves_and_rereads() needs { maat.app.HistoryStore } fails {
+    maat.app.StoreError,
+    maat.dsl.lexer.SyntaxError,
+    maat.dsl.assembler.PlanRejection,
+    maat.factory.InvalidValue,
+    maat.factory.Refusal,
+    maat.plan.InvalidDate,
+    maat.plan.InvalidPlanId,
+    maat.plan.PlanViolation,
+} {
+    let floor = started_at(reservation_floor()?, "reserve-api", "exec-1", "executor", .Local, minute(0))?
+    let empty = maat.app.HistoryStore.factory()?
+    maat.app.HistoryStore.keep_factory(empty.revision().to_owned(), .Ledger(floor.ledger.clone()))?
+    let first = maat.app.HistoryStore.factory()?
+    assert first.ledger().to_owned() == floor.ledger
+    maat.app.HistoryStore.keep_factory(first.revision().to_owned(), .Settings(designated(2)?))?
+    let second = maat.app.HistoryStore.factory()?
+    assert second.ledger().to_owned() == floor.ledger
+    assert second.settings().to_owned() == designated(2)?
+    let stale = try maat.app.HistoryStore.keep_factory(first.revision().to_owned(), .Settings(designated(5)?))
+    assert stale.err() == .Some(.FactorySuperseded)
+    maat.app.HistoryStore.keep_factory(second.revision().to_owned(), .Settings(second.settings().to_owned()))?
+    maat.app.HistoryStore.keep_factory(second.revision().to_owned(), .Ledger(second.ledger().to_owned()))?
+    assert maat.app.HistoryStore.factory()? == second
+}
+
+test "factory store: a directory reads back, appends, refuses a stale write and skips an unchanged one" {
+    provide { std.sys.Host } {
+        let dir = std.r#test.TempDir.with_prefix("maat-factory")?
+        defer dir.close()?
+        let root = dir.path()
+        provide { maat.storage.Directory(root) } { saves_and_rereads()? }
+        assert text_of("$root/factory.jsonl")?.lines().len() == 2
+    }
+}
+
+test "factory store: a cabinet reads back, appends, refuses a stale write and skips an unchanged one" {
+    provide { std.sys.Host, MemoryShelf, maat.storage.Cabinet } {
+        saves_and_rereads()?
+        assert shelved("factory.jsonl").lines().len() == 2
+    }
+}
+
+test "factory store: a directory reads past a half written line and appends after it" {
+    provide { std.sys.Host } {
+        let dir = std.r#test.TempDir.with_prefix("maat-factory-torn")?
+        defer dir.close()?
+        let root = dir.path()
+        provide { maat.storage.Directory(root) } {
+            let empty = maat.app.HistoryStore.factory()?
+            maat.app.HistoryStore.keep_factory(empty.revision().to_owned(), .Settings(designated(2)?))?
+        }
+        append_raw("$root/factory.jsonl", std.bytes.of_str("{\"format\":1,\"che"))?
+        provide { maat.storage.Directory(root) } {
+            let kept = maat.app.HistoryStore.factory()?
+            assert kept.settings().to_owned() == designated(2)?
+            maat.app.HistoryStore.keep_factory(kept.revision().to_owned(), .Settings(designated(5)?))?
+            assert maat.app.HistoryStore.factory()?.settings().to_owned() == designated(5)?
+        }
+        assert text_of("$root/factory.jsonl")?.lines().len() == 2
+    }
+}
