@@ -1,0 +1,199 @@
+namespace maat.spec.factory
+
+priv const MEBIBYTE: u64 = 1048576
+
+priv fn log_entry(seq: u64, text: str) -> maat.factory.LogEntry fails { maat.factory.InvalidValue } {
+    maat.factory.LogEntry {
+        seq: maat.factory.EntrySequence.from_u64(seq),
+        at: minutes(1),
+        kind: .Message,
+        text: maat.factory.LogText.parse(text)?,
+    }
+}
+
+priv fn log_batch(id: str, stream: u64, entries: Vec<maat.factory.LogEntry>) -> maat.factory.LogBatch fails {
+    maat.factory.InvalidValue,
+    maat.plan.InvalidPlanId,
+} {
+    maat.factory.LogBatch {
+        task: task("extend-api")?,
+        occupancy: occupancy(id)?,
+        stream: minutes(stream),
+        entries: entries.clone(),
+        omitted: maat.factory.OmittedCount.from_u64(0),
+    }
+}
+
+priv fn one_line(text: str) -> maat.factory.LogBatch fails { maat.factory.InvalidValue, maat.plan.InvalidPlanId } {
+    log_batch("exec-1", 0, [log_entry(1, text)?])?
+}
+
+priv fn written(appended: maat.factory.Appended) -> maat.factory.LogWrite fails { NotFound } {
+    let .Some(write) = appended.write else { fail NotFound {} }
+    write.clone()
+}
+
+priv fn stored_run(name: str, sizes: Vec<u64>) -> maat.factory.RunLogIndex fails {
+    maat.factory.InvalidValue,
+    maat.plan.InvalidPlanId,
+} {
+    maat.factory.RunLogIndex.restore(
+        run_id(name)?,
+        task("extend-api")?,
+        maat.factory.ChunkNumber.from_u64(1),
+        [maat.factory.ChunkSize.restore(maat.factory.EntryCount.from_u64(1), maat.factory.LogBytes.from_u64(bytes)) for bytes in sizes],
+        minutes(0),
+        [],
+    )
+}
+
+priv fn stored_log(runs: Vec<maat.factory.RunLogIndex>, sends: u64) -> maat.factory.ProjectLog {
+    maat.factory.ProjectLog.restore(
+        runs.clone(),
+        maat.factory.LogDay.from_u64(0),
+        maat.factory.SendCount.from_u64(sends),
+    )
+}
+
+priv fn other_runs(count: u64, bytes: u64) -> Vec<maat.factory.RunLogIndex> fails {
+    maat.factory.InvalidValue,
+    maat.plan.InvalidPlanId,
+} {
+    let runs: Vec<maat.factory.RunLogIndex> = []
+    for number in 0..count { runs.push(stored_run("old-$number", [bytes])?) }
+    runs
+}
+
+priv fn removed_names(write: maat.factory.LogWrite) -> Vec<str> {
+    ["${found.run.as_str()}/${found.number.to_u64()}" for found in write.removed]
+}
+
+priv fn paged(index: maat.factory.RunLogIndex, position: maat.factory.LogPosition) -> Vec<u64> {
+    [number.to_u64() for number in index.range(position).numbers()]
+}
+
+test "a log entry holds at most 4 KiB of text" {
+    assert (try maat.factory.LogText.parse("a".repeat(4096))).is_ok()
+    assert (try maat.factory.LogText.parse("a".repeat(4097))).is_err()
+    assert (try maat.factory.LogText.parse("本".repeat(1366))).is_err()
+}
+
+test "an append writes one chunk for the run of the occupancy" {
+    let world = running()?
+    let appended = maat.factory.ProjectLog.empty().append(world.ledger, one_line("蔵書の検索を確認します")?, minutes(1))?
+    assert appended.run == run_id("run-exec-1")?
+    assert appended.accepted.to_u64() == 1
+    assert appended.next.to_u64() == 2
+    let write = written(appended)?
+    assert write.chunk.number().to_u64() == 1
+    assert write.chunk.role() == .Executor
+    assert write.removed.is_empty()
+    assert write.log.sends().to_u64() == 1
+}
+
+test "a resent entry is not appended again" {
+    let world = running()?
+    let first = maat.factory.ProjectLog.empty().append(
+        world.ledger,
+        log_batch("exec-1", 0, [log_entry(1, "一")?, log_entry(2, "二")?])?,
+        minutes(1),
+    )?
+    let log = written(first)?.log.clone()
+    let again = log.clone().append(world.ledger, log_batch("exec-1", 0, [log_entry(1, "一")?, log_entry(2, "二")?])?, minutes(2))?
+    assert again.accepted.to_u64() == 0
+    assert again.next.to_u64() == 2
+    assert again.write.is_none()
+    let overlapping = written(log.clone().append(
+        world.ledger,
+        log_batch("exec-1", 0, [log_entry(2, "二")?, log_entry(3, "三")?, log_entry(3, "三")?])?,
+        minutes(2),
+    )?)?
+    assert overlapping.chunk.entries().len() == 1
+    assert overlapping.chunk.entries()[0].seq.to_u64() == 3
+    let restarted = log.clone().append(world.ledger, log_batch("exec-1", 1, [log_entry(1, "一")?])?, minutes(2))?
+    assert restarted.accepted.to_u64() == 1
+}
+
+test "an ended occupancy can still send its log" {
+    let world = reviewing()?
+    let executed = written(maat.factory.ProjectLog.empty().append(world.ledger, one_line("実装しました")?, minutes(3))?)?
+    assert executed.chunk.role() == .Executor
+    let reviewed_log = written(executed.log.clone().append(
+        world.ledger,
+        log_batch("review-1", 2, [log_entry(1, "確認しています")?])?,
+        minutes(3),
+    )?)?
+    assert reviewed_log.chunk.role() == .Reviewer
+    assert reviewed_log.chunk.number().to_u64() == 2
+}
+
+test "an occupancy of another run is refused" {
+    let world = claimed(running()?, "notify", "exec-2", "second", minutes(1))?
+    let refused = try maat.factory.ProjectLog.empty().append(
+        world.ledger,
+        log_batch("exec-2", 0, [log_entry(1, "通知を直します")?])?,
+        minutes(2),
+    )
+    assert refused.err() == .Some(.UnknownOccupancy)
+}
+
+test "the oldest chunks of a run are removed past 1 MiB" {
+    let world = running()?
+    let held = stored_log([stored_run("run-exec-1", [10, MEBIBYTE - 13])?], 0)
+    let full = written(held.clone().append(world.ledger, one_line("abc")?, minutes(1))?)?
+    assert full.removed.is_empty()
+    let over = written(held.clone().append(world.ledger, one_line("abcd")?, minutes(1))?)?
+    assert removed_names(over) == ["run-exec-1/1"]
+    assert over.chunk.number().to_u64() == 3
+    let .Some(index) = over.log.run(run_id("run-exec-1")?) else { fail NotFound {} }
+    assert index.first().to_u64() == 2
+    assert index.retention() == .Trimmed
+}
+
+test "the least recently updated runs are removed past 100 MiB" {
+    let world = running()?
+    let runs = other_runs(100, MEBIBYTE)?
+    runs[99] = stored_run("old-99", [MEBIBYTE - 3])?
+    let held = stored_log(runs, 0)
+    let full = written(held.clone().append(world.ledger, one_line("abc")?, minutes(1))?)?
+    assert full.removed.is_empty()
+    let over = written(held.clone().append(world.ledger, one_line("abcd")?, minutes(1))?)?
+    assert removed_names(over) == ["old-0/1"]
+    assert over.log.run(run_id("old-0")?).is_none()
+}
+
+test "the log keeps at most 500 runs and never removes the run being appended" {
+    let world = running()?
+    let full = written(stored_log(other_runs(499, 1)?, 0).append(world.ledger, one_line("abc")?, minutes(1))?)?
+    assert full.removed.is_empty()
+    let over = written(stored_log(other_runs(500, 1)?, 0).append(world.ledger, one_line("abc")?, minutes(1))?)?
+    assert removed_names(over) == ["old-0/1"]
+    assert over.log.runs().len() == 500
+    let runs: Vec<maat.factory.RunLogIndex> = [stored_run("run-exec-1", [1])?]
+    for found in other_runs(500, 1)? { runs.push(found.clone()) }
+    let oldest = written(stored_log(runs, 0).append(world.ledger, one_line("abc")?, minutes(1))?)?
+    assert removed_names(oldest) == ["old-0/1"]
+    assert oldest.log.newest_first()[0].run().as_str() == "run-exec-1"
+}
+
+test "a project sends its log at most 3000 times in a UTC day" {
+    let world = running()?
+    let last = written(stored_log([], 2999).append(world.ledger, one_line("abc")?, minutes(1))?)?
+    assert last.log.sends().to_u64() == 3000
+    let refused = try last.log.clone().append(world.ledger, log_batch("exec-1", 0, [log_entry(2, "def")?])?, minutes(1439))
+    assert refused.err() == .Some(.DailyLogLimitReached)
+    let resent = last.log.clone().append(world.ledger, one_line("abc")?, minutes(1439))?
+    assert resent.write.is_none()
+    let next_day = written(last.log.clone().append(world.ledger, log_batch("exec-1", 0, [log_entry(2, "def")?])?, minutes(1440))?)?
+    assert next_day.log.sends().to_u64() == 1
+}
+
+test "a page of a run holds at most four chunks" {
+    let index = stored_run("run-exec-1", [1, 1, 1, 1, 1, 1, 1, 1, 1, 1])?
+    assert paged(index, .Latest) == [7, 8, 9, 10]
+    assert paged(index, .Before(maat.factory.ChunkNumber.from_u64(7))) == [3, 4, 5, 6]
+    assert paged(index, .Before(maat.factory.ChunkNumber.from_u64(3))) == [1, 2]
+    assert paged(index, .After(maat.factory.ChunkNumber.from_u64(2))) == [3, 4, 5, 6]
+    assert paged(index, .After(maat.factory.ChunkNumber.from_u64(9))) == [10]
+    assert paged(index, .After(maat.factory.ChunkNumber.from_u64(10))).is_empty()
+}
