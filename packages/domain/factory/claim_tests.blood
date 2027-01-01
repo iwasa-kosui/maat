@@ -145,3 +145,95 @@ test "the branch and pull request stay a pair in whatever order they are recorde
     let .Some(found) = renewed.task_runs(task("extend-api")?) else { assert false; return }
     assert found.work() == .Some(recorded(work("feat/extend-loan-2")?)?)
 }
+
+test "a vacant merge wait goes before every other assignment and takes no slot while vacant" {
+    let first = claimed(running()?, "notify", "exec-2", "second", minutes(0))?
+    let both = submitted(submitted(first, "extend-api", "exec-1", minutes(1))?, "notify", "exec-2", minutes(1))?
+    let checked = judged(reviewed(both, "notify", "review-2", "reviewer", minutes(2))?, "notify", "review-2", .Passed, .Decided, minutes(3))?
+    let vacated = reclaimed(checked, minutes(12))?
+    let model = decisions()?
+    assert vacated.ledger.next_assignment(vacated.plan.clone(), model.clone(), limited(1)?, today()?) == .Some(.Merge(task("notify")?))
+    let working = claimed(vacated, "shelf", "exec-3", "third", minutes(13))?
+    assert working.ledger.next_assignment(working.plan.clone(), model.clone(), limited(1)?, today()?) == .None
+    let full = try working.ledger.clone().claim_merge(working.plan.clone(), limited(1)?, task("notify")?, claimant("merge-2", "other")?, minutes(14))
+    assert full.err() == .Some(.ParallelLimitReached)
+    let taken = working.ledger.clone().claim_merge(working.plan.clone(), limited(2)?, task("notify")?, claimant("merge-2", "other")?, minutes(14))?
+    assert taken.ledger.next_assignment(working.plan.clone(), model, limited(2)?, today()?) == .None
+}
+
+test "a merge wait of a task that is not in the plan is not assigned" {
+    let world = unattended()?
+    let removed = plan_of("plan\ntask notify \"延長の結果を会員に案内する\"\n")?
+    assert world.ledger.next_assignment(removed.clone(), decisions()?, settings()?, today()?) == .Some(.Start(task("notify")?))
+    let refused = try world.ledger.clone().claim_merge(removed, settings()?, task("extend-api")?, claimant("merge-2", "other")?, minutes(13))
+    assert refused.err() == .Some(.NotInPlan)
+}
+
+test "a pull request outside the repository of the run is refused" {
+    let world = running()?
+    let foreign = [
+        "https://github.com/example/library-site/pull/1",
+        "https://github.com/other/library/pull/1",
+        "https://example.com/example/library/pull/1",
+        "https://github.com/example/library",
+        "https://github.com/example/library/",
+        "https://github.com/example/library/../other/pull/1",
+        "https://github.com/example/library/%2e%2e/other/pull/1",
+    ]
+    for url in foreign {
+        let recorded_work = try world.ledger.clone().record_work(
+            task("extend-api")?, occupancy("exec-1")?, opened("feat/extend-loan", url)?, minutes(1),
+        )
+        assert recorded_work.err() == .Some(.ForeignPullRequest)
+        let result = maat.factory.Submission {
+            branch: branch("feat/extend-loan")?,
+            pull_request: pull_request(url)?,
+            verification: prose("全ての検査が成功しました")?,
+        }
+        let submitted_result = try world.ledger.clone().submit(task("extend-api")?, occupancy("exec-1")?, result, minutes(1))
+        assert submitted_result.err() == .Some(.ForeignPullRequest)
+    }
+    for spelled in ["https://GitHub.COM/example/library/pull/1", "https://github.com/Example/Library/pull/1"] {
+        let kept = world.ledger.clone().record_work(
+            task("extend-api")?, occupancy("exec-1")?, opened("feat/extend-loan", spelled)?, minutes(1),
+        )?
+        let .Some(found) = kept.task_runs(task("extend-api")?) else { assert false; continue }
+        let .Some(recorded_value) = found.work() else { assert false; continue }
+        assert recorded_value.work == opened("feat/extend-loan", spelled)?
+    }
+}
+
+test "another spelling of the repository address keeps the branch of the task" {
+    let recorded_work = running()?.ledger.clone().record_work(task("extend-api")?, occupancy("exec-1")?, work("feat/extend-loan")?, minutes(1))?
+    let lost = reclaimed(World { ledger: recorded_work, plan: running()?.plan.clone() }, minutes(10))?
+    let respelled = settings()?.designate_task(maat.factory.TaskDesignation {
+        task: task("extend-api")?,
+        designation: .Repository(repository("https://GitHub.com/example/library.git/")?),
+    })
+    let started = lost.ledger.clone().claim_new(
+        lost.plan.clone(), decisions()?, respelled, task("extend-api")?, run_id("run-2")?, claimant("exec-2", "second")?, today()?, minutes(11),
+    )?
+    assert started.handover.work == .Some(work("feat/extend-loan")?)
+    assert started.handover.repository == repository("https://github.com/example/library")?
+}
+
+test "a repository written with other letter case keeps the branch and pull request and its own spelling" {
+    let url = "https://github.com/example/library/pull/1"
+    let recorded_work = running()?.ledger.clone().record_work(
+        task("extend-api")?, occupancy("exec-1")?, opened("feat/extend-loan", url)?, minutes(1),
+    )?
+    let lost = reclaimed(World { ledger: recorded_work, plan: running()?.plan.clone() }, minutes(10))?
+    let capital = settings()?.designate_task(maat.factory.TaskDesignation {
+        task: task("extend-api")?,
+        designation: .Repository(repository("https://github.com/Example/Library")?),
+    })
+    let started = lost.ledger.clone().claim_new(
+        lost.plan.clone(), decisions()?, capital, task("extend-api")?, run_id("run-2")?, claimant("exec-2", "second")?, today()?, minutes(11),
+    )?
+    assert started.handover.work == .Some(opened("feat/extend-loan", url)?)
+    assert started.handover.repository.as_str() == "https://github.com/Example/Library"
+    let recorded_again = started.ledger.clone().record_work(task("extend-api")?, occupancy("exec-2")?, work("feat/extend-loan")?, minutes(12))?
+    let .Some(found) = recorded_again.task_runs(task("extend-api")?) else { assert false; return }
+    let .Some(kept) = found.work() else { assert false; return }
+    assert kept.work == opened("feat/extend-loan", url)?
+}

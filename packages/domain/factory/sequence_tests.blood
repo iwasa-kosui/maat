@@ -1,0 +1,326 @@
+namespace maat.spec.factory
+
+priv const SEEDS: u64 = 60
+priv const STEPS: u64 = 120
+priv const OPERATIONS: u64 = 27
+
+priv struct Walk {
+    world: World
+    now: u64
+    issued: u64
+    accepted: Option<maat.factory.CommitSha>
+}
+
+@derive(Copy)
+priv struct Reached {
+    completed: u64
+    merges: u64
+    head_changes: u64
+    conflicts: u64
+    removals: u64
+    halts: u64
+    reruns: u64
+}
+
+priv struct Fixed {
+    decisions: maat.core.DecisionModel
+    linked: maat.factory.Settings
+    unlinked: maat.factory.Settings
+    full: maat.plan.Plan
+    removed: maat.plan.Plan
+}
+
+priv fn drawn(seed: u64, draw: u64, below: u64) -> u64 { std.rand.splitmix_word(seed, draw) % below }
+
+priv fn fixed() -> Fixed fails {
+    maat.dsl.lexer.SyntaxError,
+    maat.dsl.assembler.PlanRejection,
+    maat.dsl.assembler.Rejection,
+    maat.factory.InvalidValue,
+    maat.plan.InvalidPlanId,
+} {
+    let linked = limited(1)?
+    let unlinked = linked.clone().designate_task(maat.factory.TaskDesignation { task: task("extend-api")?, designation: .Excluded })
+    Fixed {
+        decisions: decisions()?,
+        linked,
+        unlinked,
+        full: plan_of(library())?,
+        removed: plan_of("plan\ntask notify \"延長の結果を会員に案内する\"\n")?,
+    }
+}
+
+priv fn usual(found: Option<maat.factory.Run>) -> u64 {
+    let .Some(run) = found else { return 0 }
+    match run {
+        .Running(_) => 4,
+        .AwaitingReview(_) => 2,
+        .Reviewing(_) => 5,
+        .AwaitingMerge(.Merging(_)) => 7,
+        .AwaitingMerge(.Unattended(_)) => 3,
+        .AwaitingRerun(_) => 1,
+        .HumanWaiting(_) => 16,
+        .Stopped(_) => 16,
+        .Done(_) => 19,
+        .Ended(_) => 0,
+    }
+}
+
+priv fn settled_world(settled: maat.factory.Settled) -> World {
+    World { ledger: settled.ledger.clone(), plan: settled.plan.clone() }
+}
+
+priv fn with_ledger(world: World, ledger: maat.factory.Ledger) -> World {
+    World { ledger: ledger.clone(), plan: world.plan.clone() }
+}
+
+priv fn applied(
+    walk: Walk,
+    fix: Fixed,
+    operation: u64,
+    choice: u64,
+    links: maat.factory.Settings,
+) -> World fails {
+    maat.core.BlankText,
+    maat.factory.InvalidValue,
+    maat.factory.Refusal,
+    maat.plan.InvalidDate,
+    maat.plan.InvalidPlanId,
+    maat.plan.PlanViolation,
+} {
+    let world = walk.world.clone()
+    let ledger = world.ledger.clone()
+    let plan = world.plan.clone()
+    let target = task("extend-api")?
+    let at = minutes(walk.now)
+    let fresh_id = claimant("occupancy-${walk.issued}", "session-${walk.issued}")?
+    let held = occupancy("occupancy-none")?
+    if ledger.latest(target) is .Some(run) {
+        if run.occupancy() is .Some(found) { held = found.id().to_owned() }
+    }
+    if operation == 0 {
+        let started = ledger.claim_new(
+            plan, fix.decisions.clone(), links, target, run_id("run-${walk.issued}")?, fresh_id, today()?, at,
+        )?
+        World { ledger: started.ledger.clone(), plan: started.plan.clone() }
+    } else if operation == 1 {
+        with_ledger(world, ledger.claim_rerun(plan, links, target, fresh_id, at)?.ledger)
+    } else if operation == 2 {
+        with_ledger(world, ledger.claim_review(plan, links, target, fresh_id, at)?.ledger)
+    } else if operation == 3 {
+        with_ledger(world, ledger.claim_merge(plan, links, target, fresh_id, at)?.ledger)
+    } else if operation == 4 {
+        with_ledger(world, ledger.submit(target, held, submission()?, at)?)
+    } else if operation == 5 {
+        if choice % 4 == 0 {
+            with_ledger(world, ledger.send_back(target, held, prose("直してください")?, at)?)
+        } else {
+            let checks: maat.factory.Checks = if choice % 16 == 1 { .Missing } else { .Passed }
+            let basis: maat.factory.Basis = if choice % 16 == 2 { .Undecided } else { .Decided }
+            with_ledger(world, ledger.accept(target, held, head()?, checks, basis, at)?)
+        }
+    } else if operation == 6 {
+        with_ledger(world, ledger.send_back(target, held, prose("直してください")?, at)?)
+    } else if operation == 7 {
+        if choice % 4 == 0 {
+            with_ledger(world, ledger.report_head_change(target, held, other_head()?, at)?)
+        } else if choice % 4 == 1 {
+            with_ledger(world, ledger.fail_merge(target, held, prose("競合しています")?, at)?)
+        } else if choice % 4 == 3 {
+            with_ledger(world, ledger.report_conflict(target, held, prose("競合の解消が必要です")?, at)?)
+        } else {
+            let merged_head = if choice % 8 == 6 { other_head()? } else { head()? }
+            settled_world(ledger.complete(plan, target, held, merged_head, today()?, at)?)
+        }
+    } else if operation == 8 {
+        settled_world(ledger.complete(plan, target, held, head()?, today()?, at)?)
+    } else if operation == 9 {
+        with_ledger(world, ledger.report_head_change(target, held, other_head()?, at)?)
+    } else if operation == 10 {
+        settled_world(ledger.report_failure(plan, target, held, prose("環境がありません")?, at)?)
+    } else if operation == 11 {
+        with_ledger(world, ledger.extend(target, held, at)?)
+    } else if operation == 12 {
+        with_ledger(world, ledger.time_out(target, held, at)?)
+    } else if operation == 13 {
+        with_ledger(world, ledger.stop(target, at)?)
+    } else if operation == 14 {
+        with_ledger(world, ledger.stop_all(at))
+    } else if operation == 15 {
+        with_ledger(world, ledger.lift_halt())
+    } else if operation == 16 {
+        settled_world(ledger.resume(plan, target, at)?)
+    } else if operation == 17 {
+        settled_world(ledger.complete_by_user(plan, target, today()?, at)?)
+    } else if operation == 18 {
+        settled_world(ledger.cancel_by_user(plan, target, prose("窓口で対応します")?, at)?)
+    } else if operation == 19 {
+        let .Some(planned) = plan.task(target) else { return world }
+        let to: maat.plan.Progress = match planned.status() {
+            .NotStarted => .InProgress,
+            .InProgress => .NotStarted,
+            .Done => .InProgress,
+            .Cancelled => .NotStarted,
+        }
+        let editor: maat.factory.Editor = if choice % 2 == 0 { .User } else { .Agent }
+        settled_world(ledger.revise_task(plan, target, to, editor, at)?)
+    } else if operation == 20 {
+        settled_world(ledger.reconcile(fix.removed.clone(), at)?)
+    } else if operation == 21 {
+        settled_world(ledger.reconcile(fix.full.clone(), at)?)
+    } else if operation == 22 {
+        settled_world(ledger.reclaim(plan, at)?)
+    } else if operation == 23 {
+        with_ledger(world, ledger.record_work(target, held, work("feat/extend-loan")?, at)?)
+    } else if operation == 24 {
+        let other = ledger.claim_new(
+            plan, fix.decisions.clone(), links, task("notify")?, run_id("other-${walk.issued}")?, fresh_id, today()?, at,
+        )?
+        World { ledger: other.ledger.clone(), plan: other.plan.clone() }
+    } else if operation == 25 {
+        settled_world(ledger.cancel_by_user(plan, task("notify")?, prose("窓口で対応します")?, at)?)
+    } else {
+        with_ledger(world, ledger.report_conflict(target, held, prose("競合の解消が必要です")?, at)?)
+    }
+}
+
+priv fn attempted(walk: Walk, fix: Fixed, operation: u64, choice: u64, links: maat.factory.Settings) -> Option<World> fails {
+    maat.core.BlankText,
+    maat.factory.InvalidValue,
+    maat.plan.InvalidDate,
+    maat.plan.InvalidPlanId,
+    maat.plan.PlanViolation,
+} {
+    let next = applied(walk, fix, operation, choice, links) catch {
+        maat.factory.Refusal.OccupancyMismatch
+            | maat.factory.Refusal.OccupancyExpired
+            | maat.factory.Refusal.TimeLimitReached
+            | maat.factory.Refusal.TimeLimitNotReached
+            | maat.factory.Refusal.RunOpen
+            | maat.factory.Refusal.NoOpenRun
+            | maat.factory.Refusal.NotReady
+            | maat.factory.Refusal.BeforeStartDate
+            | maat.factory.Refusal.NoRepository
+            | maat.factory.Refusal.ParallelLimitReached
+            | maat.factory.Refusal.SameSession
+            | maat.factory.Refusal.NotRunning
+            | maat.factory.Refusal.NotAwaitingReview
+            | maat.factory.Refusal.NotAwaitingRerun
+            | maat.factory.Refusal.NotReviewing
+            | maat.factory.Refusal.NotAwaitingMerge
+            | maat.factory.Refusal.NotOccupied
+            | maat.factory.Refusal.NotAccepted
+            | maat.factory.Refusal.HeadMismatch
+            | maat.factory.Refusal.HeadUnchanged
+            | maat.factory.Refusal.ForeignPullRequest
+            | maat.factory.Refusal.Halted
+            | maat.factory.Refusal.NotInPlan
+            | maat.factory.Refusal.RecordedTaskId
+            | maat.factory.Refusal.NotStoppable
+            | maat.factory.Refusal.NotResumable => return .None,
+        _ => ?,
+    }
+    .Some(next)
+}
+
+priv fn open_runs(found: maat.factory.TaskRuns) -> u64 {
+    let count: u64 = 0
+    for run in found.runs() {
+        if run.open().is_some() { count += 1 }
+    }
+    count
+}
+
+priv fn occupied(ledger: maat.factory.Ledger) -> u64 {
+    let count: u64 = 0
+    for found in ledger.tasks() {
+        for run in found.runs() {
+            if run.occupancy().is_some() { count += 1 }
+        }
+    }
+    count
+}
+
+priv fn executing(found: maat.factory.Run) -> bool {
+    found is .Running(_) || found is .AwaitingRerun(_) || found is .Ended(_) || found is .AwaitingReview(_)
+}
+
+test "no order of operations breaks the rules of a run" {
+    let fix = fixed()?
+    let reached = Reached { completed: 0, merges: 0, head_changes: 0, conflicts: 0, removals: 0, halts: 0, reruns: 0 }
+    for seed in 0..SEEDS {
+        let walk = Walk { world: fresh()?, now: 0, issued: 0, accepted: .None }
+        for step in 0..STEPS {
+            let draw = step * 8
+            let found = walk.world.ledger.latest(task("extend-api")?)
+            let halted = walk.world.ledger.intake() == .Halted
+            let operation = if halted && drawn(seed, draw + 6, 4) == 0 {
+                15
+            } else if drawn(seed, draw, 5) < 3 {
+                usual(found)
+            } else {
+                drawn(seed, draw + 1, OPERATIONS)
+            }
+            let choice = drawn(seed, draw + 2, 64)
+            let links: view maat.factory.Settings = if drawn(seed, draw + 3, 8) == 0 { fix.unlinked } else { fix.linked }
+            if drawn(seed, draw + 4, 12) == 0 { walk.now += 10 + drawn(seed, draw + 5, 55) } else { walk.now += 1 }
+            walk.issued += 1
+            if halted {
+                assert walk.world.ledger.next_assignment(walk.world.plan.clone(), fix.decisions, links, today()?) == .None
+            }
+            let .Some(next) = attempted(walk, fix, operation, choice, links)? else { continue }
+            let claim = operation <= 3 || operation == 24
+            assert !(halted && claim)
+            let after = next.ledger.latest(task("extend-api")?)
+            let head_changed = operation == 9 || (operation == 7 && choice % 4 == 0)
+            let conflict = operation == 26 || (operation == 7 && choice % 4 == 3)
+            let changed = head_changed || conflict
+            let by_person = operation == 17 || operation == 18 || operation == 19
+            if walk.accepted.is_some() && !changed && !by_person {
+                if after is .Some(run) { assert !executing(run) }
+                assert operation != 0 && operation != 1
+            }
+            let completes = operation == 8 || (operation == 7 && choice % 4 == 2)
+            if completes {
+                assert walk.accepted == .Some(head()?)
+                assert found is .Some(.AwaitingMerge(.Merging(_)))
+                reached.completed += 1
+            }
+            if operation == 0 {
+                let .Some(planned) = fix.full.task(task("extend-api")?) else { assert false; continue }
+                assert links.repository(planned.content().to_owned()).is_some()
+            }
+            if head_changed {
+                walk.accepted = .None
+                reached.head_changes += 1
+                assert after is .Some(.Reviewing(_))
+            }
+            if conflict {
+                walk.accepted = .None
+                reached.conflicts += 1
+                assert after is .Some(.AwaitingRerun(_)) || after is .Some(.HumanWaiting(_))
+            }
+            if operation == 16 { assert walk.world.plan.task(task("extend-api")?).is_some() }
+            if by_person { walk.accepted = .None }
+            if after is .Some(.AwaitingMerge(.Merging(_))) && operation == 5 {
+                walk.accepted = .Some(head()?)
+                reached.merges += 1
+            }
+            if operation == 20 && after is .Some(.Stopped(_)) { reached.removals += 1 }
+            if operation == 14 { reached.halts += 1 }
+            if operation == 1 { reached.reruns += 1 }
+            walk.world = next.clone()
+            for entry in walk.world.ledger.tasks() {
+                assert open_runs(entry) <= 1
+            }
+            assert occupied(walk.world.ledger) <= 1
+        }
+    }
+    assert reached.completed > 0
+    assert reached.merges > 0
+    assert reached.head_changes > 0
+    assert reached.conflicts > 0
+    assert reached.removals > 0
+    assert reached.halts > 0
+    assert reached.reruns > 0
+}

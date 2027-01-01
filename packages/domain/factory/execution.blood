@@ -10,7 +10,8 @@ pub fn Ledger.extend(
     let next: Run = match run {
         .Running(state) => .Running(state.clone().extend(id, at)?),
         .Reviewing(state) => .Reviewing(state.clone().extend(id, at)?),
-        .AwaitingReview(_) | .AwaitingRerun(_) | .HumanWaiting(_) | .Stopped(_) | .Done(_) | .Ended(_) => fail Refusal.NotOccupied,
+        .AwaitingMerge(.Merging(state)) => .AwaitingMerge(.Merging(state.clone().extend(id, at)?)),
+        .AwaitingMerge(.Unattended(_)) | .AwaitingReview(_) | .AwaitingRerun(_) | .HumanWaiting(_) | .Stopped(_) | .Done(_) | .Ended(_) => fail Refusal.NotOccupied,
     }
     with_run(move ledger, task, move next)
 }
@@ -23,7 +24,7 @@ pub fn Ledger.record_work(
     at: maat.core.Timestamp,
 ) -> Ledger fails { Refusal } {
     let state = running_of(ledger, task)?
-    state.occupancy().authorize(id, at)?
+    state.admit_work(id, work, at)?
     with_work(move ledger, task, move work)
 }
 
@@ -49,12 +50,8 @@ pub fn Ledger.send_back(
 ) -> Ledger fails { Refusal } {
     let state = reviewing_of(ledger, task)?
     let .Some(found) = ledger.task_runs(task) else { fail Refusal.NotReviewing }
-    let next: Run = match state.send_back(id, move reason, found.attempts(), at)? {
-        .AwaitingRerun(waiting) => .AwaitingRerun(waiting.clone()),
-        .HumanWaiting(waiting) => .HumanWaiting(waiting.clone()),
-    }
-    let sent = with_run(move ledger, task, move next)
-    with_counted_attempt(move sent, task)
+    let sent = state.send_back(id, move reason, found.attempts(), at)?
+    with_sent_back(move ledger, task, move sent)
 }
 
 pub fn Ledger.accept(
@@ -67,7 +64,7 @@ pub fn Ledger.accept(
     at: maat.core.Timestamp,
 ) -> Ledger fails { Refusal } {
     let next: Run = match reviewing_of(ledger, task)?.accept(id, move head, checks, basis, at)? {
-        .Reviewing(state) => .Reviewing(state.clone()),
+        .Merging(state) => .AwaitingMerge(.Merging(state.clone())),
         .HumanWaiting(state) => .HumanWaiting(state.clone()),
     }
     with_run(move ledger, task, move next)
@@ -82,7 +79,7 @@ pub fn Ledger.complete(
     move on: maat.plan.Date,
     at: maat.core.Timestamp,
 ) -> Settled fails { Refusal, maat.plan.PlanViolation } {
-    let done = reviewing_of(ledger, task)?.complete(id, merged, on.clone(), at)?
+    let done = merging_of(ledger, task)?.complete(id, merged, on.clone(), at)?
     settled(with_closing_run(move ledger, task, .Done(done), .Done(on)), move plan, task)?
 }
 
@@ -93,8 +90,32 @@ pub fn Ledger.fail_merge(
     move reason: maat.core.Prose,
     at: maat.core.Timestamp,
 ) -> Ledger fails { Refusal } {
-    let waiting = reviewing_of(ledger, task)?.fail_merge(id, move reason, at)?
+    let waiting = merging_of(ledger, task)?.fail_merge(id, move reason, at)?
     with_run(move ledger, task, .HumanWaiting(waiting))
+}
+
+pub fn Ledger.report_conflict(
+    move ledger: Ledger,
+    task: maat.plan.TaskId,
+    id: OccupancyId,
+    move reason: maat.core.Prose,
+    at: maat.core.Timestamp,
+) -> Ledger fails { Refusal } {
+    let state = merging_of(ledger, task)?
+    let .Some(found) = ledger.task_runs(task) else { fail Refusal.NotAccepted }
+    let sent = state.report_conflict(id, move reason, found.attempts(), at)?
+    with_sent_back(move ledger, task, move sent)
+}
+
+pub fn Ledger.report_head_change(
+    move ledger: Ledger,
+    task: maat.plan.TaskId,
+    id: OccupancyId,
+    head: CommitSha,
+    at: maat.core.Timestamp,
+) -> Ledger fails { Refusal } {
+    let reviewing = merging_of(ledger, task)?.report_head_change(id, head, at)?
+    with_run(move ledger, task, .Reviewing(reviewing))
 }
 
 pub fn Ledger.report_failure(
@@ -110,7 +131,8 @@ pub fn Ledger.report_failure(
     let next: Run = match run {
         .Running(state) => state.clone().report_failure(id, move reason, found.attempts(), at)?.run(),
         .Reviewing(state) => state.clone().report_failure(id, move reason, found.attempts(), at)?.run(),
-        .AwaitingReview(_) | .AwaitingRerun(_) | .HumanWaiting(_) | .Stopped(_) | .Done(_) | .Ended(_) => fail Refusal.NotOccupied,
+        .AwaitingMerge(.Merging(state)) => state.clone().report_failure(id, move reason, found.attempts(), at)?.run(),
+        .AwaitingMerge(.Unattended(_)) | .AwaitingReview(_) | .AwaitingRerun(_) | .HumanWaiting(_) | .Stopped(_) | .Done(_) | .Ended(_) => fail Refusal.NotOccupied,
     }
     let failed = with_run(move ledger, task, move next)
     settled(with_counted_attempt(move failed, task), move plan, task)?
@@ -126,9 +148,19 @@ pub fn Ledger.time_out(
     let waiting: HumanWaiting = match run {
         .Running(state) => state.clone().time_out(id, at)?,
         .Reviewing(state) => state.clone().time_out(id, at)?,
-        .AwaitingReview(_) | .AwaitingRerun(_) | .HumanWaiting(_) | .Stopped(_) | .Done(_) | .Ended(_) => fail Refusal.NotOccupied,
+        .AwaitingMerge(.Merging(state)) => state.clone().time_out(id, at)?,
+        .AwaitingMerge(.Unattended(_)) | .AwaitingReview(_) | .AwaitingRerun(_) | .HumanWaiting(_) | .Stopped(_) | .Done(_) | .Ended(_) => fail Refusal.NotOccupied,
     }
     with_run(move ledger, task, .HumanWaiting(waiting))
+}
+
+priv fn with_sent_back(move ledger: Ledger, task: maat.plan.TaskId, move sent: SentBack) -> Ledger {
+    let next: Run = match sent {
+        .AwaitingRerun(waiting) => .AwaitingRerun(waiting.clone()),
+        .HumanWaiting(waiting) => .HumanWaiting(waiting.clone()),
+    }
+    let recorded = with_run(move ledger, task, move next)
+    with_counted_attempt(move recorded, task)
 }
 
 priv fn running_of(ledger: Ledger, task: maat.plan.TaskId) -> Running fails { Refusal } {
@@ -140,5 +172,12 @@ priv fn running_of(ledger: Ledger, task: maat.plan.TaskId) -> Running fails { Re
 priv fn reviewing_of(ledger: Ledger, task: maat.plan.TaskId) -> Reviewing fails { Refusal } {
     let .Some(run) = ledger.latest(task) else { fail Refusal.NotReviewing }
     let .Reviewing(state) = run else { fail Refusal.NotReviewing }
+    state.clone()
+}
+
+priv fn merging_of(ledger: Ledger, task: maat.plan.TaskId) -> Merging fails { Refusal } {
+    let .Some(run) = ledger.latest(task) else { fail Refusal.NotAccepted }
+    let .AwaitingMerge(waiting) = run else { fail Refusal.NotAccepted }
+    let .Merging(state) = waiting else { fail Refusal.NotOccupied }
     state.clone()
 }

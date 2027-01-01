@@ -25,8 +25,17 @@ pub struct Reasons {
     pub failed: Option<maat.core.Prose>
 }
 
+@derive(Copy, std.Eq, std.Show)
+pub enum Intake {
+    Accepting,
+    Halted,
+}
+
 @derive(std.Eq, std.Show)
-pub struct Ledger { priv tasks: Vec<TaskRuns> }
+pub struct Ledger {
+    priv tasks: Vec<TaskRuns>
+    priv intake: Intake
+}
 
 @derive(std.Eq, std.Show)
 pub struct Settled {
@@ -34,7 +43,15 @@ pub struct Settled {
     pub plan: maat.plan.Plan
 }
 
-pub fn Ledger.empty() -> Ledger { Ledger { tasks: [] } }
+pub fn Ledger.empty() -> Ledger { Ledger { tasks: [], intake: .Accepting } }
+
+pub fn Ledger.intake(ledger: Ledger) -> Intake { ledger.intake }
+
+pub fn Ledger.lift_halt(move ledger: Ledger) -> Ledger {
+    let next = move ledger
+    next.intake = .Accepting
+    next
+}
 
 pub fn Ledger.tasks(ledger: Ledger) -> view Vec<TaskRuns> { ledger.tasks }
 
@@ -61,6 +78,7 @@ pub fn Ledger.reasons(ledger: Ledger, task: maat.plan.TaskId) -> Reasons {
     for past in live_history(ledger, task) {
         match past.outcome() {
             .Returned(text) => reasons.returned = .Some(text.clone()),
+            .Conflicted(text) => reasons.returned = .Some(text.clone()),
             .Failed(text) => {
                 if past.occupancy().role() == .Executor { reasons.failed = .Some(text.clone()) }
             },
@@ -89,6 +107,7 @@ pub fn Ledger.review_setback(ledger: Ledger, task: maat.plan.TaskId) -> Option<m
             },
             .MergeFailed(text) => setback = .Some(text.clone()),
             .Returned(_)
+                | .Conflicted(_)
                 | .Submitted(_)
                 | .Completed
                 | .BasisUndecided
@@ -157,7 +176,13 @@ priv fn with_run(move ledger: Ledger, task: maat.plan.TaskId, move run: Run) -> 
     let progress: maat.plan.Progress = match run {
         .Done(state) => .Done(state.on().to_owned()),
         .Ended(_) => .NotStarted,
-        .Running(_) | .AwaitingReview(_) | .Reviewing(_) | .AwaitingRerun(_) | .HumanWaiting(_) | .Stopped(_) => .InProgress,
+        .Running(_)
+            | .AwaitingReview(_)
+            | .Reviewing(_)
+            | .AwaitingMerge(_)
+            | .AwaitingRerun(_)
+            | .HumanWaiting(_)
+            | .Stopped(_) => .InProgress,
     }
     let next = move ledger
     let .Some(at) = position(next, task) else { return next }
@@ -216,7 +241,7 @@ priv fn with_work(move ledger: Ledger, task: maat.plan.TaskId, move work: Work) 
     let .Some(run) = latest_of(next.tasks[at]) else { return next }
     let recorded = RepositoryWork { repository: run.repository().to_owned(), work }
     if next.tasks[at].work is .Some(held)
-        && held.repository == recorded.repository
+        && same_repository(held.repository, recorded.repository)
         && held.work.branch == recorded.work.branch
         && recorded.work.pull_request.is_none() {
         recorded.work.pull_request = held.work.pull_request.clone()

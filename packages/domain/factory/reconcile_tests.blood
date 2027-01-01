@@ -77,9 +77,9 @@ priv fn sprinted(state: str) -> maat.plan.Plan fails { maat.dsl.lexer.SyntaxErro
 }
 
 test "the recorded state of an unfinished run wins over any restored plan" {
-    for world in [running()?, waiting()?, stopped_run()?] {
+    for world in [running()?, waiting()?, accepted()?, unattended()?, stopped_run()?] {
         for restored in every_status()? {
-            let settled = reconciled(world, restored, minutes(5))?
+            let settled = reconciled(world, restored, minutes(15))?
             assert progress(settled.plan)? == .InProgress
             assert latest(settled, "extend-api")? == latest(world, "extend-api")?
         }
@@ -217,37 +217,62 @@ test "finishing a task that has no unfinished run clears its attempts and reason
     }
 }
 
-test "a run removed from the plan after its acceptance is not worked on again until a person says so" {
+test "a run waiting for the merge survives the removal of its task and is completed after it comes back" {
     let stopped_after = stopped(accepted()?, minutes(4))?
-    let lapsed = reclaimed(accepted()?, minutes(12))?
-    for world in [accepted()?, stopped_after, lapsed] {
+    let failed = merge_failed(accepted()?, "review-1", minutes(4))?
+    for world in [accepted()?, unattended()?, stopped_after, failed] {
         let gone = reconciled(world, without_extend()?, minutes(20))?
-        assert latest(gone, "extend-api")? is .Ended(_)
-        let back = reconciled(gone, fresh()?.plan, minutes(21))?
+        assert latest(gone, "extend-api")? is .Stopped(_)
+        let .Merge(kept) = stage(gone)? else { assert false; continue }
+        assert kept.head() == head()?
+        assert gone.plan == without_extend()?
+        assert gone.ledger.next_assignment(gone.plan.clone(), decisions()?, settings()?, today()?) == .Some(.Start(task("notify")?))
+        assert reconciled(gone, without_extend()?, minutes(21))?.ledger == gone.ledger
+        let back = reconciled(gone, fresh()?.plan, minutes(22))?
         assert progress(back.plan)? == .InProgress
         let refused = try {
-            let _ = claimed(back, "extend-api", "exec-2", "second", minutes(22))?
+            let _ = claimed(back, "extend-api", "exec-2", "second", minutes(23))?
             false
-        } catch { maat.factory.Refusal.NotReady => true, _ => ? }
+        } catch { maat.factory.Refusal.RunOpen => true, _ => ? }
         assert refused
-        assert progress(revised(back, .Done(today()?), .User, minutes(23))?.plan)? == .Done(today()?)
+        let settled = back.ledger.clone().resume(back.plan.clone(), task("extend-api")?, minutes(24))?
+        let open = World { ledger: settled.ledger.clone(), plan: settled.plan.clone() }
+        let done = merged(merger(open, "extend-api", "merge-5", "other", minutes(25))?, "merge-5", minutes(26))?
+        assert latest(done, "extend-api")? is .Done(_)
+        assert status(done, "extend-api")? == .Done
     }
 }
 
-test "a refused new acceptance does not forget that the run may have been merged" {
-    let passed = accepted()?
-    let refused = World {
-        ledger: passed.ledger.clone().accept(task("extend-api")?, occupancy("review-1")?, other_head()?, .Passed, .Undecided, minutes(4))?,
-        plan: passed.plan.clone(),
+test "a run of a task that is not in the plan is not resumed" {
+    let halted = stopped(waiting()?, minutes(4))?
+    let removed = World { ledger: halted.ledger.clone(), plan: without_extend()? }
+    let merge_stage = reconciled(accepted()?, without_extend()?, minutes(5))?
+    let held = World { ledger: merge_failed(accepted()?, "review-1", minutes(4))?.ledger.clone(), plan: without_extend()? }
+    for world in [removed, merge_stage, held] {
+        let refused = try {
+            let _ = world.ledger.clone().resume(world.plan.clone(), task("extend-api")?, minutes(6))?
+            false
+        } catch { maat.factory.Refusal.NotInPlan => true, _ => ? }
+        assert refused
     }
-    let gone = reconciled(refused, without_extend()?, minutes(5))?
-    assert progress(reconciled(gone, fresh()?.plan, minutes(6))?.plan)? == .InProgress
 }
 
-test "a run sent back after its acceptance is free to start over" {
-    let passed = accepted()?
-    let sent = returned(passed, "extend-api", "review-1", minutes(4))?
-    assert latest(sent, "extend-api")?.mergeable_head().is_none()
-    let gone = reconciled(sent, without_extend()?, minutes(5))?
-    assert progress(reconciled(gone, fresh()?.plan, minutes(6))?.plan)? == .NotStarted
+test "removing the task ends the merge occupancy" {
+    let gone = reconciled(accepted()?, without_extend()?, minutes(5))?
+    assert latest(gone, "extend-api")?.occupancy().is_none()
+    assert latest(gone, "extend-api")?.history()[1].outcome() == .Removed
+    let late = try {
+        let _ = merged(gone, "review-1", minutes(6))?
+        false
+    } catch { maat.factory.Refusal.NotAccepted => true, _ => ? }
+    assert late
+}
+
+test "a run whose head changed after the acceptance is ended with its task" {
+    let sent = returned(moved_head(accepted()?, "review-1", minutes(4))?, "extend-api", "review-1", minutes(5))?
+    for world in [moved_head(accepted()?, "review-1", minutes(4))?, sent] {
+        let gone = reconciled(world, without_extend()?, minutes(6))?
+        assert latest(gone, "extend-api")? is .Ended(_)
+        assert progress(reconciled(gone, fresh()?.plan, minutes(7))?.plan)? == .NotStarted
+    }
 }

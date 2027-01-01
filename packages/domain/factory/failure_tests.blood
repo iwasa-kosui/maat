@@ -70,16 +70,26 @@ test "the third failure of an executor waits for a person" {
 }
 
 test "a failure of a reviewer returns the run to review, and the third waits for a person" {
-    let first = broken(accepted()?, "review-1", "起動に失敗しました", minutes(4))?
-    let .AwaitingReview(state) = latest(first, "extend-api")? else { assert false; return }
-    assert state.candidate().acceptance().is_some()
+    let first = broken(reviewing()?, "review-1", "起動に失敗しました", minutes(4))?
+    assert latest(first, "extend-api")? is .AwaitingReview(_)
     assert status(first, "extend-api")? == .InProgress
     assert attempts(first, "extend-api")? == 1
     let second = broken(reviewed(first, "extend-api", "review-2", "reviewer", minutes(5))?, "review-2", "起動に失敗しました", minutes(6))?
     let third = broken(reviewed(second, "extend-api", "review-3", "reviewer", minutes(7))?, "review-3", "起動に失敗しました", minutes(8))?
     assert cause(third, "extend-api")? == .AttemptLimit
-    let .HumanWaiting(waiting) = latest(third, "extend-api")? else { assert false; return }
-    assert waiting.acceptance().is_some()
+    assert stage(third)? == .Review(submission()?)
+}
+
+test "a failure during the merge leaves the run waiting for the merge, and the third waits for a person" {
+    let first = broken(accepted()?, "review-1", "起動に失敗しました", minutes(4))?
+    assert latest(first, "extend-api")? is .AwaitingMerge(.Unattended(_))
+    assert latest(first, "extend-api")?.history()[1].outcome() == .Failed(prose("起動に失敗しました")?)
+    assert attempts(first, "extend-api")? == 1
+    let second = broken(merger(first, "extend-api", "merge-2", "reviewer", minutes(5))?, "merge-2", "起動に失敗しました", minutes(6))?
+    let third = broken(merger(second, "extend-api", "merge-3", "reviewer", minutes(7))?, "merge-3", "起動に失敗しました", minutes(8))?
+    assert cause(third, "extend-api")? == .AttemptLimit
+    let .Merge(acceptance) = stage(third)? else { assert false; return }
+    assert acceptance.head() == head()?
 }
 
 test "a failure is reported only by the holder of a live occupancy" {
@@ -178,18 +188,23 @@ priv fn setback(world: World, session: str, at: maat.core.Timestamp) -> Option<m
     assigned.handover.setback.clone()
 }
 
+priv fn merge_setback(world: World, session: str, at: maat.core.Timestamp) -> Option<maat.core.Prose> fails {
+    maat.factory.InvalidValue,
+    maat.factory.Refusal,
+    maat.plan.InvalidPlanId,
+} {
+    let assigned = world.ledger.clone().claim_merge(world.plan.clone(), settings()?, task("extend-api")?, claimant("merge-9", session)?, at)?
+    assigned.handover.setback.clone()
+}
+
 test "the next reviewer is told why the last reviewer failed or could not merge" {
     assert setback(waiting()?, "other", minutes(2))? == .None
     let failed = broken(reviewing()?, "review-1", "検収の環境がありません", minutes(3))?
     assert setback(failed, "other", minutes(4))? == .Some(prose("検収の環境がありません")?)
-    let passed = accepted()?
-    let unmerged = World {
-        ledger: passed.ledger.clone().fail_merge(task("extend-api")?, occupancy("review-1")?, prose("競合しています")?, minutes(4))?,
-        plan: passed.plan.clone(),
-    }
+    let unmerged = merge_failed(accepted()?, "review-1", minutes(4))?
     let settled = unmerged.ledger.clone().resume(unmerged.plan.clone(), task("extend-api")?, minutes(5))?
     let again = World { ledger: settled.ledger.clone(), plan: settled.plan.clone() }
-    assert setback(again, "other", minutes(6))? == .Some(prose("競合しています")?)
+    assert merge_setback(again, "other", minutes(6))? == .Some(prose("競合しています")?)
 }
 
 test "a failure of an executor is not told to a reviewer" {
