@@ -1,0 +1,168 @@
+#!/usr/bin/env node
+import pkg from "../package.json" with { type: "json" };
+import { accessToken } from "./adapter/cloudflared.ts";
+import { createApi, type Api } from "./adapter/http.ts";
+import { HELP, parseCommand, type Command } from "./args.ts";
+import { Comparison } from "./domain/comparison.ts";
+import { Failure, Message, type ExitCode, type FailureCategory } from "./domain/failure.ts";
+import { PushPlan } from "./domain/push.ts";
+import { Result } from "./domain/result.ts";
+import type { Target } from "./domain/target.ts";
+import { connectionTo, type Locator } from "./usecase/connection.ts";
+import { login } from "./usecase/login.ts";
+import { pull } from "./usecase/pull.ts";
+import { send } from "./usecase/push.ts";
+import { review, type ReviewRequest } from "./usecase/review.ts";
+import * as view from "./view.ts";
+
+const TIMEOUT_MS = 30_000;
+
+const out = (text: string) => process.stdout.write(text);
+const note = (text: string) => process.stderr.write(text);
+const done = Result.ok(undefined);
+const refused = (category: FailureCategory, text: string) => Result.err(Failure.of(category, Message.of(text)));
+
+const connect = (target: Target) => createApi({ target, fetch, token: accessToken, timeoutMs: TIMEOUT_MS });
+
+function locatorOf(url: string | undefined): Locator {
+  return { flag: url, environment: process.env.MAAT_URL };
+}
+
+function connected(url: string | undefined): Result<Readonly<{ target: Target; api: Api }>, Failure> {
+  const target = connectionTo(locatorOf(url));
+  return target.ok ? Result.ok({ target: target.value, api: connect(target.value) }) : target;
+}
+
+const reviewRequest = (command: Readonly<{ url: string | undefined; directory: string }>): ReviewRequest => ({
+  directory: command.directory,
+  locator: locatorOf(command.url),
+  color: process.stdout.isTTY ? "always" : "never",
+  connect,
+});
+
+const jsonText = (value: unknown) => `${JSON.stringify(value, null, 2)}\n`;
+
+async function execute(command: Command): Promise<Result<void, Failure>> {
+  switch (command.name) {
+    case "help":
+      out(HELP);
+      return done;
+    case "version":
+      out(`${pkg.version}\n`);
+      return done;
+    case "login": {
+      const session = connected(command.url);
+      if (!session.ok) return session;
+      const { target, api } = session.value;
+      const result = await login(target, api, (url) => note(`ブラウザが開かない場合は次の URL を開いてください\n${url}\n`));
+      if (!result.ok) return result;
+      out(target.kind === "access" ? `${target.origin} にログインしました\n` : `${target.origin} は認証なしで接続できます\n`);
+      return done;
+    }
+    case "projects": {
+      const session = connected(command.url);
+      if (!session.ok) return session;
+      const found = await session.value.api.projects();
+      if (!found.ok) return found;
+      out(command.json ? jsonText({ projects: found.value.raw }) : view.projectsText(found.value.value));
+      return done;
+    }
+    case "projects-create": {
+      const session = connected(command.url);
+      if (!session.ok) return session;
+      const created = await session.value.api.createProject(command.id, command.title);
+      if (!created.ok) return created;
+      out(command.json ? jsonText({ project: created.value.raw }) : view.projectsText([created.value.value]));
+      return done;
+    }
+    case "questions": {
+      const session = connected(command.url);
+      if (!session.ok) return session;
+      const { api } = session.value;
+      if (command.question === undefined) {
+        const found = await api.questions(command.project);
+        if (!found.ok) return found;
+        out(command.json ? jsonText({ questions: found.value.raw }) : view.questionsText(found.value.value));
+        return done;
+      }
+      const found = await api.question(command.project, command.question);
+      if (!found.ok) return found;
+      out(command.json ? jsonText({ question: found.value.raw }) : view.questionText(found.value.value));
+      return done;
+    }
+    case "tasks": {
+      const session = connected(command.url);
+      if (!session.ok) return session;
+      const found = await session.value.api.tasks(command.project);
+      if (!found.ok) return found;
+      out(command.json ? jsonText({ tasks: found.value.raw }) : view.tasksText(found.value.value));
+      return done;
+    }
+    case "pull": {
+      const { project, directory, mode, url } = command;
+      const result = await pull({ project, directory, mode, locator: locatorOf(url), connect });
+      if (!result.ok) return result;
+      const { target, plan } = result.value;
+      if (plan.kind !== "apply") return refused("failed", view.pullRefusalText(plan));
+      out(view.pulledText(directory, target, plan));
+      return done;
+    }
+    case "diff": {
+      const found = await review(reviewRequest(command));
+      if (!found.ok) return found;
+      const { manifest, comparison, version, patch } = found.value;
+      note(view.reviewHeading(manifest.target, manifest));
+      out(Comparison.difference(comparison) === "none" ? "差分はありません\n" : patch);
+      note(view.reviewWarnings(comparison, version));
+      return done;
+    }
+    case "push": {
+      const found = await review(reviewRequest(command));
+      if (!found.ok) return found;
+      const { manifest, comparison, version, patch, local, directory } = found.value;
+      note(view.reviewHeading(manifest.target, manifest));
+      out(patch);
+      note(view.reviewWarnings(comparison, version));
+      const plan = PushPlan.decide({ local, comparison, version, consent: command.consent });
+      const guidance = view.refetchGuidance(manifest.project, directory);
+      const category = PushPlan.refusal(plan);
+      if (category) return refused(category, view.pushRefusalText(plan, guidance));
+      if (plan.kind === "preview") out(view.previewText(plan.files));
+      if (plan.kind === "unchanged") out("送信する差分はありません\n");
+      if (plan.kind !== "send") return done;
+      const settled = await send(found.value, plan, Message.of(guidance));
+      if (!settled.ok) return settled;
+      out(view.settledText(plan.files, settled.value, guidance));
+      return done;
+    }
+  }
+}
+
+function tolerateClosedReader() {
+  for (const stream of [process.stdout, process.stderr]) {
+    // 読み手が先に閉じても、送信後の記録の更新まで処理を続ける
+    stream.on("error", (error) => {
+      if ("code" in error && error.code === "EPIPE") return;
+      process.exitCode ||= 1;
+      // stderr の失敗を stderr に書くと、エラーが繰り返し発生する
+      if (stream === process.stdout) note(`出力に失敗しました（${"code" in error ? error.code : error.name}）\n`);
+    });
+  }
+}
+
+async function run(argv: readonly string[]): Promise<ExitCode | undefined> {
+  const command = parseCommand(argv);
+  const result = command.ok ? await execute(command.value) : command;
+  if (result.ok) return undefined;
+  note(`${result.error.message}\n`);
+  return Failure.exitCode(result.error);
+}
+
+tolerateClosedReader();
+try {
+  const code = await run(process.argv.slice(2));
+  if (code !== undefined) process.exitCode = code;
+} catch (error) {
+  note(`予期しないエラーが発生しました（${error instanceof Error ? error.name : "unknown"}）\n`);
+  process.exitCode = 1;
+}
