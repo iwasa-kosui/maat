@@ -1,0 +1,408 @@
+namespace maat.storage.spec
+
+priv struct Floor {
+    ledger: maat.factory.Ledger
+    plan: maat.plan.Plan
+}
+
+priv fn first_previous() -> str { "0000000000000000000000000000000000000000000000000000000000000000" }
+
+priv fn reservation_plan(source: str) -> maat.plan.Plan fails { maat.dsl.lexer.SyntaxError, maat.dsl.assembler.PlanRejection } {
+    let tree = maat.dsl.parser.parse_plan(maat.dsl.lexer.Source.from_str(source))?
+    let document = maat.dsl.assembler.assemble_plan(tree)?
+    document.model().to_owned()
+}
+
+priv fn reservation_floor() -> Floor fails { maat.dsl.lexer.SyntaxError, maat.dsl.assembler.PlanRejection } {
+    Floor {
+        ledger: maat.factory.Ledger.empty(),
+        plan: reservation_plan(
+            "plan\ntask reserve-api \"予約の処理を追加する\" { priority highest }\ntask notify \"予約の結果を会員に案内する\" { priority high }\ntask shelf \"予約棚の表示を直す\" { priority medium }\n",
+        )?,
+    }
+}
+
+priv fn tid(raw: str) -> maat.plan.TaskId fails { maat.plan.InvalidPlanId } { maat.plan.TaskId.parse(raw)? }
+
+priv fn holding(raw: str) -> maat.factory.OccupancyId fails { maat.factory.InvalidValue } {
+    maat.factory.OccupancyId.parse(raw)?
+}
+
+priv fn claiming(id: str, session: str, environment: maat.factory.Environment) -> maat.factory.Claimant fails {
+    maat.factory.InvalidValue,
+} {
+    maat.factory.Claimant { occupancy: holding(id)?, session: maat.factory.SessionId.parse(session)?, environment }
+}
+
+priv fn minute(count: u64) -> maat.core.Timestamp { maat.core.Timestamp.from_millis(count * 60000) }
+
+priv fn day() -> maat.plan.Date fails { maat.plan.InvalidDate } { maat.plan.Date.parse("2027-01-01")? }
+
+priv fn words(raw: str) -> maat.core.Prose fails { maat.core.BlankText } { maat.core.Prose.parse(raw)? }
+
+priv fn repo() -> maat.factory.RepositoryUrl fails { maat.factory.InvalidValue } {
+    maat.factory.RepositoryUrl.parse("https://github.com/example/library")?
+}
+
+priv fn commit() -> maat.factory.CommitSha fails { maat.factory.InvalidValue } {
+    maat.factory.CommitSha.parse("0123456789abcdef0123456789abcdef01234567")?
+}
+
+priv fn result_of_work() -> maat.factory.Submission fails { maat.factory.InvalidValue, maat.core.BlankText } {
+    maat.factory.Submission {
+        branch: maat.factory.BranchName.parse("feat/reserve")?,
+        pull_request: maat.factory.PullRequestUrl.parse("https://github.com/example/library/pull/1")?,
+        verification: words("全ての検査が成功しました")?,
+    }
+}
+
+priv fn designated(count: u64) -> maat.factory.Settings fails { maat.factory.InvalidValue, maat.plan.InvalidPlanId } {
+    let settings = maat.factory.Settings.standard().limited(maat.factory.ParallelLimit.from_u64(count)?)
+    for name in ["reserve-api", "notify", "shelf"] {
+        settings = settings.designate_task(maat.factory.TaskDesignation { task: tid(name)?, designation: .Repository(repo()?) })
+    }
+    settings
+}
+
+priv fn started_at(
+    floor: Floor,
+    name: str,
+    id: str,
+    session: str,
+    environment: maat.factory.Environment,
+    at: maat.core.Timestamp,
+) -> Floor fails {
+    maat.factory.InvalidValue,
+    maat.factory.Refusal,
+    maat.plan.InvalidDate,
+    maat.plan.InvalidPlanId,
+    maat.plan.PlanViolation,
+} {
+    let started = floor.ledger.clone().claim_new(
+        floor.plan.clone(),
+        maat.core.DecisionModel.empty(),
+        designated(3)?,
+        tid(name)?,
+        maat.factory.RunId.parse("run-$id")?,
+        claiming(id, session, environment)?,
+        day()?,
+        at,
+    )?
+    Floor { ledger: started.ledger.clone(), plan: started.plan.clone() }
+}
+
+priv fn moved(floor: Floor, move ledger: maat.factory.Ledger) -> Floor { Floor { ledger, plan: floor.plan.clone() } }
+
+priv fn settled_floor(settled: maat.factory.Settled) -> Floor {
+    Floor { ledger: settled.ledger.clone(), plan: settled.plan.clone() }
+}
+
+priv fn every_floor() -> Vec<Floor> fails {
+    maat.core.BlankText,
+    maat.dsl.lexer.SyntaxError,
+    maat.dsl.assembler.PlanRejection,
+    maat.factory.InvalidValue,
+    maat.factory.Refusal,
+    maat.plan.InvalidDate,
+    maat.plan.InvalidPlanId,
+    maat.plan.PlanViolation,
+} {
+    let name = "reserve-api"
+    let running = started_at(reservation_floor()?, name, "exec-1", "executor", .Local, minute(0))?
+    let cloud = started_at(reservation_floor()?, name, "exec-1", "executor", .Cloudflare, minute(0))?
+    let branch_only = moved(running, running.ledger.clone().record_work(
+        tid(name)?,
+        holding("exec-1")?,
+        maat.factory.Work { branch: result_of_work()?.branch.clone(), pull_request: .None },
+        minute(1),
+    )?)
+    let opened = moved(running, running.ledger.clone().record_work(
+        tid(name)?,
+        holding("exec-1")?,
+        maat.factory.Work {
+            branch: result_of_work()?.branch.clone(),
+            pull_request: .Some(result_of_work()?.pull_request.clone()),
+        },
+        minute(1),
+    )?)
+    let waiting = moved(running, running.ledger.clone().submit(tid(name)?, holding("exec-1")?, result_of_work()?, minute(1))?)
+    let assigned = waiting.ledger.clone().claim_review(
+        waiting.plan.clone(), designated(3)?, tid(name)?, claiming("review-1", "reviewer", .Local)?, minute(2),
+    )?
+    let reviewing = moved(waiting, assigned.ledger.clone())
+    let merging = moved(reviewing, reviewing.ledger.clone().accept(
+        tid(name)?, holding("review-1")?, commit()?, .Passed, .Decided, minute(3),
+    )?)
+    let undecided = moved(reviewing, reviewing.ledger.clone().accept(
+        tid(name)?, holding("review-1")?, commit()?, .Passed, .Undecided, minute(3),
+    )?)
+    let unchecked = moved(reviewing, reviewing.ledger.clone().accept(
+        tid(name)?, holding("review-1")?, commit()?, .Missing, .Decided, minute(3),
+    )?)
+    let returned = moved(reviewing, reviewing.ledger.clone().send_back(
+        tid(name)?, holding("review-1")?, words("予約の順番の扱いが違います")?, minute(3),
+    )?)
+    let unmerged = moved(merging, merging.ledger.clone().fail_merge(
+        tid(name)?, holding("review-1")?, words("merge できません")?, minute(4),
+    )?)
+    let conflicted = moved(merging, merging.ledger.clone().report_conflict(
+        tid(name)?, holding("review-1")?, words("競合の解消が必要です")?, minute(4),
+    )?)
+    let done = settled_floor(merging.ledger.clone().complete(
+        merging.plan.clone(), tid(name)?, holding("review-1")?, commit()?, day()?, minute(4),
+    )?)
+    let unattended = settled_floor(merging.ledger.clone().reclaim(merging.plan.clone(), minute(12))?)
+    let lapsed = settled_floor(running.ledger.clone().reclaim(running.plan.clone(), minute(10))?)
+    let failed = settled_floor(running.ledger.clone().report_failure(
+        running.plan.clone(), tid(name)?, holding("exec-1")?, words("起動に失敗しました")?, minute(1),
+    )?)
+    let second = started_at(failed, name, "exec-2", "second", .Local, minute(2))?
+    let failed_twice = settled_floor(second.ledger.clone().report_failure(
+        second.plan.clone(), tid(name)?, holding("exec-2")?, words("起動に失敗しました")?, minute(3),
+    )?)
+    let third = started_at(failed_twice, name, "exec-3", "third", .Local, minute(4))?
+    let exhausted = settled_floor(third.ledger.clone().report_failure(
+        third.plan.clone(), tid(name)?, holding("exec-3")?, words("起動に失敗しました")?, minute(5),
+    )?)
+    let extended = running.ledger.clone()
+    for at in [9u64, 18, 27, 36, 45, 52] { extended = extended.extend(tid(name)?, holding("exec-1")?, minute(at))? }
+    let timed_out = moved(running, extended.time_out(tid(name)?, holding("exec-1")?, minute(60))?)
+    let stopped_start = moved(running, running.ledger.clone().stop(tid(name)?, minute(1))?)
+    let stopped_review = moved(waiting, waiting.ledger.clone().stop(tid(name)?, minute(2))?)
+    let stopped_merge = moved(merging, merging.ledger.clone().stop(tid(name)?, minute(4))?)
+    let halted = moved(running, running.ledger.clone().stop_all(minute(1)))
+    let closed = settled_floor(running.ledger.clone().complete_by_user(
+        running.plan.clone(), tid(name)?, day()?, minute(1),
+    )?)
+    let cancelled = settled_floor(running.ledger.clone().cancel_by_user(
+        running.plan.clone(), tid(name)?, words("窓口で対応します")?, minute(1),
+    )?)
+    let removed = settled_floor(running.ledger.clone().reconcile(
+        reservation_plan("plan\ntask notify \"予約の結果を会員に案内する\"\n")?, minute(1),
+    )?)
+    [
+        running, cloud, branch_only, opened, waiting, reviewing, merging, undecided, unchecked, returned, unmerged,
+        conflicted, done, unattended, lapsed, failed, exhausted, timed_out, stopped_start, stopped_review,
+        stopped_merge, halted, closed, cancelled, removed,
+    ]
+}
+
+priv fn as_bytes(lines: Vec<str>) -> Vec<Vec<u8>> { [std.bytes.of_str(line) for line in lines] }
+
+priv fn replayed(lines: Vec<str>) -> maat.app.Factory fails { maat.app.StoreError } {
+    maat.storage.factory_of(as_bytes(lines))?
+}
+
+priv fn rejection(lines: Vec<str>) -> Option<maat.app.StoreError> {
+    (try maat.storage.factory_of(as_bytes(lines))).err()
+}
+
+priv fn extended_by(move lines: Vec<str>, change: maat.app.FactoryChange) -> Vec<str> fails { maat.app.StoreError } {
+    let next = move lines
+    let line = maat.storage.next_factory_line(replayed(next)?, change, next.len() + 1)?
+    if line is .Some(text) { next.push(text.clone()) }
+    next
+}
+
+priv fn journal_of(changes: Vec<maat.app.FactoryChange>) -> Vec<str> fails { maat.app.StoreError } {
+    let lines: Vec<str> = []
+    for change in changes { lines = extended_by(move lines, change)? }
+    lines
+}
+
+priv fn three_lines() -> Vec<str> fails {
+    maat.app.StoreError,
+    maat.core.BlankText,
+    maat.dsl.lexer.SyntaxError,
+    maat.dsl.assembler.PlanRejection,
+    maat.factory.InvalidValue,
+    maat.factory.Refusal,
+    maat.plan.InvalidDate,
+    maat.plan.InvalidPlanId,
+    maat.plan.PlanViolation,
+} {
+    let first = started_at(reservation_floor()?, "reserve-api", "exec-1", "executor", .Local, minute(0))?
+    let second = started_at(first, "notify", "exec-2", "second", .Local, minute(1))?
+    let third = second.ledger.clone().submit(tid("reserve-api")?, holding("exec-1")?, result_of_work()?, minute(2))?
+    journal_of([.Ledger(first.ledger.clone()), .Ledger(second.ledger.clone()), .Ledger(third)])?
+}
+
+priv fn check_in(line: str) -> str fails { std.json.Bad } {
+    let bytes = std.bytes.of_str(line)
+    std.json.Cursor.new(bytes).field("check")?.as_str()?
+}
+
+priv fn resealed(line: str, previous: str, old: str, new: str) -> str fails { std.json.Bad } {
+    let body = line.replace(check_in(line)?, "").replace(old, new)
+    let check = std.enc.hex_32(std.crypto.sha256(std.bytes.of_str("$previous\n$body")))
+    body.replace("\"check\":\"\"", "\"check\":\"$check\"")
+}
+
+test "factory: no lines mean an empty ledger and the standard settings" {
+    let found = replayed([])?
+    assert found.ledger().to_owned() == maat.factory.Ledger.empty()
+    assert found.settings().to_owned() == maat.factory.Settings.standard()
+    assert found.revision().as_str() == first_previous()
+}
+
+test "factory: every run state, outcome and cause is read back unchanged" {
+    let written = ""
+    for floor in every_floor()? {
+        let lines = journal_of([.Ledger(floor.ledger.clone())])?
+        assert lines.len() == 1
+        let found = replayed(lines)?
+        assert found.ledger().to_owned() == floor.ledger
+        assert found.revision().as_str() == check_in(lines[0])?
+        written.push(lines[0])
+    }
+    for state in [
+        "running", "awaiting-review", "reviewing", "merging", "unattended", "awaiting-rerun", "human-waiting", "stopped",
+        "done", "ended",
+    ] {
+        assert written.contains("\"state\":\"$state\"")
+    }
+    for outcome in [
+        "submitted", "returned", "conflicted", "completed", "basis-undecided", "checks-missing", "merge-failed", "failed",
+        "timed-out", "expired", "stopped", "user-completed", "user-cancelled", "removed",
+    ] {
+        assert written.contains("\"outcome\":\"$outcome\"")
+    }
+    for cause in ["time-limit", "attempt-limit", "basis-undecided", "merge-failed", "checks-missing"] {
+        assert written.contains("\"cause\":\"$cause\"")
+    }
+    for stage in ["start", "review", "merge"] { assert written.contains("\"stage\":\"$stage\"") }
+    for ending in ["requeued", "dropped"] { assert written.contains("\"ending\":\"$ending\"") }
+    for status in ["not-started", "in-progress", "done", "cancelled"] { assert written.contains("\"status\":\"$status\"") }
+    for intake in ["accepting", "halted"] { assert written.contains("\"intake\":\"$intake\"") }
+    for environment in ["local", "cloudflare"] { assert written.contains("\"environment\":\"$environment\"") }
+}
+
+test "factory: the settings are read back unchanged" {
+    let settings = designated(5)?
+        .link_epic(maat.factory.EpicRepository { epic: maat.plan.EpicId.parse("reservation")?, repository: repo()? })
+        .designate_task(maat.factory.TaskDesignation { task: tid("shelf")?, designation: .Excluded })
+    let lines = journal_of([.Settings(settings.clone())])?
+    assert replayed(lines)?.settings().to_owned() == settings
+    let reset = extended_by(move lines, .Settings(maat.factory.Settings.standard()))?
+    assert reset.len() == 2
+    assert replayed(reset)?.settings().to_owned() == maat.factory.Settings.standard()
+    assert reset[1].contains("\"settings\":{\"limit\":3,\"epics\":[],\"tasks\":[]}")
+}
+
+test "factory: lines that differ only in spacing and key order are read" {
+    let lines = journal_of([.Settings(designated(2)?), .Settings(maat.factory.Settings.standard())])?
+    let check = check_in(lines[0])?
+    let rearranged = lines[0].replace("{\"format\":1,\"check\":\"$check\",", "{ \"check\" : \"$check\" , \"format\" : 1 , ")
+    assert rearranged != lines[0]
+    assert replayed([rearranged, lines[1].replace(",", " ,\t")])? == replayed(lines)?
+}
+
+test "factory: a line that is not JSON is reported with its number" {
+    let lines = three_lines()?
+    for broken in ["", "{", "not json", "{\"format\":1}"] {
+        assert rejection([lines[0].clone(), broken.clone(), lines[2].clone()]) == .Some(.CorruptFactory { line: 2 })
+    }
+}
+
+test "factory: a rewritten value is reported at its line" {
+    let lines = three_lines()?
+    let rewritten = lines[1].replace("\"second\"", "\"another\"")
+    assert rewritten != lines[1]
+    assert rejection([lines[0].clone(), rewritten, lines[2].clone()]) == .Some(.CorruptFactory { line: 2 })
+}
+
+test "factory: a missing, swapped or repeated line is reported where the chain first breaks" {
+    let lines = three_lines()?
+    assert rejection(lines) == .None
+    assert rejection([lines[1].clone(), lines[2].clone()]) == .Some(.CorruptFactory { line: 1 })
+    assert rejection([lines[0].clone(), lines[2].clone()]) == .Some(.CorruptFactory { line: 2 })
+    assert rejection([lines[0].clone(), lines[2].clone(), lines[1].clone()]) == .Some(.CorruptFactory { line: 2 })
+    assert rejection([lines[0].clone(), lines[1].clone(), lines[1].clone(), lines[2].clone()]) == .Some(.CorruptFactory { line: 3 })
+}
+
+test "factory: an unknown format is reported" {
+    let lines = three_lines()?
+    let newer = lines[1].replace("{\"format\":1,", "{\"format\":2,")
+    assert rejection([lines[0].clone(), newer]) == .Some(.UnsupportedFormat { line: 2, format: 2 })
+}
+
+test "factory: a missing field, an unused field or an unknown word makes a line unreadable" {
+    let running = started_at(reservation_floor()?, "reserve-api", "exec-1", "executor", .Local, minute(0))?
+    let line = journal_of([.Ledger(running.ledger.clone())])?[0].clone()
+    assert resealed(line, first_previous(), "", "")? == line
+    for (old, new) in [
+        ("\"state\":\"running\"", "\"state\":\"paused\""),
+        ("\"state\":\"running\"", "\"state\":\"awaiting-rerun\""),
+        ("\"state\":\"running\"", "\"state\":\"reviewing\""),
+        ("\"state\":\"running\"", "\"state\":\"running\",\"cause\":\"time-limit\""),
+        ("\"role\":\"executor\"", "\"role\":\"owner\""),
+        ("\"environment\":\"local\"", "\"environment\":\"remote\""),
+        ("\"intake\":\"accepting\"", "\"intake\":\"closed\""),
+        ("\"status\":\"in-progress\"", "\"status\":\"paused\""),
+        ("\"status\":\"in-progress\"", "\"status\":\"in-progress\",\"on\":\"2027-01-01\""),
+        ("\"kind\":\"ledger\"", "\"kind\":\"settings\""),
+        ("\"kind\":\"ledger\"", "\"kind\":\"other\""),
+    ] {
+        let changed = resealed(line, first_previous(), old, new)?
+        assert changed != line
+        assert rejection([changed]) == .Some(.CorruptFactory { line: 1 })
+    }
+}
+
+test "factory: a ledger that cannot be restored is reported at the last line of its task" {
+    let lines = three_lines()?
+    let broken = resealed(lines[1], check_in(lines[0])?, "\"attempts\":0", "\"attempts\":9")?
+    let expected: maat.app.StoreError = .InconsistentFactory { line: 2, task: tid("notify")?, breach: .AttemptsOverLimit }
+    assert rejection([lines[0].clone(), broken.clone()]) == .Some(expected.clone())
+    let later = resealed(lines[2], check_in(broken)?, "", "")?
+    assert rejection([lines[0].clone(), broken, later]) == .Some(expected)
+}
+
+test "factory: a later line replaces a task in place and adds new tasks at the end" {
+    let lines = three_lines()?
+    assert !lines[2].contains("\"task\":\"notify\"")
+    let tasks = replayed(lines)?.ledger().tasks().to_owned()
+    assert tasks.len() == 2
+    assert tasks[0].task().to_owned() == tid("reserve-api")?
+    assert tasks[1].task().to_owned() == tid("notify")?
+    assert replayed(lines)?.ledger().latest(tid("reserve-api")?) is .Some(.AwaitingReview(_))
+}
+
+test "factory: an unchanged ledger or unchanged settings write no line" {
+    let found = replayed(three_lines()?)?
+    assert maat.storage.next_factory_line(found, .Ledger(found.ledger().to_owned()), 4)? == .None
+    assert maat.storage.next_factory_line(found, .Settings(found.settings().to_owned()), 4)? == .None
+    let empty = replayed([])?
+    assert maat.storage.next_factory_line(empty, .Ledger(maat.factory.Ledger.empty()), 1)? == .None
+    assert maat.storage.next_factory_line(empty, .Settings(maat.factory.Settings.standard()), 1)? == .None
+}
+
+test "factory: halting and lifting without open runs write lines without tasks" {
+    let halted = maat.factory.Ledger.empty().stop_all(minute(1))
+    let lines = journal_of([.Ledger(halted.clone())])?
+    assert lines[0].contains("\"ledger\":{\"intake\":\"halted\",\"tasks\":[]}")
+    assert replayed(lines)?.ledger().to_owned() == halted
+    let lifted = extended_by(move lines, .Ledger(halted.lift_halt()))?
+    assert lifted.len() == 2
+    assert lifted[1].contains("\"ledger\":{\"intake\":\"accepting\",\"tasks\":[]}")
+    assert replayed(lifted)?.ledger().intake() == .Accepting
+}
+
+test "factory: a ledger that cannot be restored writes no line" {
+    let latest = maat.core.Timestamp.from_millis(18446744073709551615 - 3599999)
+    let floor = started_at(reservation_floor()?, "reserve-api", "exec-1", "executor", .Local, latest)?
+    let result = try maat.storage.next_factory_line(replayed([])?, .Ledger(floor.ledger.clone()), 1)
+    assert result.err() == .Some(.InconsistentFactory { line: 1, task: tid("reserve-api")?, breach: .OverTimeLimit })
+}
+
+test "factory: known changes are written as the recorded lines" {
+    let running = started_at(reservation_floor()?, "reserve-api", "exec-1", "executor", .Local, minute(0))?
+    let waiting = running.ledger.clone().submit(tid("reserve-api")?, holding("exec-1")?, result_of_work()?, minute(1))?
+    let settings = maat.factory.Settings.standard()
+        .link_epic(maat.factory.EpicRepository { epic: maat.plan.EpicId.parse("reservation")?, repository: repo()? })
+        .designate_task(maat.factory.TaskDesignation { task: tid("shelf")?, designation: .Excluded })
+    let lines = journal_of([.Ledger(running.ledger.clone()), .Ledger(waiting), .Settings(settings)])?
+    assert lines[0] == r#"{"format":1,"check":"c605842f0af4dabdc7f0b3af127955f42f7434c95507251dfaa4b38ee8c8def5","kind":"ledger","ledger":{"intake":"accepting","tasks":[{"task":"reserve-api","runs":[{"id":"run-exec-1","repository":"https://github.com/example/library","past":[],"state":"running","occupancy":{"id":"exec-1","role":"executor","session":"executor","environment":"local","acquired_at":0,"expires_at":600000}}],"attempts":0,"progress":{"status":"in-progress"}}]}}"#
+    assert lines[1] == r#"{"format":1,"check":"f222e927f1934e08d37c37b85c15ad5bb4140a4e6fc792864d291caa34ef067b","kind":"ledger","ledger":{"intake":"accepting","tasks":[{"task":"reserve-api","runs":[{"id":"run-exec-1","repository":"https://github.com/example/library","past":[{"occupancy":{"id":"exec-1","role":"executor","session":"executor","environment":"local","acquired_at":0,"expires_at":600000},"ended_at":60000,"outcome":"submitted","submission":{"branch":"feat/reserve","pull_request":"https://github.com/example/library/pull/1","verification":"全ての検査が成功しました"}}],"state":"awaiting-review","submission":{"branch":"feat/reserve","pull_request":"https://github.com/example/library/pull/1","verification":"全ての検査が成功しました"}}],"attempts":0,"progress":{"status":"in-progress"},"work":{"repository":"https://github.com/example/library","branch":"feat/reserve","pull_request":"https://github.com/example/library/pull/1"}}]}}"#
+    assert lines[2] == r#"{"format":1,"check":"19f029dad39cb041a36675e54210a776cdf75650c6272d7d46bccd1feed6192c","kind":"settings","settings":{"limit":3,"epics":[{"epic":"reservation","repository":"https://github.com/example/library"}],"tasks":[{"task":"shelf","designation":"excluded"}]}}"#
+}
