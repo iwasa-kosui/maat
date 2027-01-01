@@ -4,7 +4,9 @@ namespace maat.factory
 pub struct RunLog {
     priv id: RunId
     priv task: maat.plan.TaskId
+    priv repository: RepositoryUrl
     priv past: Vec<PastOccupancy>
+    priv mergeable: Option<CommitSha>
 }
 
 @derive(std.Eq, std.Show)
@@ -117,10 +119,14 @@ pub enum Resumed {
 pub fn Running.claim(
     move run: RunId,
     move task: maat.plan.TaskId,
+    move repository: RepositoryUrl,
     move claimant: Claimant,
     at: maat.core.Timestamp,
 ) -> Running {
-    Running { log: RunLog { id: run, task, past: [] }, occupancy: Occupancy.claim(move claimant, .Executor, at) }
+    Running {
+        log: RunLog { id: run, task, repository, past: [], mergeable: .None },
+        occupancy: Occupancy.claim(move claimant, .Executor, at),
+    }
 }
 
 pub fn Running.occupancy(state: Running) -> view Occupancy { state.occupancy }
@@ -223,6 +229,7 @@ pub fn Reviewing.send_back(
 ) -> SentBack fails { Refusal } {
     state.occupancy.authorize(id, at)?
     let log = closed(state.log.clone(), state.occupancy.clone(), at, .Returned(reason))
+    log.mergeable = .None
     match attempts.allowance() {
         .Left => .AwaitingRerun(AwaitingRerun { log }),
         .Spent => .HumanWaiting(HumanWaiting { log, cause: .AttemptLimit, carried: .None }),
@@ -245,6 +252,7 @@ pub fn Reviewing.accept(
     if checks == .Missing {
         return .HumanWaiting(held(move state, .ChecksMissing, .ChecksMissing, .Some(unaccepted), at))
     }
+    let mergeable = head.clone()
     let acceptance = Acceptance.by(
         state.candidate.submission().to_owned(),
         move head,
@@ -253,17 +261,20 @@ pub fn Reviewing.accept(
     )
     let next = state.clone()
     next.candidate = .Accepted(acceptance)
+    next.log.mergeable = .Some(mergeable)
     .Reviewing(next)
 }
 
 pub fn Reviewing.complete(
     move state: Reviewing,
     id: OccupancyId,
+    merged: CommitSha,
     move on: maat.plan.Date,
     at: maat.core.Timestamp,
 ) -> Done fails { Refusal } {
     state.occupancy.authorize(id, at)?
-    require_accepted(state.candidate)?
+    let .Some(acceptance) = state.candidate.acceptance() else { fail Refusal.NotAccepted }
+    if acceptance.head() != merged { fail Refusal.HeadMismatch }
     Done { log: closed(state.log.clone(), state.occupancy.clone(), at, .Completed), at, on }
 }
 
@@ -401,6 +412,10 @@ pub fn Run.id(run: Run) -> view RunId { log_of(run).id }
 pub fn Run.task(run: Run) -> view maat.plan.TaskId { log_of(run).task }
 
 pub fn Run.history(run: Run) -> view Vec<PastOccupancy> { log_of(run).past }
+
+pub fn Run.repository(run: Run) -> view RepositoryUrl { log_of(run).repository }
+
+pub fn Run.mergeable_head(run: Run) -> view Option<CommitSha> { log_of(run).mergeable }
 
 pub fn Run.occupancy(run: Run) -> Option<Occupancy> {
     match run {

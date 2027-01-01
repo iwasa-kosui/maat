@@ -12,7 +12,7 @@ priv fn completed() -> World fails {
     maat.plan.PlanViolation,
 } {
     let passed = accepted()?
-    let settled = passed.ledger.clone().complete(passed.plan.clone(), task("extend-api")?, occupancy("review-1")?, today()?, minutes(4))?
+    let settled = passed.ledger.clone().complete(passed.plan.clone(), task("extend-api")?, occupancy("review-1")?, head()?, today()?, minutes(4))?
     World { ledger: settled.ledger.clone(), plan: settled.plan.clone() }
 }
 
@@ -199,30 +199,12 @@ test "tasks without a run are left as restored" {
     assert settled.plan == restored
 }
 
-test "a task added under the id of a recorded task inherits nothing" {
-    let sent = returned(reviewing()?, "extend-api", "review-1", minutes(3))?
-    let ledger = sent.ledger.clone().task_added(task("extend-api")?, minutes(4))
-    let .Some(found) = ledger.task_runs(task("extend-api")?) else { assert false; return }
-    assert found.runs().is_empty()
-    assert found.archived().len() == 1
-    assert found.archived()[0] is .Ended(_)
-    assert found.attempts().to_u64() == 0
-    assert found.progress() == .NotStarted
-    assert found.work().is_none()
-    assert ledger.reasons(task("extend-api")?) == maat.factory.Reasons.none()
-    assert ledger.review_setback(task("extend-api")?).is_none()
-    let added = World { ledger, plan: fresh()?.plan.clone() }
-    let untouched = moved(added.plan, .InProgress)?
-    assert reconciled(added, untouched, minutes(5))?.plan == untouched
-    let started = added.ledger.clone().claim_new(
-        added.plan.clone(), decisions()?, settings()?, task("extend-api")?, run_id("run-2")?, claimant("exec-2", "second")?, today()?, minutes(5),
-    )?
-    assert started.handover.work.is_none()
-    assert started.handover.feedback == maat.factory.Reasons.none()
-    let claimed_again = World { ledger: started.ledger.clone(), plan: started.plan.clone() }
-    let submitted_again = submitted(claimed_again, "extend-api", "exec-2", minutes(6))?
-    let by_old = reviewed(submitted_again, "extend-api", "review-2", "executor", minutes(7))?
-    assert latest(by_old, "extend-api")? is .Reviewing(_)
+test "a new task cannot take the id of a task that has a record" {
+    let refused = try running()?.ledger.admit_new_task(task("extend-api")?)
+    assert refused.err() == .Some(.RecordedTaskId)
+    let finished = try completed()?.ledger.admit_new_task(task("extend-api")?)
+    assert finished.err() == .Some(.RecordedTaskId)
+    assert (try running()?.ledger.admit_new_task(task("notify")?)).is_ok()
 }
 
 test "finishing a task that has no unfinished run clears its attempts and reasons" {
@@ -233,4 +215,39 @@ test "finishing a task that has no unfinished run clears its attempts and reason
         assert finished.ledger.reasons(task("extend-api")?) == maat.factory.Reasons.none()
         assert latest(finished, "extend-api")?.history()[0].outcome() == .Failed(prose("起動に失敗しました")?)
     }
+}
+
+test "a run removed from the plan after its acceptance is not worked on again until a person says so" {
+    let stopped_after = stopped(accepted()?, minutes(4))?
+    let lapsed = reclaimed(accepted()?, minutes(12))?
+    for world in [accepted()?, stopped_after, lapsed] {
+        let gone = reconciled(world, without_extend()?, minutes(20))?
+        assert latest(gone, "extend-api")? is .Ended(_)
+        let back = reconciled(gone, fresh()?.plan, minutes(21))?
+        assert progress(back.plan)? == .InProgress
+        let refused = try {
+            let _ = claimed(back, "extend-api", "exec-2", "second", minutes(22))?
+            false
+        } catch { maat.factory.Refusal.NotReady => true, _ => ? }
+        assert refused
+        assert progress(revised(back, .Done(today()?), .User, minutes(23))?.plan)? == .Done(today()?)
+    }
+}
+
+test "a refused new acceptance does not forget that the run may have been merged" {
+    let passed = accepted()?
+    let refused = World {
+        ledger: passed.ledger.clone().accept(task("extend-api")?, occupancy("review-1")?, other_head()?, .Passed, .Undecided, minutes(4))?,
+        plan: passed.plan.clone(),
+    }
+    let gone = reconciled(refused, without_extend()?, minutes(5))?
+    assert progress(reconciled(gone, fresh()?.plan, minutes(6))?.plan)? == .InProgress
+}
+
+test "a run sent back after its acceptance is free to start over" {
+    let passed = accepted()?
+    let sent = returned(passed, "extend-api", "review-1", minutes(4))?
+    assert latest(sent, "extend-api")?.mergeable_head().is_none()
+    let gone = reconciled(sent, without_extend()?, minutes(5))?
+    assert progress(reconciled(gone, fresh()?.plan, minutes(6))?.plan)? == .NotStarted
 }
