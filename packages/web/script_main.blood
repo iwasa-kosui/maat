@@ -9,8 +9,9 @@ import { anchorOf, confirms, focusModel, holding, identityOf, INLINE, outsideOf,
 import { accept, addresseeOf, addresseeOfList, addresseeShown, addresseeTyped, baselineOf, canCancel, canDecide, canSend, canType, discard, dispatch, factsOf, finish, followOn, halt, idle, reconcile, reject, resend, startEdit, stillLatest, stopEdit, unsettled } from "./delivery.js";
 import { chatOf, cleared, dropChat, enterChat, FIRST_CHAT, joined, keepChat, kept, packBook, recall, recallOf, recovered, refusal, resumedConfirm, SENT, silent, stillDrafted, unpackBook, unreadIn, withTyped } from "./chats.js";
 import { holdOf, listOf, markOf, noChats, refusedTitle, retitle, rowsOf, savingTitle, startRename, titleIn, unchangedTitle, unlisted, withTitle } from "./chatlist.js";
-import { renderChats, renderHold } from "./sidebar.js";
-import { heading, renderList, renderMenu, renderPhases, renderProject } from "./menu.js";
+import { renderHold } from "./sidebar.js";
+import { openedAt, renderSide, renderSwitch, Side, sideGroups } from "./side.js";
+import { heading, renderList, renderPhases, renderProject } from "./menu.js";
 import { editOf, reviewDrafts } from "./review.js";
 import { deviationsOf, forgetReasons, importRequest, renderConstraints } from "./constraints.js";
 import { planActions, renderPlanHead, renderPlanNotices, renderPlanStage, startPlan } from "./plan.js";
@@ -120,7 +121,7 @@ const ui = {
   announced: null,
   addressee: "",
   working: false,
-  navOpen: false,
+  side: Side.initial,
   projectsOpen: false,
   projects: { items: [], fault: "" },
   menu: null,
@@ -240,13 +241,16 @@ function paintList() {
   $("app").classList.toggle("listed", ui.sidebar);
   $("toggle").setAttribute("aria-expanded", String(ui.sidebar));
   $("chats").hidden = !ui.sidebar;
-  $("create").disabled = ui.creating;
+  const section = Side.sectionOf(ui.view);
   const fault = ui.createFault || ui.chats.fault;
-  $("chats-fault").hidden = !fault;
+  $("chats-fault").hidden = !fault || section !== "talk";
   $("chats-fault").textContent = fault;
   if (ui.composing) return;
   const scrolled = $("chats").scrollTop;
-  renderChats($("chat-list"), rowsOf(ui.chats, { current: ui.conversation, marks: marks(), refused: unreadIn(memory), now: Date.now() }), ui.renaming, actions);
+  const talks = rowsOf(ui.chats, { current: ui.conversation, marks: marks(), refused: unreadIn(memory), now: Date.now() });
+  const context = { state, plan, view: ui.view, talks, renaming: ui.renaming, creating: ui.creating, unset: charterUnset(), actions };
+  renderSwitch($("side-switch"), section, actions.switchSection);
+  renderSide($("side-groups"), sideGroups(section, context), ui.side, { toggle: actions.toggleGroup, picked: () => NARROW.matches && showSidebar(false) });
   $("chats").scrollTop = scrolled;
   figurePanel.layout();
 }
@@ -277,7 +281,7 @@ async function fetchList() {
 function showSidebar(open) {
   ui.sidebar = open;
   if (!open) ui.createFault = "";
-  save(SIDEBAR, open ? "open" : "");
+  if (!NARROW.matches) save(SIDEBAR, open ? "" : "closed");
   paintList();
   if (open) refreshList();
 }
@@ -376,7 +380,7 @@ function paint() {
   const current = asking && model.asked ? model.asked.phase : model.mode === "fresh" ? "" : state.focus.phase;
   renderPhases($("phases"), state, ui, current, actions);
   renderProject($("project"), state.project, charterUnset(), ui, actions);
-  renderMenu($("menu"), state, plan, ui, actions);
+  paintList();
   renderMove(model, away);
   renderHeld($("held"), state);
   renderDrafts($("drafts"), state, model, actions);
@@ -810,6 +814,7 @@ function abandon(chat, error) {
 async function visit(id, view) {
   const chat = ui.conversation;
   ui.drafts.clear();
+  leaveView();
   const before = { view: ui.view, content };
   ui.questionId = id;
   ui.view = view;
@@ -826,9 +831,14 @@ async function visit(id, view) {
   return false;
 }
 
+function leaveView() {
+  const anchor = ui.view.kind === "focus" ? anchorOf($("main"), $("now")) : null;
+  ui.side = Side.visited(ui.side, { view: actions.captured(), question: ui.questionId, anchor });
+}
+
 function show(view) {
+  leaveView();
   ui.view = view;
-  ui.navOpen = false;
   ui.drafts.clear();
   content = { kind: "loading" };
   paint();
@@ -916,7 +926,7 @@ async function transmit(chat, before, next) {
   }
   if (chat === ui.conversation) {
     fail(null);
-    Object.assign(ui, SENT, { announced: null, refocus: true, navOpen: false, view: { kind: "focus" } });
+    Object.assign(ui, SENT, { announced: null, refocus: true, view: { kind: "focus" } });
     ui.stream = silent(ui.stream.reply);
   } else {
     memory = recall(memory, chat, SENT);
@@ -1053,7 +1063,6 @@ const actions = {
   },
   async selectQuestion(id) {
     fail(null);
-    ui.navOpen = false;
     const chosen = state.questions.find((question) => question.id === id);
     const from = ui.view.kind === "questions" || ui.view.kind === "phase" ? ui.view : undefined;
     if (await visit(id, { kind: "question", tab: chosen?.status === "needs-review" ? "history" : "tree", from })) {
@@ -1061,14 +1070,30 @@ const actions = {
       $("title").focus({ preventScroll: true });
     }
   },
-  toggleNav() {
-    ui.navOpen = !ui.navOpen;
-    if (ui.navOpen) ui.projectsOpen = false;
-    paint();
+  async switchSection(section) {
+    if (section === Side.sectionOf(ui.view)) return;
+    const { view, question, anchor } = Side.destination(ui.side, section);
+    fail(null);
+    if (view.kind === "question") {
+      if (!(await visit(question, { ...view }))) ui.side = Side.forgotten(ui.side, section);
+      return;
+    }
+    show({ ...view });
+    paintList();
+    if (!view.scroll) $("main").scrollTop = 0;
+    if (view.kind === "plan" && view.screen === "roadmap" && !view.scroll) actions.today();
+    if (view.kind !== "focus") return;
+    unplace();
+    await refresh();
+    if (anchor < 0) $("main").scrollTop = $("now").offsetTop + anchor;
+    figurePanel.refocus();
+  },
+  toggleGroup(group) {
+    ui.side = Side.toggled(ui.side, group);
+    paintList();
   },
   async toggleProjects() {
     ui.projectsOpen = !ui.projectsOpen;
-    if (ui.projectsOpen) ui.navOpen = false;
     paint();
     if (!ui.projectsOpen) return;
     loadCharter();
@@ -1481,7 +1506,6 @@ function listen() {
 
 $("toggle").append(icon("sidebar"));
 $("toggle").addEventListener("click", () => showSidebar(!ui.sidebar));
-$("create").addEventListener("click", actions.createChat);
 $("send").dataset.mode = "up";
 $("send").append(icon("up"));
 $("send").addEventListener("click", cancel);
@@ -1517,14 +1541,13 @@ $("message").addEventListener("keydown", (event) => {
   $("composer").requestSubmit();
 });
 document.addEventListener("click", (event) => {
-  if (ui.navOpen && event.target.isConnected && !event.target.closest("#menu")) actions.toggleNav();
   if (ui.projectsOpen && event.target.isConnected && !event.target.closest("#project")) actions.toggleProjects();
   if (ui.sidebar && NARROW.matches && event.target.isConnected && !event.target.closest("#chats, #toggle")) showSidebar(false);
 });
 document.addEventListener("keydown", (event) => {
   if (!/^[1-4]$/.test(event.key) || event.repeat || event.isComposing || event.keyCode === 229) return;
   if (figurePanel.covering()) return;
-  if (event.ctrlKey || event.metaKey || event.altKey || ui.navOpen || ui.projectsOpen || ui.view.kind !== "focus" || $("zoom").open) return;
+  if (event.ctrlKey || event.metaKey || event.altKey || ui.projectsOpen || ui.view.kind !== "focus" || $("zoom").open) return;
   if (ui.sidebar && NARROW.matches) return;
   if (event.target.closest?.("input, textarea, select, [contenteditable]")) return;
   const choice = $("question").querySelector(`[aria-keyshortcuts="${event.key}"]`);
@@ -1534,10 +1557,7 @@ document.addEventListener("keydown", (event) => {
 });
 document.addEventListener("keydown", (event) => {
   if (event.key !== "Escape" || event.isComposing || event.keyCode === 229 || figurePanel.escaped(event)) return;
-  if (ui.navOpen) {
-    actions.toggleNav();
-    $("menu").querySelector("button")?.focus();
-  } else if (ui.projectsOpen) {
+  if (ui.projectsOpen) {
     actions.toggleProjects();
     $("project").querySelector("button")?.focus();
   } else if (ui.sidebar && NARROW.matches && !$("zoom").open) {
@@ -1557,7 +1577,11 @@ new ResizeObserver(() => {
   width = $("main").clientWidth;
   refresh();
 }).observe($("main"));
-ui.sidebar = stored(SIDEBAR) === "open";
+ui.sidebar = openedAt(stored(SIDEBAR), NARROW.matches);
+NARROW.addEventListener("change", () => {
+  ui.sidebar = openedAt(stored(SIDEBAR), NARROW.matches);
+  paintList();
+});
 if (location.hash === "#charter") {
   history.replaceState(null, "", location.pathname + location.search);
   ui.view = { kind: "charter" };
