@@ -20,6 +20,7 @@ const TASK = "choose-delivery-days";
 const OCCUPANCY = "3f0c2a9e-0000-4000-8000-000000000001";
 const HEAD = "0123456789abcdef0123456789abcdef01234567";
 const EXPIRES_AT = Date.UTC(2027, 0, 2, 3, 10);
+const PULL_REQUEST = "https://github.com/example/library/pull/1";
 
 const holding = {
   task: TASK,
@@ -45,13 +46,14 @@ const occupancy = {
   expires_at: EXPIRES_AT,
   lease: "held",
 };
-const execution = (state: string, held: typeof occupancy | null) => ({
+const execution = (state: string, held: typeof occupancy | null, cause = "", reason = "") => ({
   task: TASK,
   name: "分館へ予約の本を運ぶ曜日を決める\u001b[31m",
   planned: true,
   run: "run-1",
   state,
-  cause: "",
+  cause,
+  reason,
   attempts: 0,
   repository: "https://github.com/example/library",
   branch: "",
@@ -151,17 +153,70 @@ describe("factory の記録と一覧", () => {
   });
 
   it("runs はタブ区切りで表示する", async () => {
-    answer(200, { halted: false, settings: { limit: 3, epics: [], tasks: [] }, runs: [execution("running", occupancy)] });
+    const waiting = execution("human-waiting", null, "merge-failed", "ブランチ保護\tで拒否されました");
+    const runs = [execution("running", occupancy), waiting];
+    answer(200, { halted: false, settings: { limit: 3, epics: [], tasks: [] }, runs });
     const listed = await factory(["runs", "library"]);
     assert.equal(listed.code, 0, listed.stderr);
     assert.equal(
       listed.stdout,
       [
-        "タスク\t名称\t状態\t理由\t回数\t役割\tセッション\t期限",
-        `${TASK}\t分館へ予約の本を運ぶ曜日を決める[31m\t実行中\t-\t0\t実行者\texec-1\t2027-01-02T03:10:00.000Z`,
+        "タスク\t名称\t状態\t理由\t詳細\t回数\t役割\tセッション\t期限",
+        `${TASK}\t分館へ予約の本を運ぶ曜日を決める[31m\t実行中\t-\t-\t0\t実行者\texec-1\t2027-01-02T03:10:00.000Z`,
+        `${TASK}\t分館へ予約の本を運ぶ曜日を決める[31m\t人の対応待ち\tmerge の失敗\tブランチ保護 で拒否されました\t0\t-\t-\t-`,
         "",
       ].join("\n"),
     );
+  });
+
+  it("branch は PR の URL を指定したときだけ送る", async () => {
+    answer(200, { run: execution("running", occupancy) });
+    const branched = ["branch", "library", TASK, "--occupancy", OCCUPANCY, "--branch", "factory/delivery-days"];
+    assert.equal((await factory(branched)).code, 0);
+    assert.equal((await factory([...branched, "--pull-request", PULL_REQUEST])).code, 0);
+    const body = { task: TASK, occupancy: OCCUPANCY, branch: "factory/delivery-days" };
+    const linked = { task: TASK, occupancy: OCCUPANCY, branch: "factory/delivery-days", pull_request: PULL_REQUEST };
+    assert.deepEqual(sent(), [
+      { path: "/p/library/api/factory/branch", body },
+      { path: "/p/library/api/factory/branch", body: linked },
+    ]);
+  });
+
+  it("need-person は理由を送り、人の対応待ちの理由を表示する", async () => {
+    answer(200, { run: execution("human-waiting", null, "permission-required", "依存の追加の許可") });
+    const asked = await factory(["need-person", "library", TASK, "--occupancy", OCCUPANCY, "--reason", "依存の追加の許可"]);
+    assert.equal(asked.code, 0, asked.stderr);
+    assert.equal(asked.stdout, "状態: 人の対応待ち\n理由: 許可されていない操作が必要\n詳細: 依存の追加の許可\n");
+    assert.deepEqual(sent(), [
+      { path: "/p/library/api/factory/need-person", body: { task: TASK, occupancy: OCCUPANCY, reason: "依存の追加の許可" } },
+    ]);
+  });
+
+  it("stop と cancel と exclude はタスクを指定して送る", async () => {
+    answer(200, { run: execution("stopped", null) });
+    const stopped = await factory(["stop", "library", TASK]);
+    assert.equal(stopped.stdout, "状態: 停止\n", stopped.stderr);
+    assert.equal((await factory(["cancel", "library", TASK, "--reason", "窓口で対応します"])).code, 0);
+    answer(200, { limit: 3, epics: [], tasks: [] });
+    assert.equal((await factory(["exclude", "library", TASK])).code, 0);
+    assert.deepEqual(sent(), [
+      { path: "/p/library/api/factory/stop", body: { task: TASK } },
+      { path: "/p/library/api/factory/cancel", body: { task: TASK, reason: "窓口で対応します" } },
+      { path: "/p/library/api/factory/settings", body: { kind: "designate-task", task: TASK, repository: "" } },
+    ]);
+  });
+
+  it("stop-all と lift-halt は全体の停止の状態を表示する", async () => {
+    answer(200, { halted: true });
+    const halted = await factory(["stop-all", "library"]);
+    assert.equal(halted.stdout, "全体の停止中です。新しい割り当てはありません\n", halted.stderr);
+    answer(200, { halted: false });
+    const lifted = await factory(["lift-halt", "library"]);
+    assert.equal(lifted.stdout, "全体の停止を解除しました\n", lifted.stderr);
+    assert.deepEqual(sent(), [
+      { path: "/p/library/api/factory/stop-all", body: {} },
+      { path: "/p/library/api/factory/lift-halt", body: {} },
+    ]);
   });
 
   it("extend --keep は拒否されたら終了する", async () => {
