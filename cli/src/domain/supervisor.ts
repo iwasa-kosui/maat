@@ -14,7 +14,7 @@ import {
 } from "./delivery.ts";
 import { SlotId, type FactoryConfig, type Parallel } from "./factory-config.ts";
 import { FleetRecord } from "./fleet-record.ts";
-import type { AssignmentKind, Holding, OccupancyId, SessionId, TaskId } from "./factory.ts";
+import type { AssignmentKind, Holding, OccupancyId, RunList, SessionId, TaskId } from "./factory.ts";
 import { Instant, Span } from "./instant.ts";
 import { Natural, type Flag, type Malformed, type Text } from "./json.ts";
 import { Result } from "./result.ts";
@@ -77,7 +77,8 @@ export type Command = Readonly<
   | { kind: "start-agent"; slot: SlotId; base: Claimed; role: AgentRole }
   | { kind: "observe-agent"; slot: SlotId; agent: AgentProcess }
   | { kind: "stop-agent"; slot: SlotId; agent: AgentProcess }
-  | { kind: "extend"; slot: SlotId; task: TaskId; occupancy: OccupancyId }
+  // confirm-lease は、延長に成功した場合だけ後に続くコマンドを実行する
+  | { kind: "extend" | "confirm-lease"; slot: SlotId; task: TaskId; occupancy: OccupancyId }
   | { kind: "inspect-changes"; slot: SlotId; base: Claimed }
   | { kind: "publish"; slot: SlotId; base: Claimed; push: Push; text: PullRequestText }
   | { kind: "observe-pull-request"; slot: SlotId; pullRequest: PullRequestUrl }
@@ -102,6 +103,7 @@ export type SlotEvent = Readonly<
   | { kind: "merge-rejected"; pull: PullRequest; reason: Reason }
   | { kind: "recorded"; state: Text }
   | { kind: "record-refused" }
+  | { kind: "runs-observed"; runs: RunList }
   | { kind: "lease-extended"; expiresAt: Instant }
   | { kind: "lease-refused"; state: Text | undefined }
   | { kind: "unreachable"; command: Command["kind"] }
@@ -144,6 +146,16 @@ const record = (base: Claimed, outcome: Outcome): Command => ({
   occupancy: base.occupancy,
   outcome,
 });
+
+const extension = (kind: "extend" | "confirm-lease", base: Claimed): Command => ({
+  kind,
+  slot: base.slot,
+  task: base.task,
+  occupancy: base.occupancy,
+});
+
+const holds = (base: Claimed, runs: RunList) =>
+  runs.runs.some((run) => String(run.task) === base.task && String(run.occupancy?.id) === base.occupancy);
 
 function pending(current: Slot): readonly Command[] {
   switch (current.kind) {
@@ -223,7 +235,7 @@ function tick(current: Slot, now: Instant): Decision {
   const { base } = current;
   const renew: readonly Command[] =
     !timingOut(current) && Instant.reached(now, base.renewAt)
-      ? [{ kind: "extend", slot: base.slot, task: base.task, occupancy: base.occupancy }]
+      ? [extension("extend", base)]
       : [];
   switch (current.kind) {
     case "working":
@@ -323,7 +335,9 @@ function merging(current: Merging, pull: PullRequest, refusal: Reason | undefine
   const { base, head } = current;
   const merge = Delivery.merge(base.repository, base.branch, pull, head);
   if (merge.ok) {
-    if (refusal === undefined) return stay(current, [{ kind: "merge", slot: base.slot, merge: merge.value }]);
+    if (refusal === undefined) {
+      return stay(current, [extension("confirm-lease", base), { kind: "merge", slot: base.slot, merge: merge.value }]);
+    }
     if (current.refusals >= MERGE_RETRY_LIMIT) return report(base, { kind: "merge-failed", reason: refusal });
     // 続けて merge すると一時的に失敗することがあるので、次の周期で PR を読み直して再試行する
     const { pullRequest } = current;
@@ -453,7 +467,8 @@ export const Slot = {
           const { summary, verification } = current.report;
           const text = PullRequestText.of(base.task, base.holding.name, summary, verification);
           if (!text.ok) return needPerson(base, "PR の本文に秘密の値らしい文字列があります");
-          return stay(current, [{ kind: "publish", slot: base.slot, base, push: push.value, text: text.value }]);
+          const publish: Command = { kind: "publish", slot: base.slot, base, push: push.value, text: text.value };
+          return stay(current, [extension("confirm-lease", base), publish]);
         }
         const { error } = push;
         if (error.reason === "no-change") return fail(base, "変更がありません");
@@ -484,6 +499,12 @@ export const Slot = {
         const base = claimed({ ...current.base, expiresAt: event.expiresAt, renewAt: Instant.after(now, RENEW_EVERY) });
         return stay(slot({ ...current, base }));
       }
+      case "runs-observed":
+        // runs は slot の状態より古いことがあるので、停止とは判断せずに延長の応答で確かめる
+        // 記録の応答だけが失われると占有は終わっているので、再送を待つ reporting は確かめない
+        return "base" in current && current.kind !== "reporting" && !holds(current.base, event.runs)
+          ? stay(current, [extension("extend", current.base)])
+          : stay(current);
       case "lease-refused": {
         if (!("base" in current) || timingOut(current)) return stay(current);
         if (Instant.reached(now, current.base.deadline)) return overdue(current, now) ?? stay(current);

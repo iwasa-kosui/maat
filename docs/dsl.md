@@ -76,7 +76,41 @@ charter {
 
 ### 要求
 
-`requirement` は要求を定義します。`from` には、要求の出どころである手法の要素を書きます。
+`requirement` は要求を定義します。
+
+```
+requirement extend-online "会員は、来館せずに貸出を延長したい" {
+  from member
+  description "開館時間に来館できない会員が、返却期限を過ぎてしまう"
+  goal reduce-overdue
+  source "窓口の記録" section "2026年12月"
+  source "Issue #12" url "https://example.com/issues/12"
+}
+
+requirement reduce-overdue "返却期限の超過を減らしたい" {
+}
+```
+
+ブロックには次の行を書けます。どの行も任意です。
+
+- `from`: 要求の出どころである手法の要素
+- `description`: 要求の説明。1行だけ書けます。改行は `\n` で書きます
+- `goal`: 上位の目的にする要求の識別子。1行だけ書けます
+- `source "文書名" section "節" url "URL"`: 要求の出典。複数の行を書けます
+
+`source` の行の `section` と `url` は任意です。利用者は、`section` と `url` を `source` と同じ行にこの順で書きます。`url` は `http://` か `https://` で始めます。
+
+システムは、`from` `description` `goal` `source` の順に行を出力します。`source` の行は、書いた順を保ちます。システムは、文書名と節と URL がすべて同じ `source` の行を2つ書いた要求を拒否します。
+
+利用者は、後で定義する要求も `goal` に指定できます。
+
+システムは次の内容を拒否します。
+
+- 定義のない要求を指す `goal`
+- 要求自身を指す `goal`
+- 上位の目的が循環する指定。システムは、循環する要求の並びを示します
+
+利用者やエージェントは、下位の要求がある要求を削除できません。下位の要求は、対象の要求を `goal` に指定した要求です。削除する場合は、先に下位の要求を削除するか、下位の要求の `goal` を変更します。
 
 ### 制約
 

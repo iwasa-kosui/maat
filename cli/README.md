@@ -344,6 +344,7 @@ maatctl factory supervise <プロジェクト> --config <パス>
 - `wrangler/`: 手元の maat のデータです。
 
 監督プロセスは、SIGTERM を受けるとエージェントと `wrangler dev` を停止し、状態を残して終了します。次の起動で監督プロセスは作業を再開します。
+利用者が実行を停止すると、監督プロセスは次の周期（約5秒）でエージェントを停止します。
 `claude` にログインできない場合、監督プロセスは新しい割り当てを停止します。利用者がログインし直してから監督プロセスを再起動すると、割り当ては再開します。
 
 常駐させる場合の launchd の設定のひな型は、[launchd/me.kosui.maat-factory.plist](launchd/me.kosui.maat-factory.plist) です。ひな型のパスは端末に合わせて書き換えます。

@@ -181,7 +181,7 @@ for (const id of ["figure-tabs", "figure-view"]) make(figurePane, id);
 const documentListeners = new Element("document");
 globalThis.document = {
   body,
-  get activeElement() { return focused || body; },
+  get activeElement() { return focused?.isConnected ? focused : body; },
   createElement: (tag) => new Element(tag),
   createTextNode: (text) => String(text),
   getElementById: (id) => body.querySelector("#" + id),
@@ -1807,6 +1807,35 @@ const scenarios = {
     check("a question of a constraint opens in the same panel", panelTitle() === renewal);
     await press("detail-back");
     check("going back returns to the link of the question", recordName() === "個人情報の扱い" && focusedOn("info-question:renewal"));
+    await press("detail-close");
+    await press("notice-list");
+    await press("concern:task:simulate-extension");
+    let reply = gate();
+    answer("/api/question/detail", { wait: reply.wait });
+    await press("basis:renewal");
+    byKey("detail-back").focus();
+    reply.open();
+    await flush();
+    check("the close button takes the focus that was left inside the replaced panel", panelTitle() === renewal && focusedOn("detail-close"));
+    await press("question-pin");
+    byKey("question-pin-reason").value = "窓口の相談が多い";
+    byKey("question-pin-reason").fire("input");
+    reply = gate();
+    answer("/api/question/pin", { status: 200, data: {}, wait: reply.wait });
+    await press("question-pin-submit");
+    byKey("narrow-text").focus();
+    reply.open();
+    await flush();
+    check("saving does not take the focus from a field outside the panel", document.activeElement === byKey("narrow-text"));
+    await press("detail-back");
+    reply = gate();
+    answer("/api/question/detail", { wait: reply.wait });
+    await press("basis:renewal");
+    await goTo("plan", "tasks");
+    reply.open();
+    await flush();
+    await goTo("plan", "roadmap");
+    check("an answer after leaving the screen does not change the panel", detailName() === "延長の3案を過去の予約記録で試算する");
   },
   async roadmapRecordRefresh() {
     await openRoadmap();
@@ -1815,8 +1844,18 @@ const scenarios = {
     const member = "info-link:element:member";
     const asked = () => server.requested.filter((url) => url.includes("/api/info/detail")).length;
     const missing = () => refusedWith(404, "not-found", "該当する内容がありません");
+    answer("/api/info/detail", refusedWith(503, "store-busy", "読み取れません"));
     await press(row);
     let before = asked();
+    await press("expand:online-extension");
+    await press("expand:online-extension");
+    check("a failure of the first fetching is shown and is not repeated by painting", detail().querySelector(".empty")?.textContent === "読み取れません" && asked() === before);
+    revise(server.plan.version, () => {});
+    await emit("applied");
+    check("the next loading of the plan fetches the failed item", recordName() === "個人情報の扱い" && asked() === before + 1);
+    await press("detail-back");
+    await press(row);
+    before = asked();
     answer("/api/info/detail", refusedWith(503, "store-busy", "読み取れません"));
     revise(2, () => {});
     await emit("applied");
@@ -3557,6 +3596,37 @@ const scenarios = {
     await escape();
     await flush();
     check("closing by Escape returns the focus to the row", !shownDetail() && document.activeElement === byKey(row) && byKey(row).getAttribute("aria-current") === null);
+  },
+  async infoRequirementDetail() {
+    const requirementDetail = (id, name, extra) => ({
+      kind: "requirement", id, type: "requirement", typeLabel: "要求", name, description: null, attributes: [], questions: [], related: [], requirements: [], constraints: [], tasks: [], ...extra,
+    });
+    DETAILS["request-extension"] = { ...DETAILS["request-extension"], requirements: [{ id: "renew", name: "延長したい" }] };
+    DETAILS.renew = requirementDetail("renew", "延長したい", {
+      description: "閉館後は窓口に行けない\n電話もできない",
+      goal: { id: "reduce-overdue", name: "返却の遅れを減らしたい" },
+      citations: [{ label: "窓口の記録 12月" }, { label: "利用者の声", url: "https://example.com/voices" }],
+    });
+    DETAILS["reduce-overdue"] = requirementDetail("reduce-overdue", "返却の遅れを減らしたい", { lower: [{ id: "renew", name: "延長したい" }] });
+    const heading = () => (shownDetail() ? detail().querySelector(".info-name").textContent : "");
+    const titles = () => detail().querySelectorAll("h2").map((node) => node.textContent);
+    const added = () => titles().filter((title) => ["上位の目的", "下位の要求", "出典"].includes(title)).join();
+    await press("section:info");
+    await press("side:businesses");
+    await press("row/all/lending-service/extension-flow/element:request-extension");
+    check("the detail of an element has none of the items of a requirement", added() === "");
+    await press("info-link:requirement:renew");
+    check("a requirement shows its goal and citations", heading() === "延長したい" && added() === "上位の目的,出典");
+    check("the description keeps its line break", detail().textContent.includes("閉館後は窓口に行けない\n電話もできない"));
+    const links = detail().querySelectorAll("a");
+    check("only a citation with an address is a link", links.length === 1 && links[0].textContent === "利用者の声" && links[0].getAttribute("href") === "https://example.com/voices" && links[0].getAttribute("target") === "_blank" && links[0].getAttribute("rel") === "noreferrer" && detail().textContent.includes("窓口の記録 12月"));
+    await press("info-link:requirement:reduce-overdue");
+    check("the goal opens its detail with the requirements below it", heading() === "返却の遅れを減らしたい" && added() === "下位の要求");
+    await press("info-back");
+    check("going back returns to the requirement", heading() === "延長したい");
+    await press("info-link:requirement:reduce-overdue");
+    await press("info-link:requirement:renew");
+    check("a requirement below opens its detail", heading() === "延長したい");
   },
   async infoFigureDetail() {
     drawBoxes([["mt-node", "request-extension"], ["mt-node", "request-extension"]]);
@@ -5687,7 +5757,7 @@ test "the screen opens the detail of an item from the information list and goes 
         let root = temp.path()
         defer std.r#test.TempDir.close_quiet(move temp)
         write_screen(root)?
-        for scenario in ["infoDetail"] {
+        for scenario in ["infoDetail", "infoRequirementDetail"] {
             assert screen_output(root, scenario)? == "$scenario: passed\n"
         }
     }

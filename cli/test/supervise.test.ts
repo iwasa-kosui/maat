@@ -90,6 +90,12 @@ let origin: string;
 let minutes: number;
 let started: number;
 let refuseExtension: boolean;
+let extensionOutage: boolean;
+let stopped: boolean;
+let losesSubmitResponse: boolean;
+let submissionApplied: boolean;
+let staleRuns: boolean;
+let claimedOccupancy: string | undefined;
 let sessions: number;
 let holdings: unknown[];
 let controllers: AbortController[];
@@ -145,7 +151,7 @@ const holding = (role: "execute" | "review") => ({
   basis: [{ id: "delivery-days", title: "運ぶ曜日", status: "decided" }],
 });
 
-const run = (state: string, expiresAt: number) =>
+const run = (state: string, expiresAt: number, held: string | null = "o") =>
   must(
     Factory.written(
       JSON.stringify({
@@ -161,7 +167,10 @@ const run = (state: string, expiresAt: number) =>
           repository: REPOSITORY,
           branch: "",
           pull_request: "",
-          occupancy: { id: "o", role: "executor", session: "s", environment: "local", expires_at: expiresAt, lease: "held" },
+          occupancy:
+            held === null
+              ? null
+              : { id: held, role: "executor", session: "s", environment: "local", expires_at: expiresAt, lease: "held" },
         },
       }),
     ),
@@ -186,18 +195,32 @@ const maat: Maat = {
     const next = holdings.shift();
     if (next === undefined) return Result.ok(undefined);
     note("claim");
-    return Result.ok(must(Factory.claimed(JSON.stringify({ holding: next }))).value);
+    const claimed = must(Factory.claimed(JSON.stringify({ holding: next }))).value;
+    claimedOccupancy = claimed?.occupancy.id;
+    return Result.ok(claimed);
   },
   async runs() {
-    return Result.ok(must(Factory.runs(JSON.stringify({ halted: false, runs: [] }))).value);
+    const listed =
+      claimedOccupancy === undefined || staleRuns
+        ? []
+        : submissionApplied
+          ? [run("awaiting-review", now(), null)]
+          : [run(stopped ? "stopped" : "running", now() + Span.minutes(10), stopped ? null : claimedOccupancy)];
+    return Result.ok(must(Factory.runs(JSON.stringify({ halted: stopped, runs: listed }))).value);
   },
   async extend() {
     note("extend");
-    if (refuseExtension) return Result.err({ cause: "refused", detail: "占有は終了しています" });
+    if (extensionOutage) return Result.err({ cause: "unreachable", detail: "通信に失敗しました" });
+    if (refuseExtension || stopped || submissionApplied) return Result.err({ cause: "refused", detail: "占有は終了しています" });
     return Result.ok(run("running", now() + Span.minutes(10)));
   },
   async record(_task, _occupancy, outcome) {
     note(`record:${outcome.kind}`);
+    if (outcome.kind === "submit" && losesSubmitResponse) {
+      losesSubmitResponse = false;
+      submissionApplied = true;
+      return Result.err({ cause: "unreachable", detail: "応答がありません" });
+    }
     return Result.ok(run(STATES[outcome.kind], now() + Span.minutes(10)));
   },
 };
@@ -275,6 +298,12 @@ beforeEach(async () => {
   minutes = 0;
   started = Date.now();
   refuseExtension = false;
+  extensionOutage = false;
+  stopped = false;
+  losesSubmitResponse = false;
+  submissionApplied = false;
+  staleRuns = false;
+  claimedOccupancy = undefined;
   sessions = 0;
   holdings = [];
   controllers = [];
@@ -426,6 +455,76 @@ describe("差し戻し後の再実行", () => {
     await rerun({ main: "docs/delivery.md" }, "record:fail");
     const show = git(root, "--git-dir", origin, "show", `${BRANCH}:docs/delivery.md`);
     assert.equal(show, "火曜と金曜\n");
+  });
+});
+
+describe("実行の停止の反映", () => {
+  const pushed = () => remoteBranches().includes(BRANCH);
+
+  it("作業中に停止したら、次の周期でエージェントを停止して push しない", async () => {
+    const { created } = await working();
+    const [call] = claudeCalls();
+    stopped = true;
+    await cycle(created);
+    assert.ok(!running(call.pid));
+    assert.ok(!pushed());
+    assert.equal(readdirSync(join(base, "kept")).length, 1);
+    assert.ok(!events().some((event) => event.startsWith("gh") || event.startsWith("record:")));
+  });
+
+  it("submit の応答だけが失われたら、再送して作業場所を削除する", async () => {
+    losesSubmitResponse = true;
+    await submitted();
+    assert.equal(events().filter((event) => event === "record:submit").length, 2);
+    assert.ok(!existsSync(join(base, "kept")));
+    assert.ok(!existsSync(join(base, "runs", "1")));
+    assert.equal(readdirSync(join(base, "logs")).length, 1);
+  });
+
+  it("push の直前に停止していたら、push も PR の作成もしない", async () => {
+    refuseExtension = true;
+    holdings.push(holding("execute"));
+    behave({ files: { "docs/delivery.md": "火曜\n" }, output: done });
+    const { created } = supervisor();
+    await until(created, () => existsSync(join(base, "kept")));
+    assert.ok(!pushed());
+    assert.deepEqual(without(["extend"]), ["claim", "claude"]);
+  });
+
+  it("merge の直前に停止していたら merge しない", async () => {
+    const created = await submitted();
+    refuseExtension = true;
+    holdings.push(holding("review"));
+    behave({ output: { verdict: "pass", reason: "内容が合う" } });
+    await until(created, () => existsSync(join(base, "kept")));
+    assert.ok(recorded("accept")());
+    assert.ok(!events().includes("gh merge"));
+  });
+
+  it("push の直前の延長が通信の失敗なら、push せずに再試行する", async () => {
+    extensionOutage = true;
+    holdings.push(holding("execute"));
+    behave({ files: { "docs/delivery.md": "火曜\n" }, output: done });
+    const { created } = supervisor();
+    await until(created, () => events().includes("extend"));
+    await cycle(created);
+    assert.ok(!pushed());
+    extensionOutage = false;
+    minutes = 1;
+    await until(created, recorded("submit"));
+    assert.ok(pushed());
+  });
+
+  it("実行の一覧が古いだけで延長に成功したら、作業を続ける", async () => {
+    const { created } = await working();
+    const [call] = claudeCalls();
+    staleRuns = true;
+    const before = events().length;
+    await cycle(created);
+    await cycle(created);
+    assert.deepEqual(events().slice(before), ["extend", "extend"]);
+    assert.ok(running(call.pid));
+    assert.equal(JSON.parse(savedState()).slots[0].kind, "working");
   });
 });
 
