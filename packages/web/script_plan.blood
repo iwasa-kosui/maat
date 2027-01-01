@@ -1,7 +1,7 @@
 namespace maat.web
 
 priv const PLAN_JS: str = r##"import { h, icon, render } from "./dom.js";
-import { alignToday, captionOf, day, isoOf, missing, Narrowing, NoticeList, Outline, Pending, Period, placed, positionOf, range, restorePosition, roadmap, Scale, spotOf, STATUS, stateMark } from "./roadmap.js";
+import { alignToday, captionOf, crowded, day, isoOf, missing, Narrowing, NoticeList, Outline, Pending, Period, placed, positionOf, range, restorePosition, roadmap, Scale, spotOf, STATUS, stateMark } from "./roadmap.js";
 
 const DECISION = { considering: "検討中", drafted: "決定案", decided: "決定済み", "needs-review": "要見直し", withdrawn: "取り下げ" };
 const MOVES = { "not-started": "未着手に戻す", "in-progress": "進行中にする", done: "完了にする", cancelled: "中止する" };
@@ -12,6 +12,14 @@ const WORKING_DELAY = 100;
 const DRAG_START = 4;
 const SCROLL_EDGE = 48;
 const PRIORITY = { highest: "最優先", high: "高", medium: "中", low: "低" };
+
+const sideOf = (x, [low, high]) => (x < low ? -1 : x > high ? 1 : 0);
+const edgeStep = ({ x0, x, heading, grabbed }, edges) => {
+  const side = sideOf(x, edges);
+  if (!side || (side === grabbed && ((x - x0) * side < DRAG_START || heading === -side))) return 0;
+  return side * Math.min(14, Math.abs(x - edges[side < 0 ? 0 : 1]) / 3);
+};
+const travelled = ({ kind, x0, y0, x, y }) => (kind === "draw" ? Math.abs(x - x0) : Math.hypot(x - x0, y - y0));
 
 const moveLabel = (from, to) => (from === "done" && to === "in-progress" ? "進行中に戻す" : MOVES[to]);
 
@@ -328,13 +336,16 @@ export function unfinishedWork(question, plan, actions) {
       h("span", { class: "muted" }, `${task.assignee ? "担当 " + task.assignee : "担当 未定"}・${period(plan, task.start, task.due)}`)))));
 }
 
-function periodActions({ ui, paint, operate, planned, announce, report, openEpic }) {
+function periodActions({ ui, paint, operate, planned, announce, dismiss, openEpic }) {
   const timers = new Map();
   let drag = null;
   let frame = 0;
   let saving = false;
   let cancelled = false;
   let dragged = false;
+  let pressed = null;
+  let deferred = false;
+  let refusal = null;
 
   const epicOf = (id) => planned().epics.find((epic) => epic.id === id);
   const find = (key) => document.querySelector("#stage").querySelector(`[data-key="${CSS.escape(key)}"]`);
@@ -342,11 +353,11 @@ function periodActions({ ui, paint, operate, planned, announce, report, openEpic
     ui.periods = pending;
     paint();
   };
+  const current = () => Pending.loaded(ui.periods, planned()?.version);
 
   const drain = async () => {
     if (saving) return;
     saving = true;
-    let refusal = null;
     for (let found = Pending.next(ui.periods); found; found = Pending.next(ui.periods)) {
       if (ui.delivery.halted) {
         change(Pending.abandoned(ui.periods));
@@ -359,12 +370,17 @@ function periodActions({ ui, paint, operate, planned, announce, report, openEpic
       const { id, seen, next } = found;
       const name = epicOf(id)?.name;
       ui.periods = Pending.sent(ui.periods, id);
+      if (refusal?.id === id) dismiss(refusal.error);
       const body = { id, start: { seen: seen.from, next: next.from }, due: { seen: seen.to, next: next.to } };
-      const done = await operate("/api/epic/edit", body, false, (error) => { refusal = error; });
-      change(done ? Pending.saved(ui.periods, id) : Pending.refused(ui.periods, id));
-      if (!done) continue;
-      announce(`「${name}」の予定期間を ${range(planned(), next.from, next.to)} に変更しました`);
-      if (refusal) report(refusal);
+      const done = await operate("/api/epic/edit", body, false, (error) => {
+        refusal = Object.freeze({ id, error });
+        withdraw(id);
+      }, undefined, {
+        dismisses: false,
+        answered: ({ version }) => { ui.periods = Pending.saved(ui.periods, id, version); },
+      });
+      paint();
+      if (done) announce(`「${name}」の予定期間を ${range(planned(), next.from, next.to)} に変更しました`);
     }
     saving = false;
   };
@@ -397,6 +413,7 @@ function periodActions({ ui, paint, operate, planned, announce, report, openEpic
     if (!spot) return;
     bar.setAttribute("style", placed(spot));
     bar.classList.add("preview");
+    bar.classList.toggle("short", crowded(spot));
     bar.querySelector(".rm-text").textContent = captionOf(planned(), target, spot);
   };
   const follow = () => {
@@ -407,15 +424,19 @@ function periodActions({ ui, paint, operate, planned, announce, report, openEpic
     drag = Object.freeze({ ...drag, target });
     preview(target);
   };
+  const edgesOf = (scroller) => {
+    const rect = scroller.getBoundingClientRect();
+    return [rect.left + scroller.querySelector(".rm-corner").offsetWidth + SCROLL_EDGE, rect.right - SCROLL_EDGE];
+  };
   const autoScroll = () => {
     frame = 0;
     if (!drag?.live || !drag.lane.isConnected) return;
     const { scroller, x, y } = drag;
     const rect = scroller.getBoundingClientRect();
     if (x < rect.left || x > rect.right || y < rect.top - 40 || y > rect.bottom + 40) return;
-    const low = rect.left + scroller.querySelector(".rm-corner").offsetWidth + SCROLL_EDGE;
-    const high = rect.right - SCROLL_EDGE;
-    const delta = x < low ? -Math.min(14, (low - x) / 3) : x > high ? Math.min(14, (x - high) / 3) : 0;
+    const edges = edgesOf(scroller);
+    if (sideOf(x, edges) !== drag.grabbed) drag = Object.freeze({ ...drag, grabbed: 0 });
+    const delta = edgeStep(drag, edges);
     const before = scroller.scrollLeft;
     scroller.scrollLeft = before + delta;
     if (scroller.scrollLeft === before) return;
@@ -433,10 +454,12 @@ function periodActions({ ui, paint, operate, planned, announce, report, openEpic
     if (!epic || !scroller || !lane) return false;
     const axis = Object.freeze(Object.fromEntries(["from", "to", "px"].map((name) => [name, Number(scroller.getAttribute("data-" + name))])));
     const originX = x0 - lane.getBoundingClientRect().left;
+    ui.periods = current();
     const base = Pending.base(ui.periods, epic);
     const tip = h("div", { class: "rm-tip", "aria-hidden": "true" });
     const ghost = bar ? null : h("span", { class: "rm-epic-bar preview ghost", "aria-hidden": "true" });
     clearTimeout(timers.get(id));
+    pressed = null;
     document.body.append(tip);
     const board = stage.querySelector(".roadmap");
     board.classList.add("rm-grabbing");
@@ -444,6 +467,7 @@ function periodActions({ ui, paint, operate, planned, announce, report, openEpic
     stage.setPointerCapture?.(drag.pointer);
     drag = Object.freeze({
       ...drag, live: true, scroller, lane, bar, source, board, tip, ghost, axis, originX, base, shown: base.shown,
+      grabbed: sideOf(x0, edgesOf(scroller)),
       anchor: isoOf(axis.from + Math.floor(originX / axis.px)), limit: Period.of(isoOf(axis.from), isoOf(axis.to - 1)),
     });
     return true;
@@ -475,9 +499,31 @@ function periodActions({ ui, paint, operate, planned, announce, report, openEpic
     dragged = true;
     setTimeout(() => { dragged = false; }, 0);
   };
+  const withdraw = (id) => {
+    clearTimeout(timers.get(id));
+    if (drag?.id === id) {
+      if (drag.live) {
+        end();
+        cancelled = true;
+      }
+      drag = null;
+      pressed = null;
+    }
+    ui.periods = Pending.refused(ui.periods, id);
+  };
+  const free = () => {
+    const press = pressed;
+    if (!press) return;
+    setTimeout(() => {
+      if (pressed !== press) return;
+      pressed = null;
+      if (deferred) paint();
+    }, 0);
+  };
 
   const step = (event) => (event.ctrlKey || event.metaKey ? 0 : ({ ArrowLeft: -1, ArrowRight: 1 }[event.key] || 0) * (event.shiftKey ? 7 : 1));
   const stack = (id, reshape) => {
+    ui.periods = current();
     const base = Pending.base(ui.periods, epicOf(id));
     const next = reshape(base.shown, Period.reach(planned().today));
     clearTimeout(timers.get(id));
@@ -488,27 +534,35 @@ function periodActions({ ui, paint, operate, planned, announce, report, openEpic
 
   return {
     keepsStage(outline) {
-      if (!drag?.live) return false;
+      if (!drag?.live) {
+        deferred = Boolean(pressed && outline && document.querySelector("#stage .rm-scroll"));
+        return deferred;
+      }
       if (outline && drag.lane.isConnected) return true;
       const { id } = drag;
       end();
       setTimeout(() => flush(id), 0);
       return false;
     },
+    holdStage(event) {
+      if (event.button === 0 && current().changes.length) pressed = Object.freeze({});
+    },
+    freeStage: free,
     pressPeriod(event, kind, id) {
       cancelled = dragged = false;
-      if (event.button !== 0 || drag?.live || (kind === "draw" && event.pointerType === "touch")) return;
+      if (event.button !== 0 || drag?.live || event.pointerType === "touch") return;
       event.stopPropagation();
       const { pointerId: pointer, clientX: x, clientY: y } = event;
-      drag = Object.freeze({ kind, id, pointer, x0: x, y0: y, x, y, live: false });
+      drag = Object.freeze({ kind, id, pointer, x0: x, y0: y, x, y, heading: 0, live: false });
     },
     dragPeriod(event) {
+      if (event.buttons === 0) free();
       if (!drag || event.pointerId !== drag.pointer) return;
       if (drag.live && !drag.lane.isConnected) return cancel();
-      drag = Object.freeze({ ...drag, x: event.clientX, y: event.clientY });
+      drag = Object.freeze({ ...drag, x: event.clientX, y: event.clientY, heading: Math.sign(event.clientX - drag.x) || drag.heading });
       if (!drag.live) {
         if (event.buttons === 0) drag = null;
-        if (!drag || Math.hypot(drag.x - drag.x0, drag.y - drag.y0) < DRAG_START) return;
+        if (!drag || travelled(drag) < DRAG_START) return;
         if (!begin()) {
           drag = null;
           return;
@@ -580,7 +634,7 @@ function periodActions({ ui, paint, operate, planned, announce, report, openEpic
   };
 }
 
-export function planActions({ ui, show, paint, operate, content, latest, planned, announce, report }) {
+export function planActions({ ui, show, paint, operate, content, latest, planned, announce, dismiss }) {
   const close = () => {
     ui.menu = ui.cancelling = ui.editing = null;
   };
@@ -622,7 +676,7 @@ export function planActions({ ui, show, paint, operate, content, latest, planned
   };
   const openEpic = (id) => open({ screen: "epic", id, from: origin() });
   return {
-    ...periodActions({ ui, paint, operate, planned, announce, report, openEpic }),
+    ...periodActions({ ui, paint, operate, planned, announce, dismiss, openEpic }),
     showRoadmap: roadmapScreen,
     narrowRoadmap(scope) {
       ui.narrowing = Narrowing.linked(scope);
@@ -730,6 +784,9 @@ export function startPlan(ui, actions) {
     if (event.key === "Escape" && ui.menu) actions.closeMenu(true);
     if (event.key === "Escape" && actions.cancelPeriod()) event.preventDefault();
   });
+  document.addEventListener("pointerdown", actions.holdStage, true);
+  for (const name of ["pointerup", "pointercancel", "change"]) document.addEventListener(name, actions.freeStage, true);
+  window.addEventListener("blur", actions.freeStage);
   document.addEventListener("pointermove", actions.dragPeriod);
   document.addEventListener("pointerup", actions.releasePeriod);
   document.addEventListener("pointercancel", actions.cancelPeriod);
