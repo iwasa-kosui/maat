@@ -9,6 +9,18 @@ priv const ROUTE_FACTORY_ACCEPT: u32 = 65
 priv const ROUTE_FACTORY_COMPLETE: u32 = 66
 priv const ROUTE_FACTORY_FAIL: u32 = 67
 priv const ROUTE_FACTORY_SETTINGS: u32 = 68
+priv const ROUTE_FACTORY_BRANCH: u32 = 80
+priv const ROUTE_FACTORY_MERGE_FAILED: u32 = 81
+priv const ROUTE_FACTORY_CONFLICT: u32 = 82
+priv const ROUTE_FACTORY_HEAD_CHANGE: u32 = 83
+priv const ROUTE_FACTORY_TIME_OUT: u32 = 84
+priv const ROUTE_FACTORY_NEED_PERSON: u32 = 85
+priv const ROUTE_FACTORY_STOP: u32 = 86
+priv const ROUTE_FACTORY_STOP_ALL: u32 = 87
+priv const ROUTE_FACTORY_LIFT_HALT: u32 = 88
+priv const ROUTE_FACTORY_RESUME: u32 = 89
+priv const ROUTE_FACTORY_COMPLETE_BY_USER: u32 = 90
+priv const ROUTE_FACTORY_CANCEL: u32 = 91
 
 priv fn add_factory_routes(mut b: http.RouterBuilder) fails { http.RouteConflict } {
     add_get(mut b, "/api/factory/runs", ROUTE_FACTORY_RUNS)?
@@ -20,6 +32,18 @@ priv fn add_factory_routes(mut b: http.RouterBuilder) fails { http.RouteConflict
     add_post(mut b, "/api/factory/complete", ROUTE_FACTORY_COMPLETE)?
     add_post(mut b, "/api/factory/fail", ROUTE_FACTORY_FAIL)?
     add_post(mut b, "/api/factory/settings", ROUTE_FACTORY_SETTINGS)?
+    add_post(mut b, "/api/factory/branch", ROUTE_FACTORY_BRANCH)?
+    add_post(mut b, "/api/factory/merge-failed", ROUTE_FACTORY_MERGE_FAILED)?
+    add_post(mut b, "/api/factory/conflict", ROUTE_FACTORY_CONFLICT)?
+    add_post(mut b, "/api/factory/head-change", ROUTE_FACTORY_HEAD_CHANGE)?
+    add_post(mut b, "/api/factory/time-out", ROUTE_FACTORY_TIME_OUT)?
+    add_post(mut b, "/api/factory/need-person", ROUTE_FACTORY_NEED_PERSON)?
+    add_post(mut b, "/api/factory/stop", ROUTE_FACTORY_STOP)?
+    add_post(mut b, "/api/factory/stop-all", ROUTE_FACTORY_STOP_ALL)?
+    add_post(mut b, "/api/factory/lift-halt", ROUTE_FACTORY_LIFT_HALT)?
+    add_post(mut b, "/api/factory/resume", ROUTE_FACTORY_RESUME)?
+    add_post(mut b, "/api/factory/complete-by-user", ROUTE_FACTORY_COMPLETE_BY_USER)?
+    add_post(mut b, "/api/factory/cancel", ROUTE_FACTORY_CANCEL)?
 }
 
 @derive(std.Json)
@@ -68,6 +92,32 @@ priv struct WireComplete {
 }
 
 @derive(std.Json)
+priv struct WireRunBranch {
+    task: str
+    occupancy: str
+    branch: str
+    pull_request: Option<str>
+}
+
+@derive(std.Json)
+priv struct WireRunHead {
+    task: str
+    occupancy: str
+    head: str
+}
+
+@derive(std.Json)
+priv struct WireRunTask {
+    task: str
+}
+
+@derive(std.Json)
+priv struct WireRunCancel {
+    task: str
+    reason: str
+}
+
+@derive(std.Json)
 priv struct WireSettingsEdit {
     kind: str
     epic: Option<str>
@@ -83,6 +133,12 @@ priv enum FactoryAction {
     Accept { head: maat.factory.CommitSha, checks: maat.factory.Checks },
     Complete(maat.factory.CommitSha),
     Fail(maat.core.Prose),
+    Branch(maat.factory.Work),
+    MergeFailed(maat.core.Prose),
+    Conflict(maat.core.Prose),
+    HeadChange(maat.factory.CommitSha),
+    TimeOut,
+    NeedPerson(maat.core.Prose),
 }
 
 priv struct FactoryRecord {
@@ -91,18 +147,94 @@ priv struct FactoryRecord {
     action: FactoryAction
 }
 
+priv enum RunAction {
+    Stop,
+    Resume,
+    CompleteByUser,
+    Cancel(maat.core.Prose),
+}
+
+priv struct RunControl {
+    task: maat.plan.TaskId
+    action: RunAction
+}
+
+priv enum FactoryWrite {
+    Record(FactoryRecord),
+    Control(RunControl),
+    Intake(maat.factory.Intake),
+}
+
 priv fn factory_reply(route: u32, req: http.Request) -> http.Response
+    needs { maat.app.ModelStore, maat.app.HistoryStore, maat.app.Timekeeper, std.sys.Clock, http.SseHub }
+    fails { Refusal }
+{
+    let before = noted_version()
+    let answered = try factory_response(route, req)
+    announce_applied(before)
+    match move answered {
+        .Ok(response) => response,
+        .Err(found) => fail found,
+    }
+}
+
+priv fn factory_response(route: u32, req: http.Request) -> http.Response
     needs { maat.app.ModelStore, maat.app.HistoryStore, maat.app.Timekeeper, std.sys.Clock }
     fails { Refusal }
 {
     if route == ROUTE_FACTORY_RUNS { return runs_reply()? }
+    if route == ROUTE_FACTORY_STOP_ALL { return intake_reply(.Halted)? }
+    if route == ROUTE_FACTORY_LIFT_HALT { return intake_reply(.Accepting)? }
     let body = body_text(req)?
     if route == ROUTE_FACTORY_CLAIM { return claim_reply(body)? }
     if route == ROUTE_FACTORY_SETTINGS { return settings_reply(body)? }
+    if route == ROUTE_FACTORY_STOP || route == ROUTE_FACTORY_RESUME || route == ROUTE_FACTORY_COMPLETE_BY_USER
+        || route == ROUTE_FACTORY_CANCEL
+    {
+        let control = task_control(route, body)?
+        let task = control.task.clone()
+        committed(.Control(control))?
+        return run_reply(task)?
+    }
     let record = factory_record(route, body)?
-    let done = try record_result(record)
+    let task = record.task.clone()
+    committed(.Record(record))?
+    run_reply(task)?
+}
+
+priv fn intake_reply(intake: maat.factory.Intake) -> http.Response
+    needs { maat.app.ModelStore, maat.app.HistoryStore, maat.app.Timekeeper, std.sys.Clock }
+    fails { Refusal }
+{
+    committed(.Intake(intake))?
+    let found = try kept_factory()
+    let factory = match move found {
+        .Ok(factory) => factory,
+        .Err(error) => fail app_refusal(error),
+    }
+    json_reply(200, std.json.encode(WireHalted { halted: factory.ledger().intake() == .Halted }))
+}
+
+priv fn committed(move write: FactoryWrite)
+    needs { maat.app.ModelStore, maat.app.HistoryStore, maat.app.Timekeeper, std.sys.Clock }
+    fails { Refusal }
+{
+    let done = try commit_write(write)
     if (move done) is .Err(error) { fail app_refusal(error) }
-    run_reply(record.task)?
+}
+
+priv fn announce_applied(before: Option<maat.history.Sequence>)
+    needs { maat.app.HistoryStore, std.sys.Clock, http.SseHub }
+{
+    let .Some(previous) = before else { return }
+    let .Some(version) = noted_version() else { return }
+    if version != previous { announce("applied", std.json.encode(WireVersion { version: version.to_u64() })) }
+}
+
+// 通知のための読み取りが失敗しても、停止などの操作は失敗にしない
+priv fn noted_version() -> Option<maat.history.Sequence> needs { maat.app.HistoryStore, std.sys.Clock } {
+    let found = try kept_version()
+    (move found).ok()
 }
 
 priv fn runs_reply() -> http.Response
@@ -218,17 +350,61 @@ priv fn apply_record(record: FactoryRecord)
         .Accept { head, checks } => maat.app.accept_result(task, id, head, checks)?,
         .Complete(merged) => maat.app.complete_run(task, id, merged)?,
         .Fail(reason) => maat.app.report_failure(task, id, reason)?,
+        .Branch(work) => maat.app.record_work(task, id, work)?,
+        .MergeFailed(reason) => maat.app.fail_merge(task, id, reason)?,
+        .Conflict(reason) => maat.app.report_conflict(task, id, reason)?,
+        .HeadChange(head) => maat.app.report_head_change(task, id, head)?,
+        .TimeOut => maat.app.time_out(task, id)?,
+        .NeedPerson(reason) => maat.app.require_person(task, id, reason)?,
     }
 }
 
-priv fn record_result(record: FactoryRecord)
+priv fn apply_control(control: RunControl)
+    needs { maat.app.ModelStore, maat.app.HistoryStore, maat.app.Timekeeper }
+    fails { maat.app.AppError }
+{
+    let task = control.task.clone()
+    match control.action {
+        .Stop => maat.app.stop_run(task)?,
+        .Resume => maat.app.resume_run(task)?,
+        .CompleteByUser => maat.app.complete_task_by_user(task)?,
+        .Cancel(reason) => maat.app.cancel_task_by_user(task, reason)?,
+    }
+}
+
+priv fn apply_write(write: FactoryWrite)
+    needs { maat.app.ModelStore, maat.app.HistoryStore, maat.app.Timekeeper }
+    fails { maat.app.AppError }
+{
+    match write {
+        .Record(record) => apply_record(record)?,
+        .Control(control) => apply_control(control)?,
+        .Intake(.Halted) => maat.app.stop_all_runs()?,
+        .Intake(.Accepting) => maat.app.lift_halt()?,
+    }
+}
+
+priv fn commit_write(write: FactoryWrite)
     needs { maat.app.ModelStore, maat.app.HistoryStore, maat.app.Timekeeper, std.sys.Clock }
     fails { maat.app.AppError }
 {
     loop (waited: u64 = 0) {
-        let found = try apply_record(record)
+        let found = try apply_write(write)
         match move found {
             .Ok(_) => break,
+            .Err(error) => {
+                pause_while_busy(move error, waited)?
+                continue(waited + 1)
+            },
+        }
+    }
+}
+
+priv fn kept_version() -> maat.history.Sequence needs { maat.app.HistoryStore, std.sys.Clock } fails { maat.app.AppError } {
+    loop (waited: u64 = 0) {
+        let found = try maat.app.recorded_version()
+        match move found {
+            .Ok(version) => break version,
             .Err(error) => {
                 pause_while_busy(move error, waited)?
                 continue(waited + 1)
@@ -283,18 +459,25 @@ priv fn kept_factory() -> maat.app.Factory needs { maat.app.HistoryStore, std.sy
 }
 
 priv fn factory_record(route: u32, body: str) -> FactoryRecord fails { Refusal } {
-    if route == ROUTE_FACTORY_EXTEND {
+    if route == ROUTE_FACTORY_EXTEND || route == ROUTE_FACTORY_TIME_OUT {
         let wire = decode<WireExtend>(body)?
-        FactoryRecord { task: task_of_run(wire.task)?, occupancy: occupancy_id(wire.occupancy)?, action: .Extend }
+        let action: FactoryAction = if route == ROUTE_FACTORY_EXTEND { .Extend } else { .TimeOut }
+        FactoryRecord { task: task_of_run(wire.task)?, occupancy: occupancy_id(wire.occupancy)?, action }
+    } else if route == ROUTE_FACTORY_BRANCH {
+        let wire = decode<WireRunBranch>(body)?
+        let pull_request: Option<maat.factory.PullRequestUrl> = .None
+        if wire.pull_request is .Some(url) { pull_request = .Some(pull_request_url(url)?) }
+        let action: FactoryAction = .Branch(maat.factory.Work { branch: branch_name(wire.branch)?, pull_request })
+        FactoryRecord { task: task_of_run(wire.task)?, occupancy: occupancy_id(wire.occupancy)?, action }
+    } else if route == ROUTE_FACTORY_HEAD_CHANGE {
+        let wire = decode<WireRunHead>(body)?
+        let action: FactoryAction = .HeadChange(commit_sha(wire.head)?)
+        FactoryRecord { task: task_of_run(wire.task)?, occupancy: occupancy_id(wire.occupancy)?, action }
     } else if route == ROUTE_FACTORY_SUBMIT {
         let wire = decode<WireSubmit>(body)?
         let submission = maat.factory.Submission {
-            branch: maat.factory.BranchName.parse(wire.branch) catch {
-                _invalid => fail bad_input("ブランチ名の形式が正しくありません")
-            },
-            pull_request: maat.factory.PullRequestUrl.parse(wire.pull_request) catch {
-                _invalid => fail bad_input("PR の URL の形式が正しくありません")
-            },
+            branch: branch_name(wire.branch)?,
+            pull_request: pull_request_url(wire.pull_request)?,
             verification: prose(wire.verification, "検証の内容")?,
         }
         FactoryRecord { task: task_of_run(wire.task)?, occupancy: occupancy_id(wire.occupancy)?, action: .Submit(move submission) }
@@ -310,11 +493,34 @@ priv fn factory_record(route: u32, body: str) -> FactoryRecord fails { Refusal }
         let wire = decode<WireReason>(body)?
         let action: FactoryAction = if route == ROUTE_FACTORY_SEND_BACK {
             .SendBack(prose(wire.reason, "差し戻しの理由")?)
+        } else if route == ROUTE_FACTORY_MERGE_FAILED {
+            .MergeFailed(prose(wire.reason, "merge の失敗の理由")?)
+        } else if route == ROUTE_FACTORY_CONFLICT {
+            .Conflict(prose(wire.reason, "競合の理由")?)
+        } else if route == ROUTE_FACTORY_NEED_PERSON {
+            .NeedPerson(prose(wire.reason, "人の対応が必要な理由")?)
         } else {
             .Fail(prose(wire.reason, "失敗の理由")?)
         }
         FactoryRecord { task: task_of_run(wire.task)?, occupancy: occupancy_id(wire.occupancy)?, action }
     }
+}
+
+priv fn task_control(route: u32, body: str) -> RunControl fails { Refusal } {
+    if route == ROUTE_FACTORY_CANCEL {
+        let wire = decode<WireRunCancel>(body)?
+        let action: RunAction = .Cancel(prose(wire.reason, "中止の理由")?)
+        return RunControl { task: task_of_run(wire.task)?, action }
+    }
+    let wire = decode<WireRunTask>(body)?
+    let action: RunAction = if route == ROUTE_FACTORY_STOP {
+        .Stop
+    } else if route == ROUTE_FACTORY_RESUME {
+        .Resume
+    } else {
+        .CompleteByUser
+    }
+    RunControl { task: task_of_run(wire.task)?, action }
 }
 
 priv fn settings_edit(wire: WireSettingsEdit) -> maat.app.SettingsEdit fails { Refusal } {
@@ -355,6 +561,14 @@ priv fn linked_epic(raw: str) -> maat.plan.EpicId fails { Refusal } {
 
 priv fn occupancy_id(raw: str) -> maat.factory.OccupancyId fails { Refusal } {
     maat.factory.OccupancyId.parse(raw) catch { _invalid => fail bad_input("占有の ID の形式が正しくありません") }
+}
+
+priv fn branch_name(raw: str) -> maat.factory.BranchName fails { Refusal } {
+    maat.factory.BranchName.parse(raw) catch { _invalid => fail bad_input("ブランチ名の形式が正しくありません") }
+}
+
+priv fn pull_request_url(raw: str) -> maat.factory.PullRequestUrl fails { Refusal } {
+    maat.factory.PullRequestUrl.parse(raw) catch { _invalid => fail bad_input("PR の URL の形式が正しくありません") }
 }
 
 priv fn commit_sha(raw: str) -> maat.factory.CommitSha fails { Refusal } {
