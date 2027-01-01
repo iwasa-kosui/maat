@@ -13,6 +13,13 @@ priv struct Mark {
 
 pub fn assemble(tree: maat.dsl.tree.Tree) -> maat.dsl.Document<maat.core.DecisionModel, maat.dsl.Anchor> fails { Rejection } {
     let model = maat.core.DecisionModel.empty()
+    if tree.charters.len() > 1 {
+        fail Rejection { span: tree.charters[1].span, violation: .Charter(.RepeatedBlock) }
+    }
+    for block in tree.charters {
+        let built = charter(block)?
+        model = maat.core.DecisionModel.chartered(move model, move built)
+    }
     for block in tree.requirements {
         let built = requirement(block)?
         let marks: Vec<Mark> = [Mark { subject: .Requirement(block.id.value.clone()), span: block.id.span }]
@@ -120,7 +127,17 @@ pub fn repeats(tree: maat.dsl.tree.Tree) -> Vec<maat.dsl.lexer.Span> {
     }
     let parked: Vec<maat.core.ParkedId> = []
     for block in tree.parked { note(mut parked, block.id.value, block.id.span, mut found) }
+    repeated_charter(tree.charters, mut found)
     found
+}
+
+priv fn repeated_charter(blocks: Vec<maat.dsl.tree.CharterBlock>, mut found: Vec<maat.dsl.lexer.Span>) {
+    for index in 0..blocks.len() {
+        if index > 0 { found.push(blocks[index].keyword) }
+        let items: Vec<maat.core.Prose> = []
+        for line in blocks[index].in_scope { note(mut items, line.value.trimmed(), line.inner, mut found) }
+        for line in blocks[index].out_of_scope { note(mut items, line.value.trimmed(), line.inner, mut found) }
+    }
 }
 
 priv fn deviation_lines(body: maat.dsl.tree.DecisionBody) -> Vec<maat.dsl.tree.ReasonLine> {
@@ -152,6 +169,58 @@ priv fn note<T: std.Eq + std.Clone>(mut seen: Vec<T>, item: T, span: maat.dsl.le
         found.push(span)
     } else {
         seen.push(item.clone())
+    }
+}
+
+priv fn charter(block: maat.dsl.tree.CharterBlock) -> maat.core.Charter fails { Rejection } {
+    let background: Option<maat.core.CharterBackground> = .None
+    if block.background is .Some(line) {
+        background = .Some(maat.core.CharterBackground.new(line.value) catch {
+            violation => fail Rejection { span: line.outer, violation: .Charter(violation.clone()) },
+        })
+    }
+    let purpose: Option<maat.core.CharterPurpose> = .None
+    if block.purpose is .Some(line) {
+        purpose = .Some(maat.core.CharterPurpose.new(line.value) catch {
+            violation => fail Rejection { span: line.outer, violation: .Charter(violation.clone()) },
+        })
+    }
+    let in_scope = scope_items(block.in_scope)?
+    let out_of_scope = scope_items(block.out_of_scope)?
+    maat.core.Charter.new(move background, move purpose, move in_scope, move out_of_scope) catch {
+        violation => {
+            let span = charter_span(block, violation)
+            fail Rejection { span, violation: .Charter(violation.clone()) }
+        },
+    }
+}
+
+priv fn scope_items(lines: Vec<maat.dsl.tree.Literal<maat.core.Prose>>) -> Vec<maat.core.ScopeItem> fails { Rejection } {
+    let items: Vec<maat.core.ScopeItem> = []
+    for line in lines {
+        items.push(maat.core.ScopeItem.new(line.value) catch {
+            violation => fail Rejection { span: line.outer, violation: .Charter(violation.clone()) },
+        })
+    }
+    items
+}
+
+priv fn charter_span(block: maat.dsl.tree.CharterBlock, violation: maat.core.CharterViolation) -> maat.dsl.lexer.Span {
+    match violation {
+        .TooManyItems { field, limit } => {
+            let lines = if field == .InScope { block.in_scope.clone() } else { block.out_of_scope.clone() }
+            lines[limit.to_u64()].outer
+        },
+        .Repeated { field, item } => {
+            let lines = if field == .InScope { block.in_scope.clone() } else { block.out_of_scope.clone() }
+            let found: Vec<maat.dsl.lexer.Span> = [line.outer for line in lines if line.value.trimmed() == item.text()]
+            found[1]
+        },
+        .Contradicted(item) => {
+            let found: Vec<maat.dsl.lexer.Span> = [line.outer for line in block.out_of_scope if line.value.trimmed() == item.text()]
+            found[0]
+        },
+        .TooLong { .. } | .ItemTooLong { .. } | .ItemBroken(_) | .RepeatedBlock => block.span,
     }
 }
 
@@ -372,6 +441,7 @@ priv fn rejected(violation: maat.core.Violation, marks: Vec<Mark>, fallback: maa
         .JudgementLocked { .. } => .None,
         .ConstraintNotApplied { .. } => .None,
         .RequirementConstrained { .. } => .None,
+        .Charter(_) => .None,
     }
     let span = fallback
     if subject is .Some(wanted) {
