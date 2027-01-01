@@ -63,6 +63,7 @@ const OPTIONS = {
   epic: { type: "string" },
   task: { type: "string" },
   repository: { type: "string" },
+  config: { type: "string" },
   help: { type: "boolean" },
   version: { type: "boolean" },
 } as const;
