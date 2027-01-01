@@ -1,0 +1,218 @@
+namespace maat.workspace
+
+@derive(Copy, std.Eq, std.Show)
+pub enum Adoption {
+    Adopted,
+    NotAdopted,
+}
+
+@derive(std.Eq, std.Show)
+pub enum OptionName {
+    Named(maat.core.DisplayName),
+    Unlisted(maat.core.OptionId),
+}
+
+@derive(std.Eq, std.Show)
+pub enum DeviatedConstraint {
+    Known(DetailConstraint),
+    Unlisted(maat.core.ConstraintId),
+}
+
+@derive(std.Eq, std.Show)
+pub struct QuestionDeviation {
+    pub constraint: DeviatedConstraint
+    pub reason: maat.core.Prose
+}
+
+@derive(std.Eq, std.Show)
+pub struct SettledContent {
+    pub adopted: OptionName
+    pub reason: maat.core.Prose
+    pub accepts: maat.core.Prose
+    pub deviations: Vec<QuestionDeviation>
+}
+
+@derive(std.Eq, std.Show)
+pub enum ProposedOrigin {
+    Open,
+    UnderReview { previous: SettledContent, cause: maat.core.Change },
+}
+
+@derive(std.Eq, std.Show)
+pub struct ProposedContent {
+    pub adopted: OptionName
+    pub reason: maat.core.Prose
+    pub accepts: maat.core.Cost
+    pub change: Option<maat.core.Change>
+    pub origin: ProposedOrigin
+}
+
+@derive(std.Eq, std.Show)
+pub enum DecisionContent {
+    Considering,
+    Drafted(ProposedContent),
+    Decided(SettledContent),
+    NeedsReview { cause: maat.core.Change, previous: SettledContent },
+    Withdrawn(maat.core.Prose),
+}
+
+@derive(std.Eq, std.Show)
+pub struct DetailOption {
+    pub id: maat.core.OptionId
+    pub label: maat.core.DisplayName
+    pub assessments: Vec<maat.core.Assessment>
+    pub adoption: Adoption
+}
+
+@derive(std.Eq, std.Show)
+pub enum Applicability {
+    Applied,
+    Exempted(maat.core.Prose),
+}
+
+@derive(std.Eq, std.Show)
+pub struct QuestionConstraint {
+    pub constraint: DetailConstraint
+    pub applicability: Applicability
+}
+
+@derive(std.Eq, std.Show)
+pub struct QuestionDetail {
+    pub id: maat.core.QuestionId
+    pub title: maat.core.DisplayName
+    pub status: maat.core.DecisionStatus
+    pub phase: Option<maat.core.Phase>
+    pub decision: DecisionContent
+    pub requirements: Vec<DetailRequirement>
+    pub constraints: Vec<QuestionConstraint>
+    pub evidence: Vec<maat.core.Evidence>
+    pub assumptions: Vec<maat.core.Assumption>
+    pub options: Vec<DetailOption>
+    pub related: Vec<DetailElementGroup>
+    pub tasks: Vec<DetailTask>
+}
+
+pub fn Workspace.question_detail(workspace: Workspace, id: maat.core.QuestionId) -> QuestionDetail fails { DetailFailure } {
+    let .Some(at) = workspace.decisions.entries().find_index { e => e.question().id() == id } else {
+        fail .Missing(.Question(id.clone()))
+    }
+    let entry = workspace.decisions.entries()[at].clone()
+    let question = entry.question().to_owned()
+    let decision = entry.decision().to_owned()
+    let requirements: Vec<DetailRequirement> = []
+    for requirement in workspace.decisions.requirements() {
+        if requirement.id() == question.requirement() { requirements.push(detail_requirement(requirement)) }
+    }
+    let adopted = adopted_option(decision)
+    let options: Vec<DetailOption> = []
+    let affected: Vec<maat.core.ElementRef> = []
+    for alternative in question.alternatives() {
+        options.push(detail_option(alternative, adopted))
+        for element in alternative.affects() {
+            if !affected.contains(element) { affected.push(element.clone()) }
+        }
+    }
+    QuestionDetail {
+        id: id.clone(),
+        title: question.title().to_owned(),
+        status: decision.status(),
+        phase: question.phase(),
+        decision: decision_content(workspace, question, decision),
+        requirements,
+        constraints: question_constraints(workspace, question),
+        evidence: question.evidence().to_owned(),
+        assumptions: question.assumptions().to_owned(),
+        options,
+        related: element_groups(workspace, affected),
+        tasks: tasks_grounded_on(workspace, [detail_question(entry)]),
+    }
+}
+
+priv fn question_constraints(workspace: Workspace, question: maat.core.Question) -> Vec<QuestionConstraint> {
+    let bearing = workspace.decisions.bearing(question)
+    let found: Vec<QuestionConstraint> = []
+    for constraint in workspace.decisions.constraints() {
+        let applicability: Applicability = .Applied
+        let exempted = false
+        for exemption in question.exemptions() {
+            if exemption.constraint() == constraint.id() {
+                applicability = .Exempted(exemption.reason().to_owned())
+                exempted = true
+            }
+        }
+        if exempted || bearing.constraints().any({ c => c.id() == constraint.id() }) {
+            found.push(QuestionConstraint { constraint: detail_constraint(constraint), applicability })
+        }
+    }
+    found
+}
+
+priv fn decision_content(workspace: Workspace, question: maat.core.Question, decision: maat.core.Decision) -> DecisionContent {
+    match decision {
+        .Considering(_) => .Considering,
+        .Drafted(state) => .Drafted(proposed_content(workspace, question, state)),
+        .Decided(state) => .Decided(settled_content(workspace, question, state.resolution())),
+        .NeedsReview(state) =>
+            .NeedsReview { cause: state.cause().to_owned(), previous: settled_content(workspace, question, state.previous()) },
+        .Withdrawn(state) => .Withdrawn(state.reason().to_owned()),
+    }
+}
+
+priv fn proposed_content(workspace: Workspace, question: maat.core.Question, state: maat.core.Drafted) -> ProposedContent {
+    let proposal = state.proposal()
+    let origin: ProposedOrigin = .Open
+    match state.origin() {
+        .Open => {},
+        .UnderReview { previous, cause } =>
+            origin = .UnderReview { previous: settled_content(workspace, question, previous), cause: cause.clone() },
+    }
+    ProposedContent {
+        adopted: option_name(question, proposal.adopted()),
+        reason: proposal.reason().to_owned(),
+        accepts: proposal.cost().to_owned(),
+        change: state.change().to_owned(),
+        origin,
+    }
+}
+
+priv fn settled_content(workspace: Workspace, question: maat.core.Question, resolution: maat.core.Resolution) -> SettledContent {
+    SettledContent {
+        adopted: option_name(question, resolution.adopted()),
+        reason: resolution.reason().to_owned(),
+        accepts: resolution.accepted().to_owned(),
+        deviations: [question_deviation(workspace, d) for d in resolution.deviations()],
+    }
+}
+
+priv fn question_deviation(workspace: Workspace, deviation: maat.core.Deviation) -> QuestionDeviation {
+    let constraint: DeviatedConstraint = .Unlisted(deviation.constraint().to_owned())
+    if workspace.decisions.constraint(deviation.constraint()) is .Some(found) { constraint = .Known(detail_constraint(found)) }
+    QuestionDeviation { constraint, reason: deviation.reason().to_owned() }
+}
+
+priv fn option_name(question: maat.core.Question, id: maat.core.OptionId) -> OptionName {
+    for alternative in question.alternatives() {
+        if alternative.id() == id { return .Named(alternative.label().to_owned()) }
+    }
+    .Unlisted(id.clone())
+}
+
+priv fn adopted_option(decision: maat.core.Decision) -> Option<maat.core.OptionId> {
+    match decision {
+        .Considering(_) => .None,
+        .Drafted(state) => .Some(state.proposal().adopted().to_owned()),
+        .Decided(state) => .Some(state.resolution().adopted().to_owned()),
+        .NeedsReview(state) => .Some(state.previous().adopted().to_owned()),
+        .Withdrawn(_) => .None,
+    }
+}
+
+priv fn detail_option(alternative: maat.core.Alternative, adopted: Option<maat.core.OptionId>) -> DetailOption {
+    let adoption: Adoption = if adopted == .Some(alternative.id().to_owned()) { .Adopted } else { .NotAdopted }
+    DetailOption {
+        id: alternative.id().to_owned(),
+        label: alternative.label().to_owned(),
+        assessments: alternative.assessments().to_owned(),
+        adoption,
+    }
+}
