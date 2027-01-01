@@ -501,7 +501,8 @@ export const Slot = {
       }
       case "runs-observed":
         // runs は slot の状態より古いことがあるので、停止とは判断せずに延長の応答で確かめる
-        return "base" in current && !timingOut(current) && !holds(current.base, event.runs)
+        // 記録の応答だけが失われると占有は終わっているので、再送を待つ reporting は確かめない
+        return "base" in current && current.kind !== "reporting" && !holds(current.base, event.runs)
           ? stay(current, [extension("extend", current.base)])
           : stay(current);
       case "lease-refused": {

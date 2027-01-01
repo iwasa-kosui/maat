@@ -92,6 +92,8 @@ let started: number;
 let refuseExtension: boolean;
 let extensionOutage: boolean;
 let stopped: boolean;
+let losesSubmitResponse: boolean;
+let submissionApplied: boolean;
 let staleRuns: boolean;
 let claimedOccupancy: string | undefined;
 let sessions: number;
@@ -201,17 +203,24 @@ const maat: Maat = {
     const listed =
       claimedOccupancy === undefined || staleRuns
         ? []
-        : [run(stopped ? "stopped" : "running", now() + Span.minutes(10), stopped ? null : claimedOccupancy)];
+        : submissionApplied
+          ? [run("awaiting-review", now(), null)]
+          : [run(stopped ? "stopped" : "running", now() + Span.minutes(10), stopped ? null : claimedOccupancy)];
     return Result.ok(must(Factory.runs(JSON.stringify({ halted: stopped, runs: listed }))).value);
   },
   async extend() {
     note("extend");
     if (extensionOutage) return Result.err({ cause: "unreachable", detail: "通信に失敗しました" });
-    if (refuseExtension || stopped) return Result.err({ cause: "refused", detail: "占有は終了しています" });
+    if (refuseExtension || stopped || submissionApplied) return Result.err({ cause: "refused", detail: "占有は終了しています" });
     return Result.ok(run("running", now() + Span.minutes(10)));
   },
   async record(_task, _occupancy, outcome) {
     note(`record:${outcome.kind}`);
+    if (outcome.kind === "submit" && losesSubmitResponse) {
+      losesSubmitResponse = false;
+      submissionApplied = true;
+      return Result.err({ cause: "unreachable", detail: "応答がありません" });
+    }
     return Result.ok(run(STATES[outcome.kind], now() + Span.minutes(10)));
   },
 };
@@ -291,6 +300,8 @@ beforeEach(async () => {
   refuseExtension = false;
   extensionOutage = false;
   stopped = false;
+  losesSubmitResponse = false;
+  submissionApplied = false;
   staleRuns = false;
   claimedOccupancy = undefined;
   sessions = 0;
@@ -459,6 +470,15 @@ describe("実行の停止の反映", () => {
     assert.ok(!pushed());
     assert.equal(readdirSync(join(base, "kept")).length, 1);
     assert.ok(!events().some((event) => event.startsWith("gh") || event.startsWith("record:")));
+  });
+
+  it("submit の応答だけが失われたら、再送して作業場所を削除する", async () => {
+    losesSubmitResponse = true;
+    await submitted();
+    assert.equal(events().filter((event) => event === "record:submit").length, 2);
+    assert.ok(!existsSync(join(base, "kept")));
+    assert.ok(!existsSync(join(base, "runs", "1")));
+    assert.equal(readdirSync(join(base, "logs")).length, 1);
   });
 
   it("push の直前に停止していたら、push も PR の作成もしない", async () => {
