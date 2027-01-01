@@ -14,7 +14,7 @@ maat は、利用者が求めたときに決定の木・比較表・影響範囲
 画面の上部の工程一覧は、工程ごとの決定と決定案と保留中の話を開きます。
 エージェントが現在の工程で扱わない話を保留すると、画面は入力欄の上に「保留中」を示します。
 エージェントは、利用者の発言で方針が決まった論点を「決定案」として控えます。利用者は控えた決定案をまとめて確認し、必要に応じて修正して確定します。エージェントは決定を確定できません。
-利用者は左のサイドバーで会話・計画・情報を切り替えて、各画面を開きます。会話には、新しい会話・チャット履歴・会話の一覧があります。計画には、ロードマップ・タスク一覧・論点一覧があります。情報には、プロジェクトのテーマ・制約一覧・図表一覧・不整合・変更履歴があります。
+利用者は左のサイドバーで会話・計画・情報を切り替えて、各画面を開きます。会話には、新しい会話・会話履歴・会話の一覧があります。計画には、ロードマップ・タスク一覧・論点一覧があります。情報には、プロジェクトのテーマ・制約一覧・図表一覧・不整合・変更履歴があります。
 
 maat の名前は、エジプト神話で心臓を羽根と天秤にかける女神マアトに由来します。
 
@@ -69,18 +69,20 @@ maat は、次の場合に対話を無効にします。
 
 maat は、起動時に指定されたディレクトリへ次のファイルを保存します。
 
-- `decisions.maat` と `rdra.maat` と `plan.maat` と `figures.maat`: モデルと計画と図の内容の正本です。利用者はこの4つを git に含めます。maat は、図がない間は `figures.maat` を作りません。
+- `decisions.maat` と `rdra.maat` と `plan.maat` と `figures.maat`: 要件と決定と計画と図の内容の正本です。利用者はこの4つを git に含めます。maat は、図がない間は `figures.maat` を作りません。
 - `history.jsonl`: 変更履歴の正本です。
-- `conversation.jsonl` と `turns.jsonl`: 最初のチャットの履歴です。
-- `conversation-<識別子>.jsonl` と `turns-<識別子>.jsonl`: 追加したチャットの履歴です。
-- `conversation-index.jsonl`: チャットの一覧です。
+- `factory.jsonl`: Software Factory の占有と実行の記録です。
+- `conversation.jsonl` と `turns.jsonl`: 最初の会話の履歴です。
+- `conversation-<識別子>.jsonl` と `turns-<識別子>.jsonl`: 追加した会話の履歴です。
+- `conversation-index.jsonl`: 会話の一覧です。
 - `applied` と `.maat.lock`: maat が手元の状態の管理に使います。
 
-変更履歴とチャット履歴は、公開前の計画を含みます。
-利用者は、次の行をモデルのディレクトリの `.gitignore` に追加します。
+変更履歴と会話履歴は、公開前の計画を含みます。
+利用者は、次の行をプロジェクトのディレクトリの `.gitignore` に追加します。
 
 ```
 history.jsonl
+factory.jsonl
 conversation.jsonl
 conversation-*.jsonl
 turns.jsonl
@@ -92,8 +94,8 @@ applied
 
 ## 例
 
-- [examples/library](examples/library): 架空の図書館のモデルです。法令と社内規程の制約も架空の内容です。
-- [examples/oidc](examples/oidc): OpenID Connect の規格を制約にしたモデルです。
+- [examples/library](examples/library): 架空の図書館のプロジェクトです。法令と社内規程の制約も架空の内容です。
+- [examples/oidc](examples/oidc): OpenID Connect の規格を制約にしたプロジェクトです。
 - [examples/typescript](examples/typescript): TypeScript から `.maat` を参照する例です。
 
 ## ドキュメント
@@ -101,7 +103,7 @@ applied
 - [docs/design.md](docs/design.md): 設計の判断
 - [docs/claude.md](docs/claude.md): Claude Code との接続
 - [docs/glossary.md](docs/glossary.md): 画面の用語と DSL のキーワードの対応
-- [docs/dsl.md](docs/dsl.md): モデルを書く DSL
+- [docs/dsl.md](docs/dsl.md): 要件と決定を書く DSL
 - [docs/content-mapper.md](docs/content-mapper.md): TypeScript から `.maat` を参照する手順
 - [cli/README.md](cli/README.md): 動作中の maat を操作する CLI `maatctl`
 
