@@ -1,0 +1,223 @@
+namespace maat.web
+
+priv const TABS_JS: str = r##"const FULL_SCREEN = ["roadmap", "task-list", "decision-history"];
+const KINDS = { "system-context": "システムコンテキスト", "information-model": "情報モデル", "business-flow": "業務フロー", "state-model": "状態モデル", "usecase-composite": "ユースケース", impact: "影響範囲", inconsistencies: "不整合", "decision-tree": "決定の木", "option-comparison": "比較", roadmap: "ロードマップ", "task-list": "タスク一覧", "decision-history": "決定の履歴" };
+const DETAILS = ["focus", "option", "width", "limit", "omitted"];
+const SEEN_LIMIT = 200;
+const OUTSIDE_LIMIT = 20;
+
+export const tabbable = (query) => {
+  const view = new URLSearchParams(query).get("view");
+  return Boolean(view) && !FULL_SCREEN.includes(view);
+};
+
+export const figureKey = (query) => query.split("&").filter((pair) => !DETAILS.includes(pair.split("=")[0])).join("&");
+
+export function described(query, state, title = "") {
+  const params = new URLSearchParams(query);
+  const view = params.get("view");
+  const id = params.get("id");
+  if (view === "figure") {
+    const found = state.figures.find((figure) => figure.id === id);
+    return { query, title: found?.title || title, kind: found?.kind || "" };
+  }
+  const element = state.elements.find((found) => found.id === id);
+  return { query, title: element?.name || title, kind: KINDS[view] || "" };
+}
+
+export const titled = (figure) => figure.title || figure.kind || "図";
+
+const frozen = (panel) => Object.freeze({
+  ...panel,
+  tabs: Object.freeze(panel.tabs.map((tab) => Object.freeze({ ...tab }))),
+  seen: Object.freeze([...panel.seen]),
+  provisional: Object.freeze([...panel.provisional]),
+  surfaced: Object.freeze(panel.surfaced.map((found) => Object.freeze({ ...found }))),
+  outside: Object.freeze(panel.outside.map((found) => Object.freeze({ ...found }))),
+});
+
+export const EMPTY = frozen({ tabs: [], active: "", list: false, over: false, seen: [], provisional: [], surfaced: [], outside: [] });
+
+const held = (panel, key) => panel.tabs.some((tab) => tab.key === key);
+
+export function updated(panel, figure) {
+  const key = figureKey(figure.query);
+  const stale = (tab) => tab.key === key && (tab.query !== figure.query || Boolean(figure.title && tab.title !== figure.title));
+  if (!panel.tabs.some(stale)) return panel;
+  return frozen({ ...panel, tabs: panel.tabs.map((tab) => (stale(tab) ? { ...tab, query: figure.query, title: figure.title || tab.title } : tab)) });
+}
+
+export function opened(panel, figure) {
+  const key = figureKey(figure.query);
+  const tabs = held(panel, key) ? updated(panel, figure).tabs : [...panel.tabs, { key, query: figure.query, title: figure.title, option: "" }];
+  return frozen({ ...panel, tabs, active: key, list: false });
+}
+
+export function directed(panel, figure, at) {
+  const next = opened(panel, figure);
+  const key = next.active;
+  const kept = next.surfaced.filter((found) => found.at === at && found.key !== key);
+  return frozen({ ...next, surfaced: [...kept, { key, query: figure.query, title: figure.title, at }] });
+}
+
+export const noticed = (panel, { at, wide, busy }) => (wide || busy ? [] : panel.surfaced.filter((found) => found.at === at));
+
+function carriedOver(panel, outside, spoken) {
+  const known = outside && !panel.outside.some((found) => found.owner === outside.owner)
+    ? [...panel.outside, { ...outside, after: spoken.at(-1)?.id || "" }].slice(-OUTSIDE_LIMIT)
+    : panel.outside;
+  const waiting = [];
+  const inherited = [];
+  for (const asked of known) {
+    const since = spoken.slice(spoken.findIndex((message) => message.id === asked.after) + 1);
+    const record = since.find((message) => message.speaker === "agent" && message.text === asked.said && message.asked === asked.question);
+    if (!record) {
+      waiting.push(asked);
+      continue;
+    }
+    for (const mark of panel.seen) if (mark.startsWith(asked.owner + ":")) inherited.push(record.id + mark.slice(asked.owner.length));
+  }
+  if (known === panel.outside && waiting.length === known.length) return panel;
+  return frozen({ ...panel, outside: waiting, seen: [...new Set([...panel.seen, ...inherited])].slice(-SEEN_LIMIT) });
+}
+
+export function appeared(panel, mark, figure) {
+  if (panel.seen.includes(mark)) return panel;
+  const next = panel.provisional.includes(figureKey(figure.query)) ? updated(panel, figure) : opened(panel, figure);
+  return frozen({ ...next, seen: [...next.seen, mark].slice(-SEEN_LIMIT) });
+}
+
+export function previewed(panel, figure) {
+  const key = figureKey(figure.query);
+  if (panel.provisional.includes(key)) return panel;
+  return frozen({ ...opened(panel, figure), provisional: [...panel.provisional, key] });
+}
+
+export function arrived(panel, exchange) {
+  const carried = carriedOver(panel, exchange.outside, exchange.spoken || []);
+  const next = exchange.figures.reduce((found, { mark, figure }) => (mark ? appeared(found, mark, figure) : previewed(found, figure)), carried);
+  return exchange.passing || !next.provisional.length ? next : frozen({ ...next, provisional: [] });
+}
+
+export function exchanged(model, state, asked) {
+  const reply = model.reply;
+  const replied = reply?.id ? [reply.figure, ...reply.views].filter(Boolean) : [];
+  const found = replied.map((view) => ({ owner: reply.id, view }));
+  const primary = model.figure?.query;
+  if (primary) {
+    const title = replied.find((view) => view.query === primary)?.title || "";
+    found.push({ owner: model.asked ? asked : reply?.id || "", view: { query: primary, title } });
+  }
+  return {
+    figures: found.filter(({ view }) => tabbable(view.query)).map(({ owner, view }) => ({
+      mark: owner ? owner + ":" + figureKey(view.query) : "",
+      figure: described(view.query, state, view.title),
+    })),
+    passing: model.busy || Boolean(model.asked && !asked),
+    outside: model.asked?.posed ? { owner: model.asked.posed, said: model.asked.said, question: model.asked.question } : null,
+    spoken: state.conversation || [],
+  };
+}
+
+export const selected = (panel, key) => (held(panel, key) ? frozen({ ...panel, active: key, list: false }) : panel);
+
+export function closed(panel, key) {
+  const at = panel.tabs.findIndex((tab) => tab.key === key);
+  if (at < 0) return panel;
+  const tabs = panel.tabs.filter((tab) => tab.key !== key);
+  const active = panel.active === key ? tabs[Math.min(at, tabs.length - 1)]?.key || "" : panel.active;
+  return frozen({ ...panel, tabs, active, list: tabs.length ? panel.list : false, over: tabs.length ? panel.over : false });
+}
+
+export const chosen = (panel, key, option) =>
+  panel.tabs.some((tab) => tab.key === key && tab.option !== option)
+    ? frozen({ ...panel, tabs: panel.tabs.map((tab) => (tab.key === key ? { ...tab, option } : tab)) })
+    : panel;
+
+const unlimited = (query) => query.split("&").filter((pair) => pair.split("=")[0] !== "limit").join("&");
+
+export function expanded(panel, limit) {
+  const tab = activeTab(panel);
+  return tab ? updated(panel, { query: unlimited(tab.query) + "&limit=" + limit, title: "" }) : panel;
+}
+
+export const highlighted = (tab, figure) => (figure && unlimited(figure.query) === unlimited(tab.query) ? figure.highlight : []);
+
+export const linkable = (options, option) => !options || options.some((found) => found.id === option);
+
+export const offeredAt = (offer, version) => (offer?.version === version ? offer.options : undefined);
+
+export function presented(figure, compare, query) {
+  const content = figure.content;
+  if (figure.query !== query || !content) return "";
+  const option = (content.kind === "scenario" && compare.query === query && compare.option) || content.option || "";
+  return content.options?.some((found) => found.id === option) ? option : "";
+}
+
+export const emphasized = (linked, shown) => (linked === shown ? linked : "");
+
+export const listed = (panel, list) => frozen({ ...panel, list });
+
+export const covered = (panel, over) => (panel.over === over ? panel : frozen({ ...panel, over }));
+
+export const activeTab = (panel) => panel.tabs.find((tab) => tab.key === panel.active) || null;
+
+export function stepped(panel, key, pressed) {
+  const at = panel.tabs.findIndex((tab) => tab.key === key);
+  const last = panel.tabs.length - 1;
+  const to = { ArrowLeft: at ? at - 1 : last, ArrowRight: at < last ? at + 1 : 0, Home: 0, End: last }[pressed];
+  return to === undefined ? "" : panel.tabs[to].key;
+}
+
+export const placement = (panel, away, wide) => {
+  if (away || !panel.tabs.length) return "hidden";
+  if (wide) return "beside";
+  return panel.over ? "over" : "hidden";
+};
+
+export const compares = (figures, query, topic) => {
+  const params = new URLSearchParams(query);
+  return Boolean(topic) && params.get("view") === "figure" && figures.some((figure) => figure.id === params.get("id") && figure.comparison === topic);
+};
+
+export const leaning = (link, topic, comparing) => (comparing && link?.topic === topic ? link.option : "");
+
+export function turned(panel, comparing) {
+  const active = activeTab(panel);
+  if (active && comparing(active.query)) return panel;
+  const own = panel.tabs.find((tab) => comparing(tab.query));
+  return own ? selected(panel, own.key) : panel;
+}
+
+const text = (value) => typeof value === "string";
+
+const texts = (values) => Array.isArray(values) && values.every(text);
+
+const restorable = (tab) => Boolean(tab) && text(tab.key) && text(tab.query) && text(tab.title) && tabbable(tab.query) && figureKey(tab.query) === tab.key;
+
+const resurfaced = (found) => restorable(found) && text(found.at);
+
+export function restored(saved) {
+  try {
+    const { tabs, active, seen, provisional, surfaced = [] } = JSON.parse(saved);
+    if (!Array.isArray(tabs) || !tabs.every(restorable) || new Set(tabs.map((tab) => tab.key)).size !== tabs.length) return EMPTY;
+    if (!(tabs.length ? tabs.some((tab) => tab.key === active) : active === "") || !texts(seen) || !texts(provisional)) return EMPTY;
+    if (!Array.isArray(surfaced) || !surfaced.every(resurfaced)) return EMPTY;
+    return frozen({
+      ...EMPTY,
+      tabs: tabs.map(({ key, query, title }) => ({ key, query, title, option: "" })),
+      active,
+      seen: seen.slice(-SEEN_LIMIT),
+      provisional,
+      surfaced,
+    });
+  } catch {
+    return EMPTY;
+  }
+}
+
+export const packed = (panel) =>
+  panel.tabs.length || panel.seen.length || panel.provisional.length || panel.surfaced.length
+    ? JSON.stringify({ tabs: panel.tabs.map(({ key, query, title }) => ({ key, query, title })), active: panel.active, seen: panel.seen, provisional: panel.provisional, surfaced: panel.surfaced })
+    : "";
+"##
