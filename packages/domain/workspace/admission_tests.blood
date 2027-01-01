@@ -364,3 +364,94 @@ test "the same values may belong to different variations" {
         .AddElement(maat.rdra.Element.new(element("member-type")?, label("会員の区分")?, .None, .Variation(values))),
     ])?
 }
+
+priv fn unapplied(option_lines: str, adopted: str) -> str {
+    "requirement r \"要求\" {\n}\n\nconstraint any-port \"任意のポートを許可する\" {\n  kind standard\n  source \"RFC 8252\" section \"7.3\"\n  level must\n  verified\n}\n\nquestion port \"ポート\" {\n  requirement r\n$option_lines}\n\ndecision port drafted {\n  adopt $adopted\n  reason \"理由\"\n  said \"発言\"\n}\n"
+}
+
+priv fn withheld(raw: str) -> maat.workspace.Operation fails { maat.core.InvalidId } {
+    .RemoveCompliance { question: port()?, alternative: option(raw)?, constraint: rule()? }
+}
+
+priv fn restated(raw: str, name: str) -> maat.workspace.Operation fails {
+    maat.core.InvalidId,
+    maat.core.BlankText,
+    maat.core.Violation,
+} {
+    .ReplaceAlternative { question: port()?, alternative: alternative(raw, name, [])? }
+}
+
+test "a change cannot take away a judgement of the option a draft adopts" {
+    let before = workspace_of(drafted_as("any"))?
+    let cases: Vec<Vec<maat.workspace.Operation>> = [
+        [withheld("any")?],
+        [restated("any", "任意")?],
+        [.ClearDraft(port()?), withheld("any")?, draft_for("any", "理由")?],
+        [.ClearDraft(port()?), restated("any", "任意")?, draft_for("any", "理由")?],
+    ]
+    for operations in cases {
+        let found = blocked(before, operations)?
+        assert found.operation == maat.workspace.OperationNumber.from_u64(operations.len())
+        assert found.fault is .Decisions(.JudgementDropped(_))
+        assert found.others.is_empty()
+    }
+}
+
+test "a judgement of a constraint that applies only through it cannot be taken away" {
+    let before = workspace_of(unapplied("  option any \"任意\" { satisfies any-port }\n", "any"))?
+    assert blocked(before, [withheld("any")?])?.fault is .Decisions(.JudgementDropped(_))
+}
+
+test "a constraint newly applied to a drafted option has to be judged in the same change set" {
+    let before = workspace_of(unapplied("  option any \"任意\"\n", "any"))?
+    let applying: maat.workspace.Operation = .ApplyConstraint { question: port()?, constraint: rule()? }
+    assert (try before.clone().propose(change([applying.clone()])?, at())).err().is_some()
+    let _ = admitted(before, [applying.clone(), judged_as_fitting("any")?])?
+    let _ = admitted(before, [judged_as_fitting("any")?, applying])?
+}
+
+test "a judgement recorded again in the same change set keeps the draft" {
+    let before = workspace_of(drafted_as("any"))?
+    let _ = admitted(before, [restated("any", "任意")?, judged_as_fitting("any")?])?
+    let _ = admitted(before, [.ClearDraft(port()?), draft_for("any", "別の理由")?])?
+}
+
+test "the title of a withdrawn question may be used again" {
+    let open = workspace_of(partly_judged("unverified", "must", ""))?
+    let again = maat.core.Question.new(
+        maat.core.QuestionId.parse("port-again")?,
+        label("ポート")?,
+        maat.core.RequirementId.parse("r")?,
+        [],
+        [],
+        [],
+        [],
+    )?
+    assert (try open.clone().propose(change([.AddQuestion(again.clone())])?, at())).err().is_some()
+    let (withdrawn, _) = open.withdraw(port()?, prose("中止")?, at())?
+    let _ = admitted(withdrawn, [.AddQuestion(again)])?
+}
+
+test "repeated relations are collected and a later fault is left for the next try" {
+    let before = decided()?
+    let related = admitted(before, [
+        of_kind("sales", .ActorGroup, "販売")?,
+        containing("sales", .Actor, "member")?,
+    ])?
+    let found = blocked(related, [
+        containing("sales", .Actor, "member")?,
+        .RemoveElement(element("nobody")?),
+        containing("sales", .Actor, "member")?,
+    ])?
+    assert found.fault is .Elements(.DuplicateRelation { .. })
+    assert found.others.len() == 1
+    assert found.others[0].operation == maat.workspace.OperationNumber.from_u64(3)
+    let alone = blocked(before, [
+        of_kind("patron", .Actor, "会員")?,
+        .RemoveElement(element("nobody")?),
+        of_kind("guest", .Actor, "会員")?,
+    ])?
+    assert alone.fault is .NameTaken(_)
+    assert alone.others.len() == 1
+    assert alone.others[0].fault is .Elements(.UnknownElement(_))
+}
