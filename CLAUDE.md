@@ -1,16 +1,16 @@
 # maat の開発
 
 maat は、サービス提供の意思決定支援システムです。本体は Blood で書き、Blood の版は `workspace.blood` の `toolchain` で固定しています。
-この文書は、変更の検証手順と、コードが守る規則をまとめます。
 
 ## 検証
 
 CI(`.github/workflows/ci.yml`)は次のコマンドを実行します。変更を提出する前に、同じコマンドをすべて成功させます。
 実行には Blood 0.0.26 と Node.js 24 が必要です。`cloudflare` のビルドには `lld` も必要です。pnpm は `corepack enable` で有効にします。
 
-リポジトリ直下で実行します。
+各まとまりは、コメントに書いたディレクトリで実行します。
 
 ```bash
+# リポジトリ直下
 blood check                         # 型などの静的検査
 blood lint                          # lint
 blood test                          # Blood のテスト
@@ -19,21 +19,21 @@ tools/check-domain-test             # check-domain 自体のテスト
 tools/check-wording                 # 用語と文言の検査
 tools/check-wording-test            # check-wording 自体のテスト
 node npm/content-mapper/build.js    # examples/typescript のテストが使う実行ファイルのビルド
-```
 
-`examples/typescript` で実行します。先に上の `build.js` を実行します。
-
-```bash
+# examples/typescript(上の build.js の後に実行)
 pnpm install --frozen-lockfile      # 依存のインストール
 pnpm test                           # TypeScript から .maat を参照する機能のテスト
-```
 
-`cloudflare` で実行します。
-
-```bash
+# cloudflare
 pnpm install --frozen-lockfile      # 依存のインストール
 pnpm build                          # packages/worker から wasm をビルド
 pnpm test                           # Cloudflare Workers 版のテスト
+
+# cli
+pnpm install --frozen-lockfile      # 依存のインストール
+pnpm check                          # 型検査
+pnpm lint                           # lint と cli の設計の規則の検査
+pnpm test                           # maatctl のテスト
 ```
 
 ## パッケージ
@@ -56,11 +56,11 @@ pnpm test                           # Cloudflare Workers 版のテスト
 依存の向きは次のとおりです。
 
 - パッケージ間の依存は循環しません。
-- `domain` と `diagram` は、ほかのパッケージに依存しません。
 - `app` は `domain` だけに依存します。外部との入出力は `app` がポートとして定義し、`storage` や `litellm` などが実装します。
 - `domain` の中では、`core` がほかのディレクトリに依存しません。テストは対象外です。
 
 `cloudflare/` は、`worker` をビルドした wasm を読み込みます。`npm/content-mapper/` は、`content-mapper` の実行ファイルを起動します。
+`cli/` は、動作中の maat を操作する TypeScript の CLI `maatctl` です。`packages/` には依存せず、HTTP で接続します。設計の規則は `cli/.oxlintrc.json` にあります。
 
 ## ドメインの規則
 
@@ -96,4 +96,5 @@ pnpm test                           # Cloudflare Workers 版のテスト
 - `docs/glossary.md`: 用語と文体
 - `docs/content-mapper.md`: TypeScript からの `.maat` の参照
 - `cloudflare/README.md`: Cloudflare 版の構成、デプロイ、権限
+- `cli/README.md`: `maatctl` の使い方と対応範囲
 - `docs/claude.md`: 利用者が maat と Claude Code を接続する手順。開発の規則ではありません。
