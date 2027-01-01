@@ -1,15 +1,21 @@
 #!/usr/bin/env node
+import { setTimeout as sleep } from "node:timers/promises";
 import pkg from "../package.json" with { type: "json" };
 import { accessToken } from "./adapter/cloudflared.ts";
 import { createApi, type Api } from "./adapter/http.ts";
 import { HELP, parseCommand, type Command } from "./args.ts";
+import type { Received } from "./domain/catalog.ts";
 import { Comparison } from "./domain/comparison.ts";
+import { SessionId } from "./domain/factory.ts";
 import { Failure, Message, type ExitCode, type FailureCategory } from "./domain/failure.ts";
 import { PushPlan } from "./domain/push.ts";
 import { Result } from "./domain/result.ts";
 import type { Target } from "./domain/target.ts";
 import { DisplayText } from "./domain/text.ts";
+import type { FactoryCommand } from "./factory-args.ts";
+import * as factoryView from "./factory-view.ts";
 import { connectionTo, type Locator } from "./usecase/connection.ts";
+import { keep } from "./usecase/keep.ts";
 import { login } from "./usecase/login.ts";
 import { pull } from "./usecase/pull.ts";
 import { send } from "./usecase/push.ts";
@@ -17,6 +23,12 @@ import { review, type ReviewRequest } from "./usecase/review.ts";
 import * as view from "./view.ts";
 
 const TIMEOUT_MS = 30_000;
+const EXTEND_INTERVAL_MS = 120_000;
+
+const SESSION_REASONS = {
+  unspecified: "セッションの ID がありません。--session か環境変数 MAAT_SESSION を指定してください",
+  invalid: "セッションの ID は英小文字・数字と区切りのハイフンで指定してください",
+};
 
 const out = (text: string) => process.stdout.write(text);
 const note = (text: string) => process.stderr.write(text);
@@ -42,6 +54,61 @@ const reviewRequest = (command: Readonly<{ url: string | undefined; directory: s
 });
 
 const jsonText = (value: unknown) => `${DisplayText.json(value)}\n`;
+
+async function factory(command: FactoryCommand): Promise<Result<void, Failure>> {
+  const { url, json, project, operation } = command;
+  const connection = connected(url);
+  if (!connection.ok) return connection;
+  const { target, api } = connection.value;
+  const print = <T>(received: Received<T>, text: (value: T) => string) =>
+    out(json ? jsonText(received.raw) : text(received.value));
+
+  switch (operation.kind) {
+    case "runs": {
+      const found = await api.factoryRuns(project);
+      if (!found.ok) return found;
+      print(found.value, factoryView.runsText);
+      return done;
+    }
+    case "claim": {
+      const session = SessionId.resolve(operation.session, process.env.MAAT_SESSION);
+      if (!session.ok) return refused("usage", SESSION_REASONS[session.error]);
+      const claimed = await api.claim(project, session.value);
+      if (!claimed.ok) return claimed;
+      const origin = url === undefined ? undefined : target.origin;
+      print(claimed.value, (holding) => factoryView.claimText(holding, project, origin));
+      return done;
+    }
+    case "extend": {
+      const { task, occupancy } = operation;
+      const extend = () => connect(target).record(project, "extend", { task, occupancy });
+      if (operation.keep) {
+        return keep({
+          extend,
+          extended: (run) => print(run, factoryView.writtenText),
+          missed: (failure) => note(`${failure.message}\n`),
+          wait: () => sleep(EXTEND_INTERVAL_MS),
+        });
+      }
+      const extended = await extend();
+      if (!extended.ok) return extended;
+      print(extended.value, factoryView.writtenText);
+      return done;
+    }
+    case "record": {
+      const recorded = await api.record(project, operation.action, operation.body);
+      if (!recorded.ok) return recorded;
+      print(recorded.value, factoryView.writtenText);
+      return done;
+    }
+    case "configure": {
+      const configured = await api.configure(project, operation.change);
+      if (!configured.ok) return configured;
+      print(configured.value, factoryView.configuredText);
+      return done;
+    }
+  }
+}
 
 async function execute(command: Command): Promise<Result<void, Failure>> {
   switch (command.name) {
@@ -138,6 +205,8 @@ async function execute(command: Command): Promise<Result<void, Failure>> {
       out(view.settledText(plan.files, settled.value, guidance));
       return done;
     }
+    case "factory":
+      return factory(command);
   }
 }
 

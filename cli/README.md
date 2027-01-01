@@ -163,6 +163,96 @@ maatctl tasks <プロジェクト> --ready
 
 一覧の出力は、タブ区切りです。利用者が `--json` を指定すると、`maatctl` は JSON を出力します。
 
+## Software Factory
+
+エージェントと利用者は、`maatctl factory` でタスクの占有と結果を記録します。
+どのタスクを割り当てるか、占有の期限、再試行の回数の上限は、サーバーが判断します。
+サーバーがこの API に対応していない場合、`maatctl factory` は失敗します。
+
+### 準備
+
+利用者は、エピックかタスクにリポジトリを対応づけます。サーバーは、リポジトリの対応がないタスクを割り当てません。
+
+```sh
+maatctl factory link <プロジェクト> --epic <エピックID> --repository <URL>
+maatctl factory link <プロジェクト> --task <タスクID> --repository <URL>
+```
+
+対応の解除と、並列数の上限の変更には、次のコマンドを使います。
+
+```sh
+maatctl factory unlink <プロジェクト> --epic <エピックID>
+maatctl factory unlink <プロジェクト> --task <タスクID>
+maatctl factory limit <プロジェクト> <数>
+```
+
+### 割り当て
+
+エージェントは、セッションの ID を指定して割り当てを受け取ります。
+
+```sh
+maatctl factory claim <プロジェクト> --session <セッションID>
+```
+
+`--session` の代わりに、環境変数 `MAAT_SESSION` も使えます。ID は、英小文字・数字と区切りのハイフンで指定します。どちらも指定がなければ、終了コード 2 で中止します。
+
+サーバーは、タスクを実行したセッションによる同じタスクの検収を拒否します。1つのセッションは、1つの割り当てだけを担当します。
+
+割り当てがある場合、`maatctl` はタスク・占有の ID・期限と、次の操作のコマンドを表示します。割り当てがない場合は「割り当てはありません」と表示し、終了コードは 0 です。
+
+### 延長
+
+占有には期限があります。エージェントは、作業の間、次のコマンドをバックグラウンドで実行します。
+
+```sh
+maatctl factory extend <プロジェクト> <タスクID> --occupancy <占有ID> --keep
+```
+
+`--keep` は、2分ごとに期限を延長します。サーバーが延長を拒否すると終了します。通信の失敗かサーバーの一時的な失敗は、1回なら続行し、2回続くと終了します。
+`--keep` を指定しない場合は、1回だけ延長します。
+
+### 結果の記録
+
+実行者は、結果を記録して検収を待ちます。
+
+```sh
+maatctl factory submit <プロジェクト> <タスクID> --occupancy <占有ID> --branch <ブランチ> --pull-request <URL> --verification <検証の内容>
+```
+
+検収者は、差し戻すか合格を記録します。`--checks` には、CI が成功した場合に `passed`、CI の検査がない場合に `missing` を指定します。
+
+```sh
+maatctl factory send-back <プロジェクト> <タスクID> --occupancy <占有ID> --reason <理由>
+maatctl factory accept <プロジェクト> <タスクID> --occupancy <占有ID> --head <SHA> --checks passed|missing
+```
+
+検収者は、merge の後に完了を記録します。
+
+```sh
+maatctl factory complete <プロジェクト> <タスクID> --occupancy <占有ID> --merged <SHA>
+```
+
+作業を続けられないエージェントは、理由を添えて失敗を報告します。
+
+```sh
+maatctl factory fail <プロジェクト> <タスクID> --occupancy <占有ID> --reason <理由>
+```
+
+### 一覧
+
+```sh
+maatctl factory runs <プロジェクト>
+```
+
+タスクごとの最新の実行を、タブ区切りで表示します。利用者が `--json` を指定すると、`maatctl` はサーバーの応答を出力します。リポジトリの対応と並列数の上限は、`--json` の出力で確認します。
+
+### 通信の失敗
+
+結果が不明な場合、`maatctl` は次の操作を案内します。
+
+- `claim`・`submit`・`complete`: 同じコマンドを再実行します。`claim` の再実行では、同じセッションに同じ占有が返ります。
+- そのほか: `maatctl factory runs` で確認します。
+
 ## 競合
 
 書き出し後に画面や MCP がモデルを変更すると、`push` は終了コード 4 で中止します。利用者は次の順で対応します。
