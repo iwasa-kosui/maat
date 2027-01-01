@@ -1,0 +1,322 @@
+namespace maat.web
+
+priv const QUESTION_DETAIL_JS: str = r##"import { getQuestionDetail } from "./api.js";
+import { createDrawer, Drawer } from "./drawer.js";
+import { h, icon, render } from "./dom.js";
+import { STATUS } from "./focus.js";
+import { Inspection } from "./info-detail.js";
+import { short, stateMark } from "./roadmap.js";
+import { Trail } from "./trail.js";
+
+export const OrderForm = Object.freeze({
+  closed: Object.freeze({ pinning: false, reason: "", adding: false, sending: false, failure: "" }),
+  pinToggled: (form) => Object.freeze({ ...form, pinning: !form.pinning, reason: "" }),
+  typed: (form, reason) => Object.freeze({ ...form, reason }),
+  addToggled: (form) => Object.freeze({ ...form, adding: !form.adding }),
+  sent: (form) => Object.freeze({ ...form, sending: true, failure: "" }),
+  saved: (form) => Object.freeze({ ...form, sending: false }),
+  failed: (form, failure) => Object.freeze({ ...form, sending: false, failure }),
+  pinClosed: (form) => Object.freeze({ ...form, pinning: false, reason: "" }),
+  addClosed: (form) => Object.freeze({ ...form, adding: false }),
+  kept: (form) => form,
+});
+
+const part = (title, ...content) => h("section", { class: "item-section" }, h("h2", {}, title), ...content);
+
+const listed = (items) => h("ul", {}, items.map((item) => h("li", {}, item)));
+
+const filled = (title, items) => (items.length ? part(title, listed(items)) : null);
+
+const decisionMark = (status) =>
+  h("span", { class: "mark " + status, role: "img", "aria-label": STATUS[status], title: STATUS[status] }, icon(status));
+
+const departures = (deviations) => (deviations.length
+  ? [h("p", {}, "制約からの逸脱"), h("ul", {}, deviations.map(({ name, reason }) => h("li", {}, h("span", {}, name), h("small", {}, reason))))]
+  : []);
+
+const terms = ({ adopted, reason, accepts, deviations }) => [
+  adopted && h("p", { class: "question-adopted" }, adopted),
+  h("p", {}, "理由: " + reason),
+  accepts && h("p", {}, "受け入れるデメリット: " + accepts),
+  ...departures(deviations),
+];
+
+const earlier = (decision) => [h("h3", { class: "muted" }, "前の決定"), ...terms(decision)];
+
+function decided({ status, decision, cause, withdrawn, change, previous }) {
+  if (status === "withdrawn") return [h("p", {}, "理由: " + withdrawn)];
+  if (!decision) return [h("p", {}, "未決です")];
+  return [
+    change && h("p", { class: "premise" }, h("span", { role: "img", "aria-label": "決定案作成後の変更" }, icon("alert")), h("span", {}, change)),
+    cause && h("p", {}, "見直しの理由: " + cause),
+    ...(status === "needs-review" ? earlier(decision) : terms(decision)),
+    ...(previous ? earlier(previous) : []),
+  ];
+}
+
+export function questionDetailBody(detail, { form, plan, busy, openQuestion, openTask, openTalk, openScreen, togglePin, typeReason, pin, unpin, toggleAdding, addPremise, removePremise }) {
+  const { order } = detail;
+  const linked = (question) =>
+    h("button", { type: "button", class: "link", "data-key": "question-link:" + question.id, onclick: () => openQuestion(question.id) },
+      decisionMark(question.status), h("span", {}, question.title));
+  const task = ({ id, title, status }) => (openTask
+    ? h("button", { type: "button", class: "link", "data-key": "question-task:" + id, onclick: () => openTask(id) }, stateMark(status), h("span", {}, title))
+    : h("span", { class: "question-task" }, stateMark(status), h("span", {}, title)));
+  const action = (key, label, onclick) => h("button", { type: "button", class: "button", "data-key": key, onclick }, label);
+
+  const pinButton = order.pinnable && h("button", {
+    type: "button", class: "button", "data-key": "question-pin", "aria-expanded": order.pin ? undefined : String(form.pinning),
+    disabled: busy, onclick: order.pin ? unpin : togglePin,
+  }, order.pin ? "固定を解除" : "上位に固定");
+  const submit = h("button", { type: "submit", class: "button primary", "data-key": "question-pin-submit", disabled: busy || !form.reason.trim() }, "固定");
+  const pinForm = order.pinnable && !order.pin && form.pinning ? h("form", {
+    class: "confirm",
+    onsubmit: (event) => {
+      event.preventDefault();
+      pin();
+    },
+  },
+    h("label", {}, "固定する理由", h("textarea", {
+      rows: "2", "data-key": "question-pin-reason", value: form.reason,
+      oninput: (event) => {
+        typeReason(event.target.value);
+        submit.disabled = busy || !event.target.value.trim();
+      },
+    })),
+    h("div", { class: "actions" }, submit)) : null;
+
+  const premise = (found) => [
+    linked(found),
+    order.pinnable && h("button", {
+      type: "button", class: "question-remove", "data-key": "premise-remove:" + found.id, "aria-label": `「${found.title}」を前提の論点から削除`,
+      title: "削除", disabled: busy, onclick: () => removePremise(found.id),
+    }, icon("close", 14)),
+  ];
+  const candidate = ({ id, title, blocked }) =>
+    h("li", {}, h("button", { type: "button", class: "row", "data-key": "premise-pick:" + id, disabled: busy || blocked, onclick: () => addPremise(id) },
+      h("span", { class: "body" }, h("b", {}, title)), blocked && h("span", { class: "badge" }, "後続の論点")));
+  const premises = order.pinnable || order.premises.length ? h("section", { class: "item-section" },
+    h("div", { class: "question-heading" }, h("h2", {}, "前提の論点"),
+      order.pinnable && h("button", {
+        type: "button", class: "button", "data-key": "premise-add", "aria-label": "前提の論点を追加", "aria-expanded": String(form.adding),
+        disabled: busy, onclick: toggleAdding,
+      }, "追加")),
+    order.premises.length ? h("ul", { class: "question-premises" }, order.premises.map((found) => h("li", {}, premise(found)))) : null,
+    order.pinnable && form.adding ? (order.candidates.length
+      ? h("ul", { class: "rows" }, order.candidates.map(candidate))
+      : h("p", { class: "muted" }, "追加できる論点はありません")) : null) : null;
+
+  const held = new Set(order.holding.map(({ id }) => id));
+  const grounds = [
+    ...detail.requirements.map(({ name }) => name),
+    ...detail.constraints.map(({ name, exempted }) => [h("span", {}, name), exempted && h("small", {}, "適用外の理由: " + exempted)]),
+    ...detail.evidence.map(({ name }) => name),
+    ...detail.assumptions.map(({ statement, word }) => [h("small", {}, "前提条件"), h("span", {}, `${statement}（${word}）`)]),
+  ];
+  const options = detail.options.map(({ label, assessments }) => [h("span", {}, label), ...assessments.map((text) => h("small", {}, text))]);
+
+  return h("div", { class: "info-detail question-detail" },
+    h("h2", { class: "info-name", tabindex: "-1", "data-key": "question-title" }, detail.title),
+    h("div", { class: "actions" },
+      openTalk && action("question-talk", "会話を開く", openTalk),
+      openScreen && action("question-screen", "論点の画面を開く", openScreen),
+      pinButton),
+    pinForm,
+    order.pin ? part("固定の理由", h("p", {}, order.pin.reason)) : null,
+    part("決定の内容", ...decided(detail)),
+    premises,
+    filled("後続の論点", order.successors.map(linked)),
+    order.due ? part("期限", h("p", {}, short(plan, order.due.date)), h("p", { class: "muted" }, `${order.due.kind}: ${order.due.name}`)) : null,
+    filled("止めているタスク", order.holding.map(task)),
+    filled("根拠", grounds),
+    filled("選択肢", options),
+    detail.related.length ? part("関係する要素", ...detail.related.flatMap((group) => [
+      h("h3", { class: "muted" }, group.label),
+      listed(group.items.map((item) => (item.missing ? item.id : item.name))),
+    ])) : null,
+    filled("関係するタスク", detail.tasks.filter(({ id }) => !held.has(id)).map(task)));
+}
+
+export function questionView({ target, detail, failure }, { form, busy, plan, talk, openTalk, ...handlers }) {
+  return {
+    label: "論点の詳細",
+    signature: [target, detail, failure, form.pinning, form.adding, form.sending, form.failure, busy, talk || "", plan.today],
+    content: (modal) => {
+      const alerts = modal && form.failure ? [h("p", { class: "item-unsaved", role: "alert" }, form.failure)] : [];
+      if (!detail) return { path: "論点", alerts, body: [h("p", { class: "empty" }, failure)] };
+      return {
+        path: `論点（${STATUS[detail.status]}）`,
+        alerts,
+        body: [questionDetailBody(detail, { ...handlers, form, plan, busy: busy || form.sending, openTalk: talk ? () => openTalk(talk) : undefined })],
+      };
+    },
+  };
+}
+
+export function createQuestionEditor({ operate, paint, reload, root }) {
+  let form = OrderForm.closed;
+  let turn = 0;
+  const focus = (key) => root.querySelector(`[data-key="${CSS.escape(key)}"]`)?.focus({ preventScroll: true });
+  const occupied = () => root.contains(document.activeElement) && document.activeElement.matches("textarea");
+  const send = async (path, body, close, saved, refused) => {
+    if (form.sending) return;
+    const started = turn;
+    let done = false;
+    let failure = "";
+    form = OrderForm.sent(form);
+    try {
+      done = await operate(path, body, false, (error) => { failure = error.message; });
+      if (done) await reload();
+    } finally {
+      if (started === turn) {
+        form = done ? close(OrderForm.saved(form)) : OrderForm.failed(form, failure);
+        paint();
+        if (!occupied()) focus(done ? saved : refused);
+        if (!done) root.querySelector(".item-unsaved")?.scrollIntoView({ block: "nearest" });
+      }
+    }
+  };
+  return Object.freeze({
+    form: () => form,
+    reset() {
+      turn += 1;
+      form = OrderForm.closed;
+    },
+    actions: (question) => Object.freeze({
+      togglePin() {
+        form = OrderForm.pinToggled(form);
+        paint();
+        if (form.pinning) focus("question-pin-reason");
+      },
+      typeReason(reason) {
+        form = OrderForm.typed(form, reason);
+      },
+      pin() {
+        const reason = form.reason.trim();
+        if (reason) send("/api/question/pin", { question, reason }, OrderForm.pinClosed, "question-pin", "question-pin-submit");
+      },
+      unpin: () => send("/api/question/unpin", { question }, OrderForm.pinClosed, "question-pin", "question-pin"),
+      toggleAdding() {
+        form = OrderForm.addToggled(form);
+        paint();
+      },
+      addPremise: (on) => send("/api/question/dependency/add", { question, on }, OrderForm.addClosed, "premise-add", "premise-pick:" + on),
+      removePremise: (on) => send("/api/question/dependency/remove", { question, on }, OrderForm.kept, "premise-add", "premise-remove:" + on),
+    }),
+  });
+}
+
+export async function read(target) {
+  try {
+    return { target, detail: await getQuestionDetail(target.id) };
+  } catch (error) {
+    return { target, failure: error.message, missing: error.status === 404 };
+  }
+}
+
+export function createQuestionDetail({ view, plan, busy, paint, fallback, operate, talkOf, openTalk, openScreen, openTask }) {
+  let shown = Drawer.closed;
+  let inspection = Inspection.initial;
+  let place = "";
+  let choices = 0;
+  let reads = 0;
+  let latest = Promise.resolve();
+  const area = h("div", { class: "question-area" });
+  const drawer = createDrawer({
+    name: "question-detail",
+    read: () => shown,
+    write: (next) => { shown = next; },
+    paint,
+    fallback,
+    closed: () => {
+      choices += 1;
+      inspection = Inspection.initial;
+      editor.reset();
+    },
+  });
+
+  const reread = async () => {
+    const { target } = shown;
+    if (!target) return;
+    const choice = choices;
+    const turn = ++reads;
+    const found = await read(target);
+    if (choice !== choices) return;
+    if (turn !== reads) return latest;
+    if (!Drawer.shows(shown, target.kind, target.id)) return;
+    inspection = Inspection.reread(inspection, found);
+    paint();
+  };
+  const reload = () => (latest = reread());
+
+  const editor = createQuestionEditor({ operate, paint, reload, root: drawer.element });
+
+  const choose = async (id, from) => {
+    const choice = ++choices;
+    const found = await read({ kind: "question", id });
+    if (choice !== choices) return;
+    inspection = Inspection.arrived(inspection, shown, view(), found);
+    editor.reset();
+    drawer.open(found.target, from);
+  };
+
+  const goBack = async () => {
+    const back = Trail.back(inspection.trail);
+    const choice = ++choices;
+    const found = await read(back.entry.target);
+    if (choice !== choices) return;
+    inspection = Inspection.returned(inspection, found);
+    editor.reset();
+    drawer.open(found.target);
+  };
+
+  const drawn = () => {
+    const { found, trail } = inspection;
+    if (!shown.target || !found) return null;
+    const { id } = shown.target;
+    const { label, signature, content } = questionView(found, {
+      ...editor.actions(id),
+      form: editor.form(),
+      plan: plan(),
+      busy: busy(),
+      talk: talkOf(id),
+      openQuestion: (next) => choose(next),
+      openTask,
+      openTalk,
+      openScreen: () => openScreen(id),
+    });
+    return {
+      label,
+      signature,
+      focus: "question-title",
+      back: trail.length ? goBack : undefined,
+      content: (modal) => {
+        const { path, alerts, body } = content(modal);
+        return { path, body: [...alerts, ...body] };
+      },
+    };
+  };
+
+  return Object.freeze({
+    host(container, draw) {
+      const opened = Boolean(shown.target);
+      render(container, ["question-area", opened], () => (opened ? [area, drawer.element] : [area]));
+      container.classList.toggle("drawer-host", opened);
+      draw(area, (id) => choose(id, "question:" + id), shown.target?.id);
+      drawer.draw(drawn());
+    },
+    follow(next) {
+      const entered = next.kind === "questions" ? next.list || "questions" : "";
+      if (entered === place) return;
+      place = entered;
+      choices += 1;
+      inspection = Inspection.initial;
+      editor.reset();
+      shown = Drawer.closed;
+      drawer.draw(null);
+    },
+    reload,
+    escape: (event) => drawer.escape(event),
+  });
+}
+"##

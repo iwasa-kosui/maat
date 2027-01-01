@@ -8,7 +8,7 @@ import { renderUnsent } from "./unsent.js";
 import { anchorOf, confirms, focusModel, holding, identityOf, INLINE, outsideOf, place, priorOf, rearrange, remember, renderDrafts, renderFocus, renderHeld, retain, revisit, subjectOf, superseded, tracked, unplace } from "./focus.js";
 import { accept, addresseeOf, addresseeOfList, addresseeShown, addresseeTyped, baselineOf, canCancel, canDecide, canSend, canType, discard, dispatch, factsOf, finish, followOn, halt, idle, reconcile, reject, resend, startEdit, stillLatest, stopEdit, unsettled } from "./delivery.js";
 import { chatOf, cleared, dropChat, enterChat, FIRST_CHAT, joined, keepChat, kept, packBook, recall, recallOf, recovered, refusal, resumedConfirm, SENT, silent, stillDrafted, unpackBook, unreadIn, withTyped } from "./chats.js";
-import { holdOf, listOf, markOf, noChats, refusedTitle, retitle, rowsOf, savingTitle, startRename, titleIn, unchangedTitle, unlisted, withTitle } from "./chatlist.js";
+import { holdOf, listOf, markOf, nameIn, noChats, refusedTitle, retitle, rowsOf, savingTitle, startRename, titleIn, unchangedTitle, unlisted, withTitle } from "./chatlist.js";
 import { renderHold } from "./sidebar.js";
 import { openedAt, renderSide, renderSwitch, Side, sideGroups } from "./side.js";
 import { heading, renderList, renderPhases, renderProject } from "./menu.js";
@@ -19,12 +19,13 @@ import { planActions, renderPlanHead, renderPlanNotices, renderPlanStage, startP
 import { Drafts } from "./detail.js";
 import { Backlog } from "./backlog.js";
 import { Drawer } from "./drawer.js";
-import { Browsing } from "./attention.js";
+import { Browsing, Lookup } from "./attention.js";
 import { Narrowing, Outline, Pending, Scale } from "./roadmap.js";
 import { untouched } from "./estimate.js";
 import { createFigures } from "./panel.js";
 import { aimCharter, charterUnset, loadCharter, renderCharter, startCharter } from "./charter.js";
-import { createInfoDetail } from "./info-detail.js";
+import { createInfoDetail, detailBody, read as readDetail } from "./info-detail.js";
+import { createQuestionDetail, createQuestionEditor, questionView, read as readQuestion } from "./question-detail.js";
 import { renderProblems } from "./info-problems.js";
 
 const $ = (id) => document.getElementById(id);
@@ -145,6 +146,7 @@ const ui = {
   periods: Pending.initial,
   detail: Drawer.closed,
   browsing: Browsing.initial,
+  record: Lookup.initial,
   backlog: Backlog.initial,
   items: Drafts.initial,
   filtersOpen: false,
@@ -168,6 +170,7 @@ const ui = {
   exempting: null,
   deleting: null,
   folds: new Set(),
+  openedChanges: new Set(),
   addForm: { id: "", statement: "", kind: "standard", level: "must", document: "", section: "", url: "", audience: "", elements: "", requirements: "" },
   audience: null,
   importForm: { source: "", preview: null, choices: new Map() },
@@ -249,9 +252,24 @@ const marks = () => Object.fromEntries(
   [...Object.entries(book).map(([id, chat]) => [id, chat.delivery]), [ui.conversation, ui.delivery]].map(([id, delivery]) => [id, markOf(delivery)]),
 );
 
+const drawerHolder = () => (ui.sidebar && NARROW.matches ? $("chats") : null);
+
+function paintNarrow() {
+  const name = ui.view.kind === "focus" ? nameIn(ui.chats, ui.conversation) : $("title").textContent;
+  if ($("bar-title").textContent !== name) $("bar-title").textContent = name;
+  if (figurePanel.covering()) return;
+  const holder = drawerHolder();
+  figurePanel.lodge(holder);
+  const drawn = Boolean(holder);
+  for (const child of [...$("app").children]) child.inert = drawn && child.id !== "chats" && child.id !== "scrim";
+  const skip = document.querySelector(".skip");
+  if (skip) skip.inert = drawn;
+}
+
 function paintList() {
   $("app").classList.toggle("listed", ui.sidebar);
   $("toggle").setAttribute("aria-expanded", String(ui.sidebar));
+  paintNarrow();
   const section = Side.sectionOf(ui.view);
   const fault = ui.createFault || ui.chats.fault;
   $("chats-fault").hidden = !fault || section !== "talk";
@@ -294,6 +312,7 @@ function showSidebar(open) {
   if (!open) ui.createFault = "";
   if (!NARROW.matches) save(SIDEBAR, open ? "" : "closed");
   paintList();
+  if (NARROW.matches) $("toggle").focus({ preventScroll: true });
   if (open) refreshList();
 }
 
@@ -384,6 +403,7 @@ function focused() {
 function paint() {
   if (!ready()) return;
   infoDetail.follow(ui.view);
+  questionDetail.follow(ui.view);
   const model = focused();
   const away = ui.view.kind !== "focus";
   const anchor = away || $("focus").hidden ? null : anchorOf($("main"), $("now"));
@@ -398,6 +418,11 @@ function paint() {
   renderDrafts($("drafts"), state, model, actions);
   $("app").toggleAttribute("data-away", away);
   const resized = figurePanel.paint(model, away);
+  if (drawerHolder() && figurePanel.covering()) {
+    ui.sidebar = false;
+    ui.createFault = "";
+    paintList();
+  }
   $("focus").hidden = away;
   $("screen").hidden = !away;
   if (away) {
@@ -420,6 +445,7 @@ function paint() {
   }
   paintComposer();
   signalBeyond();
+  paintNarrow();
 }
 
 // 画面の外か論点の後ろに内容がある場合は、続きがあることを示す
@@ -482,11 +508,11 @@ function paintScreen() {
     if (kind === "questions") renderPhaseFilter($("tabs"), decisionPhases, ui.decisionPhase, actions.filterPhase);
     else render($("tabs"), "none", () => []);
     if (kind === "history") renderHistory($("stage"), state.conversation, actions, "history", "会話履歴はありません");
-    else if (kind === "records") renderRecords($("stage"), state, ui, actions);
+    else if (kind === "records") infoDetail.host($("stage"), (area) => renderRecords(area, state, ui, actions));
     else if (kind === "constraints") infoDetail.host($("stage"), (area) => renderConstraints(area, state, ui, actions));
     else if (kind === "charter") renderCharter($("stage"), state.version, ui.view.field);
     else if (kind === "info-list") infoDetail.render($("stage"), content);
-    else if (kind === "questions") renderDecisionList($("stage"), content, plan, actions.selectQuestion);
+    else if (kind === "questions") questionDetail.host($("stage"), (area, open, opened) => renderDecisionList(area, content, plan, open, opened));
     else renderList($("stage"), state, ui.view, actions);
   } else {
     renderHead($("title"), $("tabs"), state, ui, actions);
@@ -675,13 +701,14 @@ async function loadDecisionList() {
   content = found;
   decisionPhases = found.phases || decisionPhases;
   paint();
+  questionDetail.reload();
 }
 
 async function loadView() {
   if (!ready()) return;
   if (ui.view.kind === "info-list") return loadInfoList();
   if (ui.view.kind === "questions") return loadDecisionList();
-  if (ui.view.kind === "constraints") return infoDetail.reload();
+  if (ui.view.kind === "constraints" || ui.view.kind === "records") return infoDetail.reload();
   if (ui.view.kind === "focus" || PAGES.includes(ui.view.kind)) return;
   const ticket = ++views;
   const query = currentQuery();
@@ -1015,6 +1042,7 @@ const figurePanel = createFigures({
   paint,
   refresh,
   keyed,
+  holder: drawerHolder,
   fail: () => fail(null),
   stored: () => stored(`${projectKey(FIGURE_TABS)}:${ui.conversation}`),
   save: (value) => save(`${projectKey(FIGURE_TABS)}:${ui.conversation}`, value),
@@ -1034,9 +1062,38 @@ const infoDetail = createInfoDetail({
   showImpact: (id) => actions.showImpact(id),
 });
 
+const questionDetail = createQuestionDetail({
+  view: () => ui.view,
+  plan: () => plan,
+  busy: () => ui.working,
+  paint,
+  fallback: $("main"),
+  operate,
+  talkOf: (id) => state.questions.find((question) => question.id === id)?.conversation,
+  openTalk: (conversation) => actions.openListed(conversation),
+  openScreen: (id) => actions.selectQuestion(id),
+  openTask: (id) => actions.openTask(id),
+});
+
 const actions = {
   ...figurePanel.actions,
   inspectConstraint: (id, from) => infoDetail.open({ kind: "constraint", id }, from),
+  keepChangeOpen(version, opened) {
+    if (opened) ui.openedChanges.add(version);
+    else ui.openedChanges.delete(version);
+  },
+  openChanged(target, from, name) {
+    const { kind, id } = target;
+    if (kind === "question") return actions.selectQuestion(id);
+    if (kind === "figure") return actions.showFigure("view=figure&id=" + id, name);
+    if (kind === "charter") return actions.showCharter();
+    if (kind === "task") return actions.openTask(id);
+    if (kind === "epic") return actions.openEpic(id);
+    if (kind === "milestone") return actions.showMilestone(id);
+    if (kind === "theme") return actions.narrowRoadmap("theme=" + id);
+    if (kind === "sprint") return actions.showBacklog();
+    return infoDetail.open(target, from);
+  },
   openListed(id) {
     if (NARROW.matches) showSidebar(false);
     const same = id === ui.conversation;
@@ -1125,6 +1182,10 @@ const actions = {
     dismiss: (error) => { if ($("alert").textContent === error.message) fail(null); },
     reload: load,
     report: (text) => fail(new Error(text)),
+    readRecord: (target) => (target.kind === "question" ? readQuestion : readDetail)(target),
+    recordBody: detailBody,
+    questionView,
+    createQuestionEditor,
   }),
   organize(title) {
     const box = $("message");
@@ -1220,6 +1281,7 @@ const actions = {
     }
     if (!retry && wanted === option) return;
     if (custom) {
+      if (!retry) infoDetail.compared();
       ui.view = { ...ui.view, option };
       await loadView();
       return;
@@ -1227,7 +1289,7 @@ const actions = {
     ui.compare = { query, option: retry ? ui.figure.option : option };
     await refresh();
   },
-  showFigure: (query) => open({ kind: "custom", query, title: "", from: ui.view.kind === "models" ? ui.view : undefined }),
+  showFigure: (query, title = "") => open({ kind: "custom", query, title, from: ui.view.kind === "models" || ui.view.kind === "records" ? ui.view : undefined }),
   // 見直しの欄は論点の画面にあるので、履歴は論点の画面で開く
   async showView(query) {
     const params = new URLSearchParams(query);
@@ -1650,15 +1712,15 @@ document.addEventListener("keydown", (event) => {
     $("project").querySelector("button")?.focus();
   } else if (ui.sidebar && NARROW.matches && !$("zoom").open) {
     showSidebar(false);
-    $("toggle").focus();
   } else if (!figurePanel.escaped(event) && !$("zoom").open) {
     actions.escapeDetail(event);
     infoDetail.escape(event);
+    questionDetail.escape(event);
   }
 });
 new ResizeObserver(() => {
   fit($("stage"));
-  if (ready() && ["plan", "info-list", "constraints", "custom"].includes(ui.view.kind)) paint();
+  if (ready() && ["plan", "questions", "info-list", "constraints", "records", "custom"].includes(ui.view.kind)) paint();
   if (!ready() || ui.view.kind !== "focus") return;
   if (width === $("main").clientWidth) {
     retain($("main"), $("past"), $("now"), place($("main"), $("now"), focused()));

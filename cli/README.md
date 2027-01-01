@@ -301,6 +301,61 @@ maatctl factory runs <プロジェクト>
 - `claim`・`submit`・`complete`: 同じコマンドを再実行します。`claim` の再実行では、同じセッションに同じ占有が返ります。
 - そのほか: `maatctl factory runs` で確認します。
 
+### 監督プロセス
+
+監督プロセスは、割り当ての受け取り、エージェントの起動、PR の作成と merge、結果の記録を自動で繰り返します。
+エージェントはファイルの編集と `node --test` の実行だけを担当し、監督プロセスが git と gh の操作を代行します。
+
+```sh
+maatctl factory supervise <プロジェクト> --config <パス>
+```
+
+利用者は、空白を含まないディレクトリに設定ファイルを置きます。
+
+```json
+{
+  "url": "http://127.0.0.1:47871",
+  "project": "library",
+  "repository": "https://github.com/iwasa-kosui/maat-factory-sandbox",
+  "maxParallel": 2,
+  "checks": ["node --test"],
+  "claude": "<claude の絶対パス>",
+  "executor": { "model": "claude-sonnet-5-6", "effort": "medium" },
+  "reviewer": { "model": "claude-sonnet-5-6", "effort": "medium" }
+}
+```
+
+監督プロセスは、次の範囲を外れる設定では起動しません。
+
+- 接続先は `localhost` か `127.0.0.1` に限ります。
+- プロジェクトは `library`、リポジトリは上の1件に限ります。
+- 並列数は2以下です。
+- 検査のコマンドは `node --test` だけです。
+
+利用者は、事前に `claude` と `gh` にログインします。監督プロセスは、同じ複製の `cloudflare/` で `wrangler dev` を起動します。このため利用者は、事前に `cloudflare/` の依存のインストールと build を実行します。
+
+監督プロセスは、設定ファイルと同じディレクトリに次の内容を保存します。
+
+- `state.json`: 監督の状態です。このファイルが壊れている場合、監督プロセスは割り当てを受け付けずに待ちます。
+- `supervisor.lock`: 二重の起動を防ぐロックです。別の監督プロセスが動いている場合、監督プロセスは起動しません。強制終了で残ったロックは、起動を妨げません。
+- `runs/`: 実行中の作業場所です。
+- `kept/` と `kept-week/`: 停止や失敗で残した作業場所です。監督プロセスは自動で削除しません。
+- `logs/`: 完了した実行のログです。監督プロセスは自動で削除しません。
+- `wrangler/`: 手元の maat のデータです。
+
+監督プロセスは、SIGTERM を受けるとエージェントと `wrangler dev` を停止し、状態を残して終了します。次の起動で監督プロセスは作業を再開します。
+`claude` にログインできない場合、監督プロセスは新しい割り当てを停止します。利用者がログインし直してから監督プロセスを再起動すると、割り当ては再開します。
+
+常駐させる場合の launchd の設定のひな型は、[launchd/me.kosui.maat-factory.plist](launchd/me.kosui.maat-factory.plist) です。ひな型のパスは端末に合わせて書き換えます。
+
+監督プロセスは、作業ブランチと PR・時間の超過・merge の失敗・競合・head の変更・人の対応の必要性も maat に記録します。
+
+監督プロセスは、一時的な失敗を次のように再試行します。
+
+- push か PR の作成に失敗した場合は、30秒以上の間隔を空けて、占有の期限か60分の上限まで再試行します。
+- `gh pr merge` が失敗しても PR が open で合格した head のままの場合は、5回まで再試行し、超えたら merge の失敗を記録します。
+- maat が競合（HTTP 409）を返した要求は再試行します。
+
 ## 競合
 
 書き出し後に画面や MCP がプロジェクトの内容を変更すると、`push` は終了コード 4 で中止します。利用者は次の順で対応します。
@@ -342,4 +397,4 @@ pnpm lint
 pnpm test
 ```
 
-`check` は型検査で、`lint` は oxlint です。テストは、模擬の `cloudflared` と手元の模擬サーバーを使います。
+`check` は型検査で、`lint` は oxlint です。テストは、模擬の `cloudflared`・`claude`・`gh` と手元の模擬サーバーを使います。
