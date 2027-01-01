@@ -138,7 +138,7 @@ const run = record<RunShape, Run>({
   run: Text.parse,
   state: Text.parse,
   cause: Text.parse,
-  reason: Text.parse,
+  reason: (value: unknown) => Text.parse(value ?? ""),
   attempts: Natural.parse,
   repository: Text.parse,
   branch: Text.parse,

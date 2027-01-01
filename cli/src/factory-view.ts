@@ -12,7 +12,7 @@ const STATE: Readonly<Record<string, string>> = {
   "awaiting-merge": "merge 待ち",
   merging: "merge 中",
   "awaiting-rerun": "再実行待ち",
-  "human-waiting": "人の対応待ち",
+  "human-waiting": "要対応",
   stopped: "停止",
   done: "完了",
   ended: "終了",
@@ -22,7 +22,7 @@ const CAUSE: Readonly<Record<string, string>> = {
   "attempt-limit": "再試行と差し戻しの回数の上限を超過",
   "basis-undecided": "根拠の論点が未決",
   "merge-failed": "merge の失敗",
-  "checks-missing": "CI の検査がない",
+  "checks-missing": "PR に CI の検査が未設定",
   "permission-required": "許可されていない操作が必要",
 };
 const NEXT_ACTIONS: Readonly<Record<string, readonly string[]>> = {
@@ -75,7 +75,7 @@ export function writtenText(run: Run) {
 }
 
 export function runsText(found: RunList) {
-  const halted = found.halted ? "全体の停止中です。新しい割り当てはありません\n" : "";
+  const halted = found.halted ? "全体停止中です。新規の割り当てを停止しています\n" : "";
   if (found.runs.length === 0) return `${halted}実行はありません\n`;
   const rows = found.runs.map((run) => [
     cell(run.task),
@@ -92,7 +92,7 @@ export function runsText(found: RunList) {
 }
 
 export function switchedText(intake: Intake) {
-  return intake.halted ? "全体の停止中です。新しい割り当てはありません\n" : "全体の停止を解除しました\n";
+  return intake.halted ? "全体停止中です。新規の割り当てを停止しています\n" : "全体停止を解除しました\n";
 }
 
 export function configuredText() {
