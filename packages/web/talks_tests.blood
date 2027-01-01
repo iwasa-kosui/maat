@@ -370,3 +370,75 @@ test "a broken conversation leaves the others and the model open, and changes ar
         }
     }
 }
+
+priv fn rows_in(path: str) -> str needs { http.Exchange } {
+    let body = body_of(path)
+    let from = body.find("\"questions\":[") catch { std.NotFound { .. } => return "" }
+    let until = body.find("],\"question\":") catch { std.NotFound { .. } => return "" }
+    let found: view str = body[from..until]
+    found.to_owned()
+}
+
+priv fn check_unconsulted() -> str
+    needs { http.Exchange, maat.app.AgentDesk, maat.app.Backoff, maat.app.ConversationStore, maat.app.TurnStore, maat.app.Identifiers, maat.app.Timekeeper }
+    fails { std.json.Bad, maat.app.AppError, maat.core.InvalidSlug, maat.core.InvalidId, maat.core.BlankText, maat.workspace.PromptViolation }
+{
+    let added = started_talk()?
+    let before = rows_in("/api/workspace")
+    assert before.contains("\"id\":\"extension-scope\"")
+    assert !before.contains("\"conversation\"")
+
+    let message = maat.app.say(talk_id(added)?, .Agent, maat.core.Prose.parse("確認します。")?)?
+    let prompt = maat.workspace.Prompt.new(
+        .Definition,
+        maat.core.Prose.parse("予約があっても延長を認めますか")?,
+        [],
+        .None,
+        .Some(maat.core.QuestionId.parse("extension-scope")?),
+        .None,
+    )?
+    maat.app.keep_question(talk_id(added)?, message.id().to_owned(), maat.workspace.Asked { prompt, version: maat.history.Sequence.from_u64(1) })?
+    assert rows_in("/api/workspace").contains("\"conversation\":\"$added\"")
+    assert rows_in("/api/workspace").contains("\"conversation\":\"$added\"")
+    added.clone()
+}
+
+test "a question row names the conversation that last handled it, also after the store is reopened" {
+    provide { std.sys.Host } {
+        let temp = std.r#test.TempDir.with_prefix("maat-web-consulted")?
+        let root = temp.path()
+        defer std.r#test.TempDir.close_quiet(move temp)
+        seed(root, LIBRARY_DECISIONS, LIBRARY_RDRA)?
+        let added = ""
+        provide { maat.storage.Directory(root) } {
+            provide { maat.storage.SystemTime, maat.storage.RandomIds, maat.storage.TurnLog(root), maat.storage.ShortPause } {
+                provide {
+                    maat.app.AgentDesk.Live,
+                    maat.app.HostedAgent.None(.Disabled),
+                    maat.app.HostedTurns.Live,
+                    LiveChatDesk,
+                    Outbox,
+                    HubFeed,
+                    MaatExchange(site_of(true))
+                } {
+                    added = check_unconsulted()?
+                }
+            }
+        }
+        provide { maat.storage.Directory(root) } {
+            provide { maat.storage.SystemTime, maat.storage.RandomIds, maat.storage.TurnLog(root), maat.storage.ShortPause } {
+                provide {
+                    maat.app.AgentDesk.Live,
+                    maat.app.HostedAgent.None(.Disabled),
+                    maat.app.HostedTurns.Live,
+                    LiveChatDesk,
+                    Outbox,
+                    HubFeed,
+                    MaatExchange(site_of(true))
+                } {
+                    assert rows_in("/api/workspace").contains("\"conversation\":\"$added\"")
+                }
+            }
+        }
+    }
+}
