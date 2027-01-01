@@ -1,0 +1,164 @@
+namespace maat.web
+
+@derive(std.Json)
+priv struct WireDecisionList {
+    @std.Json(rename: "view")
+    viewCode: str
+    groups: Vec<WireDecisionGroup>
+    empty: str
+    phases: Vec<WireDecisionPhase>
+}
+
+@derive(std.Json)
+priv struct WireDecisionGroup {
+    id: str
+    label: str
+    items: Vec<WireDecisionItem>
+}
+
+@derive(std.Json)
+priv struct WireDecisionItem {
+    kind: str
+    id: str
+    title: str
+    status: Option<str>
+    adopted: Option<str>
+    phase: Option<WireDecisionPhase>
+}
+
+@derive(std.Json)
+priv struct WireDecisionPhase {
+    code: str
+    label: str
+}
+
+priv fn decisions_reply(query: str) -> http.Response
+    needs { maat.app.ModelStore, maat.app.HistoryStore, maat.app.Timekeeper, std.sys.Clock }
+    fails { Refusal }
+{
+    let (list, scope) = decision_query(query)?
+    let loaded = try current()
+    match move loaded {
+        .Ok(snapshot) => json_reply(200, std.json.encode(wire_decisions(snapshot.workspace().to_owned(), list, scope))),
+        .Err(error) => fail app_refusal(error),
+    }
+}
+
+priv fn decision_query(query: str) -> (maat.workspace.DecisionListKind, maat.workspace.PhaseScope) fails { Refusal } {
+    let .Some(pairs) = query_pairs(query) else { fail bad_list() }
+    let asked = ""
+    let phase: Option<str> = .None
+    for pair in pairs {
+        if pair.0 == "view" {
+            asked = pair.1.clone()
+        } else if pair.0 == "phase" {
+            phase = .Some(pair.1.clone())
+        } else {
+            fail bad_list()
+        }
+    }
+    (decision_kind(asked)?, phase_scope(phase)?)
+}
+
+priv fn decision_kind(code: str) -> maat.workspace.DecisionListKind fails { Refusal } {
+    let lists: Vec<maat.workspace.DecisionListKind> = [.Questions, .Decided, .Drafted, .Held]
+    for list in lists {
+        if decision_code(list) == code { return list }
+    }
+    fail bad_list()
+}
+
+priv fn phase_scope(code: Option<str>) -> maat.workspace.PhaseScope fails { Refusal } {
+    let .Some(asked) = code else { return .All }
+    for phase in maat.core.Phase.all() {
+        if phase_code(phase) == asked { return .Only(phase) }
+    }
+    fail bad_list()
+}
+
+priv fn decision_code(list: maat.workspace.DecisionListKind) -> str {
+    match list {
+        .Questions => "questions",
+        .Decided => "decided",
+        .Drafted => "drafted",
+        .Held => "held",
+    }.clone()
+}
+
+priv fn decision_empty(list: maat.workspace.DecisionListKind, scope: maat.workspace.PhaseScope) -> str {
+    let words = match list {
+        .Questions => "論点と決定はありません",
+        .Decided => "決定事項はありません",
+        .Drafted => "決定案はありません",
+        .Held => "保留事項はありません",
+    }
+    match scope {
+        .All => words.clone(),
+        .Only(_) => "この工程の$words",
+    }
+}
+
+priv fn wire_decisions(
+    workspace: maat.workspace.Workspace,
+    list: maat.workspace.DecisionListKind,
+    scope: maat.workspace.PhaseScope,
+) -> WireDecisionList {
+    WireDecisionList {
+        viewCode: decision_code(list),
+        groups: [wire_decision_group(group) for group in workspace.decision_list(list, scope)],
+        empty: decision_empty(list, scope),
+        phases: [wire_decision_phase(phase) for phase in maat.core.Phase.all()],
+    }
+}
+
+priv fn wire_decision_group(group: maat.workspace.DecisionGroup) -> WireDecisionGroup {
+    let (id, label, items) = match group {
+        .Undecided(rows) => ("undecided", "未決の論点", question_items(rows)),
+        .Drafted(rows) => ("drafted", "決定案", question_items(rows)),
+        .Decided(rows) => ("decided", "決定事項", question_items(rows)),
+        .Withdrawn(rows) => ("withdrawn", "取り下げた論点", question_items(rows)),
+        .Held(rows) => ("held", "保留事項", parked_items(rows)),
+    }
+    WireDecisionGroup { id: id.clone(), label: label.clone(), items: items.clone() }
+}
+
+priv fn question_items(rows: Vec<maat.workspace.QuestionRow>) -> Vec<WireDecisionItem> {
+    let items: Vec<WireDecisionItem> = []
+    for row in rows {
+        let adopted: Option<str> = .None
+        if row.adopted is .Some(name) { adopted = .Some(name.as_str().to_owned()) }
+        items.push(WireDecisionItem {
+            kind: "question",
+            id: row.id.as_str().to_owned(),
+            title: row.title.as_str().to_owned(),
+            status: .Some(status_code(row.status)),
+            adopted,
+            phase: wire_badge(row.phase),
+        })
+    }
+    items
+}
+
+priv fn parked_items(rows: Vec<maat.workspace.ParkedRow>) -> Vec<WireDecisionItem> {
+    let items: Vec<WireDecisionItem> = []
+    for row in rows {
+        items.push(WireDecisionItem {
+            kind: "parked",
+            id: row.id.as_str().to_owned(),
+            title: row.content.as_str().to_owned(),
+            status: .None,
+            adopted: .None,
+            phase: wire_badge(row.phase),
+        })
+    }
+    items
+}
+
+priv fn wire_badge(phase: Option<maat.core.Phase>) -> Option<WireDecisionPhase> {
+    let .Some(found) = phase else { return .None }
+    .Some(wire_decision_phase(found))
+}
+
+priv fn wire_decision_phase(phase: maat.core.Phase) -> WireDecisionPhase {
+    WireDecisionPhase { code: phase_code(phase), label: maat.app.phase_label(phase) }
+}
