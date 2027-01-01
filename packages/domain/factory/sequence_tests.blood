@@ -8,6 +8,7 @@ priv struct Walk {
     world: World
     now: u64
     issued: u64
+    started: u64
     accepted: Option<maat.factory.CommitSha>
 }
 
@@ -21,6 +22,8 @@ priv struct Reached {
     reruns: u64
     kept: u64
     held_removals: u64
+    charged: u64
+    third_starts: u64
 }
 
 priv struct Fixed {
@@ -263,15 +266,27 @@ priv fn occupied(ledger: maat.factory.Ledger) -> u64 {
     count
 }
 
+priv fn charged_by_removal(found: Option<maat.factory.Run>, at: maat.core.Timestamp) -> bool {
+    let .Some(run) = found else { return false }
+    match run {
+        .Running(_) | .Reviewing(_) => {
+            let .Some(held) = run.occupancy() else { return false }
+            held.lease(at) != .TimedOut
+        },
+        .AwaitingReview(_) => true,
+        .AwaitingMerge(_) | .AwaitingRerun(_) | .HumanWaiting(_) | .Stopped(_) | .Done(_) | .Ended(_) => false,
+    }
+}
+
 priv fn executing(found: maat.factory.Run) -> bool {
     found is .Running(_) || found is .AwaitingRerun(_) || found is .Ended(_) || found is .AwaitingReview(_)
 }
 
 test "no order of operations breaks the rules of a run" {
     let fix = fixed()?
-    let reached = Reached { completed: 0, merges: 0, head_changes: 0, conflicts: 0, removals: 0, halts: 0, reruns: 0, kept: 0, held_removals: 0 }
+    let reached = Reached { completed: 0, merges: 0, head_changes: 0, conflicts: 0, removals: 0, halts: 0, reruns: 0, kept: 0, held_removals: 0, charged: 0, third_starts: 0 }
     for seed in 0..SEEDS {
-        let walk = Walk { world: fresh()?, now: 0, issued: 0, accepted: .None }
+        let walk = Walk { world: fresh()?, now: 0, issued: 0, started: 0, accepted: .None }
         for step in 0..STEPS {
             let draw = step * 8
             let found = walk.world.ledger.latest(task("extend-api")?)
@@ -342,9 +357,22 @@ test "no order of operations breaks the rules of a run" {
                 assert chosen != .Some(.Merge(target.clone()))
                 assert chosen != .Some(.Rerun(target))
             }
-            if operation == 20 && before > 0 && after is .Some(.Ended(_)) {
-                assert remaining == before
-                reached.kept += 1
+            if operation == 20 {
+                let charged = charged_by_removal(found, minutes(walk.now))
+                assert remaining == if charged { before + 1 } else { before }
+                if charged { reached.charged += 1 }
+                if !charged && before > 0 && after is .Some(.Ended(_)) { reached.kept += 1 }
+            }
+            let cleared = completes
+                || operation == 16
+                || operation == 17
+                || operation == 18
+                || (operation == 19 && choice % 2 == 0 && finished(next.plan)?)
+            if cleared { walk.started = 0 }
+            if operation == 0 || operation == 1 {
+                walk.started += 1
+                assert walk.started <= 3
+                if walk.started == 3 { reached.third_starts += 1 }
             }
             if by_person { walk.accepted = .None }
             if after is .Some(.AwaitingMerge(.Merging(_))) && operation == 5 {
@@ -370,4 +398,6 @@ test "no order of operations breaks the rules of a run" {
     assert reached.reruns > 0
     assert reached.kept > 0
     assert reached.held_removals > 0
+    assert reached.charged > 0
+    assert reached.third_starts > 0
 }
