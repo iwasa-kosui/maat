@@ -1,0 +1,264 @@
+namespace maat.workspace
+
+@derive(std.Eq, std.Show)
+pub struct FigureItemRef {
+    pub figure: maat.figure.FigureId
+    pub item: maat.figure.FigureItemId
+    pub option: Option<maat.core.OptionId>
+}
+
+pub fn FigureItemRef.new(
+    move figure: maat.figure.FigureId,
+    move item: maat.figure.FigureItemId,
+    move option: Option<maat.core.OptionId>,
+) -> FigureItemRef {
+    FigureItemRef { figure, item, option }
+}
+
+@derive(Copy, std.Eq, std.Show)
+pub enum FigureItemKind {
+    Voice,
+    JourneyStage,
+    BlueprintItem,
+    RobustnessNode(maat.figure.NodeKind),
+}
+
+@derive(std.Eq, std.Show)
+pub enum FigureItemAttribute {
+    Stage(maat.core.DisplayName),
+    Layer(maat.figure.Layer),
+    Duration(maat.core.Prose),
+    Property(maat.core.DisplayName),
+    Touchpoints(Vec<maat.core.Prose>),
+    Pains(Vec<maat.core.Prose>),
+    Opportunities(Vec<maat.core.Prose>),
+}
+
+@derive(Copy, std.Eq, std.Show)
+pub enum FigureItemRelation {
+    Adjacent,
+    Connected,
+}
+
+@derive(std.Eq, std.Show)
+pub struct FigureItemNeighbour {
+    pub reference: FigureItemRef
+    pub name: maat.core.DisplayName
+}
+
+@derive(std.Eq, std.Show)
+pub struct FigureItemGroup {
+    pub relation: FigureItemRelation
+    pub items: Vec<FigureItemNeighbour>
+}
+
+@derive(std.Eq, std.Show)
+pub struct FigureItemDetail {
+    pub reference: FigureItemRef
+    pub kind: FigureItemKind
+    pub name: maat.core.DisplayName
+    pub statements: Vec<maat.core.Prose>
+    pub attributes: Vec<FigureItemAttribute>
+    pub questions: Vec<DetailQuestion>
+    pub related: Vec<DetailElementGroup>
+    pub neighbours: Option<FigureItemGroup>
+    pub requirements: Vec<DetailRequirement>
+}
+
+pub fn detailed_items(figure: maat.figure.Figure) -> Vec<maat.figure.FigureItemId> {
+    match figure.content() {
+        .Voices(voices) => [v.id.clone() for v in voices.voices],
+        .Journey(journey) => [s.id.clone() for s in journey.stages],
+        .Blueprint(blueprint) => [i.id.clone() for i in blueprint.items],
+        .Robustness(robustness) => [n.id.clone() for n in robustness.nodes],
+        .Table(_) | .Scenario(_) | .Dfd(_) | .Er(_) | .Sequence(_) => [],
+    }
+}
+
+pub fn Workspace.subject_condition(workspace: Workspace, figure: maat.figure.Figure) -> Option<DetailElement> {
+    let .Table(table) = figure.content() else { return .None }
+    let .Some(id) = table.element.clone() else { return .None }
+    let .Some(element) = workspace.elements.resolve(id) else { return .None }
+    .Some(DetailElement { id, name: element.name().to_owned() })
+}
+
+pub fn Workspace.figure_item_detail(workspace: Workspace, reference: FigureItemRef) -> FigureItemDetail fails { DetailFailure } {
+    let .Some(written) = workspace.figures.figure(reference.figure) else {
+        fail .Missing(.Figure(reference.figure.clone()))
+    }
+    let shown: Option<maat.core.OptionId> = .None
+    let offered: Vec<maat.core.OptionId> = []
+    if workspace.comparison(written, reference.option) is .Some(found) {
+        shown = .Some(found.shown.clone())
+        offered = [o.option.clone() for o in found.options]
+    }
+    let figure = written.resolve(shown, offered).figure.clone()
+    let found: Option<FigureItemDetail> = match figure.content() {
+        .Voices(voices) => voice_detail(workspace, figure, reference, voices),
+        .Journey(journey) => stage_detail(workspace, figure, reference, journey),
+        .Blueprint(blueprint) => blueprint_item_detail(workspace, figure, reference, blueprint),
+        .Robustness(robustness) => node_detail(workspace, figure, reference, robustness),
+        .Table(_) | .Scenario(_) | .Dfd(_) | .Er(_) | .Sequence(_) => .None,
+    }
+    let .Some(detail) = found else { fail .Missing(.Figure(reference.figure.clone())) }
+    detail
+}
+
+priv fn voice_detail(
+    workspace: Workspace,
+    figure: maat.figure.Figure,
+    reference: FigureItemRef,
+    voices: maat.figure.Voices,
+) -> Option<FigureItemDetail> {
+    for voice in voices.voices {
+        if voice.id != reference.item { continue }
+        return .Some(FigureItemDetail {
+            reference: reference.clone(),
+            kind: .Voice,
+            name: voice.party.clone(),
+            statements: [voice.words.clone()],
+            attributes: [],
+            questions: grounding_questions(workspace, voice.grounding),
+            related: element_groups(workspace, figure.elements().to_owned()),
+            neighbours: .None,
+            requirements: figure_requirements(workspace, figure),
+        })
+    }
+    .None
+}
+
+priv fn stage_detail(
+    workspace: Workspace,
+    figure: maat.figure.Figure,
+    reference: FigureItemRef,
+    journey: maat.figure.Journey,
+) -> Option<FigureItemDetail> {
+    for stage in journey.stages {
+        if stage.id != reference.item { continue }
+        let statements = stage.actions.clone()
+        for thought in stage.thoughts { statements.push(thought.clone()) }
+        let attributes: Vec<FigureItemAttribute> = []
+        if !stage.touchpoints.is_empty() { attributes.push(.Touchpoints(stage.touchpoints.clone())) }
+        if !stage.pains.is_empty() { attributes.push(.Pains(stage.pains.clone())) }
+        if !stage.opportunities.is_empty() { attributes.push(.Opportunities(stage.opportunities.clone())) }
+        return .Some(FigureItemDetail {
+            reference: reference.clone(),
+            kind: .JourneyStage,
+            name: stage.name.clone(),
+            statements,
+            attributes,
+            questions: grounding_questions(workspace, stage.grounding),
+            related: element_groups(workspace, figure.elements().to_owned()),
+            neighbours: .None,
+            requirements: figure_requirements(workspace, figure),
+        })
+    }
+    .None
+}
+
+priv fn blueprint_item_detail(
+    workspace: Workspace,
+    figure: maat.figure.Figure,
+    reference: FigureItemRef,
+    blueprint: maat.figure.Blueprint,
+) -> Option<FigureItemDetail> {
+    for item in blueprint.items {
+        if item.id != reference.item { continue }
+        let attributes: Vec<FigureItemAttribute> = []
+        for stage in blueprint.stages {
+            if stage.id == item.stage { attributes.push(.Stage(stage.name.clone())) }
+        }
+        attributes.push(.Layer(item.layer))
+        if item.duration is .Some(duration) { attributes.push(.Duration(duration.clone())) }
+        let adjacent: Vec<FigureItemNeighbour> = []
+        for other in blueprint.items {
+            if other.next.contains(item.id) { adjacent.push(neighbour(reference, other.id, other.name)) }
+        }
+        for next in item.next {
+            for other in blueprint.items {
+                if other.id == next && !item_listed(adjacent, next) { adjacent.push(neighbour(reference, other.id, other.name)) }
+            }
+        }
+        return .Some(FigureItemDetail {
+            reference: reference.clone(),
+            kind: .BlueprintItem,
+            name: item.name.clone(),
+            statements: [],
+            attributes,
+            questions: grounding_questions(workspace, item.grounding),
+            related: element_groups(workspace, figure.elements().to_owned()),
+            neighbours: grouped_neighbours(.Adjacent, adjacent),
+            requirements: figure_requirements(workspace, figure),
+        })
+    }
+    .None
+}
+
+priv fn node_detail(
+    workspace: Workspace,
+    figure: maat.figure.Figure,
+    reference: FigureItemRef,
+    robustness: maat.figure.Robustness,
+) -> Option<FigureItemDetail> {
+    for node in robustness.nodes {
+        if node.id != reference.item { continue }
+        let elements = figure.elements().to_owned()
+        for usecase in robustness.usecases {
+            if !elements.contains(usecase) { elements.push(usecase.clone()) }
+        }
+        if node.information is .Some(information) && !elements.contains(information) { elements.push(information.clone()) }
+        let connected: Vec<FigureItemNeighbour> = []
+        for link in robustness.links {
+            for other in robustness.nodes {
+                let joined = (link.first == node.id && link.second == other.id) || (link.second == node.id && link.first == other.id)
+                if joined { connected.push(neighbour(reference, other.id, other.name)) }
+            }
+        }
+        return .Some(FigureItemDetail {
+            reference: reference.clone(),
+            kind: .RobustnessNode(node.kind),
+            name: node.name.clone(),
+            statements: [],
+            attributes: [.Property(name.clone()) for name in node.attributes],
+            questions: grounding_questions(workspace, node.grounding),
+            related: element_groups(workspace, elements),
+            neighbours: grouped_neighbours(.Connected, connected),
+            requirements: figure_requirements(workspace, figure),
+        })
+    }
+    .None
+}
+
+priv fn neighbour(origin: FigureItemRef, item: maat.figure.FigureItemId, name: maat.core.DisplayName) -> FigureItemNeighbour {
+    FigureItemNeighbour {
+        reference: FigureItemRef.new(origin.figure.clone(), item.clone(), origin.option.clone()),
+        name: name.clone(),
+    }
+}
+
+priv fn item_listed(neighbours: Vec<FigureItemNeighbour>, item: maat.figure.FigureItemId) -> bool {
+    neighbours.any({ n => n.reference.item == item })
+}
+
+priv fn grouped_neighbours(relation: FigureItemRelation, move items: Vec<FigureItemNeighbour>) -> Option<FigureItemGroup> {
+    if items.is_empty() { return .None }
+    .Some(FigureItemGroup { relation, items })
+}
+
+priv fn grounding_questions(workspace: Workspace, grounding: maat.figure.Grounding) -> Vec<DetailQuestion> {
+    let .Evidence(id) = grounding else { return [] }
+    let found: Vec<DetailQuestion> = []
+    for entry in workspace.decisions.entries() {
+        if entry.question().evidence().any({ e => e.id() == id }) { found.push(detail_question(entry)) }
+    }
+    found
+}
+
+priv fn figure_requirements(workspace: Workspace, figure: maat.figure.Figure) -> Vec<DetailRequirement> {
+    let wanted = figure.requirements().to_owned()
+    let found: Vec<DetailRequirement> = []
+    for requirement in workspace.decisions.requirements() {
+        if wanted.contains(requirement.id().to_owned()) { found.push(detail_requirement(requirement)) }
+    }
+    found
+}

@@ -45,6 +45,11 @@ priv struct WireDetailElement {
     missing: bool
 }
 
+priv enum DetailTarget {
+    Record(maat.workspace.RecordRef),
+    FigureItem(maat.workspace.FigureItemRef),
+}
+
 priv fn detail_reply(query: str) -> http.Response
     needs { maat.app.ModelStore, maat.app.HistoryStore, maat.app.Timekeeper, std.sys.Clock }
     fails { Refusal }
@@ -57,7 +62,7 @@ priv fn detail_reply(query: str) -> http.Response
     }
 }
 
-priv fn detail_reference(query: str) -> maat.workspace.RecordRef fails { Refusal } {
+priv fn detail_reference(query: str) -> DetailTarget fails { Refusal } {
     let kind = ""
     let id = ""
     let .Some(pairs) = query_pairs(query) else { fail bad_detail() }
@@ -70,6 +75,7 @@ priv fn detail_reference(query: str) -> maat.workspace.RecordRef fails { Refusal
             fail bad_detail()
         }
     }
+    if kind == "figure-item" { return .FigureItem(figure_item_reference(id)?) }
     let reference: maat.workspace.RecordRef = if kind == "element" {
         .Element(maat.core.ElementRef.parse(id) catch { _invalid => fail bad_detail() })
     } else if kind == "requirement" {
@@ -79,7 +85,25 @@ priv fn detail_reference(query: str) -> maat.workspace.RecordRef fails { Refusal
     } else {
         fail bad_detail()
     }
-    reference
+    .Record(reference)
+}
+
+priv fn figure_item_reference(id: str) -> maat.workspace.FigureItemRef fails { Refusal } {
+    let parts = id.split("/")
+    if parts.len() != 2 && parts.len() != 3 { fail bad_detail() }
+    let figure = maat.figure.FigureId.parse(parts[0]) catch { _invalid => fail bad_detail() }
+    let item = maat.figure.FigureItemId.parse(parts[1]) catch { _invalid => fail bad_detail() }
+    let option: Option<maat.core.OptionId> = .None
+    if parts.len() == 3 {
+        option = .Some(maat.core.OptionId.parse(parts[2]) catch { _invalid => fail bad_detail() })
+    }
+    maat.workspace.FigureItemRef.new(figure, item, option)
+}
+
+priv fn figure_item_id(reference: maat.workspace.FigureItemRef) -> str {
+    let id = "${reference.figure.as_str()}/${reference.item.as_str()}"
+    if reference.option is .Some(option) { id.push("/${option.as_str()}") }
+    id
 }
 
 priv fn query_pairs(query: str) -> Option<Vec<(str, str)>> {
@@ -102,7 +126,14 @@ priv fn detail_refusal(failure: maat.workspace.DetailFailure) -> Refusal {
     }
 }
 
-priv fn wire_detail(workspace: maat.workspace.Workspace, reference: maat.workspace.RecordRef) -> WireDetail fails { Refusal } {
+priv fn wire_detail(workspace: maat.workspace.Workspace, target: DetailTarget) -> WireDetail fails { Refusal } {
+    match target {
+        .Record(reference) => wire_record_detail(workspace, reference)?,
+        .FigureItem(reference) => wire_figure_item_detail(workspace, reference)?,
+    }
+}
+
+priv fn wire_record_detail(workspace: maat.workspace.Workspace, reference: maat.workspace.RecordRef) -> WireDetail fails { Refusal } {
     let sought = try workspace.record_detail(reference)
     let found = match move sought {
         .Ok(detail) => detail,
@@ -198,5 +229,88 @@ priv fn detail_group(group: maat.workspace.DetailElementGroup) -> WireDetailGrou
                 for id in ids
             ],
         },
+    }
+}
+
+priv fn wire_figure_item_detail(
+    workspace: maat.workspace.Workspace,
+    reference: maat.workspace.FigureItemRef,
+) -> WireDetail fails { Refusal } {
+    let sought = try workspace.figure_item_detail(reference)
+    let found = match move sought {
+        .Ok(detail) => detail,
+        .Err(failure) => fail detail_refusal(failure),
+    }
+    let (type_code, type_label) = figure_item_heading(found.kind)
+    let description: Option<str> = .None
+    if !found.statements.is_empty() {
+        description = .Some(std.text.join([s.as_str().to_owned() for s in found.statements], "\n"))
+    }
+    let related = [detail_group(g) for g in found.related]
+    if found.neighbours is .Some(group) { related.push(neighbour_group(group)) }
+    WireDetail {
+        kind: "figure-item",
+        id: figure_item_id(found.reference),
+        typeCode: type_code.clone(),
+        typeLabel: type_label.clone(),
+        name: found.name.as_str().to_owned(),
+        description,
+        attributes: [figure_item_attribute(a) for a in found.attributes],
+        questions: [
+            WireDetailProgress { id: q.id.as_str().to_owned(), title: q.title.as_str().to_owned(), status: status_code(q.status) }
+            for q in found.questions
+        ],
+        related,
+        requirements: [
+            WireDetailNamed { id: r.id.as_str().to_owned(), name: r.statement.as_str().to_owned() }
+            for r in found.requirements
+        ],
+        constraints: [],
+        tasks: [],
+    }
+}
+
+priv fn figure_item_heading(kind: maat.workspace.FigureItemKind) -> (str, str) {
+    match kind {
+        .Voice => ("voice", "ステークホルダーの要望"),
+        .JourneyStage => ("journey-stage", "ジャーニーの段階"),
+        .BlueprintItem => ("blueprint-item", "ブループリントの項目"),
+        .RobustnessNode(node) => match node {
+            .Actor => ("actor", "アクター"),
+            .Boundary => ("boundary", "画面"),
+            .Control => ("control", "処理"),
+            .Entity => ("entity", "データ"),
+        },
+    }
+}
+
+priv fn figure_item_attribute(attribute: maat.workspace.FigureItemAttribute) -> str {
+    match attribute {
+        .Stage(name) | .Property(name) => name.as_str().to_owned(),
+        .Layer(layer) => layer_label(layer),
+        .Duration(text) => text.as_str().to_owned(),
+        .Touchpoints(texts) => journey_row("タッチポイント", texts),
+        .Pains(texts) => journey_row("課題", texts),
+        .Opportunities(texts) => journey_row("改善機会", texts),
+    }
+}
+
+priv fn journey_row(label: str, texts: Vec<maat.core.Prose>) -> str {
+    let joined = std.text.join([t.as_str().to_owned() for t in texts], "、")
+    "$label: $joined"
+}
+
+priv fn neighbour_group(group: maat.workspace.FigureItemGroup) -> WireDetailGroup {
+    let label = match group.relation {
+        .Adjacent => "前後の項目",
+        .Connected => "つながる要素",
+    }
+    WireDetailGroup {
+        typeCode: "figure-item",
+        label: label.clone(),
+        items: [
+            WireDetailElement { id: figure_item_id(n.reference), name: n.name.as_str().to_owned(), missing: false }
+            for n in group.items
+        ],
     }
 }
