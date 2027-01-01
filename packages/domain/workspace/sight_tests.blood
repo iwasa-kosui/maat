@@ -183,7 +183,6 @@ test "additions, moves and targets missing before the change rely on nothing" {
         .ReplaceElement(actor("guest", "利用予定者")?),
         .RemoveElement(maat.core.ElementRef.parse("nobody")?),
         .SetPhase { question: question_id()?, phase: .Some(.Design) },
-        .ClearDraft(question_id()?),
     ]
     assert verdict(maat.workspace.Sight.tracking(), found, operations).is_empty()
 }
@@ -202,4 +201,188 @@ test "every item that was not read is reported once in the order of the operatio
     let .Err(blind) = permitted else { assert false; return }
     let expected: Vec<maat.workspace.RecordRef> = [.Element(member_id()?), .Question(question_id()?)]
     assert [t.record.reference.clone() for t in blind.targets] == expected
+}
+
+priv const RULED: str = """
+requirement extend "会員は延長したい" {
+  from member
+}
+
+constraint limit-rule "延長は1回までにする" {
+  kind internal-rule
+  source "架空の規程" section "第2条"
+  level must
+  unverified
+}
+
+question once "延長の回数を決めるか" {
+  requirement extend
+  constraint limit-rule
+  option one "1回まで" {
+    satisfies limit-rule
+  }
+}
+
+question notice "督促の方法を決めるか" {
+  requirement extend
+  constraint limit-rule
+  exempt limit-rule "督促は延長ではない"
+  option mail "郵送する"
+}
+
+question desk "窓口の時間を決めるか" {
+  requirement extend
+  option keep "今の時間を続ける"
+}
+"""
+
+priv fn ruled() -> maat.workspace.Workspace fails { maat.workspace.SourceFault } {
+    let sources = maat.history.Sources.new(
+        maat.dsl.lexer.Source.from_str(RULED),
+        maat.dsl.lexer.Source.from_str(ELEMENTS),
+        maat.dsl.lexer.Source.from_str("plan\n\ntask count \"件数を数える\"\n"),
+        maat.dsl.lexer.Source.from_str("figures\n"),
+    )
+    let manuscript = maat.workspace.Manuscript.read(sources)?
+    manuscript.workspace().to_owned()
+}
+
+priv fn asked_question(id: str) -> maat.core.QuestionId fails { maat.core.InvalidId } { maat.core.QuestionId.parse(id)? }
+
+priv fn limit_rule() -> maat.core.ConstraintId fails { maat.core.InvalidId } { maat.core.ConstraintId.parse("limit-rule")? }
+
+priv fn limit_content(statement: str, move elements: Vec<maat.core.ElementRef>) -> maat.core.ConstraintContent fails {
+    maat.core.InvalidId,
+    maat.core.BlankText,
+    maat.core.Violation,
+} {
+    let citation = maat.core.Citation.new(
+        maat.core.DisplayName.parse("架空の規程")?,
+        maat.core.DisplayName.parse("第2条")?,
+        .None,
+    )
+    maat.core.ConstraintContent.new(limit_rule()?, maat.core.Prose.parse(statement)?, .InternalRule, citation, .Must, elements, [])?
+}
+
+priv fn drafting(id: str, option: str) -> maat.workspace.Operation fails { maat.core.InvalidId, maat.core.BlankText } {
+    let words = maat.core.Prose.parse("理由")?
+    let proposal = maat.core.Proposal.new(maat.core.OptionId.parse(option)?, words.clone(), .Unheard, words)
+    .DraftDecision { question: asked_question(id)?, proposal }
+}
+
+priv fn reading_all(found: maat.workspace.Workspace, ids: Vec<str>) -> maat.workspace.Sight fails {
+    maat.core.InvalidSlug,
+    NotFound,
+} {
+    let sight = maat.workspace.Sight.tracking()
+    for id in ids { sight = sight.receive(excerpt(found, id, 0, 100_000)?) }
+    sight
+}
+
+priv fn refused_targets(
+    sight: maat.workspace.Sight,
+    found: maat.workspace.Workspace,
+    operation: maat.workspace.Operation,
+) -> Vec<(maat.workspace.RecordRef, maat.workspace.Blindness)> {
+    let permitted = try sight.permit(found, [operation.clone()])
+    let .Err(blind) = permitted else { return [] }
+    [(t.record.reference.clone(), t.blindness) for t in blind.targets]
+}
+
+test "an operation that adds to or moves an item changed after it was read is refused" {
+    let before = ruled()?
+    let read = reading_all(before, ["once", "count", "extend"])?
+    let renamed: maat.workspace.Operation = .ReplaceTask(maat.plan.TaskContent {
+        id: maat.plan.TaskId.parse("count")?,
+        name: maat.core.DisplayName.parse("件数を月ごとに数える")?,
+    })
+    let after = applied(before, [
+        .ReviseQuestion {
+            question: asked_question("once")?,
+            title: maat.core.DisplayName.parse("延長を何回認めるか")?,
+            requirement: maat.core.RequirementId.parse("extend")?,
+        },
+        renamed,
+    ])?
+    let question: maat.workspace.RecordRef = .Question(asked_question("once")?)
+    let task: maat.workspace.RecordRef = .Task(maat.plan.TaskId.parse("count")?)
+    let criterion = maat.core.Criterion.new(maat.core.CriterionId.parse("fair")?, maat.core.DisplayName.parse("公平さ")?)
+    let on_question: Vec<maat.workspace.Operation> = [
+        .AddCriterion { question: asked_question("once")?, criterion },
+        .SetPhase { question: asked_question("once")?, phase: .Some(.Design) },
+        drafting("once", "one")?,
+    ]
+    for operation in on_question {
+        assert refused_targets(read, after, operation) == [(question.clone(), .Changed)]
+        assert refused_targets(maat.workspace.Sight.tracking(), after, operation).is_empty()
+        assert refused_targets(read, before, operation).is_empty()
+    }
+    let started: maat.workspace.Operation = .TransitionTask { task: maat.plan.TaskId.parse("count")?, to: .InProgress }
+    assert refused_targets(read, after, started) == [(task, .Changed)]
+}
+
+test "an operation that points at an item changed after it was read is refused" {
+    let before = ruled()?
+    let read = reading_all(before, ["limit-rule", "member", "extend"])?
+    let after = applied(before, [
+        .ReplaceConstraint(limit_content("延長は2回までにする", [])?),
+        .ReplaceElement(actor("member", "利用者")?),
+        .ReplaceRequirement(maat.core.Requirement.new(
+            maat.core.RequirementId.parse("extend")?,
+            maat.core.Prose.parse("会員は期限を延ばしたい")?,
+            [maat.core.ElementRef.parse("member")?],
+        )?),
+    ])?
+    let constraint: maat.workspace.RecordRef = .Constraint(limit_rule()?)
+    let element: maat.workspace.RecordRef = .Element(member_id()?)
+    let requirement: maat.workspace.RecordRef = .Requirement(maat.core.RequirementId.parse("extend")?)
+    let applying: maat.workspace.Operation = .ApplyConstraint { question: asked_question("desk")?, constraint: limit_rule()? }
+    assert refused_targets(read, after, applying) == [(constraint, .Changed)]
+    let relating: maat.workspace.Operation = .AddRelation(maat.rdra.Relation.new(
+        maat.core.ElementRef.parse("loan")?,
+        .Contain { kind: .Actor, child: member_id()? },
+    ))
+    assert refused_targets(read, after, relating) == [(element, .Changed)]
+    let themed: maat.workspace.Operation = .AddTheme(maat.plan.Theme {
+        id: maat.plan.ThemeId.parse("extension")?,
+        name: maat.core.DisplayName.parse("延長")?,
+        achieves: [maat.core.RequirementId.parse("extend")?],
+    })
+    assert refused_targets(read, after, themed) == [(requirement, .Changed)]
+}
+
+test "a change the agent made itself does not refuse a later addition" {
+    let before = ruled()?
+    let criterion = maat.core.Criterion.new(maat.core.CriterionId.parse("fair")?, maat.core.DisplayName.parse("公平さ")?)
+    let adding: maat.workspace.Operation = .AddCriterion { question: asked_question("once")?, criterion }
+    let after = applied(before, [adding])?
+    let waiting = maat.workspace.Sight.tracking().hold(excerpt(before, "once", 0, 100_000)?)
+    let partial = maat.workspace.Sight.tracking().receive(excerpt(before, "once", 0, 12)?)
+    for sight in [reading_all(before, ["once"])?, waiting, partial] {
+        let followed = sight.follow(before, after).reveal()
+        assert refused_targets(followed, after, drafting("once", "one")?).is_empty()
+    }
+}
+
+test "clearing a draft needs the question to have been read" {
+    let drafted = applied(ruled()?, [drafting("desk", "keep")?])?
+    let clearing: maat.workspace.Operation = .ClearDraft(asked_question("desk")?)
+    let question: maat.workspace.RecordRef = .Question(asked_question("desk")?)
+    assert refused_targets(maat.workspace.Sight.tracking(), drafted, clearing) == [(question, .Unread)]
+    assert refused_targets(reading_all(drafted, ["desk"])?, drafted, clearing).is_empty()
+}
+
+test "removing a constraint needs every question that loses a judgement to have been read" {
+    let before = ruled()?
+    let read = reading_all(before, ["limit-rule"])?
+    let once: maat.workspace.RecordRef = .Question(asked_question("once")?)
+    let notice: maat.workspace.RecordRef = .Question(asked_question("notice")?)
+    let removing: maat.workspace.Operation = .RemoveConstraint(limit_rule()?)
+    assert refused_targets(read, before, removing) == [(once, .Unread), (notice.clone(), .Unread)]
+    assert refused_targets(reading_all(before, ["limit-rule", "once", "notice"])?, before, removing).is_empty()
+    let reworded: maat.workspace.Operation = .ReplaceConstraint(limit_content("延長は2回までにする", [])?)
+    assert refused_targets(read, before, reworded) == [(notice, .Unread)]
+    let retargeted: maat.workspace.Operation =
+        .ReplaceConstraint(limit_content("延長は1回までにする", [maat.core.ElementRef.parse("loan")?])?)
+    assert refused_targets(read, before, retargeted).is_empty()
 }

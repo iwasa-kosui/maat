@@ -353,3 +353,95 @@ test "an external session replaces an item without reading it" {
         assert Probe.records().len() == 2
     }
 }
+
+priv layer maat.app.AgentDesk.Editing: maat.app.AgentDesk
+    needs { maat.app.AgentDesk, maat.app.ModelStore, maat.app.HistoryStore, maat.app.Timekeeper, Stage }
+{
+    fn look() -> maat.app.Snapshot fails { maat.app.AppError } {
+        if Stage.requests().len() >= 2 && Stage.take_interference() is .Some(made) {
+            let now = maat.app.AgentDesk.look()?
+            let _ = maat.app.apply_change_set(now.version(), made)?
+        }
+        maat.app.AgentDesk.look()?
+    }
+    fn propose(expected: maat.history.Sequence, change: maat.workspace.ChangeSet) -> maat.app.Snapshot fails { maat.app.AppError } {
+        maat.app.AgentDesk.propose(expected, change)?
+    }
+    fn trail() -> maat.history.Trail fails { maat.app.StoreError } { maat.app.AgentDesk.trail()? }
+}
+
+test "a draft on a question that a person changed after it was read is refused until it is read again" {
+    provide { Probe.Memory, maat.app.AgentDesk.Live, Stage.Memory, maat.app.AgentDesk.Editing } {
+        let _ = maat.app.apply_change_set(at_version(0), setup()?)?
+        let retitled: maat.workspace.Operation =
+            .ReviseQuestion { question: question_id()?, title: label("延長を何回認めるか")?, requirement: requirement_id()? }
+        Stage.interfere(change([retitled])?)
+        Stage.script([
+            calling(called("read_model", reading("scope", 0)?)),
+            calling(called("find_model", overview())),
+            calling(proposing(drafting_scope("待つ人を優先する")?)),
+            calling(called("read_model", reading("scope", 0)?)),
+            calling(proposing(drafting_scope("待つ人を優先する")?)),
+            answering("直しました。"),
+        ])
+        let turn = maat.app.converse(main_talk(), prose("待つ人を優先したい")?)?
+        assert result_of(Stage.requests()[3], 2).contains("読んだ後に変更された項目: 論点 scope「延長を何回認めるか」")
+        assert turn.applied() == [at_version(3)]
+    }
+}
+
+test "the items a refusal asks for can be read after the reading limit, and no other item" {
+    provide { Probe.Memory, maat.app.AgentDesk.Live, Stage.Memory, maat.app.HostedTurns.Live } {
+        let _ = maat.app.apply_change_set(at_version(0), setup()?)?
+        let token = maat.app.TurnToken.from_str("t")
+        maat.app.HostedTurns.open(token, prose("整理して")?)
+        for _ in 0..30 { assert !hosted_call(token, session_of(overview()))?.failed }
+        let refused = hosted_call(token, proposed_at(1, rename("利用者")?))?
+        assert refused.text.contains(UNREAD_MEMBER)
+        assert refused.text.contains("読み取りの上限に達していても、上の項目は読めます。")
+        assert hosted_call(token, session_of(reading("scope", 0)?))?.text == READ_REFUSED
+        assert hosted_call(token, session_of(overview()))?.text == READ_REFUSED
+        let .Some(selection) = maat.workspace.Selection.of([maat.core.Slug.parse("member")?, maat.core.Slug.parse("scope")?])
+            else { assert false; return }
+        assert hosted_call(token, session_of(.Read(maat.app.ReadQuery { selection, offset: 0 })))?.text == READ_REFUSED
+        assert !hosted_call(token, session_of(reading("member", 0)?))?.failed
+        assert !hosted_call(token, proposed_at(1, rename("利用者")?))?.failed
+        assert hosted_call(token, session_of(reading("member", 0)?))?.text == READ_REFUSED
+    }
+}
+
+test "the dialogue reads what a refusal asks for after the reading limit" {
+    provide { Probe.Memory, maat.app.AgentDesk.Live, Stage.Memory } {
+        let _ = maat.app.apply_change_set(at_version(0), setup()?)?
+        let script: Vec<Vec<maat.app.AgentEvent>> = []
+        for _ in 0..8 { script.push(calling(called("find_model", overview()))) }
+        script.push(calling(proposing(rename("利用者")?)))
+        script.push(calling(called("read_model", reading("scope", 0)?)))
+        script.push(calling(called("read_model", reading("member", 0)?)))
+        script.push(calling(proposing(rename("利用者")?)))
+        script.push(answering("直しました。"))
+        Stage.script(script)
+        let turn = maat.app.converse(main_talk(), prose("呼び方を直して")?)?
+        let last = Stage.requests()[12].clone()
+        assert result_of(last, 9) == READ_REFUSED
+        assert result_of(last, 10).contains("actor member")
+        assert turn.applied() == [at_version(2)]
+    }
+}
+
+test "the report names a draft whose premises the change altered, and only once" {
+    provide { Probe.Memory, maat.app.AgentDesk.Live, Stage.Memory } {
+        let _ = maat.app.apply_change_set(at_version(0), setup()?)?
+        let _ = maat.app.apply_change_set(at_version(1), drafting_scope("待つ人を優先する")?)?
+        Stage.script([
+            calling(called("read_model", reading("member", 0)?)),
+            calling(proposing(rename("利用者")?)),
+            calling(proposing(rename("来館者")?)),
+            answering("直しました。"),
+        ])
+        let turn = maat.app.converse(main_talk(), prose("呼び方を直して")?)?
+        assert turn.applied() == [at_version(3), at_version(4)]
+        assert result_of(Stage.requests()[3], 1).contains("前提が変わった決定案: 延長を認めるか（scope）\n")
+        assert result_of(Stage.requests()[3], 2).contains("前提が変わった決定案: なし\n")
+    }
+}

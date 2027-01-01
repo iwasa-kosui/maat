@@ -117,3 +117,120 @@ test "nothing is introduced by a workspace compared with itself" {
     let found = grown.introduced(grown, today)
     assert found.inconsistencies.is_empty() && found.attentions.is_empty() && found.findings.is_empty()
 }
+
+priv const LIMITED: str = """
+requirement extend "会員は延長したい" {
+  from member
+}
+
+constraint limit-rule "延長は1回までにする" {
+  kind internal-rule
+  source "架空の規程" section "第2条"
+  level must
+  unverified
+}
+
+question once "延長の回数を決めるか" {
+  requirement extend
+  constraint limit-rule
+  option one "1回まで"
+}
+
+question desk "窓口の時間を決めるか" {
+  requirement extend
+  constraint limit-rule
+  option keep "今の時間を続ける"
+}
+"""
+
+priv const CONFLICTING: str = """
+figures
+
+table rule "延長の条件" {
+  result "延長"
+  condition held "予約がある" values "いいえ", "はい"
+  rule free {
+    when held "いいえ"
+    then "できる"
+    guess
+  }
+  rule deny {
+    when held "いいえ"
+    then "できない"
+    guess
+  }
+}
+"""
+
+priv const NARROWED: str = """
+figures
+
+table rule "延長の条件" {
+  result "延長"
+  condition late "返却が遅れている" values "はい", "いいえ"
+  condition held "予約がある" values "いいえ", "はい"
+  rule free {
+    when held "いいえ"
+    then "できる"
+    guess
+  }
+  rule deny {
+    when held "いいえ"
+    then "できない"
+    guess
+  }
+}
+"""
+
+priv fn limited() -> maat.workspace.Workspace fails { maat.workspace.SourceFault } {
+    let sources = maat.history.Sources.new(
+        maat.dsl.lexer.Source.from_str(LIMITED),
+        maat.dsl.lexer.Source.from_str(ELEMENTS),
+        maat.dsl.lexer.Source.from_str("plan\n"),
+        maat.dsl.lexer.Source.from_str("figures\n"),
+    )
+    let manuscript = maat.workspace.Manuscript.read(sources)?
+    manuscript.workspace().to_owned()
+}
+
+priv fn drafted(before: maat.workspace.Workspace, id: str, option: str) -> maat.workspace.Workspace fails {
+    maat.core.InvalidId,
+    maat.core.BlankText,
+    maat.workspace.ChangeSetRefusal,
+    maat.workspace.ApplyRefusal,
+} {
+    let words = maat.core.Prose.parse("理由")?
+    let proposal = maat.core.Proposal.new(maat.core.OptionId.parse(option)?, words.clone(), .Unheard, words.clone())
+    let operation: maat.workspace.Operation = .DraftDecision { question: maat.core.QuestionId.parse(id)?, proposal }
+    let change = maat.workspace.ChangeSet.new([operation], words.clone(), words)?
+    let (after, _) = before.apply(change, maat.core.Timestamp.from_millis(1))?
+    after
+}
+
+test "an attention already listed is introduced only for what newly joins it" {
+    let today = maat.plan.Date.parse("2027-01-20")?
+    let one = drafted(limited()?, "once", "one")?
+    let both = drafted(one, "desk", "keep")?
+    let joined: maat.plan.Attention = .ConstraintUnconfirmed {
+        constraint: maat.core.ConstraintId.parse("limit-rule")?,
+        questions: [maat.core.QuestionId.parse("desk")?],
+    }
+    assert one.introduced(both, today).attentions == [joined]
+    assert both.introduced(one, today).attentions.is_empty()
+}
+
+test "a deadline moved while it stays overdue is not introduced again" {
+    let today = maat.plan.Date.parse("2027-01-20")?
+    let before = read(ELEMENTS, TASKS, "figures\n")?
+    let after = read(ELEMENTS, TASKS.replace("2027-01-10", "2027-01-11"), "figures\n")?
+    assert before.introduced(after, today).attentions.is_empty()
+}
+
+test "a contradiction of the same two rules is not introduced again when its combination changes" {
+    let today = maat.plan.Date.parse("2027-01-20")?
+    let before = read(ELEMENTS, "plan\n", CONFLICTING)?
+    let after = read(ELEMENTS, "plan\n", NARROWED)?
+    assert before.figures().findings().any({ f => f is .Contradiction { .. } })
+    assert after.figures().findings().any({ f => f is .Contradiction { .. } })
+    assert !before.introduced(after, today).findings.any({ f => f is .Contradiction { .. } })
+}
