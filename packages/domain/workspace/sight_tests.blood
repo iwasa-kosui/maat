@@ -1,0 +1,205 @@
+namespace maat.spec.sight
+
+priv const DECISIONS: str = """
+requirement extend "会員は延長したい" {
+  from member
+}
+
+constraint shelf-rule "取り置きは1週間までにする" {
+  kind internal-rule
+  source "架空の規程" section "第1条"
+  level must
+  verified
+}
+
+question hold "取り置き棚の扱いを決めるか" {
+  requirement extend
+  option keep "今の運用を続ける" { affects loan }
+}
+"""
+
+priv const ELEMENTS: str = """
+method rdra
+
+actor member "会員"
+
+information loan "貸出"
+"""
+
+priv fn workspace() -> maat.workspace.Workspace fails { maat.workspace.SourceFault } {
+    let sources = maat.history.Sources.new(
+        maat.dsl.lexer.Source.from_str(DECISIONS),
+        maat.dsl.lexer.Source.from_str(ELEMENTS),
+        maat.dsl.lexer.Source.from_str("plan\n"),
+        maat.dsl.lexer.Source.from_str("figures\n"),
+    )
+    let manuscript = maat.workspace.Manuscript.read(sources)?
+    manuscript.workspace().to_owned()
+}
+
+priv fn question_id() -> maat.core.QuestionId fails { maat.core.InvalidId } { maat.core.QuestionId.parse("hold")? }
+
+priv fn member_id() -> maat.core.ElementRef fails { maat.core.InvalidId } { maat.core.ElementRef.parse("member")? }
+
+priv fn actor(id: str, name: str) -> maat.rdra.Element fails { maat.core.InvalidId, maat.core.BlankText } {
+    maat.rdra.Element.new(maat.core.ElementRef.parse(id)?, maat.core.DisplayName.parse(name)?, .None, .Actor)
+}
+
+priv fn renaming() -> maat.workspace.Operation fails { maat.core.InvalidId, maat.core.BlankText } {
+    .ReplaceElement(actor("member", "利用者")?)
+}
+
+priv fn applied(
+    before: maat.workspace.Workspace,
+    operations: Vec<maat.workspace.Operation>,
+) -> maat.workspace.Workspace fails { maat.core.BlankText, maat.workspace.ChangeSetRefusal, maat.workspace.ApplyRefusal } {
+    let words = maat.core.Prose.parse("整理")?
+    let change = maat.workspace.ChangeSet.new(operations.clone(), words.clone(), words)?
+    let (after, _) = before.apply(change, maat.core.Timestamp.from_millis(1))?
+    after
+}
+
+priv fn length_of(text: str) -> u64 {
+    let count: u64 = 0
+    for _ in text.chars() { count += 1 }
+    count
+}
+
+priv fn selected(found: maat.workspace.Workspace, id: str) -> Vec<maat.workspace.Record> fails { maat.core.InvalidSlug, NotFound } {
+    let .Some(selection) = maat.workspace.Selection.of([maat.core.Slug.parse(id)?]) else { fail NotFound {} }
+    found.select(selection).records
+}
+
+priv fn excerpt(found: maat.workspace.Workspace, id: str, from: u64, to: u64) -> maat.workspace.Excerpt fails {
+    maat.core.InvalidSlug,
+    NotFound,
+} {
+    let span = maat.workspace.TextSpan.between(maat.workspace.TextPosition.from_u64(from), maat.workspace.TextPosition.from_u64(to))
+    maat.workspace.Excerpt.of(maat.workspace.TextPosition.from_u64(10), selected(found, id)?, span)
+}
+
+priv fn size(found: maat.workspace.Workspace, id: str) -> u64 fails { maat.core.InvalidSlug, NotFound } {
+    length_of(selected(found, id)?[0].body.as_str().to_owned())
+}
+
+priv fn reading(found: maat.workspace.Workspace, id: str) -> maat.workspace.Excerpt fails { maat.core.InvalidSlug, NotFound } {
+    excerpt(found, id, 0, 10 + size(found, id)?)?
+}
+
+priv fn verdict(
+    sight: maat.workspace.Sight,
+    before: maat.workspace.Workspace,
+    operations: Vec<maat.workspace.Operation>,
+) -> Vec<maat.workspace.Blindness> {
+    let permitted = try sight.permit(before, operations)
+    let .Err(blind) = permitted else { return [] }
+    [t.blindness for t in blind.targets]
+}
+
+test "an unread item cannot be replaced and an unchecked sight permits it" {
+    let found = workspace()?
+    assert verdict(maat.workspace.Sight.tracking(), found.clone(), [renaming()?]) == [.Unread]
+    assert verdict(maat.workspace.Sight.unchecked(), found, [renaming()?]).is_empty()
+}
+
+test "an item is read when every character of its body was returned" {
+    let found = workspace()?
+    let end = 10 + size(found, "member")?
+    let whole = maat.workspace.Sight.tracking().receive(reading(found, "member")?)
+    assert verdict(whole, found.clone(), [renaming()?]).is_empty()
+    let head = maat.workspace.Sight.tracking().receive(excerpt(found, "member", 0, 15)?)
+    assert verdict(head.clone(), found.clone(), [renaming()?]) == [.Unread]
+    let skipped = head.clone().receive(excerpt(found, "member", 16, end)?)
+    assert verdict(skipped.clone(), found.clone(), [renaming()?]) == [.Unread]
+    let filled = skipped.receive(excerpt(found, "member", 15, 16)?)
+    assert verdict(filled, found.clone(), [renaming()?]).is_empty()
+    let joined = head.receive(excerpt(found, "member", 15, end)?)
+    assert verdict(joined, found, [renaming()?]).is_empty()
+}
+
+test "an item changed after it was read is told apart from an unread one" {
+    let found = workspace()?
+    let sight = maat.workspace.Sight.tracking().receive(reading(found, "member")?)
+    let moved = applied(found, [.ReplaceElement(actor("member", "来館者")?)])?
+    assert verdict(sight.clone(), moved.clone(), [renaming()?]) == [.Changed]
+    let partial = sight.receive(excerpt(moved, "member", 0, 15)?)
+    assert verdict(partial, moved, [renaming()?]) == [.Unread]
+}
+
+test "a change keeps read items read and leaves unread items unread" {
+    let found = workspace()?
+    let sight = maat.workspace.Sight.tracking().receive(reading(found, "member")?)
+    let after = applied(found.clone(), [renaming()?, .AddElement(actor("guest", "見学者")?)])?
+    let followed = sight.follow(found, after)
+    assert verdict(followed.clone(), after.clone(), [renaming()?]).is_empty()
+    assert verdict(followed.clone(), after.clone(), [.RemoveElement(maat.core.ElementRef.parse("guest")?)]).is_empty()
+    assert verdict(followed, after, [.RemoveElement(maat.core.ElementRef.parse("loan")?)]) == [.Unread]
+}
+
+test "a held reading is not seen until it is revealed, and keeps the value that was returned" {
+    let found = workspace()?
+    let held = maat.workspace.Sight.tracking().hold(reading(found, "member")?)
+    assert verdict(held.clone(), found.clone(), [renaming()?]) == [.Unread]
+    assert verdict(held.reveal(), found.clone(), [renaming()?]).is_empty()
+    let after = applied(found.clone(), [renaming()?])?
+    let followed = held.follow(found, after)
+    assert verdict(followed.clone(), after.clone(), [renaming()?]) == [.Unread]
+    assert verdict(followed.reveal(), after, [renaming()?]) == [.Changed]
+}
+
+test "reading an item again in a response does not undo a change made in the same response" {
+    let found = workspace()?
+    let sight = maat.workspace.Sight.tracking().receive(reading(found, "member")?)
+        .hold(reading(found, "member")?)
+    let after = applied(found.clone(), [renaming()?])?
+    let followed = sight.follow(found, after)
+    assert verdict(followed.reveal(), after, [renaming()?]).is_empty()
+}
+
+test "a draft relies on the question only when it already has a draft" {
+    let found = workspace()?
+    let proposal = maat.core.Proposal.new(
+        maat.core.OptionId.parse("keep")?,
+        maat.core.Prose.parse("待つ人を優先する")?,
+        .Unheard,
+        maat.core.Prose.parse("待つ人を優先したい")?,
+    )
+    let draft: maat.workspace.Operation = .DraftDecision { question: question_id()?, proposal }
+    assert verdict(maat.workspace.Sight.tracking(), found, [draft.clone()]).is_empty()
+    let judged: maat.workspace.Operation = .SetCompliance {
+        question: question_id()?,
+        alternative: maat.core.OptionId.parse("keep")?,
+        compliance: maat.core.Compliance.new(maat.core.ConstraintId.parse("shelf-rule")?, .Satisfies(.None)),
+    }
+    assert verdict(maat.workspace.Sight.tracking(), found, [judged.clone()]) == [.Unread]
+    let drafted = applied(found, [judged, draft.clone()])?
+    assert verdict(maat.workspace.Sight.tracking(), drafted, [draft]) == [.Unread]
+}
+
+test "additions, moves and targets missing before the change rely on nothing" {
+    let found = workspace()?
+    let operations: Vec<maat.workspace.Operation> = [
+        .AddElement(actor("guest", "見学者")?),
+        .ReplaceElement(actor("guest", "利用予定者")?),
+        .RemoveElement(maat.core.ElementRef.parse("nobody")?),
+        .SetPhase { question: question_id()?, phase: .Some(.Design) },
+        .ClearDraft(question_id()?),
+    ]
+    assert verdict(maat.workspace.Sight.tracking(), found, operations).is_empty()
+}
+
+test "every item that was not read is reported once in the order of the operations" {
+    let found = workspace()?
+    let permitted = try maat.workspace.Sight.tracking().permit(found, [
+        .RemoveElement(member_id()?),
+        .ReviseQuestion {
+            question: question_id()?,
+            title: maat.core.DisplayName.parse("棚の扱いをどうするか")?,
+            requirement: maat.core.RequirementId.parse("extend")?,
+        },
+        renaming()?,
+    ])
+    let .Err(blind) = permitted else { assert false; return }
+    let expected: Vec<maat.workspace.RecordRef> = [.Element(member_id()?), .Question(question_id()?)]
+    assert [t.record.reference.clone() for t in blind.targets] == expected
+}

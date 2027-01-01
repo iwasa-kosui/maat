@@ -1,0 +1,351 @@
+namespace maat.app.spec
+
+priv const UNREAD_MEMBER: str = "読んでいない項目: actor の要素 member「会員」"
+
+priv fn replacing_shelf() -> maat.workspace.Operation fails { maat.core.InvalidId, maat.core.BlankText } {
+    .ReplaceElement(maat.rdra.Element.new(maat.core.ElementRef.parse("shelf")?, label("予約棚")?, .None, .Actor))
+}
+
+priv fn adding_shelf() -> maat.workspace.Operation fails { maat.core.InvalidId, maat.core.BlankText } {
+    .AddElement(maat.rdra.Element.new(maat.core.ElementRef.parse("shelf")?, label("取り置き棚")?, .None, .Actor))
+}
+
+priv fn assessing() -> maat.workspace.ChangeSet fails {
+    maat.core.InvalidId,
+    maat.core.BlankText,
+    maat.workspace.ChangeSetRefusal,
+} {
+    let criterion = maat.core.Criterion.new(maat.core.CriterionId.parse("fairness")?, label("公平さ")?)
+    let assessment = maat.core.Assessment.new(maat.core.CriterionId.parse("fairness")?, prose("待つ会員に公平になる")?)
+    change([
+        .AddCriterion { question: question_id()?, criterion },
+        .AddAssessment { question: question_id()?, alternative: option_id()?, assessment },
+    ])?
+}
+
+priv fn replacing_option() -> maat.workspace.ChangeSet fails {
+    maat.core.InvalidId,
+    maat.core.BlankText,
+    maat.core.Violation,
+    maat.workspace.ChangeSetRefusal,
+} {
+    let option = maat.core.Alternative.new(option_id()?, label("延長を認めない")?, [element_id()?], [])?
+    change([.ReplaceAlternative { question: question_id()?, alternative: option }])?
+}
+
+priv fn drafting_scope(reason: str) -> maat.workspace.ChangeSet fails {
+    maat.core.InvalidId,
+    maat.core.BlankText,
+    maat.workspace.ChangeSetRefusal,
+} {
+    let proposal = maat.core.Proposal.new(option_id()?, prose(reason)?, .Unheard, prose("待つ人を優先したい")?)
+    change([.DraftDecision { question: question_id()?, proposal }])?
+}
+
+priv fn described_task(name: str, description: str) -> maat.plan.TaskContent fails {
+    maat.core.BlankText,
+    maat.plan.InvalidPlanId,
+} {
+    maat.plan.TaskContent { id: task_id("huge")?, name: label(name)?, description: .Some(prose(description)?) }
+}
+
+priv fn add_huge() needs { maat.app.ModelStore, maat.app.HistoryStore, maat.app.Timekeeper } fails {
+    maat.app.AppError,
+    maat.core.BlankText,
+    maat.plan.InvalidPlanId,
+    maat.workspace.ChangeSetRefusal,
+} {
+    let added: maat.workspace.Operation = .AddTask(described_task("大きいタスク", std.text.repeat("長", 45_000))?)
+    let _ = maat.app.apply_change_set(at_version(0), change([added])?)?
+}
+
+priv fn proposed_at(version: u64, change: maat.workspace.ChangeSet) -> maat.app.ToolInvocation {
+    maat.app.ToolInvocation {
+        request: .Propose { reason: change.reason().to_owned(), operations: change.operations().to_owned() },
+        version: .Some(at_version(version)),
+    }
+}
+
+priv fn read_through(token: maat.app.TurnToken, id: str) -> Vec<u64>
+    needs { maat.app.HostedTurns }
+    fails { maat.core.InvalidSlug, NotFound }
+{
+    let offsets: Vec<u64> = []
+    let offset: u64 = 0
+    loop {
+        offsets.push(offset)
+        let outcome = hosted_call(token, session_of(reading(id, offset)?))?
+        assert !outcome.failed
+        let parts = outcome.text.split("\n\n")
+        let body = outcome.text.replace("${parts[0]}\n\n", "")
+        let halves = body.split("\n残り ")
+        offset += length_of(halves[0])
+        if halves.len() == 1 || offsets.len() > 10 { break }
+    }
+    offsets
+}
+
+test "the dialogue cannot replace an item it has not read" {
+    provide { Probe.Memory, maat.app.AgentDesk.Live, Stage.Memory } {
+        let _ = maat.app.apply_change_set(at_version(0), setup()?)?
+        Stage.script([calling(proposing(rename("利用者")?)), answering("確認します。")])
+        let turn = maat.app.converse(main_talk(), prose("呼び方を直して")?)?
+        assert turn.applied().is_empty()
+        assert Probe.records().len() == 1
+        let told = result_of(Stage.requests()[1], 0)
+        assert told.contains("変更セット全体を適用していません")
+        assert told.contains(UNREAD_MEMBER)
+        assert told.contains("read_model の ids")
+    }
+}
+
+test "an item read in an earlier response can be replaced" {
+    provide { Probe.Memory, maat.app.AgentDesk.Live, Stage.Memory } {
+        let _ = maat.app.apply_change_set(at_version(0), setup()?)?
+        Stage.script([
+            calling(called("read_model", reading("member", 0)?)),
+            calling(proposing(rename("利用者")?)),
+            answering("直しました。"),
+        ])
+        let turn = maat.app.converse(main_talk(), prose("呼び方を直して")?)?
+        assert turn.applied() == [at_version(2)]
+    }
+}
+
+test "finding an item is not reading it" {
+    provide { Probe.Memory, maat.app.AgentDesk.Live, Stage.Memory } {
+        let _ = maat.app.apply_change_set(at_version(0), setup()?)?
+        Stage.script([
+            calling(called("find_model", searching("会員", .None, 0)?)),
+            calling(proposing(rename("利用者")?)),
+            answering("確認します。"),
+        ])
+        let turn = maat.app.converse(main_talk(), prose("呼び方を直して")?)?
+        assert turn.applied().is_empty()
+        assert result_of(Stage.requests()[2], 1).contains(UNREAD_MEMBER)
+    }
+}
+
+test "a replacement made in the response that reads the item is refused and succeeds in the next one" {
+    provide { Probe.Memory, maat.app.AgentDesk.Live, Stage.Memory } {
+        let _ = maat.app.apply_change_set(at_version(0), setup()?)?
+        Stage.script([
+            [called("read_model", reading("member", 0)?), proposing(rename("利用者")?), .Finished],
+            calling(proposing(rename("利用者")?)),
+            answering("直しました。"),
+        ])
+        let turn = maat.app.converse(main_talk(), prose("呼び方を直して")?)?
+        let exchanges = Stage.requests()[1].rounds[0].exchanges.clone()
+        assert exchanges[1].result.contains(UNREAD_MEMBER)
+        assert turn.applied() == [at_version(2)]
+    }
+}
+
+test "a reading lasts only for one utterance" {
+    provide { Probe.Memory, maat.app.AgentDesk.Live, Stage.Memory } {
+        let _ = maat.app.apply_change_set(at_version(0), setup()?)?
+        Stage.script([
+            calling(called("read_model", reading("member", 0)?)),
+            answering("確認しました。"),
+            calling(proposing(rename("利用者")?)),
+            answering("確認します。"),
+        ])
+        let _ = maat.app.converse(main_talk(), prose("状況は")?)?
+        let turn = maat.app.converse(main_talk(), prose("呼び方を直して")?)?
+        assert turn.applied().is_empty()
+        assert result_of(Stage.requests()[3], 0).contains(UNREAD_MEMBER)
+    }
+}
+
+test "a large item read to the end in pieces can be replaced" {
+    provide { Probe.Memory, maat.app.AgentDesk.Live, Stage.Memory, maat.app.HostedTurns.Live } {
+        add_huge()?
+        let token = maat.app.TurnToken.from_str("t")
+        maat.app.HostedTurns.open(token, prose("整理して")?)
+        assert read_through(token, "huge")?.len() >= 3
+        let shorter = change([.ReplaceTask(described_task("大きいタスク", "短い説明")?)])?
+        assert !hosted_call(token, proposed_at(1, shorter))?.failed
+    }
+}
+
+test "a large item with a skipped middle cannot be replaced" {
+    let offsets: Vec<u64> = []
+    provide { Probe.Memory, maat.app.AgentDesk.Live, Stage.Memory, maat.app.HostedTurns.Live } {
+        add_huge()?
+        let token = maat.app.TurnToken.from_str("t")
+        maat.app.HostedTurns.open(token, prose("整理して")?)
+        offsets = read_through(token, "huge")?
+    }
+    provide { Probe.Memory, maat.app.AgentDesk.Live, Stage.Memory, maat.app.HostedTurns.Live } {
+        add_huge()?
+        let token = maat.app.TurnToken.from_str("t")
+        maat.app.HostedTurns.open(token, prose("整理して")?)
+        let last = offsets[offsets.len() - 1]
+        assert !hosted_call(token, session_of(reading("huge", 0)?))?.failed
+        assert !hosted_call(token, session_of(reading("huge", last)?))?.failed
+        let shorter = change([.ReplaceTask(described_task("大きいタスク", "短い説明")?)])?
+        let refused = hosted_call(token, proposed_at(1, shorter))?
+        assert refused.failed
+        assert refused.text.contains("読んでいない項目: タスク huge「大きいタスク」")
+        for at in 1..offsets.len() - 1 {
+            assert !hosted_call(token, session_of(reading("huge", offsets[at])?))?.failed
+        }
+        assert !hosted_call(token, proposed_at(1, shorter))?.failed
+    }
+}
+
+test "an item changed by a person after it was read is refused" {
+    provide { Probe.Memory, maat.app.AgentDesk.Live, Stage.Memory, maat.app.HostedTurns.Live } {
+        let _ = maat.app.apply_change_set(at_version(0), setup()?)?
+        let token = maat.app.TurnToken.from_str("t")
+        maat.app.HostedTurns.open(token, prose("整理して")?)
+        assert !hosted_call(token, session_of(reading("member", 0)?))?.failed
+        let _ = maat.app.apply_change_set(at_version(1), rename("来館者")?)?
+        let refused = hosted_call(token, proposed_at(2, rename("利用者")?))?
+        assert refused.failed
+        assert refused.text.contains("読んだ後に変更された項目: actor の要素 member「来館者」")
+        assert !refused.text.contains("読んでいない項目: ")
+        assert !hosted_call(token, session_of(reading("member", 0)?))?.failed
+        assert !hosted_call(token, proposed_at(2, rename("利用者")?))?.failed
+    }
+}
+
+test "the model returned after a version mismatch is not a reading" {
+    provide { Probe.Memory, maat.app.AgentDesk.Live, Stage.Memory, maat.app.HostedTurns.Live } {
+        let _ = maat.app.apply_change_set(at_version(0), setup()?)?
+        let token = maat.app.TurnToken.from_str("t")
+        maat.app.HostedTurns.open(token, prose("整理して")?)
+        let stale = hosted_call(token, proposed_at(0, rename("利用者")?))?
+        assert stale.text.contains("版が一致しないため")
+        assert hosted_call(token, proposed_at(1, rename("利用者")?))?.text.contains(UNREAD_MEMBER)
+    }
+}
+
+test "a reading refused at the limit is not recorded" {
+    provide { Probe.Memory, maat.app.AgentDesk.Live, Stage.Memory, maat.app.HostedTurns.Live } {
+        let _ = maat.app.apply_change_set(at_version(0), setup()?)?
+        let token = maat.app.TurnToken.from_str("t")
+        maat.app.HostedTurns.open(token, prose("整理して")?)
+        for _ in 0..30 { assert !hosted_call(token, session_of(overview()))?.failed }
+        assert hosted_call(token, session_of(reading("member", 0)?))?.text == READ_REFUSED
+        assert hosted_call(token, proposed_at(1, rename("利用者")?))?.text.contains(UNREAD_MEMBER)
+    }
+}
+
+test "the agent replaces an option after adding an assessment to it" {
+    provide { Probe.Memory, maat.app.AgentDesk.Live, Stage.Memory } {
+        let _ = maat.app.apply_change_set(at_version(0), setup()?)?
+        Stage.script([
+            calling(called("read_model", reading("scope", 0)?)),
+            [proposing(assessing()?), proposing(replacing_option()?), .Finished],
+            answering("直しました。"),
+        ])
+        let turn = maat.app.converse(main_talk(), prose("案を直して")?)?
+        assert turn.applied() == [at_version(2), at_version(3)]
+    }
+}
+
+test "an item first read in the response that adds to it has to be read again" {
+    provide { Probe.Memory, maat.app.AgentDesk.Live, Stage.Memory } {
+        let _ = maat.app.apply_change_set(at_version(0), setup()?)?
+        Stage.script([
+            [
+                called("read_model", reading("scope", 0)?),
+                proposing(assessing()?),
+                proposing(replacing_option()?),
+                .Finished,
+            ],
+            calling(proposing(replacing_option()?)),
+            calling(called("read_model", reading("scope", 0)?)),
+            calling(proposing(replacing_option()?)),
+            answering("直しました。"),
+        ])
+        let turn = maat.app.converse(main_talk(), prose("案を直して")?)?
+        let exchanges = Stage.requests()[1].rounds[0].exchanges.clone()
+        assert exchanges[2].result.contains("読んでいない項目: 論点 scope「延長を認めるか」")
+        assert result_of(Stage.requests()[2], 1).contains("読んだ後に変更された項目: 論点 scope「延長を認めるか」")
+        assert turn.applied() == [at_version(2), at_version(3)]
+    }
+}
+
+test "an addition does not make an unread item read" {
+    provide { Probe.Memory, maat.app.AgentDesk.Live, Stage.Memory } {
+        let _ = maat.app.apply_change_set(at_version(0), setup()?)?
+        Stage.script([
+            calling(proposing(assessing()?)),
+            calling(proposing(replacing_option()?)),
+            answering("確認します。"),
+        ])
+        let turn = maat.app.converse(main_talk(), prose("案を直して")?)?
+        assert turn.applied() == [at_version(2)]
+        assert result_of(Stage.requests()[2], 1).contains("読んでいない項目: 論点 scope「延長を認めるか」")
+    }
+}
+
+test "an item the agent added can be replaced in the same change set and later" {
+    provide { Probe.Memory, maat.app.AgentDesk.Live, Stage.Memory } {
+        Stage.script([
+            calling(proposing(change([adding_shelf()?, replacing_shelf()?])?)),
+            calling(proposing(change([.RemoveElement(maat.core.ElementRef.parse("shelf")?)])?)),
+            answering("登録しました。"),
+        ])
+        let turn = maat.app.converse(main_talk(), prose("整理して")?)?
+        assert turn.applied() == [at_version(1), at_version(2)]
+    }
+}
+
+test "a draft needs reading only when the question already has one" {
+    provide { Probe.Memory, maat.app.AgentDesk.Live, Stage.Memory } {
+        let _ = maat.app.apply_change_set(at_version(0), setup()?)?
+        Stage.script([
+            calling(proposing(drafting_scope("待つ人を優先する")?)),
+            calling(proposing(drafting_scope("待ち時間を短くする")?)),
+            calling(called("read_model", reading("scope", 0)?)),
+            calling(proposing(drafting_scope("待ち時間を短くする")?)),
+            answering("直しました。"),
+        ])
+        let turn = maat.app.converse(main_talk(), prose("待つ人を優先したい")?)?
+        assert turn.applied() == [at_version(2), at_version(3)]
+        assert result_of(Stage.requests()[2], 1).contains("読んでいない項目: 論点 scope「延長を認めるか」")
+    }
+}
+
+test "every unread item is returned in one refusal" {
+    provide { Probe.Memory, maat.app.AgentDesk.Live, Stage.Memory } {
+        let _ = maat.app.apply_change_set(at_version(0), setup()?)?
+        let requirement = maat.core.Requirement.new(requirement_id()?, prose("会員は期限を延ばしたい")?, [element_id()?])?
+        let many = change([
+            .ReplaceElement(actor("利用者")?),
+            .ReplaceRequirement(requirement),
+            .ReviseQuestion { question: question_id()?, title: label("延長をどうするか")?, requirement: requirement_id()? },
+            .RemoveElement(element_id()?),
+        ])?
+        Stage.script([calling(proposing(many)), answering("確認します。")])
+        let _ = maat.app.converse(main_talk(), prose("整理して")?)?
+        let told = result_of(Stage.requests()[1], 0)
+        assert told.contains("${UNREAD_MEMBER}、要求 extend「会員は延長したい」、論点 scope「延長を認めるか」。")
+        assert told.split("member「").len() == 2
+    }
+}
+
+test "a refusal of unread items lists ten and counts the rest" {
+    provide { Probe.Memory, maat.app.AgentDesk.Live, Stage.Memory } {
+        let _ = maat.app.apply_change_set(at_version(0), many_tasks(0, 10)?)?
+        let removals: Vec<maat.workspace.Operation> = []
+        for i in 0..12 { removals.push(.RemoveTask(task_id("work-0-$i")?)) }
+        Stage.script([calling(proposing(change(removals)?)), answering("確認します。")])
+        let _ = maat.app.converse(main_talk(), prose("整理して")?)?
+        let told = result_of(Stage.requests()[1], 0)
+        assert told.contains("work-0-9「") && !told.contains("work-0-10「")
+        assert told.contains("ほかに 2 件")
+    }
+}
+
+test "an external session replaces an item without reading it" {
+    provide { Probe.Memory, maat.app.AgentDesk.Live, Stage.Memory } {
+        let _ = maat.app.apply_change_set(at_version(0), setup()?)?
+        let outcome = maat.app.session_call(proposed_at(1, rename("利用者")?))
+        assert !outcome.failed
+        assert Probe.records().len() == 2
+    }
+}

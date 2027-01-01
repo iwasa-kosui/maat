@@ -1,0 +1,268 @@
+namespace maat.workspace
+
+@derive(Copy, std.Eq, std.Show)
+pub struct TextPosition { priv value: u64 }
+
+pub fn TextPosition.from_u64(value: u64) -> TextPosition { TextPosition { value } }
+
+@derive(Copy, std.Eq, std.Show)
+pub struct TextSpan {
+    priv from: TextPosition
+    priv to: TextPosition
+}
+
+pub fn TextSpan.between(from: TextPosition, to: TextPosition) -> TextSpan { TextSpan { from, to } }
+
+@derive(std.Eq, std.Show)
+pub struct Excerpt {
+    priv start: TextPosition
+    priv records: Vec<Record>
+    priv returned: TextSpan
+}
+
+pub fn Excerpt.of(start: TextPosition, move records: Vec<Record>, returned: TextSpan) -> Excerpt {
+    Excerpt { start, records, returned }
+}
+
+@derive(std.Eq, std.Show)
+priv struct Sighting {
+    reference: RecordRef
+    body: maat.dsl.lexer.Source
+    spans: Vec<TextSpan>
+}
+
+@derive(std.Eq, std.Show)
+priv enum Scope {
+    Unchecked,
+    Tracked { seen: Vec<Sighting>, held: Vec<Sighting> },
+}
+
+@derive(std.Eq, std.Show)
+pub struct Sight { priv scope: Scope }
+
+@derive(Copy, std.Eq, std.Show)
+pub enum Blindness {
+    Unread,
+    Changed,
+}
+
+@derive(std.Eq, std.Show)
+pub struct Unseen {
+    pub record: Record
+    pub blindness: Blindness
+}
+
+@derive(std.Eq, std.Show)
+pub struct BlindChange { pub targets: Vec<Unseen> }
+
+pub fn Sight.tracking() -> Sight { Sight { scope: .Tracked { seen: [], held: [] } } }
+
+pub fn Sight.unchecked() -> Sight { Sight { scope: .Unchecked } }
+
+pub fn Sight.receive(sight: Sight, excerpt: Excerpt) -> Sight {
+    let .Tracked { seen, held } = sight.scope.clone() else { return sight.clone() }
+    Sight { scope: .Tracked { seen: combined(seen, glimpses(excerpt)), held } }
+}
+
+pub fn Sight.hold(sight: Sight, excerpt: Excerpt) -> Sight {
+    let .Tracked { seen, held } = sight.scope.clone() else { return sight.clone() }
+    Sight { scope: .Tracked { seen, held: combined(held, glimpses(excerpt)) } }
+}
+
+pub fn Sight.reveal(sight: Sight) -> Sight {
+    let .Tracked { seen, held } = sight.scope.clone() else { return sight.clone() }
+    Sight { scope: .Tracked { seen: combined(seen, held), held: [] } }
+}
+
+pub fn Sight.permit(sight: Sight, before: Workspace, operations: Vec<Operation>) fails { BlindChange } {
+    let .Tracked { seen, .. } = sight.scope.clone() else { return }
+    let records = before.records()
+    let targets: Vec<Unseen> = []
+    for operation in operations {
+        let .Some(reference) = reliance(operation, before) else { continue }
+        if targets.any({ t => t.record.reference == reference }) { continue }
+        let .Some(record) = recorded(records, reference) else { continue }
+        if blindness(seen, record) is .Some(found) { targets.push(Unseen { record, blindness: found }) }
+    }
+    if !targets.is_empty() { fail BlindChange { targets } }
+}
+
+pub fn Sight.follow(sight: Sight, before: Workspace, after: Workspace) -> Sight {
+    let .Tracked { seen, held } = sight.scope.clone() else { return sight.clone() }
+    let old = before.records()
+    let next_seen: Vec<Sighting> = []
+    let next_held: Vec<Sighting> = []
+    for record in after.records() {
+        let .Some(earlier) = recorded(old, record.reference) else {
+            next_seen.push(whole(record))
+            continue
+        }
+        if blindness(seen, earlier).is_none() {
+            next_seen.push(whole(record))
+            continue
+        }
+        if sighting_of(seen, record.reference) is .Some(known) { next_seen.push(known) }
+        if sighting_of(held, record.reference) is .Some(waiting) { next_held.push(waiting) }
+    }
+    Sight { scope: .Tracked { seen: next_seen, held: next_held } }
+}
+
+priv fn reliance(operation: Operation, before: Workspace) -> Option<RecordRef> {
+    let relied: RecordRef = match operation {
+        .ReplaceElement(element) => .Element(element.id().to_owned()),
+        .RemoveElement(id) => .Element(id.clone()),
+        .RemoveRelation { source, .. } => .Element(source.clone()),
+        .ReplaceRequirement(requirement) => .Requirement(requirement.id().to_owned()),
+        .RemoveRequirement(id) => .Requirement(id.clone()),
+        .ReviseQuestion { question, .. } => .Question(question.clone()),
+        .ReplaceCriterion { question, .. } => .Question(question.clone()),
+        .RemoveCriterion { question, .. } => .Question(question.clone()),
+        .ReplaceAlternative { question, .. } => .Question(question.clone()),
+        .RemoveAlternative { question, .. } => .Question(question.clone()),
+        .ReplaceAssessment { question, .. } => .Question(question.clone()),
+        .RemoveAssessment { question, .. } => .Question(question.clone()),
+        .ReviseAssumption { question, .. } => .Question(question.clone()),
+        .RemoveAssumption { question, .. } => .Question(question.clone()),
+        .ReplaceEvidence { question, .. } => .Question(question.clone()),
+        .RemoveEvidence { question, .. } => .Question(question.clone()),
+        .ReplaceTheme(theme) => .Theme(theme.id.clone()),
+        .RemoveTheme(id) => .Theme(id.clone()),
+        .ReplaceEpic(epic) => .Epic(epic.id.clone()),
+        .RemoveEpic(id) => .Epic(id.clone()),
+        .ReplaceMilestone(milestone) => .Milestone(milestone.id.clone()),
+        .RemoveMilestone(id) => .Milestone(id.clone()),
+        .ReplaceTask(content) => .Task(content.id.clone()),
+        .RemoveTask(id) => .Task(id.clone()),
+        .ReplaceSprint(content) => .Sprint(content.id.clone()),
+        .RemoveSprint(id) => .Sprint(id.clone()),
+        .ReplaceFigure(figure) => .Figure(figure.id().to_owned()),
+        .RemoveFigure(id) => .Figure(id.clone()),
+        .ReplaceConstraint(content) => .Constraint(content.id().to_owned()),
+        .RemoveConstraint(id) => .Constraint(id.clone()),
+        .UnapplyConstraint { question, .. } => .Question(question.clone()),
+        .SetCompliance { question, .. } => .Question(question.clone()),
+        .RemoveCompliance { question, .. } => .Question(question.clone()),
+        .DraftDecision { question, .. } => {
+            let .Some(decision) = before.decisions.decision(question) else { return .None }
+            if decision.status() != .Drafted { return .None }
+            .Question(question.clone())
+        },
+        .AddElement(_)
+        | .AddRelation(_)
+        | .AddRequirement(_)
+        | .AddQuestion(_)
+        | .AddCriterion { .. }
+        | .AddAlternative { .. }
+        | .AddAssessment { .. }
+        | .AddAssumption { .. }
+        | .VerifyAssumption(_)
+        | .FalsifyAssumption(_)
+        | .AddEvidence { .. }
+        | .AddTheme(_)
+        | .AddEpic(_)
+        | .AddMilestone(_)
+        | .AddTask(_)
+        | .TransitionTask { .. }
+        | .AddSprint(_)
+        | .StartSprint(_)
+        | .CompleteSprint { .. }
+        | .MoveTask { .. }
+        | .MoveEpic { .. }
+        | .MoveTheme { .. }
+        | .SetPhase { .. }
+        | .AddParked(_)
+        | .TakeParked { .. }
+        | .DropParked { .. }
+        | .AddFigure(_)
+        | .AddConstraint(_)
+        | .ApplyConstraint { .. }
+        | .ClearDraft(_) => return .None,
+    }
+    .Some(relied)
+}
+
+priv fn blindness(sightings: Vec<Sighting>, record: Record) -> Option<Blindness> {
+    let .Some(sighting) = sighting_of(sightings, record.reference) else { return .Some(.Unread) }
+    if sighting.spans != [entire(sighting.body)] { return .Some(.Unread) }
+    if sighting.body != record.body { return .Some(.Changed) }
+    .None
+}
+
+priv fn recorded(records: Vec<Record>, reference: RecordRef) -> Option<Record> {
+    for record in records {
+        if record.reference == reference { return .Some(record.clone()) }
+    }
+    .None
+}
+
+priv fn sighting_of(sightings: Vec<Sighting>, reference: RecordRef) -> Option<Sighting> {
+    for sighting in sightings {
+        if sighting.reference == reference { return .Some(sighting.clone()) }
+    }
+    .None
+}
+
+priv fn whole(record: Record) -> Sighting {
+    Sighting { reference: record.reference.clone(), body: record.body.clone(), spans: [entire(record.body)] }
+}
+
+priv fn entire(body: maat.dsl.lexer.Source) -> TextSpan {
+    TextSpan { from: TextPosition { value: 0 }, to: end_of(body) }
+}
+
+priv fn end_of(body: maat.dsl.lexer.Source) -> TextPosition {
+    let count: TextPosition = TextPosition { value: 0 }
+    for _ in body.as_str().chars() { count = TextPosition { value: count.value + 1 } }
+    count
+}
+
+priv fn glimpses(excerpt: Excerpt) -> Vec<Sighting> {
+    let found: Vec<Sighting> = []
+    let start = excerpt.start.value
+    for record in excerpt.records {
+        let length = end_of(record.body).value
+        let from = if excerpt.returned.from.value > start { excerpt.returned.from.value } else { start }
+        let to = if excerpt.returned.to.value < start + length { excerpt.returned.to.value } else { start + length }
+        if from < to {
+            let part = TextSpan { from: TextPosition { value: from - start }, to: TextPosition { value: to - start } }
+            found.push(Sighting { reference: record.reference.clone(), body: record.body.clone(), spans: [part] })
+        }
+        start += length
+    }
+    found
+}
+
+priv fn combined(earlier: Vec<Sighting>, later: Vec<Sighting>) -> Vec<Sighting> {
+    let next = earlier.clone()
+    for sighting in later {
+        let spans = sighting.spans.clone()
+        if sighting_of(next, sighting.reference) is .Some(known) {
+            if known.body == sighting.body {
+                for span in known.spans { spans = merged(spans, span) }
+            }
+        }
+        next.retain { s => s.reference != sighting.reference }
+        next.push(Sighting { reference: sighting.reference.clone(), body: sighting.body.clone(), spans })
+    }
+    next
+}
+
+priv fn merged(spans: Vec<TextSpan>, added: TextSpan) -> Vec<TextSpan> {
+    let from = added.from
+    let to = added.to
+    let before: Vec<TextSpan> = []
+    let after: Vec<TextSpan> = []
+    for span in spans {
+        if span.to.value < from.value {
+            before.push(span)
+        } else if to.value < span.from.value {
+            after.push(span)
+        } else {
+            if span.from.value < from.value { from = span.from }
+            if to.value < span.to.value { to = span.to }
+        }
+    }
+    before.push(TextSpan { from, to })
+    for span in after { before.push(span) }
+    before
+}
