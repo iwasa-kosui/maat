@@ -161,6 +161,8 @@ for (const id of ["title", "attention", "tabs", "return", "review", "stage", "ca
 for (const id of ["alert", "dock", "more", "held", "unsent", "hold", "hint"]) make(app, id);
 const chats = make(app, "chats", "aside");
 make(chats, "toggle", "button").setAttribute("data-key", "toggle");
+make(chats, "bar-title");
+make(app, "scrim");
 make(chats, "project");
 make(chats, "side-switch");
 const sideScroll = make(chats, "side-scroll");
@@ -193,10 +195,16 @@ globalThis.DOMParser = class {
     return { documentElement: root };
   }
 };
-const narrowed = NAME === "narrow" || NAME === "listNarrow" || NAME === "createRefusedNarrow" || NAME.startsWith("covered");
+const narrowed = NAME === "narrow" || NAME.startsWith("listNarrow") || NAME === "createRefusedNarrow" || NAME.startsWith("covered");
 const windowListeners = new Element("window");
+let narrowNow = narrowed;
+const widthListeners = [];
+const widen = async () => { narrowNow = false; for (const run of widthListeners) run(); await flush(); };
 globalThis.window = {
-  matchMedia: (query) => ({ matches: query === "(min-width: 1100px)" ? !narrowed : narrowed, addEventListener() {} }),
+  matchMedia: (query) => ({
+    get matches() { return query === "(min-width: 1100px)" ? !narrowNow : narrowNow; },
+    addEventListener(name, listener) { if (query === "(max-width: 760px)") widthListeners.push(listener); },
+  }),
   addEventListener: (name, listener) => windowListeners.addEventListener(name, listener),
 };
 globalThis.ResizeObserver = class { observe() {} };
@@ -211,6 +219,7 @@ const server = {
   posts: [],
   views: [],
   answers: {},
+  decisions: {},
   held: [],
   holding: false,
   posed: null,
@@ -302,6 +311,11 @@ const OUTLINE = { sections: [
   { id: "others", label: "", items: [outlined("figures", "図表一覧"), outlined("inconsistencies", "不整合", null, 1), outlined("changes", "変更履歴")] },
 ] };
 
+const DECISION_PHASES = [
+  ["planning", "企画"], ["analysis", "要求分析"], ["definition", "要件定義"], ["design", "設計"], ["roadmap", "開発計画"], ["testing", "テスト"], ["operation", "運用"],
+].map(([code, label]) => ({ code, label }));
+const DECISION_EMPTY = { questions: "論点と決定はありません", decided: "決定事項はありません", drafted: "決定案はありません", held: "保留事項はありません" };
+
 globalThis.fetch = async (url, options) => {
   if (server.down) throw new TypeError("offline");
   server.requested.push(url);
@@ -341,6 +355,16 @@ globalThis.fetch = async (url, options) => {
   if (route === "/api/charter") return respond(200, structuredClone(server.charter));
   if (route === "/api/info/outline") return respond(200, OUTLINE);
   if (route === "/api/info/detail") return respond(200, DETAILS[new URLSearchParams(path.split("?")[1]).get("id")]);
+  if (route === "/api/decisions") {
+    const asked = new URLSearchParams(path.split("?")[1]);
+    const view = asked.get("view");
+    const phase = asked.get("phase");
+    const groups = server.decisions[phase ? `${view}:${phase}` : view] || [];
+    const listed = { view, groups, empty: (phase ? "この工程の" : "") + DECISION_EMPTY[view], phases: DECISION_PHASES };
+    const answer = server.answers[route]?.shift();
+    if (answer?.wait) await answer.wait;
+    return respond(answer?.status || 200, answer?.data || listed);
+  }
   if (route === "/api/info/list") {
     const view = new URLSearchParams(path.split("?")[1]).get("view");
     return respond(200, { view, groups: LISTS[view] });
@@ -690,6 +714,27 @@ const attendedPlan = () => {
     tasks: plan.tasks.map((task) => ({ ...task, attentions: attentions[task.id] || [] })),
   };
 };
+const concernedPlan = () => {
+  const plan = attendedPlan();
+  const noticeOf = (target, id, name, message) => ({ target, id, name, message });
+  const taskNotice = (id, message) => noticeOf("task", id, plan.tasks.find((task) => task.id === id).name, message);
+  return {
+    ...plan,
+    epics: plan.epics.map((epic) => (epic.id === "online-extension" ? { ...epic, tasks: ["count-refusals", "extension-screen", "simulate-extension"] } : epic)),
+    notices: [
+      taskNotice("simulate-extension", "期限の1月10日を超過しています"),
+      taskNotice("simulate-extension", "先行タスク「延長の受付の画面を用意する」が完了していません"),
+      noticeOf("epic", "online-extension", EPIC_NAMES["online-extension"], "予定期間の外の日付のタスクがあります"),
+      taskNotice("summarize-first-quarter", "期限の1月10日を超過しています"),
+      noticeOf("constraint", "personal-data", "個人情報の扱い", "対応する要素がありません"),
+    ],
+  };
+};
+const milestonesPlan = (version, ...milestones) => ({
+  ...libraryPlan(), version, milestones: milestones.map(([id, name, due]) => ({ id, name, due })),
+});
+const APART = [["counter", "カウンターの改修完了", "2027-03-01"], ["online-release", "オンラインの手続きの公開", "2027-05-10"]];
+const NEAR = [...APART, ["system", "新しい図書館システムの稼働", "2027-03-01"], ["guidance", "利用者への案内の開始", "2027-05-17"]];
 const noticeToggle = () => byKey("notice-list");
 const noticeExpanded = () => noticeToggle()?.getAttribute("aria-expanded");
 const listedNotices = () => $("review").querySelectorAll(".notices li").length;
@@ -766,6 +811,12 @@ const panelItem = (id) => byKey("unset:" + id)?.closest("li");
 const title = () => $("title").textContent;
 const detail = () => stage().querySelector(".plan-detail");
 const shownDetail = () => Boolean(detail()?.open);
+const panelRows = () => (shownDetail() ? detail().querySelectorAll(".notices li button") : []);
+const panelHeadings = () => (shownDetail()
+  ? [...detail().querySelectorAll(".plan-detail-head h2"), ...detail().querySelectorAll(".item-section h2")].map((node) => node.textContent).join()
+  : "");
+const panelKeys = () => panelRows().map((node) => node.getAttribute("data-key")).join();
+const focusedOn = (key) => Boolean(byKey(key)) && document.activeElement === byKey(key);
 const detailName = () => (shownDetail() ? detail().querySelector(".item-title").value : "");
 const fieldKey = (kind, name, id) => `field:${kind}:${name}:${id}`;
 const valueOf = (key) => byKey(key)?.value;
@@ -879,6 +930,21 @@ const trialDrawer = async (name) => {
 };
 
 const scenarios = {
+  async earlyPlan() {
+    await press("section:plan");
+    for (const item of ["roadmap", "backlog", "tasks"]) await press("side:" + item);
+    server.holding = false;
+    for (const release of server.held.splice(0)) release();
+    await flush();
+    check("the screen pressed while loading is shown after loading", $("title").textContent === "タスク一覧" && $("stage").textContent !== "");
+  },
+  async earlyInfo() {
+    await goTo("info", "inconsistencies");
+    server.holding = false;
+    for (const release of server.held.splice(0)) release();
+    await flush();
+    check("the inconsistencies pressed while loading are shown after loading", $("title").textContent === "不整合" && $("stage").textContent !== "");
+  },
   async backlogEntry() {
     await press("section:plan");
     await press("side:backlog");
@@ -1336,9 +1402,11 @@ const scenarios = {
     check("the name opens the panel of the task", title() === "ロードマップ" && detailName() === "延長の3案を過去の予約記録で試算する");
     await press("detail-close");
     await press("notice-list");
-    await press("notice:0");
-    check("a notice opens the detail screen", title() === "延長の受付の画面を用意する" && !pane() && !shownDetail());
-    await press("back");
+    await press("concern:task:extension-screen:0");
+    check("a notice opens the detail in the panel", title() === "ロードマップ" && Boolean(pane()) && detailName() === "延長の受付の画面を用意する");
+    await press("detail-close");
+    await press("section:talk");
+    await press("section:plan");
     check("the opened epic, the switch and the word stay", expanded() === "true" && !byKey("task:count-refusals") && pressed("unfinished-only") === "true" && byKey("narrow-text").value === "延長");
     check("the scroll positions come back", pane().scrollLeft === 120 && pane().scrollTop === 40 && $("main").scrollTop === 15);
     pane().scrollLeft = 200;
@@ -1413,15 +1481,22 @@ const scenarios = {
   },
   async roadmapNotices() {
     await openRoadmap();
-    check("the list of notices is closed at first", $("review").textContent === "" && !byKey("notice:0") && noticeExpanded() === "false");
-    check("the button counts every notice", noticeToggle().textContent === "要注意4" && noticeToggle().getAttribute("aria-controls") === "review");
+    check("the list of notices is closed at first", $("review").textContent === "" && !shownDetail() && noticeExpanded() === "false");
+    check("the button counts every notice", noticeToggle().textContent === "要注意4" && noticeToggle().getAttribute("aria-controls") === detail().id);
     check("the button stays outside the title", $("title").textContent === "ロードマップ" && $("attention").contains(noticeToggle()));
+    const placedAt = () => [pane().scrollLeft, pane().scrollTop, $("main").scrollTop].join();
+    pane().scrollLeft = 120;
+    pane().scrollTop = 40;
+    $("main").scrollTop = 15;
     await press("notice-list");
-    check("the button opens the list", noticeExpanded() === "true" && listedNotices() === 3 && byKey("notices-more")?.textContent === "残り1件を表示");
-    check("the opened list does not repeat the heading of the button", !$("review").querySelector("h2") && $("review").querySelector(".notices").getAttribute("aria-label") === "要注意");
-    check("the focus stays on the button", document.activeElement === noticeToggle());
+    check("the button opens every notice in the panel", noticeExpanded() === "true" && panelRows().length === 4 && !byKey("notices-more"));
+    check("nothing is shown above the roadmap", $("review").textContent === "");
+    check("the panel is headed with the count", panelHeadings() === "要注意4件" && detail().getAttribute("aria-label") === "要注意" && !detail().modal);
+    check("the heading is on the row of the close button", detail().querySelector(".plan-detail-head h2")?.textContent === "要注意4件" && !detail().querySelector(".item-section h2"));
+    check("opening the list does not move the roadmap", placedAt() === "120,40,15");
     await press("notice-list");
-    check("the button closes the list", noticeExpanded() === "false" && $("review").textContent === "" && document.activeElement === noticeToggle());
+    check("the button closes the list", noticeExpanded() === "false" && !shownDetail() && document.activeElement === noticeToggle());
+    check("closing the list does not move the roadmap", placedAt() === "120,40,15");
     await press("notice-list");
     await goTo("plan", "tasks");
     check("the task list shows the notices without the button", listedNotices() === 3 && !noticeToggle() && $("attention").textContent === "");
@@ -1431,6 +1506,190 @@ const scenarios = {
     await emit("applied");
     await openRoadmap();
     check("no button is shown without notices", !noticeToggle() && $("attention").textContent === "" && $("review").textContent === "");
+  },
+  async roadmapAttentionPanel() {
+    await openRoadmap();
+    await press("notice-list");
+    const second = "concern:task:simulate-extension:1";
+    check("each row says the name and the content", panelKeys().startsWith("concern:task:simulate-extension:0," + second) && byKey(second).textContent.includes("延長の3案を過去の予約記録で試算する先行タスク") && !byKey("detail-back"));
+    detail().scrollTop = 30;
+    await press(second);
+    check("a row opens the detail in the same panel", title() === "ロードマップ" && detailName() === "延長の3案を過去の予約記録で試算する" && Boolean(byKey("detail-back")) && noticeExpanded() === "false");
+    await press("detail-back");
+    check("going back returns to the pressed row", panelRows().length === 5 && focusedOn(second) && detail().scrollTop === 30 && !byKey("detail-back") && noticeExpanded() === "true");
+    const epicRow = "concern:epic:online-extension:0";
+    await press(epicRow);
+    check("a row of an epic opens the epic", detailName() === EPIC_NAMES["online-extension"]);
+    await press("detail-member:count-refusals");
+    check("an item in the panel opens over the epic", detailName() === "延長を断った件数を窓口の記録から数える");
+    await press("detail-back");
+    check("the first step back returns to the epic", detailName() === EPIC_NAMES["online-extension"] && focusedOn("detail-member:count-refusals") && Boolean(byKey("detail-back")));
+    await press("detail-back");
+    check("the second step back returns to the list", panelRows().length === 5 && focusedOn(epicRow) && !byKey("detail-back"));
+    await press(epicRow);
+    await press("detail-close");
+    check("closing returns to the button that opened the list", !shownDetail() && focusedOn("notice-list"));
+    await press("notice-list");
+    check("closing forgets the way back", panelRows().length === 5 && !byKey("detail-back"));
+    await press(second);
+    await press("notice-list");
+    check("the button shows the list over a detail", panelRows().length === 5 && !byKey("detail-back") && noticeExpanded() === "true");
+    await press(second);
+    await press("task:summarize-first-quarter");
+    check("an item of the roadmap forgets the way back", detailName() === "公開から3か月の利用状況をまとめる" && !byKey("detail-back"));
+    await press("notice-list");
+    await press(second);
+    await escape();
+    check("Escape closes the panel and returns to the button", !shownDetail() && focusedOn("notice-list"));
+    await press("notice-list");
+    await press(epicRow);
+    await press("detail-member:count-refusals");
+    revise(2, (plan) => {
+      plan.epics = plan.epics.filter((epic) => epic.id !== "online-extension");
+      plan.notices = plan.notices.filter((notice) => notice.target !== "epic");
+    });
+    await emit("applied");
+    await press("detail-back");
+    check("a removed item is skipped on the way back", panelRows().length === 4 && !byKey("detail-back"));
+    await press("concern:constraint:personal-data:0");
+    check("a row of a constraint opens the list of constraints", !pane() && title() !== "ロードマップ");
+    await openRoadmap();
+    check("the list left from a row is closed on return", !shownDetail() && noticeExpanded() === "false");
+  },
+  async roadmapAttentionUpdate() {
+    await openRoadmap();
+    await press("notice-list");
+    revise(2, (plan) => { plan.notices = plan.notices.slice(1); });
+    await emit("applied");
+    check("the open list follows the plan", panelHeadings() === "要注意4件" && panelRows().length === 4 && noticeToggle().textContent === "要注意4");
+    revise(3, (plan) => { plan.notices = []; });
+    await emit("applied");
+    check("the list closes when nothing is left", !shownDetail() && !noticeToggle() && $("attention").textContent === "" && $("review").textContent === "");
+  },
+  async roadmapAttentionNarrow() {
+    stage().clientWidth = 600;
+    await openRoadmap();
+    await press("notice-list");
+    check("the list covers a narrow screen", shownDetail() && detail().modal);
+    await press("concern:task:simulate-extension:0");
+    check("the detail covers it too", detail().modal && Boolean(byKey("detail-back")) && detailName() === "延長の3案を過去の予約記録で試算する");
+    await press("detail-back");
+    await press("detail-close");
+    check("closing returns to the button", !shownDetail() && focusedOn("notice-list"));
+  },
+  async roadmapWarningPanel() {
+    await openRoadmap();
+    const mark = "warn:epic:online-extension";
+    check("the mark of a row is a button", byKey(mark).tag === "button" && byKey(mark).classList.contains("rm-warn"));
+    await press(mark);
+    check("the mark of a folded epic shows what its tasks need", panelKeys() === "concern:task:count-refusals:0,concern:task:simulate-extension:0,concern:task:simulate-extension:1" && panelHeadings() === "要注意3件" && detail().querySelector(".plan-detail > .muted").textContent === EPIC_NAMES["online-extension"]);
+    check("the row of the roadmap is not selected by its mark", !rowOf("epic:online-extension").classList.contains("selected"));
+    await press("concern:task:count-refusals:0");
+    check("a task of a folded epic opens from the mark", detailName() === "延長を断った件数を窓口の記録から数える" && expanded() === "false");
+    await press("detail-back");
+    check("going back returns to its row", focusedOn("concern:task:count-refusals:0"));
+    await press("detail-close");
+    check("closing returns to the mark", !shownDetail() && focusedOn(mark));
+    await press("warn:epic:new-system");
+    check("the dates outside the period are listed with the tasks", panelKeys() === "concern:epic:new-system:0,concern:task:build-migration:0" && panelRows()[0].textContent.includes("予定期間の外の日付のタスクがあります"));
+    await press("expand-all");
+    check("an opened epic keeps its own content only", panelKeys() === "concern:epic:new-system:0");
+    await press("warn:task:simulate-extension");
+    check("the mark of a task shows its content", panelKeys() === "concern:task:simulate-extension:0,concern:task:simulate-extension:1" && !byKey("detail-back"));
+    await press("expand-all");
+    await press(mark);
+    await press("expand:online-extension");
+    check("the panel closes with the mark it came from", !byKey(mark) && !shownDetail());
+  },
+  async roadmapMilestonePanel() {
+    await openRoadmap();
+    const mark = "milestone:online-release";
+    const current = () => byKey(mark).getAttribute("aria-current");
+    const highlighted = () => all(".rm-lines .milestone.on").length === 1;
+    check("the milestone is a button", byKey(mark).tag === "button" && current() === null);
+    await press(mark);
+    check("the milestone opens in the panel", detail().querySelector(".info-name").textContent === "オンラインの手続きの公開" && detail().querySelector(".item-facts").textContent === "期日5月10日");
+    check("the targets are the scope of the milestone", panelHeadings() === "エピック1件,タスク2件" && Boolean(byKey("milestone-epic:online-extension")) && Boolean(byKey("detail-member:count-refusals")) && Boolean(byKey("detail-member:simulate-extension")));
+    check("the open milestone is marked as selected", current() === "true" && highlighted() && title() === "ロードマップ");
+    await press("milestone-epic:online-extension");
+    check("an epic opens from the milestone", detailName() === EPIC_NAMES["online-extension"] && current() === null && !highlighted());
+    await press("detail-back");
+    check("going back returns to the row of the epic", focusedOn("milestone-epic:online-extension") && current() === "true");
+    await press("detail-member:simulate-extension");
+    check("a task opens from the milestone", detailName() === "延長の3案を過去の予約記録で試算する");
+    await press("detail-back");
+    await press("detail-close");
+    check("closing returns to the milestone", !shownDetail() && focusedOn(mark) && current() === null && !highlighted());
+  },
+  async roadmapAttentionLeave() {
+    const returned = async () => {
+      await openRoadmap();
+      return !shownDetail() && noticeExpanded() === "false";
+    };
+    await openRoadmap();
+    await press("notice-list");
+    await goTo("plan", "backlog");
+    check("the list does not follow to the backlog", Boolean(backlogList()) && !shownDetail());
+    check("and stays closed on return", await returned());
+    await press("warn:epic:online-extension");
+    await goTo("plan", "tasks");
+    check("the content of the mark of an epic closes on leaving", await returned());
+    await press("milestone:online-release");
+    await press("section:talk");
+    await press("section:plan");
+    check("the milestone closes on leaving", title() === "ロードマップ" && !shownDetail());
+    await press("notice-list");
+    await press("concern:task:simulate-extension:0");
+    await goTo("plan", "backlog");
+    check("a detail stays over the change of screen without a way back", detailName() === "延長の3案を過去の予約記録で試算する" && !byKey("detail-back"));
+    await press("warn:task:simulate-extension");
+    check("the mark of the backlog opens its content", panelRows().length === 2);
+    check("the content of the backlog closes on leaving the backlog", await returned());
+    revise(2, (plan) => { plan.notices = [{ target: "question", id: "scope", name: "延長の範囲", message: "要見直しです" }]; });
+    await emit("applied");
+    await press("notice-list");
+    await press("concern:question:scope:0");
+    check("the list left for a question is closed on return", await returned());
+  },
+  async roadmapMilestoneTiers() {
+    await openRoadmap();
+    const mark = (id) => byKey("milestone:" + id);
+    const drop = (id) => mark(id).getAttribute("style").match(/margin-top:([0-9]+)px/)?.[1] || "0";
+    const leftOf = (id) => mark(id).getAttribute("style").split(";")[0];
+    const sheet = () => stage().querySelector(".rm-sheet").getAttribute("style");
+    const apart = leftOf("counter");
+    check("milestones far apart share one row", drop("counter") === "0" && drop("online-release") === "0" && !sheet().includes("--stack"));
+    server.plan = milestonesPlan(2, ...NEAR);
+    await emit("applied");
+    check("the same date takes another row", drop("counter") === "0" && drop("system") === "20");
+    check("a near date takes another row", drop("online-release") === "0" && drop("guidance") === "20");
+    check("the diamonds stay at their dates", leftOf("counter") === apart && leftOf("system") === apart);
+    check("the head grows by the rows", sheet().endsWith(";--stack:20px"));
+    for (const [id, name] of NEAR) {
+      await press("milestone:" + id);
+      check(name + " opens", detail().querySelector(".info-name").textContent === name);
+    }
+    server.plan = milestonesPlan(3, ...APART, ["renewal", "利用者カードを新しい様式へ切り替える作業の完了", "2030-01-14"]);
+    await emit("applied");
+    check("a name cut at the end of the axis is on the left of its diamond", mark("renewal").classList.contains("flipped") && mark("renewal").getAttribute("style").startsWith("right:") && !mark("counter").classList.contains("flipped"));
+  },
+  async roadmapMilestoneCancelled() {
+    await openRoadmap();
+    await press("milestone:online-release");
+    check("a cancelled task is neither listed nor counted", panelHeadings() === "エピック2件,タスク2件" && !byKey("detail-member:prototype-reading-record") && Boolean(byKey("detail-member:simulate-extension")));
+    check("the epics are those of the roadmap narrowed to the milestone", Boolean(byKey("milestone-epic:online-extension")) && Boolean(byKey("milestone-epic:new-system")));
+  },
+  async backlogWarningPanel() {
+    await openBacklog();
+    const mark = "warn:task:simulate-extension";
+    backlogList().scrollTop = 40;
+    await press(mark);
+    check("the mark of a row shows its content in the panel", panelKeys() === "concern:task:simulate-extension:0" && panelHeadings() === "要注意1件" && title() === "バックログ" && backlogList().scrollTop === 40);
+    await press("concern:task:simulate-extension:0");
+    check("the row opens the task", detailName() === "延長の3案を過去の予約記録で試算する");
+    await press("detail-back");
+    await press("detail-close");
+    check("closing returns to the mark", !shownDetail() && focusedOn(mark));
   },
   async roadmapDragMove() {
     holdFrames();
@@ -2924,6 +3183,7 @@ const scenarios = {
   async movedWhileSelecting() {
     addChat();
     server.questions = [{ id: "scope", title: "延長の範囲", status: "considering", phase: "analysis" }];
+    server.decisions = { questions: [decisionGroup("undecided", "未決の論点", listedQuestion("scope", "延長の範囲", "considering"))] };
     await emit("applied");
     await goTo("plan", "questions");
     server.broken = { code: "question-not-found", error: "指定された論点が見つかりません" };
@@ -3209,6 +3469,140 @@ const scenarios = {
     const text = $("stage").textContent;
     check("the side opens the conditions and variations with the values", $("title").textContent === "条件と区分" && text.includes("資料の区分") && text.includes("一般書、児童書、視聴覚資料"));
   },
+  async decisionLists() {
+    const side = () => byKey("side:questions").closest("ul");
+    const title = () => $("title").textContent;
+    const current = () => $("side-groups").querySelectorAll('[aria-current="page"]').map((node) => node.getAttribute("data-key")).join();
+    const headings = () => $("stage").querySelectorAll("h2").map((node) => node.textContent).join();
+    server.questions = [{ id: "overdue-suspension", title: "返却が遅れた会員の新しい貸出を止めるか", status: "needs-review", phase: "definition" }];
+    server.decisions = libraryDecisions();
+    await emit("applied");
+    await goTo("plan", "questions");
+    const items = side().querySelectorAll(".side-label").map((node) => node.textContent).join();
+    check("the side lists the four lists", items === "論点一覧,決定事項,決定案,保留事項");
+    const counts = side().querySelectorAll(".count").map((node) => node.getAttribute("aria-label")).join();
+    check("only the list of questions counts the reviews", counts === "要見直しの論点1件");
+    check("the list of questions has its title", title() === "論点一覧" && current() === "side:questions");
+    check("the groups keep the order and headings of the API", headings() === "未決の論点,決定案,決定事項,保留事項");
+    const row = byKey("question:reservation-limit");
+    check("a row shows the mark of its status", row.querySelector(".mark").getAttribute("aria-label") === "決定済み");
+    check("a row shows its title, adopted option and phase", row.querySelector("b").textContent === "予約できる冊数の上限を何冊にするか" && row.querySelector("small").textContent === "10冊にする" && row.querySelector(".badge").textContent === "要件定義");
+    check("a row without an adopted option shows none", !byKey("question:overdue-suspension").querySelector("small"));
+    const parked = $("stage").querySelector(".row.still");
+    check("a held item shows its content and phase", parked.textContent === "入荷した本の検索結果に、受け取れる館も表示したい設計");
+    check("a held item cannot be pressed", parked.tag === "div" && !parked.listeners.click && !parked.querySelector("button"));
+    for (const [list, name, key] of [["decided", "決定事項", "question:reservation-limit"], ["drafted", "決定案", "question:home-delivery"], ["held", "保留事項", ""]]) {
+      await press("side:" + list);
+      check(`${name} has its title`, title() === name && current() === "side:" + list);
+      check(`${name} has its rows without a group heading`, headings() === "" && $("stage").querySelectorAll(".row").length === 1 && (!key || Boolean(byKey(key))));
+      check(`${name} is asked for by its view`, decisionsAsked().at(-1) === "/api/decisions?view=" + list);
+    }
+  },
+  async decisionRanking() {
+    const ranked = (id, title, status, ranking, adopted = null) => ({
+      ...listedQuestion(id, title, status, adopted, listedPhase("definition")),
+      ranking: { rank: 1, waiting_on: [], pinned: false, supports_pinned: false, goal: false, due: null, holding: 0, ...ranking },
+    });
+    server.decisions = { questions: [
+      decisionGroup("undecided", "未決の論点",
+        ranked("branch-delivery", "分館へ予約の本を運ぶ日を増やすか", "considering", { pinned: true }),
+        ranked("hold-wait", "次の予約者を待たせる日数に上限を設けるか", "considering", { rank: 2, supports_pinned: true, goal: true, due: "2027-01-08", holding: 1 })),
+      decisionGroup("waiting", "前提待ち",
+        ranked("renewal", "予約が入っている本の延長を認めるか", "considering", { rank: 3, waiting_on: ["次の予約者を待たせる日数に上限を設けるか", "分館へ予約の本を運ぶ日を増やすか"], due: "2027-01-08" })),
+      decisionGroup("drafted", "決定案", ranked("phone-hold", "電話での予約受付を終了するか", "drafted", { rank: 4, holding: 2 }, "受付を平日の午後に限る")),
+    ] };
+    await goTo("plan", "questions");
+    const row = (id) => byKey("question:" + id);
+    const rank = (id) => row(id).querySelector(".rank")?.textContent;
+    const note = (id) => row(id).querySelector("small")?.textContent;
+    const pinned = (id) => Boolean(row(id).querySelector('[aria-label="上位に固定"]'));
+    check("the undecided rows show their ranks", rank("branch-delivery") === "順位1" && rank("hold-wait") === "順位2");
+    check("a row joins the reasons of its rank", note("hold-wait") === "固定した論点の前提・スプリントゴール・期限 1/8・タスク 1件");
+    check("a row without reasons shows none", note("branch-delivery") === undefined);
+    const waiting = $("stage").querySelectorAll("section")[1];
+    check("the waiting group holds the waiting question", waiting.querySelector("h2").textContent === "前提待ち" && waiting.querySelector('[data-key="question:renewal"]') === row("renewal"));
+    check("a waiting row names its premises instead of other reasons", rank("renewal") === "順位3" && note("renewal") === "前提: 次の予約者を待たせる日数に上限を設けるか、分館へ予約の本を運ぶ日を増やすか");
+    check("only the pinned row has the pin", pinned("branch-delivery") && !pinned("hold-wait") && !pinned("renewal"));
+    check("a drafted row shows no rank and keeps its adopted option", rank("phone-hold") === undefined && note("phone-hold") === "受付を平日の午後に限る");
+  },
+  async decisionPhase() {
+    server.decisions = libraryDecisions();
+    await goTo("plan", "questions");
+    const label = $("tabs").querySelector(".phase-filter");
+    const options = byKey("phase-filter").querySelectorAll("option").map((node) => node.textContent).join();
+    check("the filter is labelled", label.children[0] === "工程");
+    check("the filter offers all and the phases of the API", options === "すべて,企画,要求分析,要件定義,設計,開発計画,テスト,運用");
+    await filterBy("definition");
+    check("the chosen phase is asked for", decisionsAsked().at(-1) === "/api/decisions?view=questions&phase=definition");
+    check("rows of a chosen phase have no badge", $("stage").querySelectorAll(".row").length === 2 && !$("stage").querySelector(".badge"));
+    await press("side:decided");
+    check("another list keeps the phase", decisionsAsked().at(-1) === "/api/decisions?view=decided&phase=definition" && byKey("phase-filter").value === "definition");
+    await filterBy("");
+    check("all phases are asked for without a phase", decisionsAsked().at(-1) === "/api/decisions?view=decided" && $("stage").querySelector(".badge")?.textContent === "要件定義");
+  },
+  async decisionEmpty() {
+    await goTo("plan", "questions");
+    const empty = () => $("stage").querySelector(".empty")?.textContent;
+    check("a project without tasks opens the list", $("title").textContent === "論点一覧" && empty() === "論点と決定はありません");
+    await filterBy("design");
+    check("an empty phase shows the words of the API", empty() === "この工程の論点と決定はありません");
+    await press("side:held");
+    check("another list shows its own words", empty() === "この工程の保留事項はありません");
+  },
+  async decisionReturn() {
+    server.decisions = libraryDecisions();
+    await goTo("plan", "decided");
+    await filterBy("definition");
+    await press("question:reservation-limit");
+    check("a row opens its question", server.loads.at(-1).includes("question=reservation-limit") && !byKey("phase-filter"));
+    check("the list stays current on its question", byKey("side:decided").getAttribute("aria-current") === "page" && !byKey("side:questions").getAttribute("aria-current"));
+    check("the way back names the list", byKey("back")?.textContent === "決定事項に戻る");
+    await press("back");
+    check("going back returns to the list", $("title").textContent === "決定事項" && Boolean(byKey("question:reservation-limit")));
+    check("going back keeps the phase", byKey("phase-filter").value === "definition" && decisionsAsked().at(-1) === "/api/decisions?view=decided&phase=definition");
+  },
+  async decisionReload() {
+    server.decisions = libraryDecisions();
+    await goTo("plan", "questions");
+    const text = () => $("stage").textContent;
+    const retitle = (title) => {
+      server.decisions = { questions: [decisionGroup("undecided", "未決の論点", listedQuestion("overdue-suspension", title, "needs-review"))] };
+    };
+    retitle("返却が遅れた会員の貸出を一時的に止めるか");
+    await emit("applied");
+    check("a change notice fetches the list again", text().includes("一時的に"));
+    const slow = gate();
+    server.answers["/api/decisions"] = [{ wait: slow.wait }];
+    notify("applied");
+    await flush();
+    retitle("延滞した会員の貸出を止めるか");
+    await emit("applied");
+    slow.open();
+    await flush();
+    check("an older response that arrives later is discarded", text().includes("延滞した会員") && !text().includes("一時的に"));
+    const left = gate();
+    server.answers["/api/decisions"] = [{ wait: left.wait }];
+    notify("applied");
+    await flush();
+    await press("side:tasks");
+    left.open();
+    await flush();
+    check("a response after leaving the list is discarded", $("title").textContent === "タスク一覧" && !text().includes("延滞した会員"));
+  },
+  async decisionFailure() {
+    server.decisions = libraryDecisions();
+    const slow = gate();
+    server.answers["/api/decisions"] = [{ wait: slow.wait }];
+    await goTo("plan", "questions");
+    check("nothing shows while the list is fetched", $("stage").textContent === "");
+    slow.open();
+    await flush();
+    server.answers["/api/decisions"] = [refusedWith(503, "store-busy", "読み取れません")];
+    await press("side:decided");
+    check("a failure shows its reason", $("stage").querySelector(".empty")?.textContent === "読み取れません" && !$("stage").querySelector(".row"));
+    await emit("applied");
+    check("the next change notice fetches the list again", Boolean(byKey("question:reservation-limit")));
+  },
   async sideInconsistencies() {
     await press("section:info");
     const count = byKey("side:inconsistencies").querySelector(".count");
@@ -3267,25 +3661,48 @@ const scenarios = {
   async listNarrow() {
     addChat();
     await openList(chatRow("main"), chatRow("b"));
+    const covered = () => $("main").inert && $("composer").inert && !$("chats").inert && !$("scrim").inert;
+    check("the open list takes the focus and covers the rest", covered() && document.activeElement === $("toggle"));
     await onDocument("click", { target: byKey("chat:b") });
     check("a click in the list keeps it open", opened());
     await press("chat:b");
-    check("choosing a chat closes the list", !opened() && openedChat() === "b" && document.activeElement === $("main"));
+    check("choosing a chat closes the list", !opened() && openedChat() === "b" && document.activeElement === $("main") && !$("main").inert);
+    check("the bar names the chat", $("bar-title").textContent === "題名b");
     await press("toggle");
+    byKey("chat:b").focus();
     await onDocument("keydown", { key: "Escape" });
-    check("Escape closes the list", !opened() && document.activeElement === $("toggle"));
+    check("Escape closes the list", !opened() && document.activeElement === $("toggle") && !$("main").inert);
     await press("toggle");
-    await onDocument("click", { target: $("main") });
-    check("a click outside closes the list", !opened());
+    byKey("chat:b").focus();
+    await onDocument("click", { target: $("scrim") });
+    check("a press on the scrim closes the list", !opened() && document.activeElement === $("toggle") && !$("main").inert);
     await press("toggle");
     await press("section:plan");
     check("switching the section keeps the list open", opened());
     await press("side:tasks");
     check("choosing a screen closes the list", !opened() && $("title").textContent === "タスク一覧" && !stored.has("maat.sidebar"));
+    check("the bar names the screen", $("bar-title").textContent === "タスク一覧" && document.activeElement === $("main"));
     await press("toggle");
     await press("project");
     await press("charter");
     check("opening the theme from the menu closes the list", !opened() && $("title").textContent === "プロジェクトのテーマ");
+    await press("toggle");
+    await widen();
+    check("widening leaves nothing covered", opened() && !$("main").inert && !$("composer").inert);
+  },
+  async listNarrowNotices() {
+    const notices = () => [$("alert"), $("announce")];
+    const within = () => notices().every((node) => node.parentElement === $("chats")) && !$("chats").inert;
+    const returned = () => notices().every((node) => node.parentElement === $("app") && !node.inert);
+    await press("toggle");
+    server.broken = { code: "store-busy", error: "読み取れません" };
+    await emit("applied");
+    check("an error shows inside the open list", within() && !$("alert").hidden && $("alert").textContent.includes("読み取れません"));
+    await onDocument("keydown", { key: "Escape" });
+    check("closing the list returns the notices to the page", returned());
+    await press("toggle");
+    await widen();
+    check("widening returns the notices to the page", returned());
   },
   async listCreate() {
     await openList(chatRow("main"));
@@ -4434,6 +4851,34 @@ async function repliedAfterShownFigure(views) {
 }
 
 const person = (id, text) => ({ id, speaker: "person", text, views: [] });
+const listedPhase = (code) => DECISION_PHASES.find((phase) => phase.code === code);
+const listedQuestion = (id, title, status, adopted = null, phase = null) => ({ kind: "question", id, title, status, adopted, phase });
+const listedParked = (id, title, phase = null) => ({ kind: "parked", id, title, status: null, adopted: null, phase });
+const decisionGroup = (id, label, ...items) => ({ id, label, items });
+const libraryDecisions = () => {
+  const overdue = (phase) => listedQuestion("overdue-suspension", "返却が遅れた会員の新しい貸出を止めるか", "needs-review", null, phase);
+  const delivery = (phase) => listedQuestion("home-delivery", "来館が難しい会員への宅配を始めるか", "drafted", "当面は代理の受け取りで対応する", phase);
+  const limit = (phase) => listedQuestion("reservation-limit", "予約できる冊数の上限を何冊にするか", "decided", "10冊にする", phase);
+  const pickup = (phase) => listedParked("show-pickup-branch", "入荷した本の検索結果に、受け取れる館も表示したい", phase);
+  const decided = (phase) => decisionGroup("decided", "決定事項", limit(phase));
+  const drafted = (phase) => decisionGroup("drafted", "決定案", delivery(phase));
+  const held = (phase) => decisionGroup("held", "保留事項", pickup(phase));
+  const undecided = (phase) => decisionGroup("undecided", "未決の論点", overdue(phase));
+  return {
+    questions: [undecided(listedPhase("definition")), drafted(listedPhase("planning")), decided(listedPhase("definition")), held(listedPhase("design"))],
+    decided: [decided(listedPhase("definition"))],
+    drafted: [drafted(listedPhase("planning"))],
+    held: [held(listedPhase("design"))],
+    "questions:definition": [undecided(null), decided(null)],
+    "decided:definition": [decided(null)],
+  };
+};
+const decisionsAsked = () => server.requested.filter((url) => url.startsWith("/api/decisions"));
+const filterBy = async (phase) => {
+  byKey("phase-filter").value = phase;
+  byKey("phase-filter").fire("change");
+  await flush();
+};
 const settled = async () => { await new Promise((done) => setTimeout(done, 150)); await flush(); };
 const chatRow = (id, extra = {}) => ({
   id, title: "題名" + id, created_at: 1000, updated_at: 2000, phase: "analysis", phase_label: "要求分析", topic: "", question: "", activity: "idle", unreadable: "", ...extra,
@@ -4455,6 +4900,8 @@ const openList = async (...listing) => {
   await settled();
 };
 const PRESETS = {
+  earlyPlan: () => { server.holding = true; server.plan = libraryPlan(); },
+  earlyInfo: () => { server.holding = true; },
   chatReloaded: () => addChat(),
   interruptedRecorded: () => { server.conversation = [person("p1", "結果の分からない発言")]; },
   interruptedBusy: () => { server.busy = true; },
@@ -4475,6 +4922,21 @@ const PRESETS = {
     server.conversation = [{ id: "a1", speaker: "agent", text: "計画を表示します", views: [{ title: "ロードマップ", query: "view=roadmap&milestone=online-release" }], asked: "" }];
   },
   roadmapNotices: () => { server.plan = noticedPlan(4); },
+  ...Object.fromEntries(["roadmapAttentionPanel", "roadmapAttentionUpdate", "roadmapAttentionNarrow", "roadmapAttentionLeave"].map((name) => [name, () => { server.plan = concernedPlan(); }])),
+  roadmapMilestoneTiers: () => { server.plan = milestonesPlan(1, ...APART); },
+  roadmapMilestoneCancelled: () => {
+    const plan = libraryPlan();
+    const scopes = plan.scopes.map((scope) => (scope.key === "milestone=online-release"
+      ? { ...scope, epics: [...scope.epics, "new-system"], tasks: [...scope.tasks, "prototype-reading-record"] }
+      : scope));
+    server.plan = { ...plan, scopes };
+  },
+  roadmapWarningPanel: () => { server.plan = attendedPlan(); },
+  roadmapMilestonePanel: () => { server.plan = libraryPlan(); },
+  backlogWarningPanel: () => {
+    server.plan = backlogPlan();
+    taskIn(server.plan, "simulate-extension").attentions = ["期限の1月10日を超過しています"];
+  },
   roadmapFar: () => { server.plan = farPlan(); },
   roadmapAttentions: () => { server.plan = attendedPlan(); },
   roadmapUndated: () => { server.plan = undatedPlan(); },
@@ -4531,6 +4993,7 @@ const PRESETS = {
   },
   backlogUndated: () => { server.plan = undatedPlan(); },
   backlogEmpty: () => { server.plan = emptyPlan(); },
+  decisionEmpty: () => { server.plan = emptyPlan(); },
 };
 PRESETS[process.argv[2]]?.();
 const page = await import("./main.js");
@@ -4555,8 +5018,10 @@ priv fn write_screen(root: str) needs { std.sys.Fs } fails { std.sys.IoError } {
     std.sys.write_text("$root/side-plan.js", SIDE_PLAN_JS)?
     std.sys.write_text("$root/side-info.js", SIDE_INFO_JS)?
     std.sys.write_text("$root/info-list.js", INFO_LIST_JS)?
+    std.sys.write_text("$root/decision-list.js", DECISION_LIST_JS)?
     std.sys.write_text("$root/info-detail.js", INFO_DETAIL_JS)?
     std.sys.write_text("$root/trail.js", TRAIL_JS)?
+    std.sys.write_text("$root/attention.js", ATTENTION_JS)?
     std.sys.write_text("$root/info-problems.js", INFO_PROBLEMS_JS)?
     std.sys.write_text("$root/unsent.js", UNSENT_JS)?
     std.sys.write_text("$root/focus.js", FOCUS_JS)?
@@ -4645,7 +5110,7 @@ test "the screen lists the chats and restores what was left in them" {
         let root = temp.path()
         defer std.r#test.TempDir.close_quiet(move temp)
         write_screen(root)?
-        for scenario in ["listRows", "listReloaded", "listSwitch", "listNarrow", "listCreate", "listRename", "listUnsent", "listOrder", "listHold", "confirmKept", "heardKept", "unaskedChat", "otherProjectLeft", "otherProject", "projectReplaced", "keptReview", "keptFooterList", "keptDismissal", "keptComparison", "missedDone", "unconfirmedLeft", "unconfirmedElsewhere", "decideRefusedAway", "confirmRefusedAway", "markedRow", "renameWhileSaving", "editingLeft", "editingLeftLost", "editingRecorded", "editingLost", "typedEarlyLeft", "typedEarly", "typedEarlyEditingLeft", "typedEarlyEditing", "typedBeforeSwitchLeft", "typedBeforeSwitch"] {
+        for scenario in ["listRows", "listReloaded", "listSwitch", "listNarrow", "listNarrowNotices", "listCreate", "listRename", "listUnsent", "listOrder", "listHold", "confirmKept", "heardKept", "unaskedChat", "otherProjectLeft", "otherProject", "projectReplaced", "keptReview", "keptFooterList", "keptDismissal", "keptComparison", "missedDone", "unconfirmedLeft", "unconfirmedElsewhere", "decideRefusedAway", "confirmRefusedAway", "markedRow", "renameWhileSaving", "editingLeft", "editingLeftLost", "editingRecorded", "editingLost", "typedEarlyLeft", "typedEarly", "typedEarlyEditingLeft", "typedEarlyEditing", "typedBeforeSwitchLeft", "typedBeforeSwitch"] {
             assert screen_output(root, scenario)? == "$scenario: passed\n"
         }
     }
@@ -4657,7 +5122,7 @@ test "the screen moves between the sections of the sidebar" {
         let root = temp.path()
         defer std.r#test.TempDir.close_quiet(move temp)
         write_screen(root)?
-        for scenario in ["sideSections", "sideMilestones"] {
+        for scenario in ["sideSections", "sideMilestones", "earlyPlan", "earlyInfo"] {
             assert screen_output(root, scenario)? == "$scenario: passed\n"
         }
     }
@@ -4699,6 +5164,18 @@ test "the screen opens the detail of an item from the information list and goes 
     }
 }
 
+test "the screen lists the questions and decisions from the sidebar and narrows them by phase" {
+    provide { std.sys.Host } {
+        let temp = std.r#test.TempDir.with_prefix("maat-screen-decisions")?
+        let root = temp.path()
+        defer std.r#test.TempDir.close_quiet(move temp)
+        write_screen(root)?
+        for scenario in ["decisionLists", "decisionRanking", "decisionPhase", "decisionEmpty", "decisionReturn", "decisionReload", "decisionFailure"] {
+            assert screen_output(root, scenario)? == "$scenario: passed\n"
+        }
+    }
+}
+
 test "the screen opens the detail of a box of a figure opened from the sidebar" {
     provide { std.sys.Host } {
         let temp = std.r#test.TempDir.with_prefix("maat-screen-figure-detail")?
@@ -4729,7 +5206,7 @@ test "the screen shows the roadmap as rows of epics that open to their tasks" {
         let root = temp.path()
         defer std.r#test.TempDir.close_quiet(move temp)
         write_screen(root)?
-        for scenario in ["roadmapOutline", "roadmapToggles", "roadmapNarrowing", "roadmapSought", "roadmapLinked", "roadmapScale", "roadmapReturn", "roadmapNotices", "roadmapFar", "roadmapAttentions", "roadmapUndated", "roadmapLarge", "roadmapEmpty"] {
+        for scenario in ["roadmapOutline", "roadmapToggles", "roadmapNarrowing", "roadmapSought", "roadmapLinked", "roadmapScale", "roadmapReturn", "roadmapNotices", "roadmapFar", "roadmapAttentions", "roadmapAttentionPanel", "roadmapAttentionUpdate", "roadmapAttentionNarrow", "roadmapAttentionLeave", "roadmapWarningPanel", "roadmapMilestonePanel", "roadmapMilestoneTiers", "roadmapMilestoneCancelled", "roadmapUndated", "roadmapLarge", "roadmapEmpty"] {
             assert screen_output(root, scenario)? == "$scenario: passed\n"
         }
     }
@@ -4785,7 +5262,7 @@ test "the screen lists the backlog by sprint and changes and adds tasks in it" {
         let root = temp.path()
         defer std.r#test.TempDir.close_quiet(move temp)
         write_screen(root)?
-        for scenario in ["backlogEntry", "backlogMenuCloses", "backlogAddHidden", "backlogAddWhileSaving", "backlogSections", "backlogAttention", "backlogUndated", "backlogEmpty", "backlogStatus", "backlogCancel", "backlogClash", "backlogRefused", "backlogAdd", "backlogAddRefused", "backlogComposingRepaint", "backlogNarrowing", "backlogPanel"] {
+        for scenario in ["backlogEntry", "backlogMenuCloses", "backlogAddHidden", "backlogAddWhileSaving", "backlogSections", "backlogAttention", "backlogUndated", "backlogEmpty", "backlogStatus", "backlogCancel", "backlogClash", "backlogRefused", "backlogAdd", "backlogAddRefused", "backlogComposingRepaint", "backlogNarrowing", "backlogPanel", "backlogWarningPanel"] {
             assert screen_output(root, scenario)? == "$scenario: passed\n"
         }
     }
