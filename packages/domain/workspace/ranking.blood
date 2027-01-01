@@ -1,0 +1,344 @@
+namespace maat.workspace
+
+@derive(Copy, std.Eq, std.Ord, std.Show)
+pub struct Rank { priv position: u64 }
+
+pub fn Rank.to_u64(rank: Rank) -> u64 { rank.position }
+
+@derive(std.Eq, std.Ord, std.Show)
+pub enum DueSource {
+    Task(maat.plan.TaskId),
+    Epic(maat.plan.EpicId),
+    Milestone(maat.plan.MilestoneId),
+    Sprint(maat.plan.SprintId),
+}
+
+@derive(std.Eq, std.Ord, std.Show)
+pub struct Deadline {
+    pub date: maat.plan.Date
+    pub source: DueSource
+}
+
+@derive(std.Eq, std.Show)
+pub struct GoalReach {
+    pub target: maat.plan.GoalSubject
+    pub path: Vec<maat.plan.GoalSubject>
+}
+
+@derive(std.Eq, std.Show)
+pub struct Ranked {
+    pub question: maat.core.QuestionId
+    pub rank: Rank
+    pub status: maat.core.DecisionStatus
+    pub waiting_on: Vec<maat.core.QuestionId>
+    pub pins: Vec<maat.core.QuestionId>
+    pub goals: Vec<GoalReach>
+    pub due: Option<Deadline>
+    pub holding: Vec<maat.plan.TaskId>
+}
+
+@derive(std.Eq, std.Show)
+pub struct Ranking { priv entries: Vec<Ranked> }
+
+pub fn Ranking.entries(ranking: Ranking) -> view Vec<Ranked> { ranking.entries }
+
+pub fn Workspace.ranking(workspace: Workspace) -> Ranking {
+    let asking = open_questions(workspace.decisions)
+    let remaining = assessed(workspace.plan, asking)
+    let entries: Vec<Ranked> = []
+    while foremost(remaining) is .Some(next) {
+        remaining.retain { a => a.question != next.question }
+        entries.push(Ranked {
+            question: next.question.clone(),
+            rank: Rank { position: entries.len() + 1 },
+            status: next.status,
+            waiting_on: next.waiting_on.clone(),
+            pins: next.pins.clone(),
+            goals: next.goals.clone(),
+            due: next.due.clone(),
+            holding: next.holding.clone(),
+        })
+    }
+    Ranking { entries }
+}
+
+pub fn Workspace.questions_by_rank(workspace: Workspace) -> Vec<maat.core.Entry> {
+    let ranking = workspace.ranking()
+    let found: Vec<maat.core.Entry> = []
+    for ranked in ranking.entries() {
+        for entry in workspace.decisions.entries() {
+            if entry.question().id() == ranked.question { found.push(entry.clone()) }
+        }
+    }
+    for entry in workspace.decisions.entries() {
+        if !ranking.entries().any({ r => r.question == entry.question().id() }) { found.push(entry.clone()) }
+    }
+    found
+}
+
+priv struct Asking {
+    question: maat.core.QuestionId
+    status: maat.core.DecisionStatus
+    on: Vec<maat.core.QuestionId>
+    emphasis: Emphasis
+}
+
+priv struct Link {
+    from: maat.plan.GoalSubject
+    to: Vec<maat.plan.GoalSubject>
+}
+
+priv struct Stop {
+    subject: maat.plan.GoalSubject
+    path: Vec<maat.plan.GoalSubject>
+}
+
+@derive(Copy, std.Eq, std.Ord, std.Show)
+priv enum Blocking { Free, Blocked }
+
+@derive(Copy, std.Eq, std.Ord, std.Show)
+priv enum Emphasis { Pinned, Plain }
+
+@derive(Copy, std.Eq, std.Ord, std.Show)
+priv enum Aim { Toward, Apart }
+
+@derive(std.Eq, std.Ord, std.Show)
+priv enum Term {
+    By(maat.plan.Date),
+    Unbounded,
+}
+
+@derive(Copy, std.Eq, std.Ord, std.Show)
+priv struct Shortfall { priv tasks: u64 }
+
+@derive(Copy, std.Eq, std.Ord, std.Show)
+priv enum Urgency { Review, Confirming, Untouched }
+
+@derive(std.Eq, std.Ord, std.Show)
+priv struct Precedence {
+    blocking: Blocking
+    emphasis: Emphasis
+    aim: Aim
+    term: Term
+    shortfall: Shortfall
+    urgency: Urgency
+}
+
+priv struct Assessed {
+    question: maat.core.QuestionId
+    status: maat.core.DecisionStatus
+    waiting_on: Vec<maat.core.QuestionId>
+    pins: Vec<maat.core.QuestionId>
+    goals: Vec<GoalReach>
+    due: Option<Deadline>
+    holding: Vec<maat.plan.TaskId>
+    precedence: Precedence
+}
+
+priv fn open_questions(decisions: maat.core.DecisionModel) -> Vec<Asking> {
+    let found: Vec<Asking> = []
+    for entry in decisions.entries() {
+        let status = entry.decision().status()
+        if status == .Decided || status == .Withdrawn { continue }
+        let question = entry.question()
+        let on = [d.on().to_owned() for d in question.dependencies()]
+        let emphasis: Emphasis = if question.pin().is_some() { .Pinned } else { .Plain }
+        found.push(Asking { question: question.id().to_owned(), status, on, emphasis })
+    }
+    let open = [a.question.clone() for a in found]
+    for at in 0..found.len() { found[at].on.retain { q => open.contains(q) } }
+    found
+}
+
+priv fn assessed(plan: maat.plan.Plan, asking: Vec<Asking>) -> Vec<Assessed> {
+    let downstream = downstream_links(plan, asking)
+    let upstream: Vec<Link> = []
+    for a in asking {
+        upstream.push(Link { from: .Question(a.question.clone()), to: [.Question(q.clone()) for q in a.on] })
+    }
+    let active: Option<maat.plan.Sprint> = .None
+    for sprint in plan.sprints() {
+        if sprint.status() == .Active { active = .Some(sprint.clone()) }
+    }
+    let targets: Vec<maat.plan.GoalSubject> = []
+    if active is .Some(sprint) {
+        for target in sprint.targets() { targets.push(target.subject().to_owned()) }
+    }
+    targets.sort()
+    let found: Vec<Assessed> = []
+    for a in asking {
+        let own: maat.plan.GoalSubject = .Question(a.question.clone())
+        let stops = reach(downstream, own)
+        let waiting_on = awaited(asking, upstream, own)
+        let pins: Vec<maat.core.QuestionId> = []
+        for stop in stops {
+            let .Question(id) = stop.subject else { continue }
+            if asking.any({ other => other.question == id && other.emphasis == .Pinned }) { pins.push(id.clone()) }
+        }
+        let goals: Vec<GoalReach> = []
+        for target in targets {
+            for stop in stops {
+                if !aims_of(plan, stop.subject).contains(target) { continue }
+                goals.push(GoalReach { target: target.clone(), path: stop.path.clone() })
+                break
+            }
+        }
+        let deadlines: Vec<Deadline> = []
+        let holding: Vec<maat.plan.TaskId> = []
+        for stop in stops {
+            gather_deadlines(plan, active, stop.subject, mut deadlines)
+            if stop.subject is .Task(id) { holding.push(id.clone()) }
+        }
+        if active is .Some(sprint) && !goals.is_empty() {
+            deadlines.push(Deadline { date: sprint.content().end.clone(), source: .Sprint(sprint.content().id.clone()) })
+        }
+        deadlines.sort()
+        holding.sort()
+        let due: Option<Deadline> = .None
+        let term: Term = .Unbounded
+        if !deadlines.is_empty() {
+            due = .Some(deadlines[0].clone())
+            term = .By(deadlines[0].date.clone())
+        }
+        let precedence = Precedence {
+            blocking: if waiting_on.is_empty() { .Free } else { .Blocked },
+            emphasis: if pins.is_empty() { .Plain } else { .Pinned },
+            aim: if goals.is_empty() { .Apart } else { .Toward },
+            term,
+            shortfall: Shortfall { tasks: plan.tasks().len() - holding.len() },
+            urgency: urgency_of(a.status),
+        }
+        found.push(Assessed {
+            question: a.question.clone(),
+            status: a.status,
+            waiting_on,
+            pins,
+            goals,
+            due,
+            holding,
+            precedence,
+        })
+    }
+    found
+}
+
+priv fn foremost(remaining: Vec<Assessed>) -> Option<Assessed> {
+    let best: Option<Assessed> = .None
+    for candidate in remaining {
+        if remaining.any({ other => candidate.waiting_on.contains(other.question) }) { continue }
+        if best is .Some(current) && !(candidate.precedence.cmp(current.precedence) is .Less) { continue }
+        best = .Some(candidate.clone())
+    }
+    best
+}
+
+priv fn urgency_of(status: maat.core.DecisionStatus) -> Urgency {
+    match status {
+        .NeedsReview => .Review,
+        .Drafted => .Confirming,
+        .Considering | .Decided | .Withdrawn => .Untouched,
+    }
+}
+
+priv fn downstream_links(plan: maat.plan.Plan, asking: Vec<Asking>) -> Vec<Link> {
+    let links: Vec<Link> = []
+    for a in asking {
+        let to: Vec<maat.plan.GoalSubject> = [.Question(w.question.clone()) for w in asking if w.on.contains(a.question)]
+        for task in plan.unfinished_tasks_of_question(a.question.clone()) { to.push(.Task(task.content().id.clone())) }
+        for epic in plan.epics() {
+            let planned = plan.tasks_of_epic(epic.id).any({ t => t.status() != .Cancelled })
+            if epic.based_on.contains(a.question) && !planned { to.push(.Epic(epic.id.clone())) }
+        }
+        to.sort()
+        links.push(Link { from: .Question(a.question.clone()), to })
+    }
+    for task in plan.tasks() {
+        if task.status() == .Done || task.status() == .Cancelled { continue }
+        let id = task.content().id.clone()
+        let to: Vec<maat.plan.GoalSubject> = []
+        for next in plan.successors(id) {
+            if next.status() == .Done || next.status() == .Cancelled { continue }
+            to.push(.Task(next.content().id.clone()))
+        }
+        to.sort()
+        links.push(Link { from: .Task(id), to })
+    }
+    links
+}
+
+priv fn reach(links: Vec<Link>, start: maat.plan.GoalSubject) -> Vec<Stop> {
+    let stops: Vec<Stop> = [Stop { subject: start.clone(), path: [start.clone()] }]
+    let at = 0
+    while at < stops.len() {
+        let stop = stops[at].clone()
+        for link in links {
+            if link.from != stop.subject { continue }
+            for next in link.to {
+                if stops.any({ s => s.subject == next }) { continue }
+                let path = stop.path.clone()
+                path.push(next.clone())
+                stops.push(Stop { subject: next.clone(), path })
+            }
+        }
+        at += 1
+    }
+    stops
+}
+
+priv fn awaited(asking: Vec<Asking>, upstream: Vec<Link>, own: maat.plan.GoalSubject) -> Vec<maat.core.QuestionId> {
+    let group: Vec<maat.plan.GoalSubject> = []
+    for behind in reach(upstream, own) {
+        if reach(upstream, behind.subject).any({ s => s.subject == own }) { group.push(behind.subject.clone()) }
+    }
+    let members = [a.clone() for a in asking if group.contains(.Question(a.question.clone()))]
+    let found: Vec<maat.core.QuestionId> = []
+    for a in asking {
+        if group.contains(.Question(a.question.clone())) { continue }
+        if members.any({ m => m.on.contains(a.question) }) { found.push(a.question.clone()) }
+    }
+    found
+}
+
+priv fn aims_of(plan: maat.plan.Plan, subject: maat.plan.GoalSubject) -> Vec<maat.plan.GoalSubject> {
+    let found: Vec<maat.plan.GoalSubject> = [subject.clone()]
+    match subject {
+        .Task(id) => {
+            if plan.task(id) is .Some(task) && task.content().epic is .Some(owner) { found.push(.Epic(owner.clone())) }
+        },
+        .Question(_) | .Epic(_) => {},
+    }
+    found
+}
+
+priv fn gather_deadlines(
+    plan: maat.plan.Plan,
+    active: Option<maat.plan.Sprint>,
+    subject: maat.plan.GoalSubject,
+    mut found: Vec<Deadline>,
+) {
+    match subject {
+        .Task(id) => {
+            let .Some(task) = plan.task(id) else { return }
+            let content = task.content().to_owned()
+            if content.due is .Some(date) { found.push(Deadline { date: date.clone(), source: .Task(id.clone()) }) }
+            if content.epic is .Some(owner) && plan.epic(owner) is .Some(epic) && epic.due is .Some(date) {
+                found.push(Deadline { date: date.clone(), source: .Epic(owner.clone()) })
+            }
+            if plan.milestone_of(content) is .Some(milestone) { gather_milestone(plan, milestone, mut found) }
+            if active is .Some(sprint) && content.sprint == .Some(sprint.content().id.clone()) {
+                found.push(Deadline { date: sprint.content().end.clone(), source: .Sprint(sprint.content().id.clone()) })
+            }
+        },
+        .Epic(id) => {
+            let .Some(epic) = plan.epic(id) else { return }
+            if epic.due is .Some(date) { found.push(Deadline { date: date.clone(), source: .Epic(id.clone()) }) }
+            if epic.milestone is .Some(milestone) { gather_milestone(plan, milestone.clone(), mut found) }
+        },
+        .Question(_) => {},
+    }
+}
+
+priv fn gather_milestone(plan: maat.plan.Plan, id: maat.plan.MilestoneId, mut found: Vec<Deadline>) {
+    let .Some(milestone) = plan.milestone(id) else { return }
+    if milestone.due is .Some(date) { found.push(Deadline { date: date.clone(), source: .Milestone(id.clone()) }) }
+}
