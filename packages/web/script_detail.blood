@@ -1,0 +1,132 @@
+namespace maat.web
+
+priv const DETAIL_JS: str = r##"const PAIRED = Object.freeze({ start: "due", due: "start" });
+
+const sameTarget = (one, other) => one.kind === other.kind && one.id === other.id;
+const sameField = (one, other) => sameTarget(one, other) && one.field === other.field;
+const newest = (entry) => (entry.follow ? entry.follow.next : entry.next);
+const TRIMMED = Object.freeze(["name", "assignee"]);
+const trimmed = (field, value) => (TRIMMED.includes(field) ? value.replace(/^[\t\n\f\r ]+|[\t\n\f\r ]+$/g, "") : value);
+
+const holding = (drafts, entries) =>
+  Object.freeze({ revision: drafts.revision + 1, entries: Object.freeze(entries.filter(Boolean).map((entry) => Object.freeze(entry))) });
+const changing = (drafts, key, change) => holding(drafts, drafts.entries.map((entry) => (sameField(entry, key) ? change(entry) : entry)));
+const answered = (drafts, batch, settle) =>
+  holding(drafts, drafts.entries.map((entry) => (entry.phase === "sending" && batch.some((sent) => sameField(sent, entry)) ? settle(entry) : entry)));
+const restored = (entry) => (entry.version === undefined ? null : { ...entry, phase: "saved", next: entry.seen });
+
+function partnered(drafts, key) {
+  const partner = { kind: key.kind, id: key.id, field: PAIRED[key.field] };
+  if (Drafts.find(drafts, partner)?.phase !== "failed") return drafts;
+  return changing(drafts, partner, (entry) => ({ ...entry, phase: "queued", fault: "" }));
+}
+
+export const Drafts = Object.freeze({
+  initial: Object.freeze({ revision: 0, entries: Object.freeze([]) }),
+  find: (drafts, key) => drafts.entries.find((entry) => sameField(entry, key)),
+  value: (entry) => (entry.phase === "incomplete" ? "" : newest(entry)),
+  pending: (drafts) => drafts.entries.some((entry) => ["editing", "queued", "sending"].includes(entry.phase)),
+  typed(drafts, key, shown, value) {
+    if (!Drafts.find(drafts, key)) {
+      if (value === shown) return drafts;
+      return holding(drafts, [...drafts.entries, { kind: key.kind, id: key.id, field: key.field, seen: shown, next: value, phase: "editing" }]);
+    }
+    return changing(drafts, key, (entry) => {
+      if (entry.phase === "sending") return { ...entry, follow: value === entry.next ? null : Object.freeze({ next: value, committed: false }) };
+      if (entry.phase === "clash") return { ...entry, next: value };
+      if (entry.phase === "saved") return value === entry.next ? entry : { ...entry, seen: entry.next, next: value, phase: "editing" };
+      return { ...entry, next: value, phase: "editing", fault: "" };
+    });
+  },
+  noted: (drafts, key, reason) => changing(drafts, key, (entry) => ({ ...entry, reason })),
+  spoiled(drafts, key, shown) {
+    const found = Drafts.find(drafts, key);
+    if (!found) return holding(drafts, [...drafts.entries, { kind: key.kind, id: key.id, field: key.field, seen: shown, next: shown, phase: "incomplete" }]);
+    if (found.phase === "incomplete" || found.phase === "clash" || found.follow?.incomplete) return drafts;
+    return changing(drafts, key, (entry) => {
+      if (entry.phase === "sending") return { ...entry, follow: Object.freeze({ next: entry.next, committed: false, incomplete: true }) };
+      if (entry.phase === "saved") return { ...entry, seen: entry.next, phase: "incomplete" };
+      return { ...entry, phase: "incomplete", fault: "" };
+    });
+  },
+  committed(drafts, key) {
+    const found = Drafts.find(drafts, key);
+    if (found?.phase === "sending" && found.follow && !found.follow.committed && !found.follow.incomplete) {
+      return changing(drafts, key, (entry) => {
+        const next = trimmed(entry.field, entry.follow.next);
+        return { ...entry, follow: next === entry.next ? null : Object.freeze({ next, committed: true }) };
+      });
+    }
+    if (found?.phase !== "editing") return drafts;
+    const next = trimmed(found.field, found.next);
+    if (next === found.seen) return changing(drafts, key, restored);
+    return partnered(changing(drafts, key, (entry) => ({ ...entry, next, phase: "queued" })), key);
+  },
+  committedAll: (drafts) => drafts.entries.filter((entry) => entry.field !== "status").reduce((found, entry) => Drafts.committed(found, entry), drafts),
+  next(drafts) {
+    const first = drafts.entries.find((entry) => entry.phase === "queued");
+    if (!first) return null;
+    if (first.field === "status") return Object.freeze([first]);
+    return Object.freeze(drafts.entries.filter((entry) => entry.phase === "queued" && entry.field !== "status" && sameTarget(entry, first)));
+  },
+  sent: (drafts, batch) => holding(drafts, drafts.entries.map((entry) =>
+    (entry.phase === "queued" && batch.some((one) => sameField(one, entry)) ? { ...entry, phase: "sending", follow: null } : entry))),
+  saved: (drafts, batch, version) => answered(drafts, batch, ({ follow, ...entry }) => {
+    if (!follow) return { ...entry, phase: "saved", version };
+    if (follow.incomplete) return { ...entry, seen: entry.next, version, phase: "incomplete" };
+    return { ...entry, seen: entry.next, next: follow.next, version, phase: follow.committed ? "queued" : "editing" };
+  }),
+  failed: (drafts, batch, fault) => answered(drafts, batch, ({ follow, ...entry }) => {
+    if (!follow) return { ...entry, phase: "failed", fault };
+    if (follow.incomplete) return { ...entry, phase: "incomplete" };
+    const again = { ...entry, next: follow.next };
+    if (!follow.committed) return { ...again, phase: "editing" };
+    return follow.next === entry.seen ? restored(again) : { ...again, phase: "queued" };
+  }),
+  clashed(drafts, batch, current, fault) {
+    const changed = batch.some((one) => current[one.field] !== one.seen || Drafts.find(drafts, one)?.follow?.committed);
+    return answered(drafts, batch, ({ follow, ...entry }) => {
+      if (follow?.incomplete) return { ...entry, phase: "incomplete" };
+      const next = follow ? follow.next : entry.next;
+      if (next === current[entry.field] || next === entry.seen) return null;
+      if (current[entry.field] !== entry.seen) return { ...entry, next, phase: "clash" };
+      if (follow && !follow.committed) return { ...entry, next, phase: "editing" };
+      return changed ? { ...entry, next, phase: "queued" } : { ...entry, next, phase: "failed", fault };
+    });
+  },
+  retried(drafts, key) {
+    if (Drafts.find(drafts, key)?.phase !== "failed") return drafts;
+    return partnered(changing(drafts, key, (entry) => ({ ...entry, phase: "queued", fault: "" })), key);
+  },
+  reverted: (drafts, key) => changing(drafts, key, (entry) => {
+    if (entry.phase === "sending") return { ...entry, follow: null };
+    return entry.phase === "clash" ? null : restored(entry);
+  }),
+  overwritten(drafts, key, current) {
+    if (Drafts.find(drafts, key)?.phase !== "clash") return drafts;
+    return partnered(changing(drafts, key, ({ version, ...entry }) => {
+      const next = trimmed(entry.field, entry.next);
+      return next === current ? null : { ...entry, seen: current, next, phase: "queued" };
+    }), key);
+  },
+  dating: (drafts, id, version) => drafts.entries.filter((entry) => entry.kind === "epic" && entry.id === id && (entry.field === "start" || entry.field === "due")
+    && (entry.phase === "queued" || entry.phase === "sending" || (entry.phase === "saved" && version < entry.version))),
+  stuck: (drafts, target) => [...new Map(drafts.entries.filter((entry) => (entry.phase === "failed" || entry.phase === "clash") && !sameTarget(entry, target))
+    .map((entry) => [`${entry.kind}:${entry.id}`, Object.freeze({ kind: entry.kind, id: entry.id })])).values()],
+  seenFor(drafts, id, field, planned, origin, seen) {
+    const phase = Drafts.find(drafts, { kind: "epic", id, field })?.phase;
+    if (phase === "clash") return null;
+    if (phase !== "failed" && phase !== "incomplete") return seen;
+    return planned === origin || planned === seen ? planned : null;
+  },
+  halted(drafts, fault) {
+    const unsent = (entry) => entry.phase === "editing" || entry.phase === "queued";
+    if (!drafts.entries.some(unsent)) return drafts;
+    return holding(drafts, drafts.entries.map((entry) => (unsent(entry) ? { ...entry, phase: "failed", fault } : entry)));
+  },
+  loaded(drafts, version, exists) {
+    const kept = drafts.entries.filter((entry) => entry.phase === "sending" || (exists(entry) && !(entry.phase === "saved" && !(version < entry.version))));
+    return kept.length === drafts.entries.length ? drafts : holding(drafts, kept);
+  },
+});
+"##

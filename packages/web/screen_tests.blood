@@ -38,6 +38,7 @@ function matchesOne(node, selector) {
   return parts.every((part) => {
     if (part.startsWith(".")) return node.classList.contains(part.slice(1));
     if (part.startsWith("#")) return node.id === part.slice(1);
+    if (part === ":modal") return Boolean(node.modal);
     if (part.startsWith(":")) return true;
     if (part.startsWith("[")) {
       const [, name, op, value] = part.match(/^\[([\w-]+)(?:(\^?=)"?([^"\]]*)"?)?\]$/);
@@ -69,6 +70,7 @@ class Element {
   set textContent(text) { this.replaceChildren(...(text ? [String(text)] : [])); }
   get elements() { return this.children.filter((child) => typeof child !== "string"); }
   get firstElementChild() { return this.elements[0] || null; }
+  get nextElementSibling() { const all = this.parentElement?.elements || []; return all[all.indexOf(this) + 1] || null; }
   get previousElementSibling() { const all = this.parentElement?.elements || []; return all[all.indexOf(this) - 1] || null; }
   get isConnected() { return this === document.body || Boolean(this.parentElement?.isConnected); }
   setAttribute(name, value) { this.attributes[name] = String(value); if (name === "id") this.id = String(value); }
@@ -77,13 +79,19 @@ class Element {
   toggleAttribute(name, on) { if (on) this.attributes[name] = ""; else delete this.attributes[name]; }
   addEventListener(name, listener) { (this.listeners[name] ||= []).push(listener); }
   fire(name, event = {}) {
-    for (const listener of this.listeners[name] || []) listener({ preventDefault() {}, stopPropagation() {}, target: this, currentTarget: this, ...event });
+    const sent = { defaultPrevented: false, preventDefault() { sent.defaultPrevented = true; }, stopPropagation() {}, target: this, currentTarget: this, ...event };
+    for (const listener of this.listeners[name] || []) listener(sent);
   }
   append(...children) {
     for (const child of children) {
       if (typeof child !== "string") { child.remove(); child.parentElement = this; }
       this.children.push(child);
     }
+  }
+  insertBefore(node, next) {
+    node.remove();
+    node.parentElement = this;
+    this.children.splice(next ? this.children.indexOf(next) : this.children.length, 0, node);
   }
   replaceChildren(...children) {
     for (const child of this.elements) child.parentElement = null;
@@ -128,8 +136,14 @@ class Element {
   scrollIntoView() {}
   scrollBy() {}
   setSelectionRange() {}
-  showModal() { this.open = true; }
-  close() { this.open = false; }
+  show() { this.open = true; this.modal = false; }
+  showModal() { this.open = true; this.modal = true; }
+  close() {
+    if (!this.open) return;
+    this.open = false;
+    this.modal = false;
+    queueMicrotask(() => this.fire("close"));
+  }
   requestSubmit() { this.fire("submit"); }
 }
 
@@ -280,7 +294,7 @@ globalThis.fetch = async (url, options) => {
     server.loads.push(path);
     const id = new URLSearchParams(path.split("?")[1]).get("conversation") || "main";
     if (server.failing === id) return respond(503, { code: "store-busy", error: "読み取れません" });
-    if (!chatOnServer(id)) return respond(404, { code: "conversation-not-found", error: "指定されたチャットが見つかりません" });
+    if (!chatOnServer(id)) return respond(404, { code: "conversation-not-found", error: "指定された会話が見つかりません" });
     const snapshot = workspace(id);
     if (server.holding) await new Promise((release) => server.held.push(release));
     return respond(200, snapshot);
@@ -537,7 +551,8 @@ const THEMES = {
 const EPIC_NAMES = { "online-extension": "貸出の延長をオンラインで受け付ける", "new-system": "図書館システムを入れ替える", "self-loan": "自動貸出機を使い始める" };
 const planned = (id, name, epic, extra = {}) => ({
   id, name, status: "not-started", disclosure: "listed", assignee: "", priority: "", rank: 0, epic: epic ? { id: epic, name: EPIC_NAMES[epic] } : null, span: span("unscheduled"),
-  description: "", done_on: "", reason: "", start: "", due: "", theme: null, milestone: null, basis: [], predecessors: [], successors: [], touches: [], history: [], attentions: [], moves: [], ...extra,
+  description: "", done_on: "", reason: "", start: "", due: "", theme: null, milestone: null, basis: [], predecessors: [], successors: [], touches: [], history: [], attentions: [], moves: [],
+  sprint: "", own_milestone: "", ...extra,
 });
 const epicOf = (id, name, extra = {}) => ({
   id, name, theme: null, standing: "no-tasks", done: 0, total: 0, tasks: [], span: span("unscheduled"), containment: "within", aim: "", milestone: null, basis: [], attentions: [], touches: [],
@@ -701,6 +716,40 @@ const withSpan = (id, from, to, version = 2) => {
 const LIBRARY_SYSTEM = ["2027-01-04", "2027-04-02"];
 const panelItem = (id) => byKey("unset:" + id)?.closest("li");
 const title = () => $("title").textContent;
+const detail = () => stage().querySelector(".plan-detail");
+const shownDetail = () => Boolean(detail()?.open);
+const detailName = () => (shownDetail() ? detail().querySelector(".item-title").value : "");
+const fieldKey = (kind, name, id) => `field:${kind}:${name}:${id}`;
+const valueOf = (key) => byKey(key)?.value;
+const fill = async (key, value) => {
+  const field = byKey(key);
+  field.value = value;
+  field.fire("input");
+  field.fire("change");
+  await flush();
+};
+const faults = () => detail().querySelectorAll('[role="alert"]').map((node) => node.textContent).join("/");
+const escape = (extra) => onDocument("keydown", { key: "Escape", ...extra });
+const answer = (route, ...found) => { server.answers[route] = found; };
+const accepted = (version) => ({ status: 200, data: { version } });
+const clash = () => refusedWith(409, "edit-clash", "ほかの変更と重なりました");
+const revise = (version, change) => {
+  server.plan = { ...structuredClone(server.plan), version };
+  change(server.plan);
+};
+const epicIn = (plan, id) => plan.epics.find((epic) => epic.id === id);
+const clickOn = async (node) => {
+  for (let at = node; at; at = at.parentElement) at.fire("click", { target: node });
+  await flush();
+};
+const clickBar = async (node, x, extra) => {
+  grab(node, x, extra);
+  await letGo(extra);
+  await clickOn(node);
+};
+const taskIn = (plan, id) => plan.tasks.find((task) => task.id === id);
+const bodies = (route) => JSON.stringify(posted(route));
+const optionValues = (key) => byKey(key).querySelectorAll("option").map((option) => option.value).join();
 
 const scenarios = {
   async roadmapOutline() {
@@ -737,7 +786,7 @@ const scenarios = {
     await press("expand:new-system");
     check("a cancelled task has no row", !byKey("task:prototype-reading-record"));
     await press("unset:branch-pickup");
-    check("the name beside the timeline opens the detail", $("title").textContent === "分館での受け取りを使いやすくする" && !pane());
+    check("the name beside the timeline opens the panel", title() === "ロードマップ" && Boolean(pane()) && detailName() === "分館での受け取りを使いやすくする");
   },
   async roadmapToggles() {
     await openRoadmap();
@@ -886,7 +935,11 @@ const scenarios = {
     pane().scrollTop = 40;
     $("main").scrollTop = 15;
     await press("task:simulate-extension");
-    check("the name opens the detail of the task", $("title").textContent === "延長の3案を過去の予約記録で試算する" && !pane());
+    check("the name opens the panel of the task", title() === "ロードマップ" && detailName() === "延長の3案を過去の予約記録で試算する");
+    await press("detail-close");
+    await press("notice-list");
+    await press("notice:0");
+    check("a notice opens the detail screen", title() === "延長の受付の画面を用意する" && !pane() && !shownDetail());
     await press("back");
     check("the opened epic, the switch and the word stay", expanded() === "true" && !byKey("task:count-refusals") && pressed("unfinished-only") === "true" && byKey("narrow-text").value === "延長");
     check("the scroll positions come back", pane().scrollLeft === 120 && pane().scrollTop === 40 && $("main").scrollTop === 15);
@@ -899,7 +952,7 @@ const scenarios = {
     check("the reload applies the new data", byKey("task:simulate-extension").textContent === "延長の3案を試算し直す");
     check("the reload keeps the opened epic and the scroll", expanded() === "true" && pane().scrollLeft === 200 && pane().scrollTop === 60);
     await press("task-bar:simulate-extension");
-    check("the bar of a task opens its detail", $("title").textContent === "延長の3案を試算し直す");
+    check("the bar of a task opens its panel", title() === "ロードマップ" && detailName() === "延長の3案を試算し直す");
   },
   async roadmapUndated() {
     await openRoadmap();
@@ -1068,7 +1121,7 @@ const scenarios = {
     documentListeners.fire("pointerup", pointer(0));
     byKey("unset:branch-pickup").fire("click");
     await flush();
-    check("the click right after a drag is ignored", title() === "ロードマップ" && Boolean(pane()));
+    check("the click right after a drag is ignored", title() === "ロードマップ" && Boolean(pane()) && !shownDetail());
     check("a drop outside the timeline sends nothing", !edits().length);
     grabItem("branch-pickup", 3000);
     moveTo(xOf("2027-02-01"), { clientY: 550 });
@@ -1090,7 +1143,7 @@ const scenarios = {
     await new Promise((done) => setTimeout(done, 10));
     byKey("unset:phone-review").fire("click");
     await flush();
-    check("a later click opens the detail", title() === "電話での予約受付を見直す");
+    check("a later click opens the panel", detailName() === "電話での予約受付を見直す");
   },
   async roadmapDraw() {
     holdFrames();
@@ -1166,7 +1219,7 @@ const scenarios = {
     await arrow(epicBar("new-system"), "Right", alt);
     epicBar("new-system").fire("keydown", { key: "Enter" });
     await flush();
-    check("Enter on a bar saves and opens the detail", title() === "図書館システムを入れ替える" && edits().length === 8);
+    check("Enter on a bar saves and opens the panel", detailName() === "図書館システムを入れ替える" && edits().length === 8);
     const plan = libraryPlan();
     server.plan = { ...plan, version: 2, epics: plan.epics.map((epic) => (epic.id === "phone-review" ? { ...epic, span: span("due-only", "", "2127-03-01", "derived") } : epic)) };
     await emit("applied");
@@ -1278,7 +1331,7 @@ const scenarios = {
     }
     byKey("unset:branch-pickup").fire("click");
     await flush();
-    check("a tap opens the detail", title() === "分館での受け取りを使いやすくする");
+    check("a tap opens the panel", detailName() === "分館での受け取りを使いやすくする");
   },
   async roadmapShortBar() {
     holdFrames();
@@ -1376,12 +1429,12 @@ const scenarios = {
     await openRoadmap();
     epicBar("new-system").focus();
     await arrow(epicBar("new-system"), "Right", { altKey: true });
-    server.answers["/api/conversations"] = [refusedWith(422, "refused", "チャットを作成できません")];
+    server.answers["/api/conversations"] = [refusedWith(422, "refused", "会話を作成できません")];
     await press("section:talk");
     await press("side:create");
-    check("the other operation shows its error", alerted() === "チャットを作成できません" && !edits().length);
+    check("the other operation shows its error", alerted() === "会話を作成できません" && !edits().length);
     await rested();
-    check("the save of a period keeps the error of another operation", edits().length === 1 && alerted() === "チャットを作成できません");
+    check("the save of a period keeps the error of another operation", edits().length === 1 && alerted() === "会話を作成できません");
   },
   async roadmapPressRepaint() {
     holdFrames();
@@ -1462,7 +1515,7 @@ const scenarios = {
   },
   async roadmapEmpty() {
     await openRoadmap();
-    check("an empty plan says so", stageText() === "計画はありません。チャットで追加できます。" && !byKey("narrow-text") && !pane());
+    check("an empty plan says so", stageText() === "計画はありません。会話で追加できます。" && !byKey("narrow-text") && !pane());
   },
   async prefixed() {
     await press("toggle");
@@ -1638,7 +1691,7 @@ const scenarios = {
     check("a lost question leaves the screen", !shown().includes("どちらを優先しますか"));
   },
   async reasons() {
-    for (const [code, reason] of [["busy", "別のチャットが応答しています"], ["question-changed", "回答先の論点が変わったため、送信していません"]]) {
+    for (const [code, reason] of [["busy", "別の会話が応答しています"], ["question-changed", "回答先の論点が変わったため、送信していません"]]) {
       server.answers["/api/messages"] = [refusedWith(409, code, reason)];
       await type("発言");
       await submit();
@@ -1751,7 +1804,7 @@ const scenarios = {
   emptiedReview: () => emptiedList("review"),
   emptiedFooter: () => emptiedList("footer"),
   async typedToChat() {
-    server.asked = chatAsked("r1", "チャットの論点ですか");
+    server.asked = chatAsked("r1", "会話の論点ですか");
     await emit("applied");
     await type("自由な回答");
     await submit();
@@ -1759,7 +1812,7 @@ const scenarios = {
     check("the composer and the choices answer the shown question", sent() === '["r1","r1"]');
   },
   async typedToOutside() {
-    server.asked = chatAsked("r1", "チャットの論点ですか");
+    server.asked = chatAsked("r1", "会話の論点ですか");
     await offer(question("q1", "外部の論点ですか"));
     await type("外部への回答");
     await submit();
@@ -1782,7 +1835,7 @@ const scenarios = {
     check("an utterance on the empty screen answers nothing", sent() === '[""]');
   },
   async typedAway() {
-    server.asked = chatAsked("r1", "チャットの論点ですか");
+    server.asked = chatAsked("r1", "会話の論点ですか");
     await emit("applied");
     await goTo("talk", "history");
     await type("図を見ながらの発言");
@@ -1975,7 +2028,7 @@ const scenarios = {
     check("the question that arrived behind the list stays", shown().includes("一覧の間に届いた論点ですか"));
   },
   async resentToSame() {
-    server.asked = chatAsked("r1", "チャットの論点ですか");
+    server.asked = chatAsked("r1", "会話の論点ですか");
     await emit("applied");
     server.answers["/api/messages"] = [refusedWith(503, "store-busy", "保存できません")];
     await type("回答");
@@ -1992,7 +2045,7 @@ const scenarios = {
     check("the later question stays", shown().includes("次の論点ですか"));
   },
   async editedToSame() {
-    server.asked = chatAsked("r1", "チャットの論点ですか");
+    server.asked = chatAsked("r1", "会話の論点ですか");
     await emit("applied");
     server.answers["/api/messages"] = [refusedWith(503, "store-busy", "保存できません")];
     await type("回答");
@@ -2036,9 +2089,9 @@ const scenarios = {
   },
   async refusedResend() {
     await sendOffline();
-    server.answers["/api/messages"] = [refusedWith(409, "busy", "別のチャットが応答しています")];
+    server.answers["/api/messages"] = [refusedWith(409, "busy", "別の会話が応答しています")];
     await press("unsent-resend");
-    check("the refusal shows", panel().includes("別のチャットが応答しています"));
+    check("the refusal shows", panel().includes("別の会話が応答しています"));
     server.conversation = [person("p1", "届いたか分からない発言")];
     await emit("applied");
     check("the first send is still checked", panel() === "");
@@ -2110,15 +2163,15 @@ const scenarios = {
   async chatEvents() {
     addChat({ busy: true });
     await choose("b");
-    await emit("text", { conversation: "main", reply: 1, seq: 1, fragment: "別のチャットの断片" });
-    await emit("restated", { conversation: "main", reply: 1, seq: 2, fragment: "別のチャットの書き直し" });
-    await emit("asked", { ...question("", "別のチャットの論点ですか"), said: undefined, posed: undefined, conversation: "main" });
-    check("another chat's reply is ignored", !talk().includes("別のチャットの") && !shown().includes("別のチャットの"));
+    await emit("text", { conversation: "main", reply: 1, seq: 1, fragment: "別の会話の断片" });
+    await emit("restated", { conversation: "main", reply: 1, seq: 2, fragment: "別の会話の書き直し" });
+    await emit("asked", { ...question("", "別の会話の論点ですか"), said: undefined, posed: undefined, conversation: "main" });
+    check("another chat's reply is ignored", !talk().includes("別の会話の") && !shown().includes("別の会話の"));
     server.views.length = 0;
     await emit("shown", { conversation: "main", query: "view=system-context" });
     check("another chat's figure is ignored", $("screen").hidden && !server.views.length);
-    await emit("text", { conversation: "b", reply: 2, seq: 1, fragment: "このチャットの断片" });
-    check("the opened chat's reply shows", talk().includes("このチャットの断片"));
+    await emit("text", { conversation: "b", reply: 2, seq: 1, fragment: "この会話の断片" });
+    check("the opened chat's reply shows", talk().includes("この会話の断片"));
   },
   async chatDelivery() {
     addChat();
@@ -2493,7 +2546,7 @@ const scenarios = {
     await press("choice:0");
     const decided = gate();
     server.answers["/api/decide"] = [{ status: 200, data: {}, wait: decided.wait }];
-    server.answers["/api/messages"] = [refusedWith(409, "busy", "別のチャットで応答を生成中です")];
+    server.answers["/api/messages"] = [refusedWith(409, "busy", "別の会話で応答を生成中です")];
     await press("confirm-decide");
     await choose("b");
     decided.open();
@@ -2565,7 +2618,7 @@ const scenarios = {
   },
   interruptedAgain: leaveInterrupted,
   async interruptedLost() {
-    check("an unrecorded utterance shows as unsent", panel().includes("結果の分からない発言") && panel().includes("チャットの記録で確認できませんでした"));
+    check("an unrecorded utterance shows as unsent", panel().includes("結果の分からない発言") && panel().includes("会話の記録で確認できませんでした"));
     check("it is not sent again by itself", posted().length === 0);
     check("it can be sent again", byKey("unsent-resend")?.disabled === false);
     server.conversation = [person("p1", "結果の分からない発言")];
@@ -2584,7 +2637,7 @@ const scenarios = {
     check("a missing chat falls back to the first chat", server.loads.at(-1) === "/api/workspace?conversation=main" && openedChat() === "main");
     check("the draft of the missing chat is discarded", composed() === "" && !stored.get("maat.chats:p1").includes("gone"));
     await choose("unknown");
-    check("opening a missing chat returns to the first chat", openedChat() === "main" && alerted() === "指定されたチャットが見つかりません");
+    check("opening a missing chat returns to the first chat", openedChat() === "main" && alerted() === "指定された会話が見つかりません");
   },
   async sideSections() {
     const chosen = () => ["talk", "plan", "info"].filter((id) => byKey("section:" + id).getAttribute("aria-pressed") === "true").join();
@@ -2650,8 +2703,8 @@ const scenarios = {
     check("a question equal to the title is not repeated", rowText("same").split("同じ文ですか").length === 2);
     check("an answered question is not shown", !rowText("done").includes("回答済みの論点ですか"));
     check("an answering chat says so without its question", rowText("b").includes("応答中") && !rowText("b").includes("応答中の論点ですか"));
-    check("a chat without a title is named", rowText("old").includes("題名のないチャット"));
-    check("an unreadable chat shows the reason", rowText("lost").includes("このチャットの記録を読み取れません。turns.jsonl が壊れています"));
+    check("a chat without a title is named", rowText("old").includes("題名のない会話"));
+    check("an unreadable chat shows the reason", rowText("lost").includes("この会話の記録を読み取れません。turns.jsonl が壊れています"));
     const time = byKey("chat:b").querySelector("time");
     check("the time of today is machine readable", /^\d{4}-\d\d-\d\dT/.test(time.getAttribute("datetime")) && /^\d\d:\d\d$/.test(time.textContent));
     check("an older chat shows its date", byKey("chat:old").querySelector("time").textContent.includes("1970/1/1"));
@@ -2748,12 +2801,12 @@ const scenarios = {
     saving.open();
     await flush();
     check("the reason shows beside the field", $("chat-list").textContent.includes("題名は 60 文字以内で入力してください") && titleField("b").value === "長い題名");
-    server.answers["/api/conversations/title"] = [refusedWith(404, "conversation-not-found", "指定されたチャットが見つかりません")];
+    server.answers["/api/conversations/title"] = [refusedWith(404, "conversation-not-found", "指定された会話が見つかりません")];
     server.listing = [chatRow("main")];
     await keyIn(titleField("b"), "Enter");
     await emit("applied");
     await settled();
-    check("a missing chat keeps the text and the reason", titleField("b")?.value === "長い題名" && $("chat-list").textContent.includes("指定されたチャットが見つかりません"));
+    check("a missing chat keeps the text and the reason", titleField("b")?.value === "長い題名" && $("chat-list").textContent.includes("指定された会話が見つかりません"));
     await keyIn(titleField("b"), "Escape");
     check("Escape cancels", !titleField("b") && renamed().length === 2);
     server.listing = [chatRow("main"), chatRow("b")];
@@ -2803,7 +2856,7 @@ const scenarios = {
   },
   async listHold() {
     addChat({ asked: chatAsked("rb", "b の論点ですか") });
-    server.held_reason = "別のチャットで応答を生成中です。完了してから送信してください";
+    server.held_reason = "別の会話で応答を生成中です。完了してから送信してください";
     server.answering = "b";
     server.listing = [chatRow("main"), chatRow("b", { title: "返却の期限", activity: "answering" })];
     await emit("started", { conversation: "b" });
@@ -2907,7 +2960,7 @@ const scenarios = {
   },
   async missedDone() {
     addChat();
-    server.held_reason = "別のチャットで応答を生成中です";
+    server.held_reason = "別の会話で応答を生成中です";
     server.answering = "b";
     await openList(chatRow("main"), chatRow("b", { activity: "answering" }));
     await emit("started", { conversation: "b" });
@@ -3118,12 +3171,12 @@ const scenarios = {
     check("another question shows after a reload", shown().includes("別の論点ですか"));
   },
   async uncovering() {
-    server.asked = unposed(question("", "チャットの論点ですか"));
+    server.asked = unposed(question("", "会話の論点ですか"));
     await emit("applied");
     check("the chat's question has no closing", !byKey("close-outside"));
     await offer(question("q1", "外部の論点ですか"));
     await press("close-outside");
-    check("the hidden question of the chat shows", shown().includes("チャットの論点ですか") && !shown().includes("外部の論点ですか"));
+    check("the hidden question of the chat shows", shown().includes("会話の論点ですか") && !shown().includes("外部の論点ですか"));
     check("its choices can be chosen", byKey("choice:0")?.disabled === false);
     server.drafts = [draft];
     server.asked = unposed(question("", "決定案を確認しますか", reviewing));
@@ -3155,6 +3208,614 @@ const scenarios = {
     server.broken = { code: "restart", error: "maat を再起動してください" };
     await emit("applied");
     check("closing is stopped", byKey("close-outside")?.disabled === true);
+  },
+  async panelOpen() {
+    await openRoadmap();
+    check("no panel is shown at first", !shownDetail());
+    await press("epic:new-system");
+    check("the name of an epic opens the panel beside the roadmap", title() === "ロードマップ" && Boolean(pane()) && detailName() === EPIC_NAMES["new-system"]);
+    check("the panel says what it shows", detail().getAttribute("aria-label") === "エピックの詳細");
+    check("the close button takes the focus", document.activeElement === byKey("detail-close"));
+    check("the selected epic is marked", byKey("epic:new-system").getAttribute("aria-current") === "true" && epicBar("new-system").getAttribute("aria-current") === "true" && epicBar("new-system").classList.contains("selected") && rowOf("epic:new-system").classList.contains("selected"));
+    await press("detail-close");
+    check("closing returns the focus to the name", !shownDetail() && document.activeElement === byKey("epic:new-system") && !byKey("epic:new-system").getAttribute("aria-current"));
+    epicBar("new-system").fire("keydown", { key: "Enter" });
+    await flush();
+    await press("detail-close");
+    check("Enter on the bar of an epic returns to the bar", document.activeElement === epicBar("new-system"));
+    await press("expand:online-extension");
+    for (const key of ["task:simulate-extension", "task-bar:simulate-extension", "unset:branch-pickup"]) {
+      await press(key);
+      check(key + " opens the panel", shownDetail());
+      await press("detail-close");
+      check(key + " takes the focus back", !shownDetail() && document.activeElement === byKey(key));
+    }
+  },
+  async panelMove() {
+    await openRoadmap();
+    await press("epic:online-extension");
+    detail().scrollTop = 80;
+    await press("detail-member:extension-screen");
+    check("a task of the epic opens in the same panel from its top", detailName() === "延長の受付の画面を用意する" && detail().scrollTop === 0 && document.activeElement === byKey("detail-close"));
+    await press("detail-epic:online-extension");
+    check("the epic of the task opens in the same panel", detailName() === EPIC_NAMES["online-extension"]);
+    await press("detail-member:extension-screen");
+    await press("detail-close");
+    check("the focus returns to what opened the panel first", document.activeElement === byKey("epic:online-extension"));
+    await press("expand:online-extension");
+    await press("task:extension-screen");
+    await press("expand:online-extension");
+    await press("detail-close");
+    check("the main area takes the focus when the opener is gone", document.activeElement === $("main"));
+    await press("epic:new-system");
+    await goTo("plan", "tasks");
+    check("another screen has no panel", title() === "タスク一覧" && !shownDetail());
+    await openRoadmap();
+    check("the panel is open again on return", detailName() === EPIC_NAMES["new-system"]);
+    revise(2, (plan) => { plan.epics = plan.epics.filter((epic) => epic.id !== "new-system"); });
+    await emit("applied");
+    check("the panel closes when its item leaves the plan", !shownDetail());
+  },
+  async panelEscape() {
+    await openRoadmap();
+    await press("epic:new-system");
+    await press("project");
+    await escape();
+    check("Escape closes the menu before the panel", !byKey("charter") && shownDetail());
+    await escape({ isComposing: true });
+    check("Escape while composing keeps the panel", shownDetail());
+    pane().getBoundingClientRect = boundedTimeline;
+    grab(epicBar("new-system"), 500);
+    moveTo(563);
+    await escape();
+    check("Escape cancels a drag before the panel", !tip() && shownDetail());
+    await letGo();
+    const name = byKey(fieldKey("epic", "name", "new-system"));
+    name.value = "図書館システムを更新する";
+    name.fire("input");
+    await escape();
+    check("Escape closes the panel", !shownDetail());
+    check("what was typed is saved before closing", bodies("/api/epic/edit") === JSON.stringify([{ version: 1, id: "new-system", name: { seen: EPIC_NAMES["new-system"], next: "図書館システムを更新する" } }]));
+  },
+  async panelScroll() {
+    await openRoadmap();
+    await press("expand:online-extension");
+    pane().scrollLeft = 120;
+    pane().scrollTop = 40;
+    $("main").scrollTop = 15;
+    const kept = () => pane().scrollLeft === 120 && pane().scrollTop === 40 && $("main").scrollTop === 15;
+    await press("task:simulate-extension");
+    check("opening the panel keeps the scroll of the roadmap", kept());
+    detail().scrollTop = 50;
+    answer("/api/task/edit", accepted(2));
+    await fill(fieldKey("task", "assignee", "simulate-extension"), "司書");
+    check("typing in the panel keeps both scroll positions", kept() && detail().scrollTop === 50);
+    await press("detail-close");
+    check("closing the panel keeps the scroll of the roadmap", kept());
+  },
+  async panelUndated() {
+    await openRoadmap();
+    await press("epic:branch-pickup");
+    const start = fieldKey("epic", "start", "branch-pickup");
+    const due = fieldKey("epic", "due", "branch-pickup");
+    check("a plan without dates offers empty dates and nothing to release", valueOf(start) === "" && valueOf(due) === "" && !byKey("detail-unplan") && detail().textContent.includes("未定"));
+    answer("/api/epic/edit", accepted(2), accepted(3));
+    await fill(start, "2027-03-01");
+    check("a date is saved as it is chosen", bodies("/api/epic/edit") === JSON.stringify([{ version: 1, id: "branch-pickup", start: { seen: "", next: "2027-03-01" } }]));
+    check("the saved date is shown until the plan catches up", valueOf(start) === "2027-03-01");
+    revise(2, (plan) => Object.assign(epicIn(plan, "branch-pickup"), { planned_start: "2027-03-01", span: span("start-only", "2027-03-01") }));
+    await emit("applied");
+    check("the reloaded plan keeps the date", valueOf(start) === "2027-03-01" && Boolean(byKey("detail-unplan")));
+    await fill(due, "2027-03-31");
+    check("the other date is sent alone", JSON.stringify(posted("/api/epic/edit")[1]) === JSON.stringify({ version: 1, id: "branch-pickup", due: { seen: "", next: "2027-03-31" } }));
+  },
+  async panelUnplan() {
+    await openRoadmap();
+    answer("/api/epic/edit", accepted(2), accepted(3));
+    epicBar("new-system").focus();
+    await arrow(epicBar("new-system"), "Right", { altKey: true });
+    revise(2, (plan) => Object.assign(epicIn(plan, "new-system"), { planned_start: "2027-01-05", planned_due: "2027-04-03", span: both("2027-01-05", "2027-04-03") }));
+    await press("epic:new-system");
+    check("the panel shows a period that is not saved yet", valueOf(fieldKey("epic", "start", "new-system")) === "2027-01-05");
+    await press("detail-unplan");
+    check("the release waits for the period being saved", !edits().length);
+    await rested();
+    await settled();
+    check("the period is saved before it is released in one request", edits().length === 2 && sentEdit(1) === edit("new-system", ["2027-01-05", "2027-04-03"], ["", ""]));
+  },
+  async panelTask() {
+    await openRoadmap();
+    await press("expand:online-extension");
+    await press("task:extension-notice");
+    const sprintOfDone = fieldKey("task", "sprint", "extension-notice");
+    check("a task of a completed sprint names it and cannot move", byKey(sprintOfDone).disabled && byKey(sprintOfDone).value === "s1" && byKey(sprintOfDone).textContent.includes("スプリント 1"));
+    await press("task:summarize-first-quarter");
+    check("the panel says it shows a task", detail().getAttribute("aria-label") === "タスクの詳細");
+    const key = (name) => fieldKey("task", name, "summarize-first-quarter");
+    check("a completed sprint is not offered", optionValues(key("sprint")) === ",s2");
+    const chosen = [["priority", "high"], ["sprint", "s2"], ["epic", "self-loan"], ["assignee", "司書"], ["start", "2027-04-01"], ["due", "2027-04-30"], ["milestone", "first-review"], ["description", "利用状況の表を作る"]];
+    for (const [name, value] of chosen) await fill(key(name), value);
+    const name = byKey(key("name"));
+    name.value = "公開後の利用状況をまとめる";
+    name.fire("input");
+    name.fire("keydown", { key: "Enter" });
+    await flush();
+    const before = { priority: "", sprint: "", epic: "", assignee: "", start: "", due: "", milestone: "", description: "", name: "公開から3か月の利用状況をまとめる" };
+    const expected = [...chosen, ["name", "公開後の利用状況をまとめる"]].map(([field, next]) => ({ version: 1, id: "summarize-first-quarter", [field]: { seen: before[field], next } }));
+    check("each field is sent with what was seen", bodies("/api/task/edit") === JSON.stringify(expected));
+    const assignee = byKey(key("assignee"));
+    assignee.value = "窓口担当";
+    assignee.fire("input");
+    assignee.fire("blur");
+    await flush();
+    check("leaving a field saves it", posted("/api/task/edit").length === expected.length + 1);
+  },
+  async panelCancel() {
+    await openRoadmap();
+    await press("expand:online-extension");
+    await press("task:simulate-extension");
+    const status = fieldKey("task", "status", "simulate-extension");
+    const reason = "reason:" + status;
+    check("only the current status and the moves are offered", optionValues(status) === "in-progress,not-started,done,cancelled" && !byKey(reason));
+    await fill(status, "cancelled");
+    check("cancelling asks for the reason before saving", Boolean(byKey(reason)) && document.activeElement === byKey(reason) && !posted("/api/task/status").length);
+    await press("revert:" + status);
+    check("giving up restores the status", valueOf(status) === "in-progress" && !byKey(reason) && !posted("/api/task/status").length);
+    await fill(status, "cancelled");
+    await fill(reason, "案を見直すため");
+    answer("/api/task/status", accepted(2));
+    await press("cancel:" + status);
+    check("the reason is sent with the status", bodies("/api/task/status") === JSON.stringify([{ version: 1, task: "simulate-extension", status: "cancelled", reason: "案を見直すため" }]));
+    check("the reason cannot be typed after sending", !byKey(reason));
+    revise(2, (plan) => Object.assign(taskIn(plan, "simulate-extension"), { status: "cancelled", disclosure: "excluded", reason: "案を見直すため", moves: ["not-started"] }));
+    await emit("applied");
+    check("a cancelled task shows its reason only", !byKey(reason) && detail().textContent.includes("中止の理由案を見直すため"));
+  },
+  async panelClash() {
+    await openRoadmap();
+    await press("epic:new-system");
+    const name = fieldKey("epic", "name", "new-system");
+    answer("/api/epic/edit", clash(), accepted(3));
+    revise(2, (plan) => { epicIn(plan, "new-system").name = "蔵書システムを入れ替える"; });
+    await fill(name, "図書館システムを更新する");
+    check("a clashed value stays beside the saved one", valueOf(name) === "図書館システムを更新する" && faults() === "競合しました。保存済みの値: 蔵書システムを入れ替える" && posted("/api/epic/edit").length === 1);
+    check("the refusal is not repeated at the foot", !alerted());
+    revise(3, (plan) => { epicIn(plan, "new-system").name = "図書館システムを更新する"; });
+    await press("overwrite:" + name);
+    check("the typed value is saved over the shown one", JSON.stringify(posted("/api/epic/edit")[1]) === JSON.stringify({ version: 1, id: "new-system", name: { seen: "蔵書システムを入れ替える", next: "図書館システムを更新する" } }) && !faults());
+    const aim = fieldKey("epic", "aim", "new-system");
+    answer("/api/epic/edit", clash(), clash());
+    await fill(aim, "窓口の待ち時間を減らす");
+    await settled();
+    check("a clash without a changed field is not sent again", posted("/api/epic/edit").length === 3 && Boolean(byKey("retry:" + aim)) && valueOf(aim) === "窓口の待ち時間を減らす");
+    await press("revert:" + aim);
+    check("the saved value comes back", valueOf(aim) === "" && !faults());
+  },
+  async panelRefused() {
+    await openRoadmap();
+    await press("epic:new-system");
+    const start = fieldKey("epic", "start", "new-system");
+    const due = fieldKey("epic", "due", "new-system");
+    const refused = () => refusedWith(422, "refused", "終了日が開始日より前です");
+    answer("/api/epic/edit", refused(), refused(), accepted(2), refused());
+    await fill(due, "2027-01-01");
+    check("a refused value stays with its reason", valueOf(due) === "2027-01-01" && faults() === "終了日が開始日より前です" && !alerted());
+    await press("retry:" + due);
+    check("retrying sends the same change", posted("/api/epic/edit").length === 2 && sentEdit(0) === sentEdit(1));
+    revise(2, (plan) => Object.assign(epicIn(plan, "new-system"), { planned_start: "2026-12-01", planned_due: "2027-01-01" }));
+    await fill(start, "2026-12-01");
+    const sent = posted("/api/epic/edit")[2];
+    check("correcting the other date sends both", sent.start.next === "2026-12-01" && sent.due.next === "2027-01-01" && sent.due.seen === "2027-04-02" && !faults());
+    const aim = fieldKey("epic", "aim", "new-system");
+    await fill(aim, "窓口の待ち時間を減らす");
+    await press("detail-close");
+    await press("epic:new-system");
+    check("a failed change is shown when the item is opened again", valueOf(aim) === "窓口の待ち時間を減らす" && faults() === "終了日が開始日より前です");
+  },
+  async panelQueued() {
+    await openRoadmap();
+    await press("task:summarize-first-quarter");
+    const key = (name) => fieldKey("task", name, "summarize-first-quarter");
+    const held = gate();
+    answer("/api/task/edit", { ...accepted(2), wait: held.wait }, clash(), accepted(2));
+    await fill(key("priority"), "high");
+    await fill(key("assignee"), "司書");
+    await fill(key("priority"), "low");
+    await fill(key("due"), "2027-04-30");
+    await fill(key("status"), "in-progress");
+    check("changes made while sending are kept", posted("/api/task/edit").length === 1 && valueOf(key("priority")) === "low" && valueOf(key("assignee")) === "司書" && valueOf(key("status")) === "in-progress");
+    revise(2, (plan) => Object.assign(taskIn(plan, "summarize-first-quarter"), { priority: "high", assignee: "窓口担当" }));
+    held.open();
+    await settled();
+    const sent = posted("/api/task/edit");
+    check("the waiting changes are sent together after the first", JSON.stringify(sent[1]) === JSON.stringify({ version: 1, id: "summarize-first-quarter", priority: { seen: "high", next: "low" }, assignee: { seen: "", next: "司書" }, due: { seen: "", next: "2027-04-30" } }));
+    check("only the clashed field waits for the user", JSON.stringify(sent[2]) === JSON.stringify({ version: 1, id: "summarize-first-quarter", priority: { seen: "high", next: "low" }, due: { seen: "", next: "2027-04-30" } }) && sent.length === 3 && faults() === "競合しました。保存済みの値: 窓口担当" && valueOf(key("assignee")) === "司書");
+    check("the change of status is sent too", bodies("/api/task/status") === JSON.stringify([{ version: 1, task: "summarize-first-quarter", status: "in-progress" }]));
+  },
+  async panelHeld() {
+    await openRoadmap();
+    await press("task:summarize-first-quarter");
+    const assignee = byKey(fieldKey("task", "assignee", "summarize-first-quarter"));
+    const close = byKey("detail-close");
+    assignee.value = "司書";
+    assignee.fire("input");
+    documentListeners.fire("pointerdown", pointer(0));
+    assignee.fire("change");
+    documentListeners.fire("change", { type: "change", target: assignee });
+    await flush();
+    check("the panel is not redrawn under a pressed pointer", byKey("detail-close") === close && posted("/api/task/edit").length === 1);
+    documentListeners.fire("pointerup", pointer(0));
+    await flush();
+    check("the panel is redrawn after the release", byKey("detail-close") !== close);
+    detail().fire("compositionstart");
+    revise(2, (plan) => { taskIn(plan, "summarize-first-quarter").name = "公開後の利用状況をまとめる"; });
+    await emit("applied");
+    check("the panel is not redrawn while composing", detailName() === "公開から3か月の利用状況をまとめる");
+    detail().fire("compositionend");
+    await flush();
+    check("the panel is redrawn after composing", detailName() === "公開後の利用状況をまとめる");
+  },
+  async panelBar() {
+    await openRoadmap();
+    await clickBar(epicBar("new-system"), 500);
+    check("a click on the bar of an epic opens the panel", detailName() === EPIC_NAMES["new-system"] && !edits().length);
+    await press("detail-close");
+    check("closing returns the focus to the bar", document.activeElement === epicBar("new-system"));
+    for (const edge of ["from", "to"]) {
+      await clickBar(byKey(`epic-${edge}:new-system`), 500);
+      check(edge + ": a click on a handle opens the panel", detailName() === EPIC_NAMES["new-system"]);
+      await press("detail-close");
+    }
+    for (const pointerType of ["touch", "pen"]) {
+      await clickBar(epicBar("new-system"), 500, { pointerType });
+      check(pointerType + ": a tap opens the panel", detailName() === EPIC_NAMES["new-system"] && !edits().length);
+      await press("detail-close");
+    }
+    grab(epicBar("new-system"), 500, { pointerType: "touch" });
+    documentListeners.fire("pointercancel", { pointerId: 1 });
+    await flush();
+    check("scrolling from a bar does not open the panel", !shownDetail());
+
+    await drag(epicBar("new-system"), 500, 501);
+    check("a press that moves little opens the panel once the click follows", !shownDetail());
+    await clickOn(epicBar("new-system"));
+    await press("detail-close");
+    grab(epicBar("new-system"), 500);
+    moveTo(520);
+    moveTo(500);
+    documentListeners.fire("pointerup", pointer(0));
+    await clickOn(epicBar("new-system"));
+    check("a bar that was moved and put back does not open the panel", !shownDetail() && !edits().length);
+    for (const key of ["epic-bar:new-system", "epic-to:new-system"]) {
+      grab(byKey(key), 500);
+      moveTo(504);
+      await letGo();
+      check(key + ": a press that did not move the bar opens the panel", detailName() === EPIC_NAMES["new-system"] && !edits().length);
+      await press("detail-close");
+    }
+
+    grab(epicBar("new-system"), 500);
+    moveTo(563);
+    await escape();
+    documentListeners.fire("pointerup", pointer(0));
+    await clickOn(epicBar("new-system"));
+    check("a cancelled drag does not open the panel", !shownDetail() && !edits().length);
+    await rested();
+
+    answer("/api/epic/edit", accepted(2));
+    grab(epicBar("new-system"), 500);
+    moveTo(563);
+    documentListeners.fire("pointerup", pointer(0));
+    await clickOn(epicBar("new-system"));
+    check("a drag that changes the period does not open the panel", !shownDetail() && edits().length === 1);
+  },
+  async panelReopen() {
+    await openRoadmap();
+    await press("epic:online-extension");
+    await press("epic:new-system");
+    await press("detail-close");
+    check("the focus returns to what was opened last from the roadmap", document.activeElement === byKey("epic:new-system"));
+  },
+  async panelChoose() {
+    await openRoadmap();
+    await press("task:summarize-first-quarter");
+    const key = (name) => fieldKey("task", name, "summarize-first-quarter");
+    for (const [name, value, unit] of [["priority", "high", "week"], ["status", "in-progress", "month"]]) {
+      const select = byKey(key(name));
+      select.focus();
+      select.value = value;
+      select.fire("change");
+      byKey("zoom:" + unit).fire("click");
+      await flush();
+    }
+    check("a choice is sent even if the field is redrawn at once", posted("/api/task/edit").length === 1 && posted("/api/task/status").length === 1);
+  },
+  async panelBandAfterDate() {
+    await openRoadmap();
+    await press("epic:new-system");
+    const held = gate();
+    answer("/api/epic/edit", { ...accepted(2), wait: held.wait }, accepted(3));
+    await fill(fieldKey("epic", "due", "new-system"), "2027-05-01");
+    grab(epicBar("new-system"), 500);
+    moveTo(563);
+    check("a drag starts from the period with the date being saved", tip()?.textContent === "1/11〜5/8");
+    await escape();
+    await letGo();
+    epicBar("new-system").focus();
+    await arrow(epicBar("new-system"), "Right", { altKey: true });
+    await rested();
+    held.open();
+    await settled();
+    check("the band waits for the plan with the saved date", posted("/api/epic/edit").length === 1);
+    revise(2, (plan) => Object.assign(epicIn(plan, "new-system"), { planned_due: "2027-05-01", span: both("2027-01-04", "2027-05-01") }));
+    await emit("applied");
+    await settled();
+    check("the band is sent with the saved date as seen", posted("/api/epic/edit").length === 2 && sentEdit(1) === edit("new-system", ["2027-01-04", "2027-05-01"], ["2027-01-05", "2027-05-02"]));
+  },
+  async panelBandBeforeDate() {
+    await openRoadmap();
+    await press("epic:new-system");
+    const due = fieldKey("epic", "due", "new-system");
+    const held = gate();
+    answer("/api/epic/edit", { ...accepted(2), wait: held.wait }, accepted(3), clash());
+    await fill(due, "2027-05-01");
+    epicBar("new-system").focus();
+    await arrow(epicBar("new-system"), "Right", { altKey: true });
+    await rested();
+    await fill(due, "2027-06-01");
+    revise(3, (plan) => Object.assign(epicIn(plan, "new-system"), { planned_due: "2027-06-01", span: both("2027-01-04", "2027-06-01") }));
+    held.open();
+    await settled();
+    check("a date typed after the band moved is not overwritten unnoticed", posted("/api/epic/edit").length === 3 && sentEdit(2) === edit("new-system", ["2027-01-04", "2027-05-01"], ["2027-01-05", "2027-05-02"]));
+  },
+  async panelBandDuringRefusal() {
+    await openRoadmap();
+    await press("epic:new-system");
+    const held = gate();
+    answer("/api/epic/edit", { ...refusedWith(422, "refused", "終了日が開始日より前です"), wait: held.wait }, accepted(2));
+    await fill(fieldKey("epic", "due", "new-system"), "2027-01-01");
+    epicBar("new-system").focus();
+    await arrow(epicBar("new-system"), "Left", { altKey: true });
+    await rested();
+    held.open();
+    await settled();
+    check("the saved date is seen when the date in front is refused", sentEdit(1).includes(`"due":{"seen":"2027-04-02"`));
+  },
+  async panelBandClash() {
+    await openRoadmap();
+    await press("epic:new-system");
+    const held = gate();
+    answer("/api/epic/edit", { ...clash(), wait: held.wait });
+    await fill(fieldKey("epic", "due", "new-system"), "2027-05-01");
+    epicBar("new-system").focus();
+    await arrow(epicBar("new-system"), "Right", { altKey: true });
+    await rested();
+    revise(2, (plan) => Object.assign(epicIn(plan, "new-system"), { planned_due: "2027-06-01", span: both("2027-01-04", "2027-06-01") }));
+    held.open();
+    await settled();
+    check("the band is not sent over a date the user has not seen", posted("/api/epic/edit").length === 1 && barDates("new-system") === "1/4〜6/1" && !epicBar("new-system").classList.contains("preview"));
+    check("the band is said to be unsaved", alerted() === `日付を保存できなかったため、「${EPIC_NAMES["new-system"]}」の予定期間の変更は保存していません`);
+  },
+  async panelBandMoved() {
+    await openRoadmap();
+    await press("epic:new-system");
+    const held = gate();
+    answer("/api/epic/edit", { ...refusedWith(422, "refused", "終了日が開始日より前です"), wait: held.wait });
+    await fill(fieldKey("epic", "due", "new-system"), "2027-01-01");
+    epicBar("new-system").focus();
+    await arrow(epicBar("new-system"), "Left", { altKey: true });
+    await rested();
+    revise(2, (plan) => Object.assign(epicIn(plan, "new-system"), { planned_due: "2027-06-01", span: both("2027-01-04", "2027-06-01") }));
+    held.open();
+    await settled();
+    check("the band is not sent when the saved date has changed since", posted("/api/epic/edit").length === 1 && alerted().endsWith("予定期間の変更は保存していません"));
+  },
+  async panelPartialDate() {
+    await openRoadmap();
+    await press("epic:new-system");
+    const due = fieldKey("epic", "due", "new-system");
+    const edit = async (value, badInput, event) => {
+      const field = byKey(due);
+      field.focus();
+      field.fire("keydown", { key: "Backspace" });
+      field.value = value;
+      field.validity = { badInput };
+      field.fire(event, { key: "Backspace" });
+      return field;
+    };
+    const leave = async (field) => {
+      byKey("detail-close").focus();
+      field.fire("blur");
+      await flush();
+    };
+    const typed = await edit("2027-05-01", false, "input");
+    typed.value = "";
+    typed.validity = { badInput: true };
+    typed.fire("input");
+    await leave(typed);
+    check("a half cleared date is not saved", !edits().length);
+    check("the date is said to be incomplete", faults() === "日付の入力が不完全です");
+    await press("revert:" + due);
+    check("the saved date comes back", valueOf(due) === "2027-04-02" && !faults());
+    await leave(await edit("", true, "keyup"));
+    check("a partial date without an input event is noticed", !edits().length && faults() === "日付の入力が不完全です");
+    answer("/api/epic/edit", accepted(2));
+    await leave(await edit("", false, "keyup"));
+    check("a date cleared completely is saved as unset", bodies("/api/epic/edit") === JSON.stringify([{ version: 1, id: "new-system", due: { seen: "2027-04-02", next: "" } }]) && !faults());
+  },
+  async panelHiddenFailure() {
+    stage().clientWidth = 600;
+    await openRoadmap();
+    await press("task:summarize-first-quarter");
+    const assignee = fieldKey("task", "assignee", "summarize-first-quarter");
+    const held = gate();
+    answer("/api/task/edit", { ...refusedWith(422, "refused", "担当者を保存できません"), wait: held.wait });
+    await fill(assignee, "司書");
+    await press("detail-close");
+    await press("epic:new-system");
+    held.open();
+    await settled();
+    const notices = () => detail().querySelectorAll(".item-unsaved");
+    check("a failure of another item is shown in the full panel", notices().map((node) => node.textContent).join() === "公開から3か月の利用状況をまとめるの変更を保存できませんでした" && notices()[0].getAttribute("role") === "alert");
+    stage().clientWidth = 1400;
+    await emit("applied");
+    check("beside the roadmap the failure is shown at the foot only", !notices().length && alerted() === "担当者を保存できません");
+    stage().clientWidth = 600;
+    await emit("applied");
+    await press("unsaved:task:summarize-first-quarter");
+    check("the name opens the item that was not saved", detailName() === "公開から3か月の利用状況をまとめる" && valueOf(assignee) === "司書" && !notices().length);
+  },
+  async panelBandAfterRefusal() {
+    await openRoadmap();
+    await press("epic:new-system");
+    answer("/api/epic/edit", refusedWith(422, "refused", "終了日が開始日より前です"), accepted(2));
+    await fill(fieldKey("epic", "due", "new-system"), "2027-01-01");
+    epicBar("new-system").focus();
+    await arrow(epicBar("new-system"), "Right", { altKey: true });
+    await rested();
+    check("a refused date is not the seen value of the band", sentEdit(1) === edit("new-system", ["2027-01-04", "2027-04-02"], ["2027-01-05", "2027-04-03"]));
+  },
+  async panelTyping() {
+    await openRoadmap();
+    await press("epic:new-system");
+    const due = fieldKey("epic", "due", "new-system");
+    const field = byKey(due);
+    field.focus();
+    field.fire("keydown", { key: "2" });
+    field.value = "2027-05-01";
+    field.fire("input");
+    field.fire("change");
+    revise(2, (plan) => { epicIn(plan, "new-system").name = "蔵書システムを入れ替える"; });
+    await emit("applied");
+    check("the panel is not redrawn while a date is typed", byKey(due) === field && detailName() === EPIC_NAMES["new-system"] && !edits().length);
+    answer("/api/epic/edit", accepted(2));
+    byKey("detail-close").focus();
+    field.fire("blur");
+    await flush();
+    check("leaving the date draws what waited and saves it", byKey(due) !== field && detailName() === "蔵書システムを入れ替える" && edits().length === 1);
+  },
+  async panelTrim() {
+    await openRoadmap();
+    await press("epic:new-system");
+    const name = fieldKey("epic", "name", "new-system");
+    answer("/api/epic/edit", accepted(2), accepted(2));
+    revise(2, (plan) => { epicIn(plan, "new-system").name = "蔵書システムを入れ替える"; });
+    await fill(name, "  蔵書システムを入れ替える \t");
+    await fill(name, "蔵書システムを更新する");
+    check("the name is sent without the spaces around it and seen as saved", JSON.stringify(posted("/api/epic/edit").map((body) => body.name)) === JSON.stringify([{ seen: EPIC_NAMES["new-system"], next: "蔵書システムを入れ替える" }, { seen: "蔵書システムを入れ替える", next: "蔵書システムを更新する" }]));
+  },
+  async panelHalted() {
+    await openRoadmap();
+    await press("task:summarize-first-quarter");
+    const key = (name) => fieldKey("task", name, "summarize-first-quarter");
+    const held = gate();
+    answer("/api/task/edit", { ...refusedWith(500, "restart", "maat を再起動してください"), wait: held.wait });
+    await fill(key("priority"), "high");
+    await fill(key("assignee"), "司書");
+    held.open();
+    await settled();
+    check("the fields are closed until maat restarts", byKey(key("assignee")).closest("fieldset")?.disabled === true);
+    check("what was waiting is shown as not saved", faults().includes("maat の再起動が必要なため、保存していません") && valueOf(key("assignee")) === "司書" && valueOf(key("priority")) === "high" && posted("/api/task/edit").length === 1);
+    check("the panel can still be closed", !byKey("detail-close").disabled && !byKey("detail-close").closest("fieldset"));
+  },
+  async panelOvertaken() {
+    await openRoadmap();
+    await press("task:summarize-first-quarter");
+    const key = (name) => fieldKey("task", name, "summarize-first-quarter");
+    answer("/api/task/edit", accepted(2));
+    revise(2, (plan) => { taskIn(plan, "summarize-first-quarter").priority = "high"; });
+    server.version = 2;
+    server.holding = true;
+    const sending = byKey(key("priority"));
+    sending.value = "high";
+    server.version = 1;
+    sending.fire("change");
+    server.version = 2;
+    await flush();
+    await fill(key("status"), "in-progress");
+    notify("applied");
+    await flush();
+    server.holding = false;
+    server.held[0]();
+    await settled();
+    check("the status waits for the plan of the saved version", !posted("/api/task/status").length);
+    server.held[1]();
+    await settled();
+    check("the status is sent with that version", posted("/api/task/status")[0]?.version === 2);
+  },
+  async panelStalled() {
+    await openRoadmap();
+    await press("task:summarize-first-quarter");
+    const key = (name) => fieldKey("task", name, "summarize-first-quarter");
+    answer("/api/task/edit", accepted(2));
+    await fill(key("priority"), "high");
+    await fill(key("status"), "in-progress");
+    await new Promise((done) => setTimeout(done, 3800));
+    await flush();
+    check("waiting for the plan ends", !posted("/api/task/status").length && faults() === "最新の計画を取得できないため、保存していません");
+    revise(2, (plan) => { taskIn(plan, "summarize-first-quarter").priority = "high"; });
+    server.version = 2;
+    await emit("applied");
+    await press("retry:" + key("status"));
+    check("the change can be sent again", posted("/api/task/status")[0]?.version === 2);
+  },
+  async panelDialog() {
+    await openRoadmap();
+    await press("epic:new-system");
+    check("the panel is a dialog beside the roadmap", detail().tag === "dialog" && detail().open && !detail().modal && detail().getAttribute("aria-label") === "エピックの詳細" && document.activeElement === byKey("detail-close"));
+    const aim = fieldKey("epic", "aim", "new-system");
+    byKey(aim).focus();
+    byKey(aim).value = "窓口の待ち時間を減らす";
+    byKey(aim).fire("input");
+    detail().scrollTop = 40;
+    const kept = () => document.activeElement === byKey(aim) && valueOf(aim) === "窓口の待ち時間を減らす" && detail().scrollTop === 40;
+    for (const [width, modal] of [[600, true], [800, false], [700, true]]) {
+      stage().clientWidth = width;
+      await emit("applied");
+      check(width + "px: the way of opening follows the width", detail().open && detail().modal === modal);
+      check(width + "px: the focus, the value and the scroll stay", kept());
+    }
+    detail().fire("compositionstart");
+    detail().fire("cancel");
+    await flush();
+    check("cancel while composing keeps the panel", shownDetail());
+    detail().fire("compositionend");
+    detail().fire("cancel");
+    await flush();
+    check("cancel closes the panel once", !shownDetail() && edits().length === 1 && document.activeElement === byKey("epic:new-system"));
+    await press("epic:new-system");
+    detail().close();
+    await flush();
+    check("a dialog closed by the browser closes the panel", !shownDetail() && document.activeElement === byKey("epic:new-system"));
+    await press("epic:new-system");
+    await escape();
+    check("Escape closes the dialog", !shownDetail());
+  },
+  async panelLabels() {
+    await openRoadmap();
+    await press("epic:online-extension");
+    const epicMilestone = fieldKey("epic", "milestone", "online-extension");
+    const texts = (key) => byKey(key).querySelectorAll("option").map((option) => option.textContent).join();
+    const terms = () => detail().querySelectorAll("dt").map((node) => node.textContent);
+    check("a milestone with a date says it", texts(epicMilestone) === "なし,オンラインの手続きの公開（5/10）,公開後の振り返り");
+    check("the dates of an epic have short labels", terms().includes("開始日") && terms().includes("終了日") && !terms().includes("予定期間の開始日") && byKey(fieldKey("epic", "start", "online-extension")).getAttribute("aria-label") === "予定期間の開始日" && byKey(fieldKey("epic", "due", "online-extension")).getAttribute("aria-label") === "予定期間の終了日");
+    const headings = detail().querySelectorAll("h2").map((node) => node.textContent).join();
+    check("the sections have their headings", headings === "根拠の論点,対象要素,タスク2件");
+    check("the tasks of the epic are a framed list", Boolean(detail().querySelector(".item-list li")) && detail().querySelectorAll(".item-list li").length === 2);
+    await press("detail-member:extension-screen");
+    const own = byKey(fieldKey("task", "milestone", "extension-screen"));
+    check("a milestone taken from the epic is named", own.value === "" && own.querySelectorAll("option")[0].textContent === "エピックの設定（オンラインの手続きの公開）");
+    await press("detail-close");
+    await press("task:summarize-first-quarter");
+    check("a task without one says none", byKey(fieldKey("task", "milestone", "summarize-first-quarter")).querySelectorAll("option")[0].textContent === "なし");
+  },
+  async panelTaskList() {
+    await openRoadmap();
+    await press("epic:new-system");
+    await goTo("plan", "tasks");
+    await press("row:extension-screen");
+    await press("detail:extension-screen");
+    check("the task list opens the detail screen", title() === "延長の受付の画面を用意する" && Boolean(stage().querySelector(".detail")) && !shownDetail());
   },
 };
 
@@ -3268,7 +3929,7 @@ const PRESETS = {
   typedEarly: () => { server.holding = true; },
   typedEarlyEditing: () => { server.holding = true; },
   typedBeforeSwitch: () => { server.holding = true; addChat(); },
-  missingChat: () => stored.set("maat.chat:p1", "gone").set("maat.chats:p1", JSON.stringify({ gone: { draft: "消えたチャットの文" } })),
+  missingChat: () => stored.set("maat.chat:p1", "gone").set("maat.chats:p1", JSON.stringify({ gone: { draft: "消えた会話の文" } })),
   ...Object.fromEntries(["roadmapOutline", "roadmapToggles", "roadmapNarrowing", "roadmapSought", "roadmapReturn", "roadmapScale", "roadmapDragMove", "roadmapDragStretch", "roadmapDragScroll", "roadmapPlace", "roadmapKeys", "roadmapDragCancel", "roadmapDragRefused", "roadmapDragQueued", "roadmapDragRepaint", "roadmapTouch", "roadmapShortBar", "roadmapDragUnreflected", "roadmapDragWithdrawn", "roadmapKeptError", "roadmapPressRepaint", "roadmapDragScrollFromEdge"].map((name) => [name, () => { server.plan = libraryPlan(); }])),
   roadmapDraw: () => { server.plan = undatedPlan(); },
   roadmapLinked: () => {
@@ -3281,6 +3942,36 @@ const PRESETS = {
   roadmapUndated: () => { server.plan = undatedPlan(); },
   roadmapLarge: () => { server.plan = largePlan(); },
   roadmapEmpty: () => { server.plan = emptyPlan(); },
+  roadmapReturn: () => { server.plan = noticedPlan(1); },
+  ...Object.fromEntries(["panelOpen", "panelEscape", "panelScroll", "panelUnplan", "panelClash", "panelRefused", "panelTaskList", "panelBar"].map((name) => [name, () => { server.plan = libraryPlan(); }])),
+  panelMove: () => {
+    server.plan = libraryPlan();
+    epicIn(server.plan, "online-extension").tasks = ["count-refusals", "extension-screen"];
+  },
+  panelUndated: () => { server.plan = undatedPlan(); },
+  panelTask: () => {
+    server.plan = libraryPlan();
+    taskIn(server.plan, "extension-notice").sprint = "s1";
+  },
+  panelCancel: () => {
+    server.plan = libraryPlan();
+    taskIn(server.plan, "simulate-extension").moves = ["not-started", "done", "cancelled"];
+  },
+  panelQueued: () => {
+    server.plan = libraryPlan();
+    taskIn(server.plan, "summarize-first-quarter").moves = ["in-progress"];
+  },
+  panelHeld: () => { server.plan = libraryPlan(); },
+  ...Object.fromEntries(["panelBandClash", "panelBandMoved", "panelPartialDate", "panelHiddenFailure", "panelReopen", "panelBandAfterDate", "panelBandBeforeDate", "panelBandDuringRefusal", "panelBandAfterRefusal", "panelTyping", "panelTrim", "panelHalted", "panelDialog"].map((name) => [name, () => { server.plan = libraryPlan(); }])),
+  ...Object.fromEntries(["panelChoose", "panelOvertaken", "panelStalled"].map((name) => [name, () => {
+    server.plan = libraryPlan();
+    taskIn(server.plan, "summarize-first-quarter").moves = ["in-progress"];
+  }])),
+  panelLabels: () => {
+    server.plan = libraryPlan();
+    epicIn(server.plan, "online-extension").tasks = ["count-refusals", "extension-screen"];
+    taskIn(server.plan, "extension-screen").milestone = { id: "online-release", name: "オンラインの手続きの公開" };
+  },
 };
 PRESETS[process.argv[2]]?.();
 const page = await import("./main.js");
@@ -3315,6 +4006,8 @@ priv fn write_screen(root: str) needs { std.sys.Fs } fails { std.sys.IoError } {
     std.sys.write_text("$root/constraints.js", CONSTRAINTS_JS)?
     std.sys.write_text("$root/plan.js", PLAN_JS)?
     std.sys.write_text("$root/roadmap.js", ROADMAP_JS)?
+    std.sys.write_text("$root/detail.js", DETAIL_JS)?
+    std.sys.write_text("$root/drawer.js", DRAWER_JS)?
     std.sys.write_text("$root/estimate.js", ESTIMATE_JS)?
     std.sys.write_text("$root/scenario.js", SCENARIO_JS)?
     std.sys.write_text("$root/tabs.js", TABS_JS)?
@@ -3468,6 +4161,20 @@ test "the screen calls the API under the path of the project and switches projec
         defer std.r#test.TempDir.close_quiet(move temp)
         write_screen(root)?
         for scenario in ["prefixed", "prefixedMenu", "unprefixed"] {
+            assert screen_output(root, scenario)? == "$scenario: passed\n"
+        }
+    }
+}
+
+test "the screen opens the epics and tasks of the roadmap in a side panel and saves their fields" {
+    provide { std.sys.Host } {
+        let temp = std.r#test.TempDir.with_prefix("maat-screen-panel")?
+        let root = temp.path()
+        defer std.r#test.TempDir.close_quiet(move temp)
+        write_screen(root)?
+        assert PLAN_CSS.contains("@container stage (max-width: 1300px) {\n  .plan-detail { margin-left: -404px;")
+        assert PLAN_CSS.contains(".plan-detail:modal { position: fixed; inset: 0; width: 100%; height: 100dvh;")
+        for scenario in ["panelOpen", "panelMove", "panelEscape", "panelScroll", "panelUndated", "panelUnplan", "panelTask", "panelCancel", "panelClash", "panelRefused", "panelQueued", "panelHeld", "panelTaskList", "panelBar", "panelBandClash", "panelBandMoved", "panelPartialDate", "panelHiddenFailure", "panelReopen", "panelChoose", "panelBandAfterDate", "panelBandBeforeDate", "panelBandDuringRefusal", "panelBandAfterRefusal", "panelTyping", "panelTrim", "panelHalted", "panelOvertaken", "panelStalled", "panelDialog", "panelLabels"] {
             assert screen_output(root, scenario)? == "$scenario: passed\n"
         }
     }
