@@ -136,6 +136,42 @@ priv fn with_past(move record: maat.factory.StoredTask, move past: Vec<maat.fact
     next
 }
 
+priv fn entry(role: maat.factory.Role, outcome: maat.factory.Outcome) -> maat.factory.PastOccupancy fails {
+    maat.factory.InvalidValue,
+} {
+    maat.factory.PastOccupancy.of(held("past-1", "past", role, minutes(0))?, minutes(1), outcome.clone())
+}
+
+priv fn reworked() -> maat.factory.Submission fails { maat.factory.InvalidValue, maat.core.BlankText } {
+    maat.factory.Submission {
+        branch: branch("feat/extend-loan")?,
+        pull_request: pull_request("https://github.com/example/library/pull/1")?,
+        verification: prose("指摘を直して検査が成功しました")?,
+    }
+}
+
+priv fn removed_from_plan(world: World, at: maat.core.Timestamp) -> World fails {
+    maat.dsl.lexer.SyntaxError,
+    maat.dsl.assembler.PlanRejection,
+    maat.plan.PlanViolation,
+} {
+    reconciled(world, plan_of("plan\ntask notify \"延長の結果を会員に案内する\"\n")?, at)?
+}
+
+priv fn back_in_plan(world: World) -> World fails { maat.dsl.lexer.SyntaxError, maat.dsl.assembler.PlanRejection } {
+    World { ledger: world.ledger.clone(), plan: fresh()?.plan.clone() }
+}
+
+priv fn kept_to_the_limit(world: World, id: str) -> World fails {
+    maat.factory.InvalidValue,
+    maat.factory.Refusal,
+    maat.plan.InvalidPlanId,
+} {
+    let ledger = world.ledger.clone()
+    for at in [9u64, 18, 27, 36, 45, 52] { ledger = ledger.extend(task("extend-api")?, occupancy(id)?, minutes(at))? }
+    World { ledger, plan: world.plan.clone() }
+}
+
 test "an empty ledger returns unchanged from its stored form" {
     let empty = maat.factory.Ledger.empty()
     assert restored(empty)? == empty
@@ -359,31 +395,278 @@ test "a submitted result without the execution that submitted it is refused" {
     let failed = merge_failed(accepted()?, "review-1", minutes(4))?
     let held_review = stopped_world(waiting()?, minutes(4))?
     let held_merge = stopped_world(accepted()?, minutes(4))?
-    let expired = maat.factory.PastOccupancy.of(held("exec-1", "executor", .Executor, minutes(0))?, minutes(1), .Expired)
-    let reviewer_only = maat.factory.PastOccupancy.of(
-        held("review-9", "reviewer", .Reviewer, minutes(0))?, minutes(1), .Submitted(submission()?),
-    )
     let absent: Vec<maat.factory.PastOccupancy> = []
+    let expired = entry(.Executor, .Expired)?
     for world in [waiting()?, reviewing()?, accepted()?, unattended()?, escalated, failed, held_review, held_merge] {
-        for past in [absent.clone(), [expired.clone()], [reviewer_only.clone()]] {
+        for past in [absent.clone(), [expired.clone()]] {
             let record = with_past(record_of(world)?, past.clone())
-            assert breached(record, .Accepting)? == .Some(broke(.MissingExecution)?)
+            assert breached(record, .Accepting)? == .Some(broke(.BrokenHistory)?)
         }
     }
 }
 
 test "a submission of an earlier run does not stand for the execution of the last one" {
-    let removed = reconciled(waiting()?, plan_of("plan\ntask notify \"延長の結果を会員に案内する\"\n")?, minutes(2))?
-    let back = World { ledger: removed.ledger.clone(), plan: fresh()?.plan.clone() }
-    let again = submitted(claimed(back, "extend-api", "exec-2", "second", minutes(3))?, "extend-api", "exec-2", minutes(4))?
+    let removed = removed_from_plan(waiting()?, minutes(2))?
+    let again = submitted(claimed(back_in_plan(removed)?, "extend-api", "exec-2", "second", minutes(3))?, "extend-api", "exec-2", minutes(4))?
     assert record_of(again)?.runs.len() == 2
     assert restored(again.ledger)? == again.ledger
-    assert breached(with_past(record_of(again)?, []), .Accepting)? == .Some(broke(.MissingExecution)?)
+    assert breached(with_past(record_of(again)?, []), .Accepting)? == .Some(broke(.BrokenHistory)?)
 }
 
-test "a run without a submitted result needs no execution that submitted it" {
-    assert breached(with_past(record_of(third_failure()?)?, []), .Accepting)? == .None
-    assert breached(with_past(record_of(running()?)?, []), .Accepting)? == .None
+test "a resubmitted result whose last execution is missing from the history is refused" {
+    let sent = returned(reviewing()?, "extend-api", "review-1", minutes(3))?
+    let retried = rerun(sent, "extend-api", "exec-2", "second", minutes(4))?
+    let same = submitted(retried, "extend-api", "exec-2", minutes(5))?
+    let changed = World {
+        ledger: retried.ledger.clone().submit(task("extend-api")?, occupancy("exec-2")?, reworked()?, minutes(5))?,
+        plan: retried.plan.clone(),
+    }
+    for world in [same, changed] {
+        let checking = reviewed(world, "extend-api", "review-2", "reviewer", minutes(6))?
+        let self_checking = reheld(record_of(checking)?, held("review-2", "second", .Reviewer, minutes(6))?)?
+        for record in [record_of(world)?, record_of(checking)?, self_checking] {
+            assert record.runs[0].past.len() == 3
+            let kept: Vec<maat.factory.PastOccupancy> = [record.runs[0].past[0].clone(), record.runs[0].past[1].clone()]
+            assert breached(with_past(record.clone(), kept), .Accepting)? == .Some(broke(.BrokenHistory)?)
+        }
+    }
+}
+
+test "a rerun wait without the execution that submitted the result is refused" {
+    let record = record_of(returned(reviewing()?, "extend-api", "review-1", minutes(3))?)?
+    let sent_back = record.runs[0].past[1].clone()
+    assert breached(with_past(record.clone(), [sent_back]), .Accepting)? == .Some(broke(.BrokenHistory)?)
+    assert breached(with_past(record, []), .Accepting)? == .Some(broke(.BrokenHistory)?)
+}
+
+test "a submission recorded for a reviewer is refused" {
+    for world in [waiting()?, reviewing()?, accepted()?, unattended()?] {
+        let record = with_past(record_of(world)?, [entry(.Reviewer, .Submitted(submission()?))?])
+        assert breached(record, .Accepting)? == .Some(broke(.WrongRole)?)
+    }
+}
+
+test "an outcome that only a reviewer records is refused for an executor" {
+    let reason = prose("直してください")?
+    let outcomes: Vec<maat.factory.Outcome> = [
+        .Returned(reason.clone()), .Conflicted(reason.clone()), .Completed, .BasisUndecided, .ChecksMissing, .MergeFailed(reason),
+    ]
+    let record = record_of(returned(reviewing()?, "extend-api", "review-1", minutes(3))?)?
+    for outcome in outcomes {
+        let past: Vec<maat.factory.PastOccupancy> = [record.runs[0].past[0].clone(), entry(.Executor, outcome)?]
+        assert breached(with_past(record.clone(), past), .Accepting)? == .Some(broke(.WrongRole)?)
+    }
+}
+
+test "a history out of order is refused" {
+    let record = record_of(returned(reviewing()?, "extend-api", "review-1", minutes(3))?)?
+    let submitting = record.runs[0].past[0].clone()
+    let sent_back = record.runs[0].past[1].clone()
+    let completed = entry(.Reviewer, .Completed)?
+    let failed = entry(.Reviewer, .Failed(prose("環境がありません")?))?
+    let lost = entry(.Executor, .Expired)?
+    let histories: Vec<Vec<maat.factory.PastOccupancy>> = [
+        [sent_back.clone(), submitting.clone(), sent_back.clone()],
+        [submitting.clone(), completed.clone(), sent_back.clone()],
+        [submitting.clone(), completed, failed, sent_back.clone()],
+        [submitting.clone(), submitting.clone(), sent_back.clone()],
+        [lost, submitting.clone(), sent_back.clone()],
+        [submitting.clone(), sent_back.clone(), sent_back],
+    ]
+    for past in histories {
+        assert breached(with_past(record.clone(), past.clone()), .Accepting)? == .Some(broke(.BrokenHistory)?)
+    }
+}
+
+test "a broken history of an earlier run is refused" {
+    let again = claimed(reclaimed(running()?, minutes(10))?, "extend-api", "exec-2", "second", minutes(11))?
+    let record = record_of(again)?
+    let misplaced: Vec<Vec<maat.factory.PastOccupancy>> = [
+        [entry(.Reviewer, .Returned(prose("直してください")?))?],
+        [entry(.Executor, .UserCompleted)?],
+    ]
+    for past in misplaced {
+        record.runs[0].past = past.clone()
+        assert breached(record, .Accepting)? == .Some(broke(.BrokenHistory)?)
+    }
+    record.runs[0].past = []
+    assert breached(record, .Accepting)? == .Some(broke(.BrokenHistory)?)
+    record.runs[0].past = [entry(.Executor, .Completed)?]
+    assert breached(record, .Accepting)? == .Some(broke(.WrongRole)?)
+}
+
+test "a state that does not follow from its history is refused" {
+    let escalated = judged(reviewing()?, "extend-api", "review-1", .Missing, .Decided, minutes(3))?
+    let failed = merge_failed(accepted()?, "review-1", minutes(4))?
+    let submitting = record_of(waiting()?)?.runs[0].past[0].clone()
+    let reason = prose("競合しています")?
+    let merge_held = entry(.Reviewer, .MergeFailed(reason.clone()))?
+    let unchecked = entry(.Reviewer, .ChecksMissing)?
+    let unreachable: Vec<(World, Vec<maat.factory.PastOccupancy>)> = [
+        (unattended()?, [submitting.clone()]),
+        (failed.clone(), [submitting.clone()]),
+        (failed.clone(), [submitting.clone(), unchecked]),
+        (escalated.clone(), [submitting.clone(), merge_held.clone()]),
+        (waiting()?, [submitting.clone(), merge_held]),
+        (running()?, [submitting.clone()]),
+        (failed, [entry(.Executor, .Failed(reason))?]),
+        (escalated, [submitting.clone(), entry(.Reviewer, .Completed)?]),
+    ]
+    for (world, past) in unreachable {
+        assert breached(with_past(record_of(world)?, past.clone()), .Accepting)? == .Some(broke(.BrokenHistory)?)
+    }
+}
+
+test "a closed run that its history cannot lead to is refused" {
+    let done = record_of(merged(accepted()?, "review-1", minutes(4))?)?
+    assert breached(with_past(done.clone(), []), .Accepting)? == .Some(broke(.BrokenHistory)?)
+    assert breached(with_past(done, [entry(.Executor, .UserCancelled)?]), .Accepting)? == .Some(broke(.BrokenHistory)?)
+    let ended = record_of(reclaimed(running()?, minutes(10))?)?
+    assert breached(with_past(ended.clone(), []), .Accepting)? == .Some(broke(.BrokenHistory)?)
+    assert breached(with_past(ended.clone(), [entry(.Executor, .UserCompleted)?]), .Accepting)? == .Some(broke(.BrokenHistory)?)
+    assert breached(with_past(ended, [entry(.Executor, .UserCancelled)?]), .Accepting)? == .Some(broke(.BrokenHistory)?)
+}
+
+test "a submission that differs from the last one in the history is refused" {
+    let escalated = judged(reviewing()?, "extend-api", "review-1", .Missing, .Decided, minutes(3))?
+    let failed = merge_failed(accepted()?, "review-1", minutes(4))?
+    let held_review = stopped_world(waiting()?, minutes(4))?
+    let held_merge = stopped_world(accepted()?, minutes(4))?
+    for world in [waiting()?, reviewing()?, accepted()?, unattended()?, escalated, failed, held_review, held_merge] {
+        let record = record_of(world)?
+        let original = record.runs[0].past[0].clone()
+        record.runs[0].past[0] = maat.factory.PastOccupancy.of(
+            original.occupancy().to_owned(), original.ended_at(), .Submitted(reworked()?),
+        )
+        assert breached(record, .Accepting)? == .Some(broke(.BrokenHistory)?)
+    }
+}
+
+test "a result sent back or in conflict and submitted again is restored" {
+    let sent = returned(reviewing()?, "extend-api", "review-1", minutes(3))?
+    let retried = rerun(sent, "extend-api", "exec-2", "second", minutes(4))?
+    let changed = World {
+        ledger: retried.ledger.clone().submit(task("extend-api")?, occupancy("exec-2")?, reworked()?, minutes(5))?,
+        plan: retried.plan.clone(),
+    }
+    let checked = judged(reviewed(changed, "extend-api", "review-2", "reviewer", minutes(6))?, "extend-api", "review-2", .Passed, .Decided, minutes(7))?
+    let conflicted = World {
+        ledger: checked.ledger.clone().report_conflict(task("extend-api")?, occupancy("review-2")?, prose("競合の解消が必要です")?, minutes(8))?,
+        plan: checked.plan.clone(),
+    }
+    let resolving = rerun(conflicted, "extend-api", "exec-3", "third", minutes(9))?
+    let resolved = submitted(resolving, "extend-api", "exec-3", minutes(10))?
+    let spent = returned(reviewed(resolved, "extend-api", "review-3", "reviewer", minutes(11))?, "extend-api", "review-3", minutes(12))?
+    let over = resumed(spent, minutes(13))?
+    for world in [sent, retried, changed, checked, conflicted, resolving, resolved, spent, over] {
+        assert restored(world.ledger)? == world.ledger
+    }
+}
+
+test "a head change and a reviewer that failed or expired are restored" {
+    let moved = moved_head(accepted()?, "review-1", minutes(4))?
+    let rechecked = judged(moved, "extend-api", "review-1", .Passed, .Decided, minutes(5))?
+    let refused = returned(moved, "extend-api", "review-1", minutes(5))?
+    let taken = merger(unattended()?, "extend-api", "merge-2", "other", minutes(13))?
+    let stale = moved_head(taken, "merge-2", minutes(14))?
+    let undecided = judged(stale, "extend-api", "merge-2", .Passed, .Undecided, minutes(15))?
+    let failed = broken(reviewing()?, "review-1", "起動に失敗しました", minutes(4))?
+    let second = reviewed(failed, "extend-api", "review-2", "reviewer-2", minutes(5))?
+    let expired = reclaimed(second, minutes(15))?
+    let third = reviewed(expired, "extend-api", "review-3", "reviewer-3", minutes(16))?
+    let spent = broken(third, "review-3", "起動に失敗しました", minutes(17))?
+    let lost = broken(merger(unattended()?, "extend-api", "merge-2", "other", minutes(13))?, "merge-2", "起動に失敗しました", minutes(14))?
+    let finished = merged(merger(lost, "extend-api", "merge-3", "other", minutes(15))?, "merge-3", minutes(16))?
+    for world in [moved, rechecked, refused, stale, undecided, failed, second, expired, third, spent, lost, finished] {
+        assert restored(world.ledger)? == world.ledger
+    }
+}
+
+test "a run stopped before a result is restored and resumed" {
+    let executing = stopped_world(running()?, minutes(1))?
+    let waiting_rerun = stopped_world(returned(reviewing()?, "extend-api", "review-1", minutes(3))?, minutes(4))?
+    for halted in [executing, waiting_rerun] {
+        let open = resumed(halted, minutes(5))?
+        let again = claimed(open, "extend-api", "exec-4", "fourth", minutes(6))?
+        for world in [halted.clone(), open, again] {
+            assert restored(world.ledger)? == world.ledger
+        }
+    }
+}
+
+test "a run stopped before a review or a merge is restored and resumed" {
+    for halted in [stopped_world(waiting()?, minutes(4))?, stopped_world(reviewing()?, minutes(4))?] {
+        let open = resumed(halted, minutes(5))?
+        let again = stopped_world(open, minutes(6))?
+        let checking = reviewed(resumed(again, minutes(7))?, "extend-api", "review-2", "reviewer", minutes(8))?
+        for world in [halted.clone(), open, again, checking] {
+            assert restored(world.ledger)? == world.ledger
+        }
+    }
+    let failed = merge_failed(accepted()?, "review-1", minutes(4))?
+    for halted in [failed, stopped_world(accepted()?, minutes(4))?, stopped_world(unattended()?, minutes(13))?] {
+        let open = resumed(halted, minutes(14))?
+        let again = stopped_world(open, minutes(15))?
+        let taken = merger(resumed(again, minutes(16))?, "extend-api", "merge-2", "other", minutes(17))?
+        for world in [halted.clone(), open, again, taken] {
+            assert restored(world.ledger)? == world.ledger
+        }
+    }
+}
+
+test "a run that reached the time limit is restored and resumed" {
+    let executing = kept_to_the_limit(running()?, "exec-1")?
+    let checking = kept_to_the_limit(reviewing()?, "review-1")?
+    let merging_run = kept_to_the_limit(accepted()?, "review-1")?
+    for (world, id) in [(executing.clone(), "exec-1"), (checking, "review-1"), (merging_run, "review-1")] {
+        let ledger = world.ledger.clone().time_out(task("extend-api")?, occupancy(id)?, minutes(62))?
+        let halted = World { ledger, plan: world.plan.clone() }
+        let open = resumed(halted, minutes(63))?
+        let lapsed = reclaimed(world, minutes(62))?
+        for reached in [halted, open, lapsed] {
+            assert restored(reached.ledger)? == reached.ledger
+        }
+    }
+    let unplanned = removed_from_plan(executing, minutes(62))?
+    assert restored(unplanned.ledger)? == unplanned.ledger
+}
+
+test "a run removed from the plan is restored and the task assigned again" {
+    let rerunning = returned(reviewing()?, "extend-api", "review-1", minutes(3))?
+    for world in [running()?, waiting()?, reviewing()?, rerunning] {
+        let removed = removed_from_plan(world, minutes(4))?
+        let again = claimed(back_in_plan(removed)?, "extend-api", "exec-4", "fourth", minutes(5))?
+        assert restored(removed.ledger)? == removed.ledger
+        assert restored(again.ledger)? == again.ledger
+    }
+    for world in [accepted()?, unattended()?] {
+        let removed = removed_from_plan(world, minutes(11))?
+        let open = resumed(back_in_plan(removed)?, minutes(14))?
+        assert restored(removed.ledger)? == removed.ledger
+        assert restored(open.ledger)? == open.ledger
+    }
+    let first = reclaimed(reviewing()?, minutes(12))?
+    let second = reclaimed(reviewed(first, "extend-api", "review-2", "reviewer", minutes(13))?, minutes(23))?
+    let held_review = removed_from_plan(second, minutes(24))?
+    assert cause(held_review, "extend-api")? == .AttemptLimit
+    assert restored(held_review.ledger)? == held_review.ledger
+}
+
+test "a run completed or cancelled by the user is restored" {
+    let rerunning = returned(reviewing()?, "extend-api", "review-1", minutes(3))?
+    let escalated = judged(reviewing()?, "extend-api", "review-1", .Missing, .Decided, minutes(3))?
+    let spent = third_failure()?
+    for world in [running()?, waiting()?, reviewing()?, accepted()?, unattended()?, rerunning, escalated, spent] {
+        let finished = world.ledger.clone().complete_by_user(world.plan.clone(), task("extend-api")?, today()?, minutes(14))?
+        assert restored(finished.ledger)? == finished.ledger
+        let dropped = world.ledger.clone().cancel_by_user(world.plan.clone(), task("extend-api")?, prose("窓口で対応します")?, minutes(14))?
+        assert restored(dropped.ledger)? == dropped.ledger
+    }
+    let lost = reclaimed(running()?, minutes(10))?
+    let closed = lost.ledger.clone().revise_task(
+        lost.plan.clone(), task("extend-api")?, .Cancelled(prose("窓口で対応します")?), .User, minutes(11),
+    )?
+    assert restored(closed.ledger)? == closed.ledger
 }
 
 test "a submitted result stays restorable after a head change and a resume" {

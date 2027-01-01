@@ -40,10 +40,25 @@ pub enum Breach {
     AttemptsOverLimit,
     WrongRole,
     DependentReviewer,
-    MissingExecution,
+    BrokenHistory,
     OverTimeLimit,
     ForeignPullRequest,
     OccupiedWhileHalted,
+}
+
+// 合格と head の変更は占有を終えないため、検収中と merge 中は履歴から区別できない
+@derive(std.Eq, std.Show)
+priv enum HistoryPhase {
+    Unstarted,
+    Returned,
+    ExecutionHeld,
+    ExecutionStopped,
+    ReviewPending(Submission),
+    MergeHeld(Submission),
+    Released(Submission),
+    Interrupted(Submission),
+    Completed,
+    Cancelled,
 }
 
 @derive(std.Eq, std.Show)
@@ -90,7 +105,9 @@ priv fn breach_of(found: TaskRuns, intake: Intake) -> Option<Breach> {
         }
         if over_time_limit(held) || overflows_time_limit(held) { return .Some(.OverTimeLimit) }
     }
-    if submission_of(latest).is_some() && !has_submitted_execution(latest) { return .Some(.MissingExecution) }
+    for run in found.runs {
+        if (try require_coherent_history(run)).err() is .Some(breach) { return .Some(breach) }
+    }
     if acceptance_of(latest) is .Some(acceptance) && dependent(latest, found.runs, acceptance.reviewer().to_owned()) {
         return .Some(.DependentReviewer)
     }
@@ -116,8 +133,89 @@ priv fn dependent(run: Run, runs: Vec<Run>, session: SessionId) -> bool {
     (try require_independent(log_of(run), runs, session)).is_err()
 }
 
-priv fn has_submitted_execution(run: Run) -> bool {
-    run.history().any({ past => past.occupancy().role() == .Executor && past.outcome() is .Submitted(_) })
+priv fn require_coherent_history(run: Run) fails { Breach } {
+    let phase: HistoryPhase = .Unstarted
+    for past in run.history() {
+        phase = following(phase, past.occupancy().role(), past.outcome().to_owned())?
+    }
+    if !fits(run, phase) { fail Breach.BrokenHistory }
+    if submission_of(run) is .Some(current) && pending_submission(phase) != .Some(current) { fail Breach.BrokenHistory }
+}
+
+priv fn following(phase: HistoryPhase, role: Role, outcome: Outcome) -> HistoryPhase fails { Breach } {
+    match role {
+        .Executor => {
+            let .Some(next) = after_execution(outcome) else { fail Breach.WrongRole }
+            if !(phase is .Unstarted) && !(phase is .Returned) { fail Breach.BrokenHistory }
+            next
+        },
+        .Reviewer => {
+            let .Some(submission) = pending_submission(phase) else {
+                if outcome is .Submitted(_) { fail Breach.WrongRole }
+                fail Breach.BrokenHistory
+            }
+            let .Some(next) = after_inspection(submission, outcome) else { fail Breach.WrongRole }
+            next
+        },
+    }
+}
+
+priv fn after_execution(outcome: Outcome) -> Option<HistoryPhase> {
+    match outcome {
+        .Submitted(submission) => .Some(.ReviewPending(submission.clone())),
+        .Failed(_) | .TimedOut | .Expired | .Removed => .Some(.ExecutionHeld),
+        .Stopped => .Some(.ExecutionStopped),
+        .UserCompleted => .Some(.Completed),
+        .UserCancelled => .Some(.Cancelled),
+        .Returned(_) | .Conflicted(_) | .Completed | .BasisUndecided | .ChecksMissing | .MergeFailed(_) => .None,
+    }
+}
+
+priv fn after_inspection(move submission: Submission, outcome: Outcome) -> Option<HistoryPhase> {
+    match outcome {
+        .Returned(_) | .Conflicted(_) => .Some(.Returned),
+        .BasisUndecided | .ChecksMissing => .Some(.ReviewPending(submission)),
+        .MergeFailed(_) => .Some(.MergeHeld(submission)),
+        .Failed(_) | .TimedOut | .Expired => .Some(.Released(submission)),
+        .Stopped | .Removed => .Some(.Interrupted(submission)),
+        .Completed | .UserCompleted => .Some(.Completed),
+        .UserCancelled => .Some(.Cancelled),
+        .Submitted(_) => .None,
+    }
+}
+
+priv fn pending_submission(phase: HistoryPhase) -> Option<Submission> {
+    match phase {
+        .ReviewPending(submission) => .Some(submission.clone()),
+        .MergeHeld(submission) => .Some(submission.clone()),
+        .Released(submission) => .Some(submission.clone()),
+        .Interrupted(submission) => .Some(submission.clone()),
+        .Unstarted | .Returned | .ExecutionHeld | .ExecutionStopped | .Completed | .Cancelled => .None,
+    }
+}
+
+priv fn fits(run: Run, phase: HistoryPhase) -> bool {
+    match run {
+        .Running(_) => phase is .Unstarted || phase is .Returned,
+        .AwaitingReview(_) => phase is .ReviewPending(_) || phase is .Released(_) || phase is .Interrupted(_),
+        .Reviewing(_) | .AwaitingMerge(.Merging(_)) => pending_submission(phase).is_some(),
+        .AwaitingMerge(.Unattended(_)) => phase is .MergeHeld(_) || phase is .Released(_) || phase is .Interrupted(_),
+        .AwaitingRerun(_) => phase is .Returned,
+        .HumanWaiting(state) => match state.stage {
+            .Start => phase is .Returned || phase is .ExecutionHeld,
+            .Review(_) => phase is .ReviewPending(_) || phase is .Released(_) || phase is .Interrupted(_),
+            .Merge(_) => phase is .MergeHeld(_) || phase is .Released(_),
+        },
+        .Stopped(state) => match state.stage {
+            .Start => phase is .Returned || phase is .ExecutionStopped,
+            .Review(_) => phase is .ReviewPending(_) || phase is .Released(_) || phase is .Interrupted(_),
+            .Merge(_) => phase is .MergeHeld(_) || phase is .Released(_) || phase is .Interrupted(_),
+        },
+        .Done(_) => !(phase is .Unstarted) && !(phase is .Cancelled),
+        .Ended(state) => !(phase is .Unstarted)
+            && !(phase is .Completed)
+            && (state.ending == .Dropped || !(phase is .Cancelled)),
+    }
 }
 
 priv fn submission_of(run: Run) -> Option<Submission> {
