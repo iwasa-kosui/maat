@@ -730,6 +730,51 @@ const taskIn = (plan, id) => plan.tasks.find((task) => task.id === id);
 const bodies = (route) => JSON.stringify(posted(route));
 const optionValues = (key) => byKey(key).querySelectorAll("option").map((option) => option.value).join();
 
+const backlogPlan = () => {
+  const plan = libraryPlan();
+  const assigned = { "count-refusals": "s1", "extension-screen": "s2", "simulate-extension": "s2", "extension-notice": "s2", "extension-poster": "s3", "build-migration": "s4", "prototype-reading-record": "s2" };
+  return {
+    ...plan,
+    sprints: [
+      plan.sprints[0],
+      { id: "s3", name: "スプリント 4", start: "2027-03-08", end: "2027-04-02", status: "planned" },
+      { ...plan.sprints[1], goal: "延長をオンラインで受け付ける" },
+      { id: "s4", name: "スプリント 3", start: "2027-02-08", end: "2027-03-05", status: "planned" },
+    ],
+    tasks: plan.tasks.map((task) => ({
+      ...task,
+      sprint: assigned[task.id] || "",
+      moves: task.status === "in-progress" ? ["not-started", "done", "cancelled"] : ["in-progress", "done", "cancelled"],
+      ...(task.id === "extension-notice" ? { status: "done", disclosure: "settled", moves: ["in-progress"] } : {}),
+    })).reverse(),
+  };
+};
+const openBacklog = async () => {
+  await goTo("plan", "backlog");
+};
+const sectionNames = () => names(".bl-section h2");
+const inSection = (id) => byKey("section:" + id).querySelectorAll(".bl-name").map((node) => node.getAttribute("data-key").slice(13)).join();
+const totalOf = (id) => byKey("section:" + id).querySelector(".bl-total").textContent;
+const talliesOf = (id) => byKey("section:" + id).querySelectorAll(".bl-tally").map((node) => node.getAttribute("aria-label")).join();
+const bandOf = (id) => byKey("section:" + id).querySelector(".bl-period")?.textContent;
+const addRow = () => byKey("add-input");
+const typeName = async (value) => {
+  addRow().value = value;
+  addRow().fire("input");
+  await flush();
+};
+const enterName = async (extra) => keyIn(addRow(), "Enter", extra);
+const rowBox = (id) => byKey("backlog-task:" + id).closest(".bl-row");
+const rowFaults = (id) => rowBox(id).querySelectorAll('[role="alert"]').map((node) => node.textContent).join("/");
+const menuChoices = () => stage().querySelectorAll(".state-menu button").map((node) => node.textContent).join();
+const choose2 = async (opener, choice) => {
+  await press(opener);
+  await press(choice);
+};
+const pickStatus = (id, to) => choose2("row-status:" + id, `row-move:${id}:${to}`);
+const pickPriority = (id, value) => choose2("row-priority:" + id, `row-rank:${id}:${value}`);
+const backlogList = () => stage().querySelector(".bl-scroll");
+
 const trialDrawer = async (name) => {
   const { createDrawer, Drawer } = await import("./drawer.js");
   const { h } = await import("./dom.js");
@@ -765,6 +810,230 @@ const trialDrawer = async (name) => {
 };
 
 const scenarios = {
+  async backlogEntry() {
+    await press("section:plan");
+    await press("side:backlog");
+    check("the sidebar opens the backlog and marks it", title() === "バックログ" && byKey("side:backlog").getAttribute("aria-current") === "page" && byKey("side:roadmap").getAttribute("aria-current") === null && Boolean(backlogList()));
+  },
+  async backlogMenuCloses() {
+    await openBacklog();
+    for (const key of ["fold:s4", "backlog-task:extension-screen", "add-task:s2"]) {
+      await press("row-status:simulate-extension");
+      await press(key);
+      check(key + " closes the choices", !menuChoices());
+    }
+  },
+  async backlogAddHidden() {
+    await openBacklog();
+    await pick("priority", "high");
+    await press("add-task:s2");
+    await typeName("延長の受付の手順書を作る");
+    answer("/api/task/add", { status: 200, data: { version: 2, id: "task-new" } });
+    revise(2, (plan) => plan.tasks.push(planned("task-new", "延長の受付の手順書を作る", null, { sprint: "s2", rank: 9 })));
+    await enterName();
+    check("a task the narrowing hides is said to be added", !byKey("backlog-task:task-new") && byKey("section:s2").querySelector('[role="status"]')?.textContent === "追加しました。絞り込みの条件に合わないため、表示していません。");
+  },
+  async backlogAddWhileSaving() {
+    await openBacklog();
+    answer("/api/task/edit", { status: 200, data: {}, wait: gate().wait });
+    await pickPriority("simulate-extension", "low");
+    documentListeners.fire("pointerdown", pointer(0));
+    await press("add-task:s2");
+    check("the field takes the focus while a change is being saved", Boolean(addRow()) && document.activeElement === addRow());
+  },
+  async backlogSections() {
+    await openBacklog();
+    check("the screen is titled and the drawing of the server is not requested", title() === "バックログ" && !server.views.length);
+    check("the sections follow the active sprint, the planned ones by start and the rest", sectionNames() === "スプリント 2,スプリント 3,スプリント 4,バックログ");
+    check("a sprint says its term and the backlog has none", bandOf("s2") === "1/11〜2/5" && bandOf("s4") === "2/8〜3/5" && bandOf("") === undefined);
+    check("the goal of a sprint is shown", byKey("section:s2").querySelector(".bl-goal").textContent === "延長をオンラインで受け付ける" && !byKey("section:s4").querySelector(".bl-goal"));
+    check("the rows follow the order of the plan without cancelled tasks", inSection("s2") === "extension-screen,simulate-extension,extension-notice" && inSection("") === "install-machines,summarize-first-quarter");
+    check("a completed sprint and its tasks are not shown", !byKey("section:s1") && !byKey("backlog-task:count-refusals"));
+    check("every section counts its tasks", totalOf("s2") === "3件" && totalOf("s4") === "1件" && totalOf("") === "2件");
+    check("every section counts its tasks by status", talliesOf("s2") === "未着手 1件,進行中 1件,完了 1件" && talliesOf("s4") === "未着手 1件,進行中 0件,完了 0件");
+    check("a row says its priority, assignee and epic", byKey("row-priority:simulate-extension").getAttribute("aria-label").startsWith("優先度: 高") && rowBox("simulate-extension").querySelector(".bl-who").getAttribute("aria-label") === "担当: システム担当" && rowBox("simulate-extension").querySelector(".bl-chip").textContent === EPIC_NAMES["online-extension"]);
+    await press("fold:s2");
+    check("a section folds", byKey("fold:s2").getAttribute("aria-expanded") === "false" && inSection("s2") === "" && !byKey("add-task:s2") && totalOf("s2") === "3件");
+    await press("fold:s2");
+    check("and unfolds", byKey("fold:s2").getAttribute("aria-expanded") === "true" && inSection("s2") !== "");
+  },
+  async backlogAttention() {
+    await openBacklog();
+    check("a task that needs care is marked", rowBox("simulate-extension").querySelector(".rm-warn").getAttribute("aria-label").startsWith("期限の1月10日を超過しています") && !rowBox("extension-screen").querySelector(".rm-warn"));
+  },
+  async backlogUndated() {
+    await openBacklog();
+    check("a plan without sprints has the backlog alone", sectionNames() === "バックログ" && totalOf("") === "8件" && Boolean(byKey("add-task:")));
+  },
+  async backlogEmpty() {
+    await openBacklog();
+    check("a plan without tasks offers to add one", sectionNames() === "バックログ" && stageText().includes("タスクはありません") && totalOf("") === "0件");
+    await press("add-task:");
+    await typeName("蔵書点検の日程を決める");
+    revise(2, (plan) => plan.tasks.push(planned("task-new", "蔵書点検の日程を決める", null)));
+    await enterName();
+    check("the task is added outside every sprint", bodies("/api/task/add") === JSON.stringify([{ version: 1, name: "蔵書点検の日程を決める" }]));
+    check("the added task stays listed after the plan is read again", inSection("") === "task-new");
+  },
+  async backlogStatus() {
+    await openBacklog();
+    await press("row-status:simulate-extension");
+    check("the choices are the moves of the task", menuChoices() === "未着手に戻す,完了にする,中止する");
+    await onDocument("keydown", { key: "Escape" });
+    check("Escape closes the choices and keeps the focus", !menuChoices() && document.activeElement === byKey("row-status:simulate-extension"));
+    await press("row-status:simulate-extension");
+    documentListeners.fire("click", { target: $("title") });
+    await flush();
+    check("a click outside closes the choices", !menuChoices());
+    await pickStatus("simulate-extension", "done");
+    check("the status is saved as the panel does", bodies("/api/task/status") === JSON.stringify([{ version: 1, task: "simulate-extension", status: "done" }]) && !alerted());
+    check("the focus returns to the button of the row", document.activeElement === byKey("row-status:simulate-extension"));
+    await press("row-priority:simulate-extension");
+    check("every priority is offered", menuChoices() === "最優先,高,中,低,なし");
+    await press("row-rank:simulate-extension:low");
+    check("the priority is saved with the value that was seen", bodies("/api/task/edit") === JSON.stringify([{ version: 1, id: "simulate-extension", priority: { seen: "high", next: "low" } }]));
+    await pickPriority("extension-screen", "");
+    check("choosing the saved value sends nothing", posted("/api/task/edit").length === 1);
+  },
+  async backlogCancel() {
+    await openBacklog();
+    await pickStatus("simulate-extension", "cancelled");
+    const reason = "reason:field:task:status:simulate-extension";
+    check("cancelling opens the panel at the reason", detailName() === "延長の3案を過去の予約記録で試算する" && document.activeElement === byKey(reason) && !posted("/api/task/status").length);
+    check("the row keeps the saved status until the reason is sent", byKey("row-status:simulate-extension").getAttribute("title") === "進行中");
+    byKey(reason).value = "案を絞り込んだため";
+    byKey(reason).fire("input");
+    await press("cancel:field:task:status:simulate-extension");
+    check("the status is saved with the reason", bodies("/api/task/status") === JSON.stringify([{ version: 1, task: "simulate-extension", status: "cancelled", reason: "案を絞り込んだため" }]));
+    await press("detail-close");
+    check("the focus returns to the button that opened the panel", !shownDetail() && document.activeElement === byKey("row-status:simulate-extension"));
+  },
+  async backlogClash() {
+    await openBacklog();
+    answer("/api/task/edit", clash());
+    revise(2, (plan) => { taskIn(plan, "simulate-extension").priority = "medium"; });
+    await pickPriority("simulate-extension", "low");
+    check("a clash is shown beside the row only", rowFaults("simulate-extension") === "競合しました。保存済みの値: 中" && !alerted());
+    check("the row keeps the entered value", byKey("row-priority:simulate-extension").getAttribute("title") === "優先度: 低");
+    await press("overwrite:row-priority:simulate-extension");
+    check("the entered value is saved over the current one", JSON.stringify(posted("/api/task/edit")[1]) === JSON.stringify({ version: 1, id: "simulate-extension", priority: { seen: "medium", next: "low" } }) && !rowFaults("simulate-extension"));
+    answer("/api/task/edit", clash());
+    revise(3, (plan) => { taskIn(plan, "extension-screen").priority = "high"; });
+    await pickPriority("extension-screen", "low");
+    await press("revert:row-priority:extension-screen");
+    check("the current value can be taken back", !rowFaults("extension-screen") && byKey("row-priority:extension-screen").getAttribute("title") === "優先度: 高" && posted("/api/task/edit").length === 3);
+  },
+  async backlogRefused() {
+    await openBacklog();
+    answer("/api/task/status", refusedWith(422, "refused", "完了にできません"));
+    await pickStatus("simulate-extension", "done");
+    check("a failure is shown beside the row only", rowFaults("simulate-extension") === "完了にできません" && !alerted());
+    await press("retry:row-status:simulate-extension");
+    check("the same value is sent again", posted("/api/task/status").length === 2 && !rowFaults("simulate-extension"));
+    answer("/api/task/status", refusedWith(422, "refused", "完了にできません"));
+    await pickStatus("extension-screen", "done");
+    await press("revert:row-status:extension-screen");
+    check("the saved value can be taken back", !rowFaults("extension-screen") && byKey("row-status:extension-screen").getAttribute("title") === "未着手" && posted("/api/task/status").length === 3);
+  },
+  async backlogAdd() {
+    await openBacklog();
+    await press("add-task:s2");
+    check("the button turns into a field with the focus", document.activeElement === addRow() && !byKey("add-task:s2"));
+    await typeName("延長の受付の手順書を作る");
+    await enterName({ isComposing: true });
+    await enterName({ keyCode: 229 });
+    await keyIn(addRow(), "Escape", { isComposing: true });
+    await keyIn(addRow(), "Escape", { keyCode: 229 });
+    check("keys of the conversion neither add nor close", !posted("/api/task/add").length && addRow().value === "延長の受付の手順書を作る");
+    const held = gate();
+    answer("/api/task/add", { status: 200, data: { version: 2, id: "task-new" }, wait: held.wait });
+    await enterName();
+    await enterName();
+    await keyIn(addRow(), "Escape");
+    check("the field waits for the answer", addRow().getAttribute("readonly") === "" && posted("/api/task/add").length === 1 && byKey("add-task:s4").disabled);
+    revise(2, (plan) => plan.tasks.push(planned("task-new", "延長の受付の手順書を作る", null, { sprint: "s2", rank: 9 })));
+    held.open();
+    await flush();
+    check("the task is added to the sprint of the section", bodies("/api/task/add") === JSON.stringify([{ version: 1, name: "延長の受付の手順書を作る", sprint: "s2" }]));
+    check("the added task is listed last", inSection("s2") === "extension-screen,simulate-extension,extension-notice,task-new" && totalOf("s2") === "4件");
+    check("the next name can be typed at once", addRow().value === "" && addRow().getAttribute("readonly") === null && document.activeElement === addRow());
+    await enterName();
+    await typeName("延長の利用案内を掲示する");
+    await enterName();
+    check("names are added one after another and an empty one is not", posted("/api/task/add").length === 2);
+    await keyIn(addRow(), "Escape");
+    check("Escape closes the field and returns to the button", !addRow() && document.activeElement === byKey("add-task:s2"));
+  },
+  async backlogAddRefused() {
+    await openBacklog();
+    await press("add-task:");
+    await typeName("蔵書点検の日程を決める");
+    answer("/api/task/add", refusedWith(503, "store-busy", "保存できません"));
+    await enterName();
+    check("a failure keeps the name and says why beside the field", addRow().value === "蔵書点検の日程を決める" && byKey("section:").querySelector('[role="alert"]').textContent === "保存できません" && !alerted());
+    await enterName();
+    check("the name can be sent again", posted("/api/task/add").length === 2 && addRow().value === "" && !byKey("section:").querySelector('[role="alert"]'));
+  },
+  async backlogComposingRepaint() {
+    await openBacklog();
+    await press("add-task:");
+    const field = addRow();
+    field.fire("compositionstart");
+    await typeName("ぞうしょ");
+    revise(2, (plan) => plan.tasks.push(planned("task-new", "蔵書の除籍を進める", null, { rank: 9 })));
+    await emit("applied");
+    check("the field stays while the text is converted", addRow() === field && !byKey("backlog-task:task-new"));
+    field.value = "蔵書";
+    field.fire("compositionend");
+    await flush();
+    check("the plan is drawn once the text is fixed", Boolean(byKey("backlog-task:task-new")) && addRow().value === "蔵書" && document.activeElement === addRow());
+  },
+  async backlogNarrowing() {
+    await openBacklog();
+    await search("延長の受付");
+    check("the search narrows every section", inSection("s2") === "extension-screen" && inSection("") === "" && totalOf("s2") === "1/3件" && totalOf("") === "0/2件");
+    check("the statuses count what is shown", talliesOf("s2") === "未着手 1件,進行中 0件,完了 0件");
+    check("a section with nothing found says so", byKey("section:").textContent.includes("該当するタスクはありません"));
+    await press("clear-narrowing");
+    await pick("priority", "high");
+    check("the priority narrows the rows", inSection("s2") === "simulate-extension" && totalOf("s2") === "1/3件");
+    await press("clear-narrowing");
+    await pick("assignee", "none");
+    check("the assignee narrows the rows", inSection("") === "install-machines,summarize-first-quarter" && totalOf("s4") === "0/1件");
+    await press("clear-narrowing");
+    await pick("theme", "desk-to-advice");
+    check("the theme narrows the rows", inSection("") === "install-machines" && inSection("s2") === "");
+    await press("clear-narrowing");
+    await pick("epic", "new-system");
+    check("the epic narrows the rows", inSection("s4") === "build-migration" && totalOf("s2") === "0/3件");
+    await press("clear-narrowing");
+    await press("unfinished-only");
+    check("the finished tasks can be hidden", pressed("unfinished-only") === "true" && inSection("s2") === "extension-screen,simulate-extension" && totalOf("s2") === "2/3件");
+    await openRoadmap();
+    check("the roadmap shares the narrowing", pressed("unfinished-only") === "true" && Boolean(pane()));
+  },
+  async backlogPanel() {
+    await openBacklog();
+    backlogList().scrollTop = 40;
+    await press("backlog-task:simulate-extension");
+    check("the name opens the panel of the task", title() === "バックログ" && detailName() === "延長の3案を過去の予約記録で試算する");
+    check("the row of the panel is marked", rowBox("simulate-extension").classList.contains("selected") && byKey("backlog-task:simulate-extension").getAttribute("aria-current") === "true" && !rowBox("extension-screen").classList.contains("selected"));
+    check("the list keeps its position", backlogList().scrollTop === 40);
+    await press("row-status:extension-screen");
+    await onDocument("keydown", { key: "Escape" });
+    check("Escape closes the choices before the panel", !menuChoices() && shownDetail());
+    await press("add-task:s2");
+    await keyIn(addRow(), "Escape");
+    check("Escape in the field leaves the panel open", !addRow() && shownDetail());
+    await onDocument("keydown", { key: "Escape" });
+    check("Escape closes the panel and returns to the name", !shownDetail() && document.activeElement === byKey("backlog-task:simulate-extension") && !rowBox("simulate-extension").classList.contains("selected") && backlogList().scrollTop === 40);
+    $("main").scrollTop = 25;
+    await press("section:talk");
+    await press("section:plan");
+    check("the list and the page return to their positions", title() === "バックログ" && backlogList().scrollTop === 40 && $("main").scrollTop === 25);
+    await openRoadmap();
+    check("the roadmap is drawn in the same place", title() === "ロードマップ" && Boolean(pane()) && !backlogList());
+  },
   async panelBack() {
     await openRoadmap();
     await press("epic:new-system");
@@ -2727,7 +2996,7 @@ const scenarios = {
   async sideMilestones() {
     const { planSide } = await import("./side-plan.js");
     const groups = (plan, view = { kind: "plan", screen: "roadmap" }) => planSide({ state: null, plan, view, actions: {} });
-    const counted = (found) => found[0].items.map((item) => `${item.countLabel}:${item.count}`).join();
+    const counted = (found) => found[0].items.filter((item) => item.countLabel).map((item) => `${item.countLabel}:${item.count}`).join();
     const listed = groups(server.plan, { kind: "plan", screen: "roadmap", milestone: "first-review" }).at(-1);
     check("the counts come from the plan", counted(groups(server.plan)) === "根拠の論点が決定済みでないエピック:2,期限超過のタスク:1");
     check("the milestones keep the order of the plan with their dates", listed.items.map((item) => `${item.label}:${item.note}`).join() === "オンラインの手続きの公開:5/10,公開後の振り返り:");
@@ -4059,6 +4328,13 @@ const PRESETS = {
     epicIn(server.plan, "online-extension").tasks = ["count-refusals", "extension-screen"];
     taskIn(server.plan, "extension-screen").milestone = { id: "online-release", name: "オンラインの手続きの公開" };
   },
+  ...Object.fromEntries(["backlogEntry", "backlogMenuCloses", "backlogAddHidden", "backlogAddWhileSaving", "backlogSections", "backlogStatus", "backlogCancel", "backlogClash", "backlogRefused", "backlogAdd", "backlogAddRefused", "backlogComposingRepaint", "backlogNarrowing", "backlogPanel"].map((name) => [name, () => { server.plan = backlogPlan(); }])),
+  backlogAttention: () => {
+    server.plan = backlogPlan();
+    taskIn(server.plan, "simulate-extension").attentions = ["期限の1月10日を超過しています"];
+  },
+  backlogUndated: () => { server.plan = undatedPlan(); },
+  backlogEmpty: () => { server.plan = emptyPlan(); },
 };
 PRESETS[process.argv[2]]?.();
 const page = await import("./main.js");
@@ -4095,6 +4371,7 @@ priv fn write_screen(root: str) needs { std.sys.Fs } fails { std.sys.IoError } {
     std.sys.write_text("$root/roadmap.js", ROADMAP_JS)?
     std.sys.write_text("$root/detail.js", DETAIL_JS)?
     std.sys.write_text("$root/drawer.js", DRAWER_JS)?
+    std.sys.write_text("$root/backlog.js", BACKLOG_JS)?
     std.sys.write_text("$root/estimate.js", ESTIMATE_JS)?
     std.sys.write_text("$root/scenario.js", SCENARIO_JS)?
     std.sys.write_text("$root/tabs.js", TABS_JS)?
@@ -4250,6 +4527,18 @@ test "the screen opens the epics and tasks of the roadmap in a side panel and sa
         assert PLAN_CSS.contains("@container stage (max-width: 1300px) {\n  .plan-detail { margin-left: -404px;")
         assert PLAN_CSS.contains(".plan-detail:modal { position: fixed; inset: 0; width: 100%; height: 100dvh;")
         for scenario in ["panelOpen", "panelMove", "panelEscape", "panelScroll", "panelUndated", "panelUnplan", "panelTask", "panelCancel", "panelClash", "panelRefused", "panelQueued", "panelHeld", "panelTaskList", "panelBar", "panelBandClash", "panelBandMoved", "panelPartialDate", "panelHiddenFailure", "panelReopen", "panelChoose", "panelBandAfterDate", "panelBandBeforeDate", "panelBandDuringRefusal", "panelBandAfterRefusal", "panelTyping", "panelTrim", "panelHalted", "panelOvertaken", "panelStalled", "panelDialog", "panelLabels", "panelBack", "panelFocus", "panelPair"] {
+            assert screen_output(root, scenario)? == "$scenario: passed\n"
+        }
+    }
+}
+
+test "the screen lists the backlog by sprint and changes and adds tasks in it" {
+    provide { std.sys.Host } {
+        let temp = std.r#test.TempDir.with_prefix("maat-screen-backlog")?
+        let root = temp.path()
+        defer std.r#test.TempDir.close_quiet(move temp)
+        write_screen(root)?
+        for scenario in ["backlogEntry", "backlogMenuCloses", "backlogAddHidden", "backlogAddWhileSaving", "backlogSections", "backlogAttention", "backlogUndated", "backlogEmpty", "backlogStatus", "backlogCancel", "backlogClash", "backlogRefused", "backlogAdd", "backlogAddRefused", "backlogComposingRepaint", "backlogNarrowing", "backlogPanel"] {
             assert screen_output(root, scenario)? == "$scenario: passed\n"
         }
     }
