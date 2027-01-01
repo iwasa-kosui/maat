@@ -53,3 +53,48 @@ test("分割の途中で保存に失敗したら、元の値を残す", () => {
   assert.equal(shelf.read("rdra.maat"), "before");
   assert.equal(shelf.read("history.jsonl"), null);
 });
+
+test("削除は、分割した値も消し、確定するまで保存を変えない", () => {
+  const storage = openStorage();
+  const shelf = new Shelf(storage);
+  const name = "runlog/run-1/1.json";
+  const stored = () => storage.db.prepare("SELECT body FROM files UNION ALL SELECT body FROM file_parts").all().length;
+
+  shelf.write(name, large(""));
+  shelf.remove(name);
+  assert.equal(shelf.read(name), null);
+  assert.equal(stored(), 0);
+
+  shelf.write(name, "蔵書の検索");
+  shelf.begin();
+  shelf.remove(name);
+  assert.equal(shelf.read(name), null);
+  shelf.discard();
+  assert.equal(shelf.read(name), "蔵書の検索");
+
+  shelf.begin();
+  shelf.remove(name);
+  shelf.commit();
+  assert.equal(shelf.read(name), null);
+  assert.equal(stored(), 0);
+});
+
+// Durable Object の rowsWritten ではなく、SQLite が変更した行の数を数える
+test("実行ログの1回の追記は、まとまりと索引の2行と、削除した行だけを変更する", () => {
+  const storage = openStorage();
+  const shelf = new Shelf(storage);
+  const changes = () => storage.db.prepare("SELECT total_changes() AS changes").get().changes;
+  const appended = (number, removed) => {
+    const before = changes();
+    shelf.begin();
+    shelf.write(`runlog/run-1/${number}.json`, "返却棚を確認します");
+    shelf.write("runlog/index.json", `{"next":${number + 1}}`);
+    for (const old of removed) shelf.remove(`runlog/run-1/${old}.json`);
+    shelf.commit();
+    return changes() - before;
+  };
+
+  assert.equal(appended(1, []), 2);
+  assert.equal(appended(2, []), 2);
+  assert.equal(appended(3, [1]), 3);
+});

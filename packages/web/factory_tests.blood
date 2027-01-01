@@ -111,7 +111,14 @@ priv fn refused_as(path: str, body: str, code: str) -> bool needs { http.Exchang
 
 priv fn check_stop_and_resume() needs { http.Exchange } fails { std.json.Bad } {
     let _ = holding_of("executor", "exec-1")?
-    assert recorded_result("/api/factory/stop", CHOSEN)?.state == "stopped"
+    let (_, listed) = answered(fetched("/api/factory/runs"))
+    let running = std.json.decode<WireRuns>(listed)?.runs[0].clone()
+    assert running.controls == ["stop", "complete", "cancel"]
+    assert running.resume_from == ""
+    let stopped = recorded_result("/api/factory/stop", CHOSEN)?
+    assert stopped.state == "stopped"
+    assert stopped.controls == ["resume", "complete", "cancel"]
+    assert stopped.resume_from == "start"
     assert refused_as("/api/factory/extend", EXECUTING, "refused")
     assert recorded_result("/api/factory/resume", CHOSEN)?.state == "ended"
     let (halting, halted) = answered(posted("/api/factory/stop-all", "{}"))
@@ -146,21 +153,22 @@ priv fn check_need_person() needs { http.Exchange } fails { std.json.Bad } {
     assert recorded_result("/api/factory/resume", CHOSEN)?.state == "awaiting-review"
 }
 
-priv fn applied_events() -> u64 needs { Mailbag } {
-    let count: u64 = 0
-    for frame in Mailbag.collect() {
-        if frame.event == "applied" { count += 1 }
-    }
-    count
+priv fn announced() -> Vec<str> needs { Mailbag } {
+    [frame.event.clone() for frame in Mailbag.collect()]
 }
 
 priv fn check_announcements() needs { http.Exchange, Mailbag } fails { std.json.Bad } {
+    assert status_of(posted("/api/factory/settings", LINK_TASK)) == 200
+    assert announced() == ["factory"]
     let _ = holding_of("executor", "exec-1")?
-    assert applied_events() == 1
+    assert announced() == ["applied", "factory"]
     assert recorded_result("/api/factory/extend", EXECUTING)?.state == "running"
-    assert applied_events() == 0
+    let _ = holding_of("executor", "exec-2")?
+    assert announced().is_empty()
+    assert recorded_result("/api/factory/stop", CHOSEN)?.state == "stopped"
+    assert announced() == ["factory"]
     assert recorded_result("/api/factory/complete-by-user", CHOSEN)?.state == "done"
-    assert applied_events() == 1
+    assert announced() == ["applied", "factory"]
 }
 
 test "a person stops and resumes one run, and halts and lifts all runs" {
@@ -215,7 +223,7 @@ test "a run that needs a person keeps the cause and resumes from the review" {
     }
 }
 
-test "the screen is told of a factory operation only when the plan changes" {
+test "the screen is told of a factory record that changed, and of a plan change as before" {
     provide { std.sys.Host } {
         let temp = std.r#test.TempDir.with_prefix("maat-web-factory-applied")?
         let root = temp.path()
@@ -233,7 +241,6 @@ test "the screen is told of a factory operation only when the plan changes" {
                     HubFeed,
                     MaatExchange(site_of(false))
                 } {
-                    assert status_of(posted("/api/factory/settings", LINK_TASK)) == 200
                     check_announcements()?
                 }
             }
