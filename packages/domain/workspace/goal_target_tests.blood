@@ -1,0 +1,104 @@
+namespace maat.spec.workspace
+
+priv fn goal_sprint() -> maat.plan.SprintId fails { maat.plan.InvalidPlanId } { maat.plan.SprintId.parse("one")? }
+
+priv fn goal_task() -> maat.plan.TaskId fails { maat.plan.InvalidPlanId } { maat.plan.TaskId.parse("extend-api")? }
+
+priv fn goal_epic() -> maat.plan.EpicId fails { maat.plan.InvalidPlanId } { maat.plan.EpicId.parse("extension")? }
+
+priv fn goal_content(name: str) -> maat.plan.SprintContent fails {
+    maat.plan.InvalidPlanId,
+    maat.plan.InvalidDate,
+    maat.core.BlankText,
+} {
+    maat.plan.SprintContent {
+        id: goal_sprint()?,
+        name: label(name)?,
+        start: maat.plan.Date.parse("2027-01-04")?,
+        end: maat.plan.Date.parse("2027-01-15")?,
+    }
+}
+
+priv fn goal_library() -> maat.workspace.Workspace fails {
+    maat.workspace.SourceFault,
+    maat.plan.InvalidPlanId,
+    maat.plan.InvalidDate,
+    maat.core.BlankText,
+    maat.workspace.ChangeSetRefusal,
+    maat.workspace.ApplyRefusal,
+} {
+    applied(library()?, [
+        .AddSprint(goal_content("第1スプリント")?),
+        .AddEpic(maat.plan.Epic { id: goal_epic()?, name: label("延長")? }),
+        .AddTask(maat.plan.TaskContent { id: goal_task()?, name: label("延長の処理")? }),
+    ])?
+}
+
+priv fn aiming(subject: maat.plan.GoalSubject) -> maat.workspace.Operation fails { maat.plan.InvalidPlanId } {
+    .AddGoalTarget { sprint: goal_sprint()?, subject: subject.clone() }
+}
+
+priv fn goal_targets(workspace: maat.workspace.Workspace) -> Vec<maat.plan.GoalTarget> fails {
+    maat.plan.InvalidPlanId,
+    NotFound,
+} {
+    let .Some(found) = workspace.plan().sprint(goal_sprint()?) else { fail NotFound {} }
+    found.targets().to_owned()
+}
+
+priv fn aimed_by(subject: maat.plan.GoalSubject, by: maat.core.Actor) -> maat.plan.GoalTarget {
+    maat.plan.GoalTarget.new(subject.clone(), .Some(maat.core.Attribution.new(by.clone(), at())))
+}
+
+test "an added goal target records who confirmed it and when" {
+    let before = goal_library()?
+    let subject: maat.plan.GoalSubject = .Task(goal_task()?)
+    let (next, _) = before.apply(change([aiming(subject)?])?, .Person, at())?
+    assert goal_targets(next)? == [aimed_by(subject, .Person)]
+    let session = maat.core.AgentSession.parse("session-1")?
+    for by in [maat.core.Actor.Agent(.None), .Agent(.Some(session))] {
+        let (proposed, _) = before.propose(change([aiming(subject)?])?, by, at())?
+        assert goal_targets(proposed)? == [aimed_by(subject, by)]
+    }
+    assert applied(next, [.RemoveGoalTarget { sprint: goal_sprint()?, subject: subject.clone() }])? == before
+}
+
+test "a goal target that is repeated or names nothing known is refused" {
+    let before = goal_library()?
+    let sprint = goal_sprint()?
+    let ghost = asking("ghost")?
+    assert refusal(before, [aiming(.Question(ghost.clone()))?])?.fault == .Plan(.Unknown(.Question(ghost.clone())))
+    assert refusal(before, [aiming(.Task(maat.plan.TaskId.parse("ghost")?))?])?.fault ==
+        .Plan(.Unknown(.Task(maat.plan.TaskId.parse("ghost")?)))
+    let twice: Vec<maat.workspace.Operation> = [aiming(.Question(asking("fee")?))?, aiming(.Question(asking("fee")?))?]
+    assert refusal(before, twice)?.fault ==
+        .Plan(.Duplicate(.GoalTarget { sprint: sprint.clone(), subject: .Question(asking("fee")?) }))
+    assert refusal(before, [.RemoveGoalTarget { sprint: sprint.clone(), subject: .Epic(goal_epic()?) }])?.fault ==
+        .Plan(.Unknown(.GoalTarget { sprint: sprint.clone(), subject: .Epic(goal_epic()?) }))
+}
+
+test "replacing, starting and completing a sprint keeps its goal targets" {
+    let before = applied(goal_library()?, [
+        aiming(.Task(goal_task()?))?,
+        aiming(.Epic(goal_epic()?))?,
+        aiming(.Question(asking("fee")?))?,
+    ])?
+    assert goal_targets(before)?.len() == 3
+    let next = applied(before, [
+        .ReplaceSprint(goal_content("公開のスプリント")?),
+        .StartSprint(goal_sprint()?),
+        .CompleteSprint { sprint: goal_sprint()?, on: maat.plan.Date.parse("2027-01-15")?, carry_to: .None },
+    ])?
+    assert goal_targets(next)? == goal_targets(before)?
+}
+
+test "a withdrawn question stays a goal target, and the tie is listed from both sides" {
+    let before = applied(goal_library()?, [aiming(.Question(asking("fee")?))?])?
+    let recorded = goal_targets(before)?
+    let (next, _) = before.withdraw(asking("fee")?, prose("対象外")?, at())?
+    assert goal_targets(next)? == recorded
+    let sprint = maat.core.Slug.parse("one")?
+    let fee = maat.core.Slug.parse("fee")?
+    assert next.ties(sprint).contains(maat.workspace.Tie { to: .Question(asking("fee")?), bond: .GoalTarget })
+    assert next.ties(fee).contains(maat.workspace.Tie { to: .Sprint(goal_sprint()?), bond: .GoalSprint })
+}
