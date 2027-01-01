@@ -283,6 +283,32 @@ const requirementRow = (id, name, extra = {}) => ({
 const MEMBER = ["member", "会員"];
 const COUNTER = ["counter-staff", "窓口担当"];
 const RESERVATION = ["reservation-service", "予約と受け取り"];
+const figurePart = (id, kind, name, extra = {}) => ({ id, kind, name, description: null, actors: [], externals: [], ...extra });
+const figureStep = (id, name, extra = {}) => ({ id, name, actors: ["member"], externals: [], usecases: [], next: [], ...extra });
+const FIGURE = { project: "図書館", purpose: "貸出の手続きを減らす", scope: [], groups: [], businesses: [], usecases: [], parts: [], questions: [] };
+const fillFigure = () => Object.assign(FIGURE, {
+  groups: [
+    { side: "actor", id: "residents", name: "利用する人", members: ["member"] },
+    { side: "actor", id: "guest", name: "見学者", members: ["guest"] },
+    { side: "external", id: "outside", name: "外部のサービス", members: ["mail-gateway"] },
+  ],
+  businesses: [
+    { id: "reservation-service", name: "予約と受け取り", description: "予約を受け付けて渡す", actors: ["member"], externals: ["mail-gateway"], flows: [
+      { id: "hold-flow", name: "本を予約する", description: null, steps: [
+        figureStep("place-hold", "予約を申し込む", { usecases: ["reserve", "cancel-hold"], externals: ["mail-gateway"], next: [{ to: "pick-up", label: null }] }),
+        figureStep("pick-up", "本を受け取る", { next: [{ to: "place-hold", label: "別の本も予約する場合" }] }),
+      ] },
+    ] },
+    { id: "lending-service", name: "貸出と返却", description: null, actors: [], externals: [], flows: [] },
+  ],
+  usecases: [
+    { id: "reserve", name: "予約を受け付ける", description: null, screens: ["my-page"], events: [], timers: [], conditions: [], accesses: [{ id: "hold", operations: ["作成"] }], questions: ["hold-limit-question"] },
+    { id: "cancel-hold", name: "予約を取り消す", description: null, screens: [], events: [], timers: [], conditions: [], accesses: [], questions: [] },
+  ],
+  parts: [figurePart("member", "actor", "会員"), figurePart("guest", "actor", "見学者"), figurePart("mail-gateway", "external", "メール配信サービス"),
+    figurePart("my-page", "screen", "会員のページ", { actors: ["member"] }), figurePart("hold", "information", "予約")],
+  questions: [{ id: "hold-limit-question", title: "予約できる冊数の上限を何冊にするか", requirement: "fair-turn", open: true }, { id: "pickup-question", title: "受け取りの場所をどこにするか", requirement: "pickup-outside-hours", open: false }],
+});
 const REQUIREMENTS = {
   rows: [
     requirementRow("extend-without-visit", "会員は、来館せずに貸出を延長したい", {
@@ -395,6 +421,7 @@ globalThis.fetch = async (url, options) => {
   if (route === "/api/charter") return respond(200, structuredClone(server.charter));
   if (route === "/api/info/outline") return respond(200, OUTLINE);
   if (route === "/api/info/requirements") return respond(200, structuredClone(REQUIREMENTS));
+  if (route === "/api/info/requirement-figure") return respond(200, structuredClone(FIGURE));
   if (route === "/api/info/detail") {
     const answer = server.answers[route]?.shift();
     if (answer?.wait) await answer.wait;
@@ -3856,6 +3883,63 @@ const scenarios = {
     await onDocument("pointerdown", {});
     check("a press outside closes the menu", !$("stage").querySelector(".rt-popup"));
   },
+  async requirementLayout() {
+    const { lanes, pack, usecaseSpots } = await import("./requirement-layout.js");
+    for (const count of [1, 2, 5, 10, 24]) {
+      const circles = pack(Array.from({ length: count }, (_, at) => ({ open: (at * 7) % 11 })), 260);
+      check(`${count} circles stay inside the system`, circles.every((circle) => Math.hypot(circle.x, circle.y) + circle.r <= 260));
+      check(`${count} circles do not overlap`, circles.every((a, i) => circles.every((b, j) => j <= i || Math.hypot(a.x - b.x, a.y - b.y) >= a.r + b.r - 2)));
+    }
+    const step = (id, next) => ({ id, name: id, actors: ["a"], next });
+    const plan = lanes([step("one", [{ to: "two", label: "次" }, { to: "three", label: "飛ばす" }]), step("two", [{ to: "one", label: "戻る" }]), step("three", [])], 500);
+    check("the distant branches are listed below their step with the destinations", plan.labels.map((label) => label.text).join() === "飛ばす → three,次,戻る → one");
+    const inside = ({ y }) => plan.boxes.some((box) => y > box.y - 6 && y < box.y + box.height + 6);
+    check("no label covers a step", !plan.labels.some(inside));
+    check("the flow starts once and ends at the last step", plan.starts.length === 0 && plan.ends.length === 2);
+    const reordered = lanes([step("first", [{ to: "middle", label: "" }]), step("last", []), step("middle", [{ to: "last", label: "" }])], 500);
+    check("a step that leads to one registered earlier is not an end", reordered.ends.length === 1 && reordered.ends[0].x === reordered.boxes[1].x + reordered.boxes[1].width / 2 && reordered.ends[0].y > reordered.boxes[1].y && reordered.ends[0].y < reordered.boxes[2].y);
+    const spots = usecaseSpots(560, 2, 7, false);
+    check("many screens widen the figure instead of narrowing the cards", spots.cardWidth >= 148 && spots.width > 560 && spots.information + spots.conditions < 560);
+  },
+  async requirementFigure() {
+    fillFigure();
+    OUTLINE.sections.unshift({ id: "requirements", label: "要求", items: [outlined("requirements", "要求一覧")] });
+    await emit("applied");
+    await press("section:info");
+    await press("side:requirements");
+    const figure = () => $("stage").querySelector(".rf");
+    const path = () => $("stage").querySelector(".rf-crumbs").textContent;
+    const panel = () => $("stage").querySelector(".rf-panel");
+    check("the requirements open as a figure of the system", Boolean(figure()) && path() === "システム/業務/ユースケース" && !$("stage").querySelector(".rt"));
+    await press("rf-node:system");
+    check("the system is explained on the panel", !panel().hidden && panel().querySelector("h2").textContent === "図書館");
+    await press("rf-node:guest");
+    await press("rf-node:guest");
+    check("a group without a business does not open the businesses", path() === "システム/業務/ユースケース");
+    await press("rf-node:residents");
+    await press("rf-enter");
+    check("a group narrows the businesses", path() === "図書館/業務/利用する人" && Boolean(byKey("rf-node:reservation-service")) && !byKey("rf-node:lending-service"));
+    await press("rf-crumb:業務");
+    check("the path returns to all the businesses", Boolean(byKey("rf-node:lending-service")));
+    await press("rf-node:reservation-service");
+    check("a business is explained with its flow", panel().textContent.includes("予約を受け付けて渡す") && panel().textContent.includes("別の本も予約する場合") && Boolean(byKey("rf-step:place-hold")));
+    check("a step without a usecase is not pressable", !byKey("rf-step:pick-up"));
+    await press("rf-step:place-hold");
+    check("a step opens its usecase", path() === "図書館/予約と受け取り/ユースケース" && panel().querySelector("h2").textContent === "予約を受け付ける" && panel().textContent.includes("予約できる冊数の上限を何冊にするか"));
+    await press("rf-sibling:cancel-hold");
+    check("another usecase of the step opens", panel().querySelector("h2").textContent === "予約を取り消す" && $("stage").textContent.includes("未登録"));
+    await press("rf-crumb:予約と受け取り");
+    check("the path returns to the step of the business", panel().querySelector("h2").textContent === "予約と受け取り" && document.activeElement === byKey("rf-step:place-hold"));
+    await press("rf-delivery:partial");
+    check("the delivery narrows the requirements of the figure", $("stage").querySelector(".rf-filters").textContent.includes("要求 1件 / 6件"));
+    await press("shape:table");
+    check("the table keeps the conditions of the figure", $("stage").querySelectorAll(".rt-item").length === 1);
+    await press("clear-all");
+    await press("shape:figure");
+    check("the figure keeps its place", panel().querySelector("h2").textContent === "予約と受け取り" && $("stage").querySelector(".rf-filters").textContent.includes("要求 6件"));
+    await press("rf-close");
+    check("closing hides the panel", panel().hidden);
+  },
   async listNarrowRequirements() {
     OUTLINE.sections.unshift({ id: "requirements", label: "要求", items: [outlined("requirements", "要求一覧")] });
     await emit("applied");
@@ -5915,6 +5999,9 @@ priv fn write_screen(root: str) needs { std.sys.Fs } fails { std.sys.IoError } {
     std.sys.write_text("$root/info-list.js", INFO_LIST_JS)?
     std.sys.write_text("$root/requirement-conditions.js", REQUIREMENT_CONDITIONS_JS)?
     std.sys.write_text("$root/requirement-table.js", REQUIREMENT_TABLE_JS)?
+    std.sys.write_text("$root/requirement-layout.js", REQUIREMENT_LAYOUT_JS)?
+    std.sys.write_text("$root/requirement-icons.js", REQUIREMENT_ICONS_JS)?
+    std.sys.write_text("$root/requirement-figure.js", REQUIREMENT_FIGURE_JS)?
     std.sys.write_text("$root/decision-list.js", DECISION_LIST_JS)?
     std.sys.write_text("$root/info-detail.js", INFO_DETAIL_JS)?
     std.sys.write_text("$root/question-detail.js", QUESTION_DETAIL_JS)?
@@ -6068,7 +6155,7 @@ test "the screen narrows, orders and groups the table of the requirements" {
         let root = temp.path()
         defer std.r#test.TempDir.close_quiet(move temp)
         write_screen(root)?
-        for scenario in ["requirementConditions", "requirementTable", "listNarrowRequirements"] {
+        for scenario in ["requirementConditions", "requirementTable", "listNarrowRequirements", "requirementLayout", "requirementFigure"] {
             assert screen_output(root, scenario)? == "$scenario: passed\n"
         }
     }

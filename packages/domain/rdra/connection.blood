@@ -1,0 +1,218 @@
+namespace maat.rdra
+
+@derive(std.Eq, std.Show)
+pub enum ConnectionScope {
+    Business(maat.core.ElementRef),
+    Buc(maat.core.ElementRef),
+}
+
+@derive(std.Eq, std.Show)
+pub enum ActorRoute {
+    Direct { step: maat.core.ElementRef },
+    ThroughEvent { step: maat.core.ElementRef, usecase: maat.core.ElementRef, event: maat.core.ElementRef },
+}
+
+@derive(std.Eq, std.Show)
+pub enum ExternalRoute {
+    ThroughScreen { step: maat.core.ElementRef, screen: maat.core.ElementRef },
+    ThroughUsecaseScreen { step: maat.core.ElementRef, usecase: maat.core.ElementRef, screen: maat.core.ElementRef },
+    ThroughEvent { step: maat.core.ElementRef, usecase: maat.core.ElementRef, event: maat.core.ElementRef },
+}
+
+@derive(Copy, std.Eq, std.Show)
+pub enum ExternalBasis {
+    ScreenOnly,
+    IncludesEvent,
+}
+
+pub fn ExternalRoute.basis(route: ExternalRoute) -> ExternalBasis {
+    match route {
+        .ThroughScreen { .. } => .ScreenOnly,
+        .ThroughUsecaseScreen { .. } => .ScreenOnly,
+        .ThroughEvent { .. } => .IncludesEvent,
+    }
+}
+
+@derive(std.Eq, std.Show)
+pub struct ActorConnection {
+    priv scope: ConnectionScope
+    priv actor: maat.core.ElementRef
+    priv first: ActorRoute
+    priv rest: Vec<ActorRoute>
+}
+
+pub fn ActorConnection.scope(connection: ActorConnection) -> view ConnectionScope { connection.scope }
+
+pub fn ActorConnection.actor(connection: ActorConnection) -> view maat.core.ElementRef { connection.actor }
+
+pub fn ActorConnection.routes(connection: ActorConnection) -> Vec<ActorRoute> {
+    let routes: Vec<ActorRoute> = [connection.first.clone()]
+    for route in connection.rest { routes.push(route.clone()) }
+    routes
+}
+
+@derive(std.Eq, std.Show)
+pub struct ExternalConnection {
+    priv scope: ConnectionScope
+    priv external: maat.core.ElementRef
+    priv first: ExternalRoute
+    priv rest: Vec<ExternalRoute>
+}
+
+pub fn ExternalConnection.scope(connection: ExternalConnection) -> view ConnectionScope { connection.scope }
+
+pub fn ExternalConnection.external(connection: ExternalConnection) -> view maat.core.ElementRef { connection.external }
+
+pub fn ExternalConnection.routes(connection: ExternalConnection) -> Vec<ExternalRoute> {
+    let routes: Vec<ExternalRoute> = [connection.first.clone()]
+    for route in connection.rest { routes.push(route.clone()) }
+    routes
+}
+
+pub fn ExternalConnection.basis(connection: ExternalConnection) -> ExternalBasis {
+    if connection.routes().any({ r => r.basis() == .IncludesEvent }) { return .IncludesEvent }
+    .ScreenOnly
+}
+
+@derive(std.Eq, std.Show)
+pub enum Connection {
+    Actor(ActorConnection),
+    External(ExternalConnection),
+}
+
+pub fn Model.buc_connections(model: Model, buc: maat.core.ElementRef) -> Vec<Connection> {
+    connections(model, .Buc(buc.clone()))
+}
+
+pub fn Model.business_connections(model: Model, business: maat.core.ElementRef) -> Vec<Connection> {
+    connections(model, .Business(business.clone()))
+}
+
+priv fn connections(model: Model, scope: ConnectionScope) -> Vec<Connection> {
+    let steps = steps_within(model, scoped_bucs(model, scope))
+    let found: Vec<Connection> = []
+    for node in model.nodes {
+        let other = node.element.id.clone()
+        if node.element.kind() == .Actor {
+            let routes = actor_routes(model, steps, other)
+            if routes.is_empty() { continue }
+            found.push(.Actor(ActorConnection {
+                scope: scope.clone(),
+                actor: other,
+                first: routes[0].clone(),
+                rest: routes[1..routes.len()].to_vec(),
+            }))
+        } else if node.element.kind() == .External {
+            let routes = external_routes(model, steps, other)
+            if routes.is_empty() { continue }
+            found.push(.External(ExternalConnection {
+                scope: scope.clone(),
+                external: other,
+                first: routes[0].clone(),
+                rest: routes[1..routes.len()].to_vec(),
+            }))
+        }
+    }
+    found
+}
+
+priv fn scoped_bucs(model: Model, scope: ConnectionScope) -> Vec<Node> {
+    let found: Vec<Node> = []
+    match scope {
+        .Buc(id) => {
+            for node in model.nodes {
+                if node.element.kind() == .Buc && node.element.id == id { found.push(node.clone()) }
+            }
+        },
+        .Business(id) => {
+            for business in model.nodes {
+                if business.element.kind() != .Business || business.element.id != id { continue }
+                for node in model.nodes {
+                    if node.element.kind() == .Buc && contains_child(business, node.element.id) { found.push(node.clone()) }
+                }
+            }
+        },
+    }
+    found
+}
+
+priv fn steps_within(model: Model, bucs: Vec<Node>) -> Vec<Node> {
+    let found: Vec<Node> = []
+    for node in model.nodes {
+        let kind = node.element.kind()
+        if kind != .Activity && kind != .Scene { continue }
+        if bucs.any({ b => contains_child(b, node.element.id) }) { found.push(node.clone()) }
+    }
+    found
+}
+
+priv fn actor_routes(model: Model, steps: Vec<Node>, actor: maat.core.ElementRef) -> Vec<ActorRoute> {
+    let routes: Vec<ActorRoute> = []
+    for step in steps {
+        if uses(step, actor) { routes.push(.Direct { step: step.element.id.clone() }) }
+    }
+    for step in steps {
+        for usecase in used(model, step, .Usecase) {
+            for event in used(model, usecase, .Event) {
+                if !uses(event, actor) { continue }
+                routes.push(.ThroughEvent {
+                    step: step.element.id.clone(),
+                    usecase: usecase.element.id.clone(),
+                    event: event.element.id.clone(),
+                })
+            }
+        }
+    }
+    routes
+}
+
+priv fn external_routes(model: Model, steps: Vec<Node>, external: maat.core.ElementRef) -> Vec<ExternalRoute> {
+    let routes: Vec<ExternalRoute> = []
+    for step in steps {
+        for screen in used(model, step, .Screen) {
+            if !uses(screen, external) { continue }
+            routes.push(.ThroughScreen { step: step.element.id.clone(), screen: screen.element.id.clone() })
+        }
+    }
+    for step in steps {
+        for usecase in used(model, step, .Usecase) {
+            for screen in used(model, usecase, .Screen) {
+                if !uses(screen, external) { continue }
+                routes.push(.ThroughUsecaseScreen {
+                    step: step.element.id.clone(),
+                    usecase: usecase.element.id.clone(),
+                    screen: screen.element.id.clone(),
+                })
+            }
+        }
+    }
+    for step in steps {
+        for usecase in used(model, step, .Usecase) {
+            for event in used(model, usecase, .Event) {
+                if !uses(event, external) { continue }
+                routes.push(.ThroughEvent {
+                    step: step.element.id.clone(),
+                    usecase: usecase.element.id.clone(),
+                    event: event.element.id.clone(),
+                })
+            }
+        }
+    }
+    routes
+}
+
+priv fn used(model: Model, user: Node, kind: ElementKind) -> Vec<Node> {
+    let found: Vec<Node> = []
+    for node in model.nodes {
+        if node.element.kind() == kind && uses(user, node.element.id) { found.push(node.clone()) }
+    }
+    found
+}
+
+priv fn uses(user: Node, target: maat.core.ElementRef) -> bool {
+    user.links.any({ l => l is .Use { target: id, .. } && id == target })
+}
+
+priv fn contains_child(parent: Node, child: maat.core.ElementRef) -> bool {
+    parent.links.any({ l => l is .Contain { child: id, .. } && id == child })
+}

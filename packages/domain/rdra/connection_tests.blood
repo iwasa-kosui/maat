@@ -1,0 +1,156 @@
+namespace maat.spec.rdra
+
+priv fn actor_trail(route: maat.rdra.ActorRoute) -> str {
+    match route {
+        .Direct { step } => step.as_str().to_owned(),
+        .ThroughEvent { step, usecase, event } => "${step.as_str()}>${usecase.as_str()}>${event.as_str()}",
+    }
+}
+
+priv fn external_trail(route: maat.rdra.ExternalRoute) -> str {
+    match route {
+        .ThroughScreen { step, screen } => "screen:${step.as_str()}>${screen.as_str()}",
+        .ThroughUsecaseScreen { step, usecase, screen } => "usecase-screen:${step.as_str()}>${usecase.as_str()}>${screen.as_str()}",
+        .ThroughEvent { step, usecase, event } => "event:${step.as_str()}>${usecase.as_str()}>${event.as_str()}",
+    }
+}
+
+priv fn summary(connections: Vec<maat.rdra.Connection>) -> Vec<str> {
+    let lines: Vec<str> = []
+    for connection in connections {
+        match connection {
+            .Actor(actor) => {
+                let trails: Vec<str> = [actor_trail(r) for r in actor.routes()]
+                let joined = std.text.join(trails, " ")
+                lines.push("${actor.actor().as_str()} $joined")
+            },
+            .External(external) => {
+                let trails: Vec<str> = [external_trail(r) for r in external.routes()]
+                let mark: str = "event"
+                if external.basis() == .ScreenOnly { mark = "screen-only" }
+                let joined = std.text.join(trails, " ")
+                lines.push("${external.external().as_str()}[$mark] $joined")
+            },
+        }
+    }
+    lines
+}
+
+priv fn library_like() -> maat.rdra.Model fails { maat.dsl.lexer.SyntaxError, maat.dsl.assembler.RdraRejection } {
+    model_of(source("""
+        business lending "貸出" { buc extend buc overdue }
+        business idle "接続なし" { buc quiet }
+        buc extend "延長" { activity ask scene evening }
+        buc overdue "督促" { activity remind }
+        buc quiet "静か" { activity nothing }
+        actor member "会員"
+        actor clerk "窓口担当"
+        external mail "メール"
+        external payment "決済"
+        activity ask "申し出る" { actor member screen page usecase renew }
+        activity remind "督促する" { actor clerk actor member usecase notice }
+        activity nothing "何もしない"
+        scene evening "夜" { actor member screen page usecase renew }
+        usecase renew "延長する" { screen page event receipt }
+        usecase notice "督促する" { event late }
+        screen page "ページ" { external payment external mail }
+        event receipt "控え" { actor clerk }
+        event late "督促" { external mail actor member }
+        """))?
+}
+
+test "each kind of route is found and carries the elements on the way" {
+    let model = library_like()?
+    assert summary(model.buc_connections(id("extend")?)) == [
+        "member ask evening",
+        "clerk ask>renew>receipt evening>renew>receipt",
+        "mail[screen-only] screen:ask>page screen:evening>page usecase-screen:ask>renew>page usecase-screen:evening>renew>page",
+        "payment[screen-only] screen:ask>page screen:evening>page usecase-screen:ask>renew>page usecase-screen:evening>renew>page",
+    ]
+}
+
+test "a business merges the connections of its bucs by counterpart" {
+    let model = library_like()?
+    assert summary(model.business_connections(id("lending")?)) == [
+        "member ask remind evening remind>notice>late",
+        "clerk remind ask>renew>receipt evening>renew>receipt",
+        "mail[event] screen:ask>page screen:evening>page usecase-screen:ask>renew>page usecase-screen:evening>renew>page event:remind>notice>late",
+        "payment[screen-only] screen:ask>page screen:evening>page usecase-screen:ask>renew>page usecase-screen:evening>renew>page",
+    ]
+}
+
+test "a connection knows its scope and each external route its basis" {
+    let model = model_of(source("""
+        business b "b" { buc c }
+        buc c "c" { activity a }
+        external x "x"
+        activity a "a" { screen s usecase u }
+        usecase u "u" { event e }
+        screen s "s" { external x }
+        event e "e" { external x }
+        """))?
+    let found = model.business_connections(id("b")?)
+    assert found.len() == 1
+    let .External(connection) = found[0].clone() else { fail NotFound {} }
+    assert connection.scope() == .Business(id("b")?)
+    assert connection.external() == id("x")?
+    assert connection.routes() == [
+        .ThroughScreen { step: id("a")?, screen: id("s")? },
+        .ThroughEvent { step: id("a")?, usecase: id("u")?, event: id("e")? },
+    ]
+    assert [r.basis() for r in connection.routes()] == [.ScreenOnly, .IncludesEvent]
+    assert connection.basis() == .IncludesEvent
+    let narrow = model.buc_connections(id("c")?)
+    let .External(of_buc) = narrow[0].clone() else { fail NotFound {} }
+    assert of_buc.scope() == .Buc(id("c")?)
+}
+
+test "references to undefined elements are left out of the routes" {
+    let model = model_of(source("""
+        business b "b" { buc c buc gone-buc }
+        buc c "c" { activity a activity gone-activity }
+        actor who "who"
+        activity a "a" { actor gone-actor screen gone-screen usecase gone-usecase screen s usecase u }
+        usecase u "u" { event gone-event screen gone-screen event e }
+        screen s "s" { external gone-external }
+        event e "e" { actor gone-actor external gone-external }
+        """))?
+    assert model.business_connections(id("b")?).is_empty()
+    assert model.buc_connections(id("c")?).is_empty()
+    assert model.buc_connections(id("gone-buc")?).is_empty()
+}
+
+test "an actor referred to by a screen is not a connection" {
+    let model = model_of(source("""
+        business b "b" { buc c }
+        buc c "c" { activity a }
+        actor who "who"
+        activity a "a" { screen s usecase u }
+        usecase u "u" { screen s }
+        screen s "s" { actor who }
+        """))?
+    assert model.business_connections(id("b")?).is_empty()
+    assert model.buc_connections(id("c")?).is_empty()
+}
+
+test "a business or buc without connections has none" {
+    let model = library_like()?
+    assert model.business_connections(id("idle")?).is_empty()
+    assert model.buc_connections(id("quiet")?).is_empty()
+    assert model.business_connections(id("extend")?).is_empty()
+    assert model.buc_connections(id("lending")?).is_empty()
+    assert model.business_connections(id("missing")?).is_empty()
+}
+
+test "the order follows the registration of elements and not of relations" {
+    let elements = """
+        actor first "first"
+        actor second "second"
+        scene early "early" { actor second actor first }
+        activity late "late" { actor first actor second }
+        """
+    let forward = model_of(source("$elements\nbuc c \"c\" { activity late scene early }"))?
+    let backward = model_of(source("$elements\nbuc c \"c\" { scene early activity late }"))?
+    assert summary(forward.buc_connections(id("c")?)) == ["first early late", "second early late"]
+    assert backward.buc_connections(id("c")?) == forward.buc_connections(id("c")?)
+}

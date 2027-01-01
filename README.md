@@ -112,3 +112,5 @@ applied
 ## ライセンス
 
 このリポジトリのライセンスは [MIT License](LICENSE) です。
+
+要求の図のアイコンは [Fluent UI System Icons](https://github.com/microsoft/fluentui-system-icons) (MIT License) です。ライセンスの全文は [script_requirement_icons.blood](packages/web/script_requirement_icons.blood) にあります。
