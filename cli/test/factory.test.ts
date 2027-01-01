@@ -1,0 +1,174 @@
+import assert from "node:assert/strict";
+import { afterEach, beforeEach, describe, it } from "node:test";
+import { FakeMaat, sandbox, type Sandbox } from "./support.ts";
+
+let server: FakeMaat;
+let box: Sandbox;
+
+beforeEach(async () => {
+  server = new FakeMaat();
+  await server.start();
+  box = await sandbox();
+});
+
+afterEach(async () => {
+  await server.stop();
+  await box.remove();
+});
+
+const TASK = "choose-delivery-days";
+const OCCUPANCY = "3f0c2a9e-0000-4000-8000-000000000001";
+const HEAD = "0123456789abcdef0123456789abcdef01234567";
+const EXPIRES_AT = Date.UTC(2027, 0, 2, 3, 10);
+
+const holding = {
+  task: TASK,
+  name: "分館へ予約の本を運ぶ曜日を決める",
+  description: "",
+  role: "execute",
+  occupancy: { id: OCCUPANCY, expires_at: EXPIRES_AT },
+  repository: "https://github.com/example/library",
+  branch: "",
+  pull_request: "",
+  verification: "",
+  head: "",
+  returned_reason: "",
+  failed_reason: "",
+  setback: "",
+  basis: [],
+};
+const occupancy = {
+  id: OCCUPANCY,
+  role: "executor",
+  session: "exec-1",
+  environment: "local",
+  expires_at: EXPIRES_AT,
+  lease: "held",
+};
+const execution = (state: string, held: typeof occupancy | null) => ({
+  task: TASK,
+  name: "分館へ予約の本を運ぶ曜日を決める\u001b[31m",
+  planned: true,
+  run: "run-1",
+  state,
+  cause: "",
+  attempts: 0,
+  repository: "https://github.com/example/library",
+  branch: "",
+  pull_request: "",
+  occupancy: held,
+});
+
+const answer = (status: number, body: unknown) => {
+  server.intercept = (_seen, response) => {
+    response.writeHead(status, { "Content-Type": "application/json" }).end(JSON.stringify(body));
+    return true;
+  };
+};
+const factory = (args: readonly string[], env: Record<string, string> = {}) =>
+  box.run(["factory", ...args, "--url", server.url], env);
+const sent = () => server.sent("POST").map((seen) => ({ path: seen.path, body: JSON.parse(seen.body) }));
+const submit = ["submit", "library", TASK, "--occupancy", OCCUPANCY, "--branch", "factory/delivery-days"];
+const result = ["--pull-request", "https://github.com/example/library/pull/1", "--verification", "曜日の案を確認した"];
+
+describe("factory claim", () => {
+  it("生成した ID とセッションを送り、次の操作のコマンドを表示する", async () => {
+    answer(200, { holding });
+    const claimed = await factory(["claim", "library"], { MAAT_SESSION: "exec-1" });
+    assert.equal(claimed.code, 0, claimed.stderr);
+    const [request] = sent();
+    assert.ok(request);
+    assert.equal(request.path, "/p/library/api/factory/claim");
+    const { session, environment, run, occupancy: generated } = request.body;
+    assert.deepEqual([session, environment], ["exec-1", "local"]);
+    assert.match(run, /^[0-9a-f-]{36}$/);
+    assert.match(generated, /^[0-9a-f-]{36}$/);
+    assert.notEqual(run, generated);
+    const command = (name: string, rest: string) =>
+      `  maatctl factory ${name} library ${TASK} --occupancy ${OCCUPANCY} ${rest} --url ${server.url}`;
+    assert.equal(
+      claimed.stdout,
+      [
+        "割り当て: 実行",
+        `タスク: ${TASK} 分館へ予約の本を運ぶ曜日を決める`,
+        `占有の ID: ${OCCUPANCY}`,
+        "期限: 2027-01-02T03:10:00.000Z",
+        "リポジトリ: https://github.com/example/library",
+        "根拠の論点: -",
+        "次の操作:",
+        command("extend", "--keep"),
+        command("submit", "--branch <ブランチ> --pull-request <URL> --verification <検証の内容>"),
+        command("fail", "--reason <理由>"),
+        "",
+      ].join("\n"),
+    );
+  });
+
+  it("割り当てがなければそのことを表示し、JSON は応答のまま出す", async () => {
+    answer(200, { holding: null });
+    const text = await factory(["claim", "library", "--session", "exec-1"]);
+    assert.equal(text.code, 0, text.stderr);
+    assert.equal(text.stdout, "割り当てはありません\n");
+    const json = await factory(["claim", "library", "--session", "exec-1", "--json"]);
+    assert.deepEqual(JSON.parse(json.stdout), { holding: null });
+  });
+
+  it("セッションの指定がなければ終了コード 2", async () => {
+    const missing = await factory(["claim", "library"]);
+    assert.equal(missing.code, 2);
+    assert.match(missing.stderr, /MAAT_SESSION/);
+    assert.equal(server.requests.length, 0);
+  });
+});
+
+describe("factory の記録と一覧", () => {
+  it("submit は指定の値を送り、実行の状態を表示する", async () => {
+    answer(200, { run: execution("awaiting-review", null) });
+    const submitted = await factory([...submit, ...result]);
+    assert.equal(submitted.code, 0, submitted.stderr);
+    assert.equal(submitted.stdout, "状態: 検収待ち\n");
+    assert.deepEqual(sent(), [
+      {
+        path: "/p/library/api/factory/submit",
+        body: {
+          task: TASK,
+          occupancy: OCCUPANCY,
+          branch: "factory/delivery-days",
+          pull_request: "https://github.com/example/library/pull/1",
+          verification: "曜日の案を確認した",
+        },
+      },
+    ]);
+  });
+
+  it("422 は終了コード 1、409 は 4", async () => {
+    for (const [status, code, exit] of [[422, "refused", 1], [409, "conflict", 4]] as const) {
+      answer(status, { error: "受け付けられません", code });
+      const refused = await factory(["accept", "library", TASK, "--occupancy", OCCUPANCY, "--head", HEAD, "--checks", "passed"]);
+      assert.equal(refused.code, exit, code);
+      assert.match(refused.stderr, /受け付けられません/);
+    }
+  });
+
+  it("runs はタブ区切りで表示する", async () => {
+    answer(200, { halted: false, settings: { limit: 3, epics: [], tasks: [] }, runs: [execution("running", occupancy)] });
+    const listed = await factory(["runs", "library"]);
+    assert.equal(listed.code, 0, listed.stderr);
+    assert.equal(
+      listed.stdout,
+      [
+        "タスク\t名称\t状態\t理由\t回数\t役割\tセッション\t期限",
+        `${TASK}\t分館へ予約の本を運ぶ曜日を決める[31m\t実行中\t-\t0\t実行者\texec-1\t2027-01-02T03:10:00.000Z`,
+        "",
+      ].join("\n"),
+    );
+  });
+
+  it("extend --keep は拒否されたら終了する", async () => {
+    answer(422, { error: "占有がありません", code: "refused" });
+    const kept = await factory(["extend", "library", TASK, "--occupancy", OCCUPANCY, "--keep"]);
+    assert.equal(kept.code, 1);
+    assert.match(kept.stderr, /占有がありません/);
+    assert.equal(server.sent("POST").length, 1);
+  });
+});

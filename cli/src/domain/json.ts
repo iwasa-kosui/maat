@@ -5,6 +5,7 @@ export type Malformed = "malformed";
 export type Fields = Brand<Readonly<Record<PropertyKey, unknown>>, "Fields">;
 export type Text = Brand<string, "Text">;
 export type Natural = Brand<number, "Natural">;
+export type Flag = Brand<boolean, "Flag">;
 export type Parser<T> = (value: unknown) => Result<T, Malformed>;
 export type Parsers<S> = Readonly<{ [K in keyof S]: Parser<S[K]> }>;
 
@@ -25,6 +26,12 @@ export const Text = {
 export const Natural = {
   parse(value: unknown): Result<Natural, Malformed> {
     return typeof value === "number" && Number.isSafeInteger(value) && value >= 0 ? Result.ok(value as Natural) : malformed;
+  },
+};
+
+export const Flag = {
+  parse(value: unknown): Result<Flag, Malformed> {
+    return typeof value === "boolean" ? Result.ok(value as Flag) : malformed;
   },
 };
 
