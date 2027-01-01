@@ -1,0 +1,330 @@
+namespace maat.workspace
+
+@derive(std.Eq, std.Show)
+pub enum DetailDescription {
+    Unrecorded,
+    Text(maat.core.Prose),
+    Constraint {
+        kind: maat.core.ConstraintKind,
+        citation: maat.core.Citation,
+        strength: maat.core.Strength,
+        verification: maat.core.Verification,
+    },
+}
+
+@derive(std.Eq, std.Show)
+pub enum DetailAttribute {
+    Data(maat.rdra.AttributeName),
+    Value(maat.rdra.VariationValue),
+    Initial,
+    Final,
+}
+
+@derive(std.Eq, std.Show)
+pub struct DetailQuestion {
+    pub id: maat.core.QuestionId
+    pub title: maat.core.DisplayName
+    pub status: maat.core.DecisionStatus
+}
+
+@derive(std.Eq, std.Show)
+pub struct DetailElement {
+    pub id: maat.core.ElementRef
+    pub name: maat.core.DisplayName
+}
+
+@derive(std.Eq, std.Show)
+pub enum DetailElementGroup {
+    Defined { kind: maat.rdra.ElementKind, elements: Vec<DetailElement> },
+    Undefined(Vec<maat.core.ElementRef>),
+}
+
+@derive(std.Eq, std.Show)
+pub struct DetailRequirement {
+    pub id: maat.core.RequirementId
+    pub statement: maat.core.Prose
+}
+
+@derive(std.Eq, std.Show)
+pub struct DetailConstraint {
+    pub id: maat.core.ConstraintId
+    pub statement: maat.core.Prose
+}
+
+@derive(std.Eq, std.Show)
+pub struct DetailTask {
+    pub id: maat.plan.TaskId
+    pub name: maat.core.DisplayName
+    pub status: maat.plan.TaskStatus
+}
+
+@derive(std.Eq, std.Show)
+pub struct RecordDetail {
+    pub reference: RecordRef
+    pub kind: RecordKind
+    pub title: Title
+    pub description: DetailDescription
+    pub attributes: Vec<DetailAttribute>
+    pub questions: Vec<DetailQuestion>
+    pub related: Vec<DetailElementGroup>
+    pub requirements: Vec<DetailRequirement>
+    pub constraints: Vec<DetailConstraint>
+    pub tasks: Vec<DetailTask>
+}
+
+@derive(std.Eq, std.Show)
+pub enum DetailFailure {
+    Unsupported(RecordRef),
+    Missing(RecordRef),
+}
+
+pub fn Workspace.record_detail(workspace: Workspace, reference: RecordRef) -> RecordDetail fails { DetailFailure } {
+    match reference {
+        .Element(id) => element_detail(workspace, id)?,
+        .Requirement(id) => requirement_detail(workspace, id)?,
+        .Constraint(id) => constraint_detail(workspace, id)?,
+        .Question(_) | .Parked(_) | .Figure(_) | .Theme(_) | .Epic(_) | .Milestone(_) | .Sprint(_) | .Task(_) =>
+            fail .Unsupported(reference.clone()),
+    }
+}
+
+priv fn element_detail(workspace: Workspace, id: maat.core.ElementRef) -> RecordDetail fails { DetailFailure } {
+    let .Some(element) = workspace.elements.resolve(id) else { fail .Missing(.Element(id.clone())) }
+    let questions: Vec<DetailQuestion> = []
+    for entry in workspace.decisions.entries() {
+        if entry.question().alternatives().any({ a => a.affects().contains(id) }) { questions.push(detail_question(entry)) }
+    }
+    let requirements: Vec<DetailRequirement> = []
+    for requirement in workspace.decisions.requirements() {
+        if requirement.sources().contains(id) { requirements.push(detail_requirement(requirement)) }
+    }
+    let constraints: Vec<DetailConstraint> = []
+    for constraint in workspace.decisions.constraints() {
+        if constraint.content().elements().contains(id) { constraints.push(detail_constraint(constraint)) }
+    }
+    RecordDetail {
+        reference: .Element(id.clone()),
+        kind: .Element(element.kind()),
+        title: .Name(element.name().to_owned()),
+        description: element_description(element),
+        attributes: element_attributes(element),
+        questions,
+        related: element_groups(workspace, neighbouring_elements(workspace, id)),
+        requirements,
+        constraints,
+        tasks: tasks_touching(workspace, id),
+    }
+}
+
+priv fn requirement_detail(workspace: Workspace, id: maat.core.RequirementId) -> RecordDetail fails { DetailFailure } {
+    let .Some(at) = workspace.decisions.requirements().find_index { r => r.id() == id } else {
+        fail .Missing(.Requirement(id.clone()))
+    }
+    let requirement = workspace.decisions.requirements()[at].clone()
+    let questions: Vec<DetailQuestion> = []
+    for entry in workspace.decisions.entries() {
+        if entry.question().requirement() == id { questions.push(detail_question(entry)) }
+    }
+    let constraints: Vec<DetailConstraint> = []
+    for constraint in workspace.decisions.constraints() {
+        if constraint.content().requirements().contains(id) { constraints.push(detail_constraint(constraint)) }
+    }
+    let tasks = tasks_grounded_on(workspace, questions)
+    RecordDetail {
+        reference: .Requirement(id.clone()),
+        kind: .Requirement,
+        title: .Statement(requirement.statement().to_owned()),
+        description: .Unrecorded,
+        attributes: [],
+        questions,
+        related: element_groups(workspace, requirement.sources().to_owned()),
+        requirements: [],
+        constraints,
+        tasks,
+    }
+}
+
+priv fn constraint_detail(workspace: Workspace, id: maat.core.ConstraintId) -> RecordDetail fails { DetailFailure } {
+    let .Some(constraint) = workspace.decisions.constraint(id) else { fail .Missing(.Constraint(id.clone())) }
+    let content = constraint.content().to_owned()
+    let questions: Vec<DetailQuestion> = []
+    for entry in workspace.decisions.entries() {
+        let question = entry.question().to_owned()
+        let exempted = question.exemptions().any({ e => e.constraint() == id })
+        if exempted || workspace.decisions.bearing(question).constraints().any({ c => c.id() == id }) {
+            questions.push(detail_question(entry))
+        }
+    }
+    let requirements: Vec<DetailRequirement> = []
+    for requirement in workspace.decisions.requirements() {
+        if content.requirements().contains(requirement.id().to_owned()) {
+            requirements.push(detail_requirement(requirement))
+        }
+    }
+    let tasks = tasks_grounded_on(workspace, questions)
+    RecordDetail {
+        reference: .Constraint(id.clone()),
+        kind: .Constraint,
+        title: .Statement(content.statement().to_owned()),
+        description: .Constraint {
+            kind: content.kind(),
+            citation: content.citation().to_owned(),
+            strength: content.strength(),
+            verification: constraint.verification(),
+        },
+        attributes: [],
+        questions,
+        related: element_groups(workspace, content.elements().to_owned()),
+        requirements,
+        constraints: [],
+        tasks,
+    }
+}
+
+priv fn element_description(element: maat.rdra.Element) -> DetailDescription {
+    if element.description() is .Some(text) { return .Text(text.clone()) }
+    .Unrecorded
+}
+
+priv fn element_attributes(element: maat.rdra.Element) -> Vec<DetailAttribute> {
+    let found: Vec<DetailAttribute> = []
+    match element.body() {
+        .Information(attributes) => {
+            for name in attributes.names() { found.push(.Data(name.clone())) }
+        },
+        .Variation(values) => {
+            for value in values.items() { found.push(.Value(value.clone())) }
+        },
+        .State(mark) => match mark {
+            .Plain => {},
+            .Initial => found.push(.Initial),
+            .Final => found.push(.Final),
+            .InitialAndFinal => {
+                found.push(.Initial)
+                found.push(.Final)
+            },
+        },
+        .ActorGroup | .Actor | .ExternalGroup | .External | .Business | .Buc | .Activity | .Scene | .Usecase | .Screen
+        | .Event | .Timer | .Context | .StateModel | .Condition => {},
+    }
+    found
+}
+
+priv fn detail_question(entry: maat.core.Entry) -> DetailQuestion {
+    let question = entry.question()
+    DetailQuestion { id: question.id().to_owned(), title: question.title().to_owned(), status: entry.decision().status() }
+}
+
+priv fn detail_requirement(requirement: maat.core.Requirement) -> DetailRequirement {
+    DetailRequirement { id: requirement.id().to_owned(), statement: requirement.statement().to_owned() }
+}
+
+priv fn detail_constraint(constraint: maat.core.Constraint) -> DetailConstraint {
+    DetailConstraint { id: constraint.id().to_owned(), statement: constraint.content().statement().to_owned() }
+}
+
+priv fn detail_task(task: maat.plan.Task) -> DetailTask {
+    let content = task.content().to_owned()
+    DetailTask { id: content.id.clone(), name: content.name.clone(), status: task.status() }
+}
+
+priv fn neighbouring_elements(workspace: Workspace, origin: maat.core.ElementRef) -> Vec<maat.core.ElementRef> {
+    let outgoing: Vec<maat.core.ElementRef> = []
+    let incoming: Vec<maat.core.ElementRef> = []
+    for node in workspace.elements.nodes() {
+        let source = node.element().id().to_owned()
+        for link in node.links() {
+            let targets = referenced_by(link)
+            if source == origin {
+                for target in targets { outgoing.push(target.clone()) }
+            }
+            if targets.contains(origin) { incoming.push(source.clone()) }
+            if paired_by_transition(link, origin) is .Some(other) { incoming.push(other.clone()) }
+        }
+    }
+    let found: Vec<maat.core.ElementRef> = []
+    for group in [outgoing, incoming] {
+        for id in group {
+            if id != origin && !found.contains(id) { found.push(id.clone()) }
+        }
+    }
+    found
+}
+
+priv fn paired_by_transition(link: maat.rdra.Link, origin: maat.core.ElementRef) -> Option<maat.core.ElementRef> {
+    if link is .Transit { state, trigger } && trigger is .Some(usecase) {
+        if state == origin { return .Some(usecase.clone()) }
+        if usecase == origin { return .Some(state.clone()) }
+    }
+    .None
+}
+
+priv fn referenced_by(link: maat.rdra.Link) -> Vec<maat.core.ElementRef> {
+    match link {
+        .Contain { child, .. } => [child.clone()],
+        .Use { target, .. } => [target.clone()],
+        .Access { information, .. } => [information.clone()],
+        .Next { activity, .. } => [activity.clone()],
+        .Transit { state, trigger } => {
+            let found: Vec<maat.core.ElementRef> = [state.clone()]
+            if trigger is .Some(usecase) { found.push(usecase.clone()) }
+            found
+        },
+    }
+}
+
+priv fn element_groups(workspace: Workspace, ids: Vec<maat.core.ElementRef>) -> Vec<DetailElementGroup> {
+    let kinds: Vec<Option<maat.rdra.ElementKind>> = []
+    for id in ids {
+        let kind = kind_in(workspace, id)
+        if !kinds.contains(kind) { kinds.push(kind) }
+    }
+    [element_group(workspace, ids, kind) for kind in kinds]
+}
+
+priv fn kind_in(workspace: Workspace, id: maat.core.ElementRef) -> Option<maat.rdra.ElementKind> {
+    if workspace.elements.resolve(id) is .Some(element) { return .Some(element.kind()) }
+    .None
+}
+
+priv fn element_group(workspace: Workspace, ids: Vec<maat.core.ElementRef>, kind: Option<maat.rdra.ElementKind>) -> DetailElementGroup {
+    let .Some(wanted) = kind else {
+        return .Undefined([id.clone() for id in ids if kind_in(workspace, id).is_none()])
+    }
+    let elements: Vec<DetailElement> = []
+    for id in ids {
+        if workspace.elements.resolve(id) is .Some(element) && element.kind() == wanted {
+            elements.push(DetailElement { id: id.clone(), name: element.name().to_owned() })
+        }
+    }
+    .Defined { kind: wanted, elements }
+}
+
+priv fn tasks_touching(workspace: Workspace, element: maat.core.ElementRef) -> Vec<DetailTask> {
+    let plan = workspace.plan.clone()
+    let inherited: Vec<maat.plan.TaskId> = []
+    for epic in plan.epics() {
+        if !epic.touches.contains(element) { continue }
+        for task in plan.tasks_of_epic(epic.id) { inherited.push(task.content().id.clone()) }
+    }
+    let found: Vec<DetailTask> = []
+    for task in plan.tasks() {
+        if task.content().touches.contains(element) || inherited.contains(task.content().id) {
+            found.push(detail_task(task))
+        }
+    }
+    found
+}
+
+priv fn tasks_grounded_on(workspace: Workspace, questions: Vec<DetailQuestion>) -> Vec<DetailTask> {
+    let plan = workspace.plan.clone()
+    let grounded: Vec<maat.plan.TaskId> = []
+    for question in questions {
+        for task in plan.tasks_of_question(question.id) { grounded.push(task.content().id.clone()) }
+    }
+    let found: Vec<DetailTask> = []
+    for task in plan.tasks() {
+        if grounded.contains(task.content().id) { found.push(detail_task(task)) }
+    }
+    found
+}

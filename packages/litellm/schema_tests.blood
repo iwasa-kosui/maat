@@ -16,7 +16,7 @@ priv fn sample(tag: OperationTag) -> str {
     let theme = r#""theme":{"id":"self-service","name":"来館不要","aim":"狙い","achieves":["extend"]}"#
     let epic = r#""epic":{"id":"extension","name":"延長","aim":"狙い","theme":"self-service","based_on":["scope"],"milestone":"spring","touches":["loan"],"start":"2027-01-01","due":"2027-03-31"}"#
     let milestone = r#""milestone":{"id":"spring","name":"春の公開","due":"2027-03-31"}"#
-    let task = r#""task":{"id":"api","name":"処理の追加","description":null,"epic":"extension","based_on":null,"milestone":null,"assignee":"開発担当","start":"2027-01-12","due":"2027-02-05","after":["limit"],"touches":["loan"],"sprint":"first","priority":"high"}"#
+    let task = r#""task":{"id":"api","name":"処理の追加","description":null,"epic":"extension","based_on":["scope"],"milestone":null,"assignee":"開発担当","start":"2027-01-12","due":"2027-02-05","after":["limit"],"touches":["loan"],"sprint":"first","priority":"high"}"#
     let sprint = r#""sprint":{"id":"first","name":"第1スプリント","goal":"延長を公開する","start":"2027-01-04","end":"2027-01-15"}"#
     let parked = r#""parked":{"id":"count","content":"延長回数の持ち方","phase":"design","utterance":"カラムを足すだけでは"}"#
     let journey = r#""journey":{"id":"visit","title":"延長","focus":["extend"],"elements":[],"requirements":[],"tense":"as-is","persona":{"name":"会員","situation":"平日は来られない"},"stages":[{"id":"extend","name":"延長する","actions":["来館する"],"touchpoints":["窓口"],"thoughts":["遠い"],"feeling":-2,"pains":["往復する"],"opportunities":["家から申し込む"],"source":"窓口の声"}]}"#
@@ -77,6 +77,8 @@ priv fn sample(tag: OperationTag) -> str {
         .MoveTask => r#""id":"api","destination":{"sprint_id":"first","before_id":null}"#,
         .MoveEpic => r#""id":"extension","destination":{"theme_id":null,"before_id":null}"#,
         .MoveTheme => r#""id":"self-service","destination":{"before_id":null}"#,
+        .AddDependency => r#""question_id":"scope","depends_on_id":"fee""#,
+        .RemoveDependency => r#""question_id":"scope","depends_on_id":"fee""#,
         .SetPhase => r#""question_id":"scope","phase":"design""#,
         .AddParked => parked,
         .TakeParked => r#""id":"count","question_id":null"#,
@@ -116,7 +118,7 @@ priv fn sample(tag: OperationTag) -> str {
 test "every operation is offered in the schema and decoded back to the same operation" {
     let schema = tools_json(maat.app.ToolKind.all())
     let _ = std.json.format_pretty(schema)?
-    assert tags().len() == 80
+    assert tags().len() == 82
     for tag in tags() {
         let arguments = "{\"reason\":\"整理\",\"operations\":[${sample(tag)}]}"
         for member in members(tag) { assert sample(tag).contains("\"${member.name}\":") }
@@ -178,6 +180,17 @@ test "a relation with a branch condition is removed by its condition" {
     assert operation_schema(.RemoveRelation).contains("\"branch\":")
 }
 
+test "a dependency tool call cannot say who confirmed it" {
+    let arguments = r#"{"reason":"r","operations":[{"op":"add_dependency","question_id":"fee","depends_on_id":"scope","by":"person","confirmed":{"by":"person","at":1}}]}"#
+    let .Propose { operations, .. } = request_of("propose_changes", arguments) else { assert false; return }
+    assert operations[0] == .AddDependency {
+        question: maat.core.QuestionId.parse("fee")?,
+        on: maat.core.QuestionId.parse("scope")?,
+    }
+    let schema = operation_schema(.AddDependency)
+    assert !schema.contains("\"by\"") && !schema.contains("confirmed")
+}
+
 test "a replacement that omits fields is refused with the names of the fields" {
     let cases: Vec<(str, str)> = [
         (r#""op":"replace_element","element":{"id":"loan","kind":"information","name":"貸出"}"#, "description, attributes, values, state_mark"),
@@ -219,6 +232,24 @@ test "the schema offers assessments on options and questions" {
     assert operation_schema(.AddAlternative).contains("\"assessments\":")
     assert operation_schema(.AddQuestion).contains("\"assessments\":")
     assert operation_schema(.ReplaceAlternative).contains("\"required\":[\"id\",\"label\",\"affects\",\"assessments\",\"compliances\"]")
+}
+
+test "a task takes several bases from the arguments" {
+    for (op, rest) in [
+        ("add_task", ""),
+        ("replace_task", r#","description":null,"epic":null,"milestone":null,"assignee":null,"start":null,"due":null,"after":[],"touches":[],"sprint":null,"priority":null"#),
+    ] {
+        let arguments = "{\"reason\":\"r\",\"operations\":[{\"op\":\"$op\",\"task\":{\"id\":\"api\",\"name\":\"処理の追加\",\"based_on\":[\"scope\",\"limit\"]$rest}}]}"
+        let .Propose { operations, .. } = request_of("propose_changes", arguments) else { assert false; return }
+        let content = match operations[0] {
+            .AddTask(found) => found.clone(),
+            .ReplaceTask(found) => found.clone(),
+            _ => { assert false; return },
+        }
+        assert content.based_on == [maat.core.QuestionId.parse("scope")?, maat.core.QuestionId.parse("limit")?]
+    }
+    assert operation_schema(.AddTask).contains(r#""based_on":{"type":"array""#)
+    assert operation_schema(.ReplaceTask).contains(r#""based_on":{"type":"array""#)
 }
 
 test "a replacement of a plan item requires every field" {

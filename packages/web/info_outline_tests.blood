@@ -1,0 +1,129 @@
+namespace maat.web
+
+priv fn outline_rows(outline: WireOutline) -> Vec<(str, str, Vec<str>)> {
+    let found: Vec<(str, str, Vec<str>)> = []
+    for section in outline.sections {
+        let rows: Vec<str> = []
+        for item in section.items {
+            let target = item.open.id.clone() ?? ""
+            rows.push("${item.id}|${item.label}|${item.open.kind}|$target")
+        }
+        found.push((section.id.clone(), section.label.clone(), rows))
+    }
+    found
+}
+
+priv fn outline_numbers(outline: WireOutline) -> Vec<(str, u64, str)> {
+    let found: Vec<(str, u64, str)> = []
+    for section in outline.sections {
+        for item in section.items {
+            if item.count is .Some(count) { found.push((item.id.clone(), count, item.countLabel.clone() ?? "")) }
+            else { assert item.countLabel.is_none() }
+        }
+    }
+    found
+}
+
+priv const THEME_ROWS: [str; 4] = [
+    "theme:background|背景|theme|background",
+    "theme:purpose|目的|theme|purpose",
+    "theme:in_scope|スコープ|theme|in_scope",
+    "theme:out_of_scope|非スコープ|theme|out_of_scope",
+]
+
+priv const OVERVIEW_ROWS: [str; 3] = [
+    "figures|図表一覧|figures|",
+    "inconsistencies|不整合|inconsistencies|",
+    "changes|変更履歴|changes|",
+]
+
+test "the outline of the library example lists its figures, business flows and state models with the counts" {
+    provide { std.sys.Host } {
+        let outline = wire_outline(library()?)
+        let expected: Vec<(str, str, Vec<str>)> = [
+            ("theme", "プロジェクトのテーマ", [row.clone() for row in THEME_ROWS]),
+            ("requirements", "要求", [
+                "requirements|要求一覧|requirements|",
+                "stakeholders|関係者|stakeholders|",
+                "figure-group:voices|ステークホルダーの要望|figure|extension-voices",
+                "figure-group:journey|カスタマージャーニーマップ|figure|extension-journey",
+            ]),
+            ("business", "業務", [
+                "businesses|業務とBUC|businesses|",
+                "business-flow:extension-flow|貸出を延長する|business-flow|extension-flow",
+                "business-flow:hold-flow|予約した本を受け取る|business-flow|hold-flow",
+                "business-flow:overdue-flow|返却の遅れに対応する|business-flow|overdue-flow",
+                "figure:extension-blueprint|いまの延長の流れ|figure|extension-blueprint",
+            ]),
+            ("system", "システム", [
+                "usecases-screens|ユースケースと画面|usecases-screens|",
+                "figure:extension-robustness|延長の画面と処理とデータ|figure|extension-robustness",
+                "events-timers|イベントとタイマー|events-timers|",
+                "external-systems|外部システム|external-systems|",
+            ]),
+            ("data", "データ", [
+                "data-relations|データの関連図|data-relations|",
+                "state-diagram:loan-status|貸出の状態|state-diagram|loan-status",
+                "state-diagram:reservation-status|予約の状態|state-diagram|reservation-status",
+                "conditions|条件と区分|conditions|",
+                "figure:extension-conditions|延長できる条件|figure|extension-conditions",
+            ]),
+            ("constraints", "制約", ["constraints|制約一覧|constraints|"]),
+            ("others", "", [row.clone() for row in OVERVIEW_ROWS]),
+        ]
+        assert outline_rows(outline) == expected
+        assert outline_numbers(outline) == [("constraints", 1, "未確認の制約1件"), ("inconsistencies", 4, "不整合4件")]
+    }
+}
+
+test "the outline of an empty project lists the fixed items and zero counts" {
+    let outline = wire_outline(maat.workspace.Workspace.empty())
+    let expected: Vec<(str, str, Vec<str>)> = [
+        ("theme", "プロジェクトのテーマ", [row.clone() for row in THEME_ROWS]),
+        ("requirements", "要求", ["requirements|要求一覧|requirements|", "stakeholders|関係者|stakeholders|"]),
+        ("business", "業務", ["businesses|業務とBUC|businesses|"]),
+        ("system", "システム", [
+            "usecases-screens|ユースケースと画面|usecases-screens|",
+            "events-timers|イベントとタイマー|events-timers|",
+            "external-systems|外部システム|external-systems|",
+        ]),
+        ("data", "データ", ["data-relations|データの関連図|data-relations|", "conditions|条件と区分|conditions|"]),
+        ("constraints", "制約", ["constraints|制約一覧|constraints|"]),
+        ("others", "", [row.clone() for row in OVERVIEW_ROWS]),
+    ]
+    assert outline_rows(outline) == expected
+    assert outline_numbers(outline) == [("constraints", 0, "未確認の制約0件"), ("inconsistencies", 0, "不整合0件")]
+}
+
+priv fn check_outline(expected: str) needs { http.Exchange } {
+    let found = http.call_exchange(fetched("/api/info/outline"))
+    assert found.status.to_u32() == 200
+    assert (std.bytes.to_str(found.body.view_of()) ?? "") == expected
+}
+
+test "a service reads the outline of the information screen" {
+    provide { std.sys.Host } {
+        let temp = std.r#test.TempDir.with_prefix("maat-web-outline")?
+        let root = temp.path()
+        defer std.r#test.TempDir.close_quiet(move temp)
+        for name in ["decisions.maat", "rdra.maat", "plan.maat", "figures.maat"] {
+            std.sys.write_text("$root/$name", std.sys.Fs.read_text("examples/library/$name")?)?
+        }
+        let expected = std.json.encode(wire_outline(library()?))
+        provide { maat.storage.Directory(root) } {
+            provide { maat.storage.SystemTime, maat.storage.RandomIds, maat.storage.TurnLog(root), maat.storage.ShortPause } {
+                provide {
+                    maat.app.AgentDesk.Live,
+                    maat.app.HostedAgent.None(.Disabled),
+                    maat.app.HostedTurns.Live,
+                    LiveChatDesk,
+                    Outbox,
+                    HubFeed,
+                    MaatExchange(site_of(false).serving(.Service))
+                } {
+                    check_outline(expected)
+                }
+            }
+        }
+    }
+}

@@ -55,7 +55,7 @@ priv fn applied(
 ) -> maat.workspace.Workspace fails { maat.core.BlankText, maat.workspace.ChangeSetRefusal, maat.workspace.ApplyRefusal } {
     let words = maat.core.Prose.parse("整理")?
     let change = maat.workspace.ChangeSet.new(operations.clone(), words.clone(), words)?
-    let (after, _) = before.apply(change, maat.core.Timestamp.from_millis(1))?
+    let (after, _) = before.apply(change, .Agent(.None), maat.core.Timestamp.from_millis(1))?
     after
 }
 
@@ -99,7 +99,7 @@ priv fn verdict(
     before: maat.workspace.Workspace,
     operations: Vec<maat.workspace.Operation>,
 ) -> Vec<maat.workspace.Blindness> fails { maat.core.BlankText, maat.workspace.ChangeSetRefusal } {
-    let permitted = try sight.permit(before, changing(operations)?)
+    let permitted = try sight.permit(before, changing(operations)?, .Agent(.None), maat.core.Timestamp.from_millis(1))
     let .Err(blind) = permitted else { return [] }
     [t.blindness for t in blind.targets]
 }
@@ -226,7 +226,7 @@ test "every item that was not read is reported once in the order of the operatio
             requirement: maat.core.RequirementId.parse("extend")?,
         },
         .RemoveElement(member_id()?),
-    ])?)
+    ])?, .Agent(.None), maat.core.Timestamp.from_millis(1))
     let .Err(blind) = permitted else { assert false; return }
     let expected: Vec<maat.workspace.RecordRef> = [.Element(member_id()?), .Question(question_id()?)]
     assert [t.record.reference.clone() for t in blind.targets] == expected
@@ -299,6 +299,14 @@ priv fn drafting(id: str, option: str) -> maat.workspace.Operation fails { maat.
     .DraftDecision { question: asked_question(id)?, proposal }
 }
 
+priv fn retitling(id: str, title: str) -> maat.workspace.Operation fails { maat.core.InvalidId, maat.core.BlankText } {
+    .ReviseQuestion {
+        question: asked_question(id)?,
+        title: maat.core.DisplayName.parse(title)?,
+        requirement: maat.core.RequirementId.parse("extend")?,
+    }
+}
+
 priv fn reading_all(found: maat.workspace.Workspace, ids: Vec<str>) -> maat.workspace.Sight fails {
     maat.core.InvalidSlug,
     NotFound,
@@ -313,7 +321,7 @@ priv fn refused_targets(
     found: maat.workspace.Workspace,
     operation: maat.workspace.Operation,
 ) -> Vec<(maat.workspace.RecordRef, maat.workspace.Blindness)> fails { maat.core.BlankText, maat.workspace.ChangeSetRefusal } {
-    let permitted = try sight.permit(found, changing([operation.clone()])?)
+    let permitted = try sight.permit(found, changing([operation.clone()])?, .Agent(.None), maat.core.Timestamp.from_millis(1))
     let .Err(blind) = permitted else { return [] }
     [(t.record.reference.clone(), t.blindness) for t in blind.targets]
 }
@@ -449,7 +457,7 @@ test "a judgement erased by an operation that rests on an earlier one needs the 
     let before = ruled()?
     let operations: Vec<maat.workspace.Operation> =
         [added_requirement("history")?, .ReplaceConstraint(required_by("延長は2回までにする", "history")?)]
-    let permitted = try reading_all(before, ["limit-rule"])?.permit(before, changing(operations)?)
+    let permitted = try reading_all(before, ["limit-rule"])?.permit(before, changing(operations)?, .Agent(.None), maat.core.Timestamp.from_millis(1))
     let .Err(blind) = permitted else { assert false; return }
     let notice: maat.workspace.RecordRef = .Question(asked_question("notice")?)
     assert [t.record.reference.clone() for t in blind.targets] == [notice]
@@ -462,5 +470,42 @@ test "items made by the same change set need no reading" {
     let spare = maat.core.ConstraintId.parse("spare-rule")?
     let added = maat.core.ConstraintContent.new(spare.clone(), content.statement().to_owned(), .InternalRule, citation, .Must, [], [])?
     let operations: Vec<maat.workspace.Operation> = [.AddConstraint(added), .RemoveConstraint(spare)]
-    assert (try maat.workspace.Sight.tracking().permit(before, changing(operations)?)).is_ok()
+    assert (try maat.workspace.Sight.tracking().permit(before, changing(operations)?, .Agent(.None), maat.core.Timestamp.from_millis(1))).is_ok()
+}
+
+test "adding a dependency needs neither question to have changed after it was read" {
+    let before = ruled()?
+    let read = reading_all(before, ["desk", "once"])?
+    let adding: maat.workspace.Operation = .AddDependency { question: asked_question("desk")?, on: asked_question("once")? }
+    assert refused_targets(maat.workspace.Sight.tracking(), before, adding)?.is_empty()
+    let after = applied(before, [retitling("desk", "窓口を何時まで開けるか")?, retitling("once", "延長を何回認めるか")?])?
+    let desk: maat.workspace.RecordRef = .Question(asked_question("desk")?)
+    let once: maat.workspace.RecordRef = .Question(asked_question("once")?)
+    assert refused_targets(read, after, adding)? == [(desk, .Changed), (once, .Changed)]
+}
+
+test "removing a dependency needs the question to have been read and the prerequisite unchanged" {
+    let depending: maat.workspace.Operation = .AddDependency { question: asked_question("desk")?, on: asked_question("once")? }
+    let before = applied(ruled()?, [depending])?
+    let removing: maat.workspace.Operation = .RemoveDependency { question: asked_question("desk")?, on: asked_question("once")? }
+    let desk: maat.workspace.RecordRef = .Question(asked_question("desk")?)
+    let once: maat.workspace.RecordRef = .Question(asked_question("once")?)
+    assert refused_targets(maat.workspace.Sight.tracking(), before, removing)? == [(desk, .Unread)]
+    assert refused_targets(reading_all(before, ["desk"])?, before, removing)?.is_empty()
+    let after = applied(before, [retitling("once", "延長を何回認めるか")?])?
+    assert refused_targets(reading_all(before, ["desk", "once"])?, after, removing)? == [(once, .Changed)]
+}
+
+test "a task depends on every question it is based on" {
+    let before = ruled()?
+    let read = reading_all(before, ["desk", "once"])?
+    let adding: maat.workspace.Operation = .AddTask(maat.plan.TaskContent {
+        id: maat.plan.TaskId.parse("notify")?,
+        name: maat.core.DisplayName.parse("案内を出す")?,
+        based_on: [asked_question("desk")?, asked_question("once")?],
+    })
+    let after = applied(before, [retitling("desk", "窓口を何時まで開けるか")?, retitling("once", "延長を何回認めるか")?])?
+    let desk: maat.workspace.RecordRef = .Question(asked_question("desk")?)
+    let once: maat.workspace.RecordRef = .Question(asked_question("once")?)
+    assert refused_targets(read, after, adding)? == [(desk, .Changed), (once, .Changed)]
 }

@@ -15,7 +15,7 @@ Claude Code を子プロセスとして起動する対話だけは利用でき�
 - `src/permit.js`: 操作の権限を wasm に確認します。
 - `src/registry.js`: プロジェクトの登録簿を持つ Durable Object です。
 - `src/home.js`: プロジェクトの一覧と作成の画面です。
-- `src/workshop.js`: 1つのプロジェクトのモデルを持つ Durable Object です。
+- `src/workshop.js`: 1つのプロジェクトの内容を持つ Durable Object です。
 - `src/shelf.js`: SQLite への保存です。
 - `src/upstream.js`: 接続先のAIへの接続です。
 - `src/feed.js`: 画面への通知です。
@@ -97,13 +97,13 @@ Worker は、サービスによる次の操作を 403 で拒否します。
 - そのほかの画面の編集
 - `PUT /p/<ID>/api/sources` による `.maat` の取り込み
 
-MCP に接続したサービスは、`propose_changes` で要件モデルの変更と決定案の作成を実行できます。サービスは、決定を確定できません。
+MCP に接続したサービスは、`propose_changes` で要件の変更と決定案の作成を実行できます。サービスは、決定を確定できません。
 
 MCP の接続と書き出しには、引き続きサービストークンを使えます。利用者は、`CF-Access-Client-Id` と `CF-Access-Client-Secret` のヘッダーにサービストークンの値を指定します。
 
-認証を通った全員は、すべてのプロジェクトとそのチャット履歴を共有します。maat は、決定した人を区別する情報を記録しません。
+認証を通った全員は、すべてのプロジェクトとその会話履歴を共有します。maat は、決定した人を区別する情報を記録しません。
 
-## モデルの取り込みと書き出し
+## プロジェクトの内容の取り込みと書き出し
 
 `GET /p/<ID>/api/sources` は、4つの `.maat` のファイルを JSON で返します。
 `PUT /p/<ID>/api/sources` は、渡されたファイルを手作業の編集として取り込みます。渡さなかったファイルは変わりません。
@@ -138,6 +138,6 @@ jq -n --rawfile d decisions.maat --rawfile r rdra.maat --rawfile p plan.maat --r
 
 ## 制限
 
-- 1つのプロジェクトが持つモデルは1つです。
+- 1つのプロジェクトが持つ内容は1組です。
 - 対話の途中で Durable Object が再起動すると、その応答は失われます。適用済みの変更と発言は残ります。
 - デプロイも Durable Object を再起動します。
