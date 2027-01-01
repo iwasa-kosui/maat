@@ -1,5 +1,5 @@
 import assert from "node:assert/strict";
-import { mkdir, readdir, rm, symlink } from "node:fs/promises";
+import { chmod, mkdir, readdir, rm, stat, symlink } from "node:fs/promises";
 import { join } from "node:path";
 import { afterEach, beforeEach, describe, it } from "node:test";
 import { FakeMaat, sandbox, TOKEN, type Sandbox } from "./support.ts";
@@ -373,6 +373,120 @@ describe("出力先の異常", () => {
     const result = await box.redirected("1<readonly", ["--help"]);
     assert.equal(result.code, 1);
     assert.match(result.stderr, /EBADF/);
+  });
+});
+
+describe("pull の実行中の編集", () => {
+  for (const extra of [[], ["--force"]]) {
+    it(`応答を待つ間に保存された編集を上書きしない ${extra.join("")}`, async () => {
+      await pull();
+      server.sources["decisions.maat"] = "decision b\n";
+      server.sources["plan.maat"] = "plan b\n";
+      server.version = 4;
+      server.intercept = async () => {
+        await box.write("demo/plan.maat", "during\n");
+        return false;
+      };
+      const result = await pull(...extra);
+      assert.equal(result.code, 1, result.stdout);
+      assert.match(result.stderr, /実行中に手元のファイルが変更されました: plan\.maat/);
+      assert.equal(await box.read("demo/plan.maat"), "during\n");
+      assert.equal(await box.read("demo/decisions.maat"), "decision a\n");
+      assert.equal((await manifest()).version, 3);
+    });
+  }
+});
+
+describe("push の中止の案内", () => {
+  const push = () => box.run(["push", "demo", "--yes"]);
+  const saveFirst = /別の場所に保存してから maatctl pull demo demo --force で取得し直してください/;
+
+  it("手元にないファイルがあれば、編集を保存してから取得し直すように案内する", async () => {
+    await pull();
+    await box.write("demo/decisions.maat", "mine\n");
+    await rm(join(box.root, "demo", "plan.maat"));
+    const result = await push();
+    assert.equal(result.code, 1);
+    assert.match(result.stderr, saveFirst);
+  });
+
+  it("記録に版がなければ pull で取得し直すように案内する", async () => {
+    server.versioned = false;
+    await pull();
+    server.versioned = true;
+    await box.write("demo/plan.maat", "mine\n");
+    const result = await push();
+    assert.equal(result.code, 1);
+    assert.match(result.stderr, /記録に版がない/);
+    assert.match(result.stderr, /maatctl pull demo demo で取得し直してください/);
+    assert.match(result.stderr, /別の場所に保存してから --force/);
+    assert.doesNotMatch(result.stderr, /サーバー/);
+    assert.equal(server.sent("PUT").length, 0);
+  });
+
+  for (const recorded of [true, false]) {
+    it(`サーバーの応答に版がなければ両方の可能性を伝える（記録の版: ${recorded ? "あり" : "なし"}）`, async () => {
+      server.versioned = recorded;
+      await pull();
+      server.versioned = false;
+      await box.write("demo/plan.maat", "mine\n");
+      const result = await push();
+      assert.equal(result.code, 1);
+      assert.match(result.stderr, /版の照合に対応していないか、版を確認できない状態/);
+      assert.doesNotMatch(result.stderr, /記録に版がない/);
+      assert.equal(server.sent("PUT").length, 0);
+    });
+  }
+});
+
+describe("制御文字と書式文字", () => {
+  const name = "a\u007f\u009b31m\u061c\u200e\u202e\u2066b👨\u200d👩";
+  const listed = () => {
+    server.intercept = (_seen, response) => {
+      response.writeHead(200, { "Content-Type": "application/json" });
+      response.end(JSON.stringify({ projects: [{ id: "demo", name, createdAt: 0 }] }));
+      return true;
+    };
+  };
+
+  it("JSON の出力は C1 制御文字と双方向制御文字をエスケープし、値を保つ", async () => {
+    listed();
+    const result = await box.run(["projects", "--url", server.url, "--json"]);
+    assert.equal(result.code, 0, result.stderr);
+    assert.doesNotMatch(result.stdout, /[\u007f-\u009f\p{Bidi_Control}]/u);
+    assert.ok(result.stdout.includes("\\u202e"));
+    assert.equal(JSON.parse(result.stdout).projects[0].name, name);
+  });
+
+  it("一覧は双方向制御文字を除去し、絵文字の結合は残す", async () => {
+    listed();
+    const result = await box.run(["projects", "--url", server.url]);
+    assert.doesNotMatch(result.stdout, /\p{Bidi_Control}/u);
+    assert.ok(result.stdout.includes("a31mb👨\u200d👩"));
+  });
+
+  it("差分は書式文字を符号位置で表示する", async () => {
+    await pull();
+    await box.write("demo/plan.maat", "x\u202e\u200b\u200d\u{e0001}y\n");
+    const result = await box.run(["diff", "demo"]);
+    assert.ok(result.stdout.includes("+x<U+202E><U+200B><U+200D><U+E0001>y"), result.stdout);
+    assert.doesNotMatch(result.stdout, /\p{Cf}/u);
+  });
+});
+
+describe("ファイルの権限", () => {
+  const mode = async (path: string) => (await stat(join(box.root, path))).mode & 0o777;
+
+  it("置き換えるファイルは元の権限を引き継ぐ", async () => {
+    await pull();
+    await chmod(join(box.root, "demo", "plan.maat"), 0o600);
+    await chmod(join(box.root, "demo", ".maatctl.json"), 0o640);
+    server.sources["plan.maat"] = "plan b\n";
+    server.version = 4;
+    assert.equal((await pull()).code, 0);
+    assert.equal(await box.read("demo/plan.maat"), "plan b\n");
+    assert.equal(await mode("demo/plan.maat"), 0o600);
+    assert.equal(await mode("demo/.maatctl.json"), 0o640);
   });
 });
 

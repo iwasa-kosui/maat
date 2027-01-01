@@ -1,6 +1,7 @@
 import assert from "node:assert/strict";
 import { describe, it } from "node:test";
 import { sourceFile } from "../src/adapter/digest.ts";
+import { renderDiff } from "../src/adapter/git-diff.ts";
 import { AccessToken, LoginUrl } from "../src/domain/auth.ts";
 import { Comparison, VersionCheck } from "../src/domain/comparison.ts";
 import { Manifest, ServerVersion, DirectoryRecord } from "../src/domain/manifest.ts";
@@ -85,9 +86,16 @@ describe("push の判断", () => {
     assert.equal(plan(edited, recorded, "3", "confirmed").kind, "send");
     assert.equal(plan(edited, recorded, "4", "confirmed").kind, "stale");
     assert.equal(plan(edited, recorded, "2", "confirmed").kind, "stale");
-    assert.equal(plan(edited, recorded, null, "confirmed").kind, "unsupported");
+    assert.equal(plan(edited, recorded, null, "confirmed").kind, "unverifiable");
     assert.equal(plan(recorded, recorded, "3", "confirmed").kind, "unchanged");
     assert.equal(plan(set({ "decisions.maat": "d" }), recorded, "3", "confirmed").kind, "deleted");
+  });
+
+  it("版がない側を区別し、サーバー側を優先する", () => {
+    const check = (record: string | null, server: string | null) => VersionCheck.of(version(record), version(server)).kind;
+    assert.equal(check(null, "3"), "unrecorded");
+    assert.equal(check("3", null), "unverifiable");
+    assert.equal(check(null, null), "unverifiable");
   });
 
   it("差分のあるファイルだけを送る", () => {
@@ -143,5 +151,18 @@ describe("境界の検証", () => {
     // @ts-expect-error
     const forged: PushPlan = { kind: "unchanged" };
     assert.equal(forged.kind, "unchanged");
+  });
+});
+
+describe("色付きの差分", () => {
+  it("git の色を残し、書式文字を符号位置で表示する", async () => {
+    const result = await renderDiff(
+      [{ name: "plan.maat", before: must(SourceText.parse("a\n")), after: must(SourceText.parse("b\u202e\n")) }],
+      "always",
+    );
+    const patch = must(result);
+    assert.ok(patch.includes("\u001b["));
+    assert.ok(patch.includes("<U+202E>"));
+    assert.ok(!patch.includes("\u202e"));
   });
 });

@@ -27,7 +27,12 @@ export async function pull(request: PullRequest): Promise<Result<Pulled, Failure
   const server = await request.connect(target.value).sources(project);
   if (!server.ok) return server;
   const { sources, version } = server.value;
-  const plan = PullPlan.decide({ record, target: target.value, project, local, server: sources, version, mode });
+  let plan = PullPlan.decide({ record, target: target.value, project, local, server: sources, version, mode });
+  if (plan.kind === "apply") {
+    const latest = await readDirectory(directory);
+    if (!latest.ok) return latest;
+    plan = PullPlan.revalidate(plan, local, latest.value.local);
+  }
   if (plan.kind === "apply") {
     const written = await writeDirectory(directory, plan.writes, plan.manifest);
     if (!written.ok) return written;

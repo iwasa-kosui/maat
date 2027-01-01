@@ -10,7 +10,8 @@ type ComparisonShape = Readonly<{
 type VersionCheckShape =
   | Readonly<{ kind: "current"; version: Version }>
   | Readonly<{ kind: "moved"; recorded: Version; server: Version }>
-  | Readonly<{ kind: "unsupported" }>;
+  | Readonly<{ kind: "unrecorded" }>
+  | Readonly<{ kind: "unverifiable" }>;
 
 export type Comparison = Brand<ComparisonShape, "Comparison">;
 export type VersionCheck = Brand<VersionCheckShape, "VersionCheck">;
@@ -35,7 +36,8 @@ export const Comparison = {
 
 export const VersionCheck = {
   of(recorded: ServerVersion, server: ServerVersion): VersionCheck {
-    if (recorded.kind === "unversioned" || server.kind === "unversioned") return checkOf({ kind: "unsupported" });
+    if (server.kind === "unversioned") return checkOf({ kind: "unverifiable" });
+    if (recorded.kind === "unversioned") return checkOf({ kind: "unrecorded" });
     if (recorded.version === server.version) return checkOf({ kind: "current", version: server.version });
     return checkOf({ kind: "moved", recorded: recorded.version, server: server.version });
   },

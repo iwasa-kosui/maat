@@ -8,6 +8,7 @@ import { Failure, Message, type ExitCode, type FailureCategory } from "./domain/
 import { PushPlan } from "./domain/push.ts";
 import { Result } from "./domain/result.ts";
 import type { Target } from "./domain/target.ts";
+import { DisplayText } from "./domain/text.ts";
 import { connectionTo, type Locator } from "./usecase/connection.ts";
 import { login } from "./usecase/login.ts";
 import { pull } from "./usecase/pull.ts";
@@ -40,7 +41,7 @@ const reviewRequest = (command: Readonly<{ url: string | undefined; directory: s
   connect,
 });
 
-const jsonText = (value: unknown) => `${JSON.stringify(value, null, 2)}\n`;
+const jsonText = (value: unknown) => `${DisplayText.json(value)}\n`;
 
 async function execute(command: Command): Promise<Result<void, Failure>> {
   switch (command.name) {
@@ -126,7 +127,7 @@ async function execute(command: Command): Promise<Result<void, Failure>> {
       const plan = PushPlan.decide({ local, comparison, version, consent: command.consent });
       const guidance = view.refetchGuidance(manifest.project, directory);
       const category = PushPlan.refusal(plan);
-      if (category) return refused(category, view.pushRefusalText(plan, guidance));
+      if (category) return refused(category, view.pushRefusalText(plan, manifest.project, directory));
       if (plan.kind === "preview") out(view.previewText(plan.files));
       if (plan.kind === "unchanged") out("送信する差分はありません\n");
       if (plan.kind !== "send") return done;

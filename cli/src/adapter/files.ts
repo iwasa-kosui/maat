@@ -1,5 +1,5 @@
 import { randomUUID } from "node:crypto";
-import { lstat, mkdir, readFile, rename, rm, stat, writeFile } from "node:fs/promises";
+import { chmod, lstat, mkdir, readFile, rename, rm, stat, writeFile } from "node:fs/promises";
 import { join } from "node:path";
 import { Failure, Message } from "../domain/failure.ts";
 import { Json } from "../domain/json.ts";
@@ -83,11 +83,19 @@ export function readDirectory(directory: string): Promise<Result<WorkingDirector
   });
 }
 
+async function modeOf(path: string) {
+  return (await inspect(path)) === "absent" ? undefined : (await lstat(path)).mode & 0o777;
+}
+
 async function replace(directory: string, name: string, text: string) {
+  const destination = join(directory, name);
   const temporary = join(directory, `.maatctl-${randomUUID()}.tmp`);
+  const mode = await modeOf(destination);
   try {
-    await writeFile(temporary, text, { flag: "wx" });
-    await rename(temporary, join(directory, name));
+    await writeFile(temporary, text, { flag: "wx", mode: mode === undefined ? 0o666 : 0o600 });
+    // 作成時の mode は umask の影響を受けるので、元の権限は作成後に指定する
+    if (mode !== undefined) await chmod(temporary, mode);
+    await rename(temporary, destination);
   } finally {
     await rm(temporary, { force: true });
   }

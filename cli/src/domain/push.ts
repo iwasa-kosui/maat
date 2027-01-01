@@ -6,7 +6,8 @@ import { SourceSet, type SourceFile, type SourceName } from "./sources.ts";
 
 export type Consent = "preview" | "confirmed";
 type PushPlanShape =
-  | Readonly<{ kind: "unsupported" }>
+  | Readonly<{ kind: "unrecorded" }>
+  | Readonly<{ kind: "unverifiable" }>
   | Readonly<{ kind: "unchanged" }>
   | Readonly<{ kind: "stale"; recorded: Version; server: Version }>
   | Readonly<{ kind: "deleted"; names: readonly SourceName[] }>
@@ -27,7 +28,7 @@ export type PushInput = Readonly<{
 export const PushPlan = {
   decide(input: PushInput): PushPlan {
     const { local, comparison, version, consent } = input;
-    if (version.kind === "unsupported") return planOf({ kind: "unsupported" });
+    if (version.kind === "unrecorded" || version.kind === "unverifiable") return planOf({ kind: version.kind });
     if (Comparison.difference(comparison) === "none") return planOf({ kind: "unchanged" });
     if (version.kind === "moved") return planOf({ kind: "stale", recorded: version.recorded, server: version.server });
     const missing = [...comparison.deleted, ...comparison.serverOnly];
@@ -39,7 +40,7 @@ export const PushPlan = {
 
   refusal(plan: PushPlan): FailureCategory | undefined {
     if (plan.kind === "stale") return "conflict";
-    return plan.kind === "unsupported" || plan.kind === "deleted" ? "failed" : undefined;
+    return plan.kind === "unrecorded" || plan.kind === "unverifiable" || plan.kind === "deleted" ? "failed" : undefined;
   },
 };
 

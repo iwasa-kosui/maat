@@ -127,7 +127,7 @@ export function pulledText(directory: string, target: Target, plan: Extract<Pull
   lines.push(
     manifest.version.kind === "versioned"
       ? `版: ${manifest.version.version}`
-      : "サーバーが版の照合に対応していないため、この記録からは push できません",
+      : "サーバーの版を取得できないため、この記録からは push できません",
   );
   return `${destination(target, manifest.project)}${lines.join("\n")}\n`;
 }
@@ -137,6 +137,9 @@ export function pullRefusalText(plan: Exclude<PullPlan, { kind: "apply" }>) {
     const { target, project } = plan.recorded;
     return `このディレクトリには別の接続先かプロジェクトの記録があります（${target.origin} の ${project}）。別のディレクトリを指定してください`;
   }
+  if (plan.kind === "touched") {
+    return `実行中に手元のファイルが変更されました: ${names(plan.names)}。何も書き込まずに中止しました。変更内容を確認してから、もう一度実行してください`;
+  }
   return `手元で変更されたファイルか記録のないファイルがあります: ${names(plan.conflicts)}。何も書き込まずに中止しました。上書きするには --force を指定してください`;
 }
 
@@ -144,14 +147,17 @@ export function refetchGuidance(project: string, directory: string) {
   return `手元の変更を別の場所に保存してから maatctl pull ${project} ${directory} --force で取得し直してください。取得後に変更を反映して push を実行してください`;
 }
 
-export function pushRefusalText(plan: PushPlan, guidance: string) {
+export function pushRefusalText(plan: PushPlan, project: string, directory: string) {
+  const guidance = refetchGuidance(project, directory);
   switch (plan.kind) {
-    case "unsupported":
-      return "サーバーが版の照合に対応していないため、送信を中止しました";
+    case "unrecorded":
+      return `記録に版がないため、送信を中止しました。maatctl pull ${project} ${directory} で取得し直してください。手元に変更がある場合は、別の場所に保存してから --force を指定してください`;
+    case "unverifiable":
+      return "サーバーが版の照合に対応していないか、版を確認できない状態のため送信を中止しました";
     case "stale":
       return `書き出し後にサーバーの内容が更新されているため送信を中止しました（記録の版 ${plan.recorded}、サーバーの版 ${plan.server}）\n${guidance}`;
     case "deleted":
-      return `手元にないファイルがあるため、送信を中止しました: ${names(plan.names)}。API ではファイルを削除できません。maatctl pull で取得し直してください`;
+      return `手元にないファイルがあるため、送信を中止しました: ${names(plan.names)}。API ではファイルを削除できません\n${guidance}`;
     default:
       return "";
   }

@@ -1,13 +1,14 @@
 import type { Brand } from "./brand.ts";
 import { Manifest, type DirectoryRecord, type ServerVersion } from "./manifest.ts";
 import type { ProjectId } from "./project-id.ts";
-import { SOURCE_NAMES, type SourceFile, type SourceName, type SourceSet } from "./sources.ts";
+import { SOURCE_NAMES, SourceSet, type SourceFile, type SourceName } from "./sources.ts";
 import type { Target } from "./target.ts";
 
 export type PullMode = "protect" | "force";
 type PullPlanShape =
   | Readonly<{ kind: "foreign-record"; recorded: Manifest }>
   | Readonly<{ kind: "blocked"; conflicts: readonly SourceName[] }>
+  | Readonly<{ kind: "touched"; names: readonly SourceName[] }>
   | Readonly<{ kind: "apply"; writes: readonly SourceFile[]; manifest: Manifest; localOnly: readonly SourceName[] }>;
 
 export type PullPlan = Brand<PullPlanShape, "PullPlan">;
@@ -25,6 +26,11 @@ export type PullInput = Readonly<{
 }>;
 
 export const PullPlan = {
+  revalidate(plan: PullPlan, decidedOn: SourceSet, current: SourceSet): PullPlan {
+    const names = SourceSet.differing(decidedOn, current);
+    return names.length > 0 ? planOf({ kind: "touched", names }) : plan;
+  },
+
   decide(input: PullInput): PullPlan {
     const { record, target, project, local, server, version, mode } = input;
     const recorded = record.kind === "recorded" ? record.manifest : undefined;
