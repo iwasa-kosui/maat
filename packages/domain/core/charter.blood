@@ -1,0 +1,184 @@
+namespace maat.core
+
+priv const BACKGROUND_LIMIT: u64 = 400
+
+priv const PURPOSE_LIMIT: u64 = 200
+
+priv const SCOPE_ITEM_LIMIT: u64 = 80
+
+priv const SCOPE_COUNT_LIMIT: u64 = 10
+
+@derive(Copy, std.Eq, std.Show)
+pub enum CharterField {
+    Background,
+    Purpose,
+    InScope,
+    OutOfScope,
+}
+
+@derive(Copy, std.Eq, std.Show)
+pub struct CharterLimit { priv value: u64 }
+
+pub fn CharterLimit.to_u64(limit: CharterLimit) -> u64 { limit.value }
+
+@derive(std.Eq, std.Show)
+pub struct CharterBackground { priv text: Prose }
+
+@derive(std.Eq, std.Show)
+pub struct CharterPurpose { priv text: Prose }
+
+@derive(std.Eq, std.Show)
+pub struct ScopeItem { priv text: Prose }
+
+@derive(std.Eq, std.Show)
+pub enum CharterViolation {
+    TooLong { field: CharterField, limit: CharterLimit },
+    TooManyItems { field: CharterField, limit: CharterLimit },
+    ItemTooLong { item: Prose, limit: CharterLimit },
+    ItemBroken(Prose),
+    Repeated { field: CharterField, item: ScopeItem },
+    Contradicted(ScopeItem),
+    RepeatedBlock,
+}
+
+pub fn CharterBackground.new(text: Prose) -> CharterBackground fails { CharterViolation } {
+    let trimmed = text.trimmed()
+    if longer_than(trimmed, BACKGROUND_LIMIT) {
+        fail .TooLong { field: .Background, limit: CharterLimit { value: BACKGROUND_LIMIT } }
+    }
+    CharterBackground { text: trimmed }
+}
+
+pub fn CharterBackground.text(background: CharterBackground) -> view Prose { background.text }
+
+pub fn CharterPurpose.new(text: Prose) -> CharterPurpose fails { CharterViolation } {
+    let trimmed = text.trimmed()
+    if longer_than(trimmed, PURPOSE_LIMIT) {
+        fail .TooLong { field: .Purpose, limit: CharterLimit { value: PURPOSE_LIMIT } }
+    }
+    CharterPurpose { text: trimmed }
+}
+
+pub fn CharterPurpose.text(purpose: CharterPurpose) -> view Prose { purpose.text }
+
+pub fn ScopeItem.new(text: Prose) -> ScopeItem fails { CharterViolation } {
+    if breaks_line(text) { fail .ItemBroken(text.clone()) }
+    let trimmed = text.trimmed()
+    if longer_than(trimmed, SCOPE_ITEM_LIMIT) {
+        fail .ItemTooLong { item: trimmed.clone(), limit: CharterLimit { value: SCOPE_ITEM_LIMIT } }
+    }
+    ScopeItem { text: trimmed }
+}
+
+pub fn ScopeItem.text(item: ScopeItem) -> view Prose { item.text }
+
+@derive(std.Eq, std.Show)
+pub struct Charter {
+    priv background: Option<CharterBackground>
+    priv purpose: Option<CharterPurpose>
+    priv in_scope: Vec<ScopeItem>
+    priv out_of_scope: Vec<ScopeItem>
+}
+
+pub fn Charter.empty() -> Charter { Charter { background: .None, purpose: .None, in_scope: [], out_of_scope: [] } }
+
+pub fn Charter.new(
+    move background: Option<CharterBackground>,
+    move purpose: Option<CharterPurpose>,
+    move in_scope: Vec<ScopeItem>,
+    move out_of_scope: Vec<ScopeItem>,
+) -> Charter fails { CharterViolation } {
+    require_listable(in_scope, .InScope)?
+    require_listable(out_of_scope, .OutOfScope)?
+    for item in out_of_scope {
+        if in_scope.contains(item) { fail .Contradicted(item.clone()) }
+    }
+    Charter { background, purpose, in_scope, out_of_scope }
+}
+
+pub fn Charter.background(charter: Charter) -> view Option<CharterBackground> { charter.background }
+
+pub fn Charter.purpose(charter: Charter) -> view Option<CharterPurpose> { charter.purpose }
+
+pub fn Charter.in_scope(charter: Charter) -> view Vec<ScopeItem> { charter.in_scope }
+
+pub fn Charter.out_of_scope(charter: Charter) -> view Vec<ScopeItem> { charter.out_of_scope }
+
+@derive(std.Eq, std.Show)
+pub struct CharterRevision {
+    pub background: Option<Revision<Option<CharterBackground>>> = .None
+    pub purpose: Option<Revision<Option<CharterPurpose>>> = .None
+    pub in_scope: Option<Revision<Vec<ScopeItem>>> = .None
+    pub out_of_scope: Option<Revision<Vec<ScopeItem>>> = .None
+}
+
+@derive(std.Eq, std.Show)
+pub enum CharterRefusal {
+    Clash(Vec<CharterField>),
+    Unexplained,
+    Broken(CharterViolation),
+}
+
+pub fn Charter.revised(charter: Charter, revision: CharterRevision, reason: Option<Prose>) -> Charter fails { CharterRefusal } {
+    let clashed: Vec<CharterField> = []
+    let background = kept(charter.background, revision.background, .Background, mut clashed)
+    let purpose = kept(charter.purpose, revision.purpose, .Purpose, mut clashed)
+    let in_scope = kept(charter.in_scope, revision.in_scope, .InScope, mut clashed)
+    let out_of_scope = kept(charter.out_of_scope, revision.out_of_scope, .OutOfScope, mut clashed)
+    if !clashed.is_empty() { fail .Clash(clashed) }
+    let unexplained = reason.is_none()
+        && (rewritten(charter.in_scope, in_scope) || rewritten(charter.out_of_scope, out_of_scope))
+    let next = Charter.new(move background, move purpose, move in_scope, move out_of_scope) catch {
+        violation => fail .Broken(violation.clone()),
+    }
+    if unexplained { fail .Unexplained }
+    next
+}
+
+pub fn DecisionModel.charter(model: DecisionModel) -> view Charter { model.charter }
+
+pub fn DecisionModel.chartered(move model: DecisionModel, move charter: Charter) -> DecisionModel {
+    let next = move model
+    next.charter = charter
+    next
+}
+
+pub fn DecisionModel.revise_charter(
+    move model: DecisionModel,
+    revision: CharterRevision,
+    reason: Option<Prose>,
+) -> DecisionModel fails { CharterRefusal } {
+    let revised = model.charter.revised(revision, reason)?
+    model.chartered(move revised)
+}
+
+priv fn kept<T: std.Eq + std.Clone>(current: T, edit: Option<Revision<T>>, field: CharterField, mut clashed: Vec<CharterField>) -> T {
+    let .Some(revision) = edit else { return current.clone() }
+    if revision.over(current) is .Some(value) { return value.clone() }
+    clashed.push(field)
+    current.clone()
+}
+
+priv fn rewritten(before: Vec<ScopeItem>, after: Vec<ScopeItem>) -> bool { !before.is_empty() && before != after }
+
+priv fn require_listable(items: Vec<ScopeItem>, field: CharterField) fails { CharterViolation } {
+    if items.len() > SCOPE_COUNT_LIMIT { fail .TooManyItems { field, limit: CharterLimit { value: SCOPE_COUNT_LIMIT } } }
+    for index in 0..items.len() {
+        for earlier in 0..index {
+            if items[earlier] == items[index] { fail .Repeated { field, item: items[index].clone() } }
+        }
+    }
+}
+
+priv fn longer_than(text: Prose, limit: u64) -> bool {
+    let length: u64 = 0
+    for _ in text.as_str().chars() { length += 1 }
+    length > limit
+}
+
+priv fn breaks_line(text: Prose) -> bool {
+    for c in text.as_str().chars() {
+        if (c >= 0x000A && c <= 0x000D) || c == 0x0085 || c == 0x2028 || c == 0x2029 { return true }
+    }
+    false
+}
