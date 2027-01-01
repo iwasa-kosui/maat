@@ -15,11 +15,11 @@ test("再起動しても、会話の一覧と発言と題名が残る", async ()
     const feed = await listen(worker);
     cleanup.add(feed.close);
     const finished = (count) => until(() => feed.events.filter(({ event }) => event === "done").length >= count);
+    assert.equal((await worker.post("/api/messages", { text: "貸出を延長したい" })).status, 202);
+    await finished(1);
     const created = await worker.post("/api/conversations", {});
     assert.equal(created.status, 201, await created.clone().text());
     const { conversation } = await created.json();
-    assert.equal((await worker.post("/api/messages", { text: "貸出を延長したい" })).status, 202);
-    await finished(1);
     assert.equal((await worker.post("/api/messages", { text: "督促を見直したい", conversation })).status, 202);
     await finished(2);
     assert.deepEqual(feed.events.filter(({ event }) => event === "done").map(({ data }) => data.conversation), ["main", conversation]);
@@ -73,6 +73,7 @@ test("応答中に Durable Object が失敗しても、応答していた会話�
       const found = await state(path);
       return found.agent.busy ? null : found;
     });
+    assert.equal((await request("POST", "/api/conversations/title", { conversation: "main", title: "延長の相談" })).status, 200);
     const { conversation } = await (await request("POST", "/api/conversations", {})).json();
     failing = `conversation-${conversation}.jsonl`;
     assert.equal((await request("POST", "/api/messages", { text: "督促を見直したい", conversation })).status, 202);
@@ -108,6 +109,7 @@ test("再起動した後の画面の取得も、変わっていない会話の�
   const turn = (id) => ({ format: 1, prompt: id, reply: id, applied: [], views: [], failure: "" });
 
   const first = await openWorkshop(storage);
+  assert.equal((await first.request("POST", "/api/conversations/title", { conversation: "main", title: "延長の相談" })).status, 200);
   const chats = [];
   for (let index = 0; index < 50; index++) {
     const { conversation } = await (await first.request("POST", "/api/conversations", {})).json();
