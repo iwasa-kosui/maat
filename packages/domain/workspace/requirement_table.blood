@@ -1,0 +1,261 @@
+namespace maat.workspace
+
+@derive(Copy, std.Eq, std.Ord, std.Show)
+pub struct TableCount { priv value: u64 }
+
+pub fn TableCount.to_u64(count: TableCount) -> u64 { count.value }
+
+@derive(std.Eq, std.Show)
+pub enum RequirementPurpose {
+    Serves(maat.core.RequirementId),
+    Topmost,
+    Unset,
+}
+
+@derive(Copy, std.Eq, std.Show)
+pub enum QuestionState {
+    Unsettled { open: TableCount, total: TableCount },
+    Settled { total: TableCount },
+    Unasked,
+}
+
+@derive(Copy, std.Eq, std.Show)
+pub enum EvidenceCover {
+    Complete,
+    Lacking,
+}
+
+@derive(std.Eq, std.Show)
+pub struct RequirementRow {
+    pub id: maat.core.RequirementId
+    pub statement: maat.core.Prose
+    pub purpose: RequirementPurpose
+    pub questions: QuestionState
+    pub actors: Vec<DetailElement>
+    pub businesses: Vec<DetailElement>
+    pub epics: Vec<maat.plan.EpicId>
+    pub unfinished_tasks: TableCount
+    pub due: Option<maat.plan.Date>
+    pub proximity: maat.plan.Proximity
+    pub evidence: EvidenceCover
+    pub rank: Option<Rank>
+    pub sources: Vec<InfoSource>
+}
+
+@derive(std.Eq, std.Show)
+pub struct ActorPath {
+    pub question: maat.core.QuestionId
+    pub option: maat.core.OptionId
+    pub usecase: maat.core.ElementRef
+    pub step: maat.core.ElementRef
+}
+
+@derive(std.Eq, std.Show)
+pub struct ActorDerivation {
+    pub actor: DetailElement
+    pub paths: Vec<ActorPath>
+}
+
+pub fn Workspace.requirement_table(workspace: Workspace, today: maat.plan.Date) -> Vec<RequirementRow> {
+    let open = [a.question.clone() for a in open_questions(workspace.decisions)]
+    let rows: Vec<RequirementRow> = []
+    for requirement in workspace.decisions.requirements() {
+        rows.push(requirement_row(workspace, requirement, open, today))
+    }
+    ranked_rows(move rows)
+}
+
+pub fn Workspace.requirement_actor_paths(
+    workspace: Workspace,
+    requirement: maat.core.RequirementId,
+) -> Vec<ActorDerivation> {
+    actor_derivations(workspace, reached_paths(workspace, live_entries(workspace.decisions, requirement)))
+}
+
+priv fn requirement_row(
+    workspace: Workspace,
+    requirement: maat.core.Requirement,
+    open: Vec<maat.core.QuestionId>,
+    today: maat.plan.Date,
+) -> RequirementRow {
+    let entries = live_entries(workspace.decisions, requirement.id())
+    let questions = [e.question().id().to_owned() for e in entries]
+    let unsettled = [e.clone() for e in entries if open.contains(e.question().id())]
+    let paths = reached_paths(workspace, entries)
+    let tasks = unfinished_tasks(workspace.plan, questions)
+    let direct = [t.clone() for t in tasks if directly_based(t, questions)]
+    let due = earliest_due(workspace.plan, tasks)
+    let proximity: maat.plan.Proximity = if due is .Some(date) { date.proximity(today) } else { .Distant }
+    RequirementRow {
+        id: requirement.id().to_owned(),
+        statement: requirement.statement().to_owned(),
+        purpose: purpose_of(workspace.decisions, requirement),
+        questions: QuestionState.of(unsettled.len(), entries.len()),
+        actors: [d.actor.clone() for d in actor_derivations(workspace, paths)],
+        businesses: reached_businesses(workspace, paths),
+        epics: linked_epics(workspace.plan, questions),
+        unfinished_tasks: TableCount.of(direct.len()),
+        due,
+        proximity,
+        evidence: evidence_cover(unsettled),
+        rank: .None,
+        sources: [info_source(workspace, id) for id in requirement.sources()],
+    }
+}
+
+priv fn TableCount.of(value: u64) -> TableCount { TableCount { value } }
+
+priv fn QuestionState.of(open: u64, total: u64) -> QuestionState {
+    if total == 0 { return .Unasked }
+    if open == 0 { return .Settled { total: TableCount.of(total) } }
+    .Unsettled { open: TableCount.of(open), total: TableCount.of(total) }
+}
+
+priv fn Rank.following(preceding: u64) -> Rank { Rank { position: preceding + 1 } }
+
+priv fn RequirementRow.ranked(move row: RequirementRow, rank: Rank) -> RequirementRow {
+    let next = move row
+    next.rank = .Some(rank)
+    next
+}
+
+priv fn purpose_of(decisions: maat.core.DecisionModel, requirement: maat.core.Requirement) -> RequirementPurpose {
+    if requirement.goal() is .Some(upper) { return .Serves(upper.clone()) }
+    if decisions.requirements().any({ r => r.goal() == .Some(requirement.id().to_owned()) }) { return .Topmost }
+    .Unset
+}
+
+priv fn live_entries(decisions: maat.core.DecisionModel, requirement: maat.core.RequirementId) -> Vec<maat.core.Entry> {
+    let found: Vec<maat.core.Entry> = []
+    for entry in decisions.entries() {
+        if entry.question().requirement() == requirement && entry.decision().status() != .Withdrawn {
+            found.push(entry.clone())
+        }
+    }
+    found
+}
+
+priv fn evidence_cover(unsettled: Vec<maat.core.Entry>) -> EvidenceCover {
+    if unsettled.any({ e => e.question().evidence().is_empty() }) { .Lacking } else { .Complete }
+}
+
+priv fn examined_alternatives(entry: maat.core.Entry) -> Vec<maat.core.Alternative> {
+    let alternatives = entry.question().alternatives().to_owned()
+    let .Decided(state) = entry.decision() else { return alternatives }
+    [a.clone() for a in alternatives if a.id() == state.resolution().adopted()]
+}
+
+// 行のアクターと導出経路が食い違わないように、どちらもこの一覧から求める
+priv fn reached_paths(workspace: Workspace, entries: Vec<maat.core.Entry>) -> Vec<ActorPath> {
+    let found: Vec<ActorPath> = []
+    for entry in entries {
+        for alternative in examined_alternatives(entry) {
+            for usecase in alternative.affects() {
+                if kind_in(workspace, usecase) != .Some(.Usecase) { continue }
+                for node in workspace.elements.nodes() {
+                    let step = node.element()
+                    if step.kind() != .Activity && step.kind() != .Scene { continue }
+                    if !refers(node, usecase) { continue }
+                    found.push(ActorPath {
+                        question: entry.question().id().to_owned(),
+                        option: alternative.id().to_owned(),
+                        usecase: usecase.clone(),
+                        step: step.id().to_owned(),
+                    })
+                }
+            }
+        }
+    }
+    found
+}
+
+priv fn refers(node: maat.rdra.Node, target: maat.core.ElementRef) -> bool {
+    node.links().any({ l => referenced_by(l).contains(target) })
+}
+
+priv fn step_refers(workspace: Workspace, step: maat.core.ElementRef, target: maat.core.ElementRef) -> bool {
+    workspace.elements.nodes().any({ n => n.element().id() == step && refers(n, target) })
+}
+
+priv fn actor_derivations(workspace: Workspace, paths: Vec<ActorPath>) -> Vec<ActorDerivation> {
+    let found: Vec<ActorDerivation> = []
+    for actor in list_elements(workspace, .Actor) {
+        let own = [p.clone() for p in paths if step_refers(workspace, p.step, actor.id())]
+        if !own.is_empty() { found.push(ActorDerivation { actor: detail_element(actor), paths: own }) }
+    }
+    found
+}
+
+priv fn reached_businesses(workspace: Workspace, paths: Vec<ActorPath>) -> Vec<DetailElement> {
+    let reached: Vec<maat.core.ElementRef> = []
+    for path in paths {
+        let .Some(kind) = kind_in(workspace, path.step) else { continue }
+        let .Some(buc) = workspace.elements.container(path.step, kind) else { continue }
+        let .Some(business) = workspace.elements.container(buc, .Buc) else { continue }
+        reached.push(business.clone())
+    }
+    [detail_element(b) for b in list_elements(workspace, .Business) if reached.contains(b.id())]
+}
+
+priv fn detail_element(element: maat.rdra.Element) -> DetailElement {
+    DetailElement { id: element.id().to_owned(), name: element.name().to_owned() }
+}
+
+priv fn directly_based(task: maat.plan.Task, questions: Vec<maat.core.QuestionId>) -> bool {
+    task.content().based_on.any({ q => questions.contains(q) })
+}
+
+priv fn linked_epics(plan: maat.plan.Plan, questions: Vec<maat.core.QuestionId>) -> Vec<maat.plan.EpicId> {
+    let holding: Vec<Option<maat.plan.EpicId>> = [
+        t.content().epic.clone() for t in plan.tasks() if t.status() != .Cancelled && directly_based(t, questions)
+    ]
+    [
+        e.id.clone() for e in plan.epics()
+        if holding.contains(.Some(e.id.clone())) || e.based_on.any({ q => questions.contains(q) })
+    ]
+}
+
+priv fn unfinished_tasks(plan: maat.plan.Plan, questions: Vec<maat.core.QuestionId>) -> Vec<maat.plan.Task> {
+    let reached: Vec<maat.plan.TaskId> = []
+    for question in questions {
+        for task in plan.unfinished_tasks_of_question(question) { reached.push(task.content().id.clone()) }
+    }
+    [t.clone() for t in plan.tasks() if reached.contains(t.content().id)]
+}
+
+priv fn earliest_due(plan: maat.plan.Plan, tasks: Vec<maat.plan.Task>) -> Option<maat.plan.Date> {
+    let dates: Vec<maat.plan.Date> = []
+    for task in tasks {
+        let content = task.content().to_owned()
+        if content.due is .Some(date) { dates.push(date.clone()) }
+        if plan.milestone_of(content) is .Some(id) && plan.milestone(id) is .Some(milestone) && milestone.due is .Some(date) {
+            dates.push(date.clone())
+        }
+    }
+    dates.sort()
+    if dates.is_empty() { return .None }
+    .Some(dates[0].clone())
+}
+
+priv struct Queued {
+    at: u64
+    term: Term
+    tasks: TableCount
+    open: TableCount
+}
+
+priv fn ranked_rows(move rows: Vec<RequirementRow>) -> Vec<RequirementRow> {
+    let queue: Vec<Queued> = []
+    for at in 0..rows.len() {
+        let .Unsettled { open, .. } = rows[at].questions else { continue }
+        let term: Term = if rows[at].due is .Some(date) { .By(date.clone()) } else { .Unbounded }
+        queue.push(Queued { at, term, tasks: rows[at].unfinished_tasks, open })
+    }
+    queue.sort_by { a, b => a.term.cmp(b.term).then(b.tasks.cmp(a.tasks)).then(b.open.cmp(a.open)).then(a.at.cmp(b.at)) }
+    let next = move rows
+    for place in 0..queue.len() {
+        let at = queue[place].at
+        next[at] = RequirementRow.ranked(next[at].clone(), Rank.following(place))
+    }
+    next
+}
