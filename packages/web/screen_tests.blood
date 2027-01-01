@@ -262,6 +262,15 @@ const LISTS = {
     listItem("buc", "extension-flow", "貸出を延長する", [listItem("activity", "request-extension", "延長を申し出る")]),
   ])] }],
 };
+const detailOf = (id, typeLabel, name, type, related) => ({
+  kind: "element", id, type, typeLabel, name, description: null, attributes: [], questions: [], requirements: [], constraints: [], tasks: [],
+  related: [{ type: related[0], label: related[1], items: [{ id: related[2], name: related[3], missing: false }] }],
+});
+const DETAILS = {
+  "request-extension": detailOf("request-extension", "アクティビティ", "延長を申し出る", "activity", ["actor", "アクター", "member", "会員"]),
+  member: detailOf("member", "アクター", "会員", "actor", ["usecase", "ユースケース", "extend-loan", "貸出を延長する"]),
+  "extend-loan": detailOf("extend-loan", "ユースケース", "貸出を延長する", "usecase", ["actor", "アクター", "member", "会員"]),
+};
 const outlined = (kind, label, id = null, count = null) => ({ id: id ? `${kind}:${id}` : kind, label, open: { kind, id }, count, countLabel: null });
 const OUTLINE = { sections: [
   { id: "theme", label: "プロジェクトのテーマ", items: [outlined("theme", "背景", "background"), outlined("theme", "目的", "purpose")] },
@@ -310,11 +319,13 @@ globalThis.fetch = async (url, options) => {
   if (route === "/api/agent") return respond(200, { partner: server.partner, label: "", destination: "", notice: "", hint: "" });
   if (route === "/api/charter") return respond(200, structuredClone(server.charter));
   if (route === "/api/info/outline") return respond(200, OUTLINE);
+  if (route === "/api/info/detail") return respond(200, DETAILS[new URLSearchParams(path.split("?")[1]).get("id")]);
   if (route === "/api/info/list") {
     const view = new URLSearchParams(path.split("?")[1]).get("view");
     return respond(200, { view, groups: LISTS[view] });
   }
   server.views.push(path);
+  if (path === "/api/view?view=inconsistencies") return respond(200, { kind: "listing", title: "不整合", entries: [{ at: null, tone: "caution", title: "定義のない参照: my-page", detail: "「貸出を延長する」が参照していますが、定義がありません" }] });
   const option = new URLSearchParams(path.split("?")[1]).get("option") || "a";
   return respond(200, { kind: "drawing", title: "図", svg: "<svg/>", option, options: [{ id: "a", label: "案A" }, { id: "b", label: "案B" }] });
 };
@@ -751,7 +762,88 @@ const taskIn = (plan, id) => plan.tasks.find((task) => task.id === id);
 const bodies = (route) => JSON.stringify(posted(route));
 const optionValues = (key) => byKey(key).querySelectorAll("option").map((option) => option.value).join();
 
+const trialDrawer = async (name) => {
+  const { createDrawer, Drawer } = await import("./drawer.js");
+  const { h } = await import("./dom.js");
+  const opener = make(body, "", "button");
+  opener.setAttribute("data-key", name + "-opener");
+  const host = make(body, "");
+  const shows = {};
+  let state = Drawer.closed;
+  const viewOf = () => ({
+    label: "蔵書の詳細",
+    signature: [state.target],
+    content: () => ({ path: "蔵書", body: ["title", "shelf"].map((field) => h("button", { type: "button", "data-key": name + "-" + field }, field)) }),
+    ...shows,
+  });
+  const drawer = createDrawer({
+    name,
+    read: () => state,
+    write: (next) => { state = next; },
+    fallback: $("main"),
+    closed: () => {},
+    paint: () => drawer.draw(state.target && viewOf()),
+  });
+  host.append(drawer.element);
+  const open = (id, extra = {}) => {
+    Object.assign(shows, { back: undefined, focus: undefined }, extra);
+    drawer.open({ kind: "book", id }, name + "-opener");
+  };
+  const redraw = (extra) => {
+    Object.assign(shows, extra);
+    drawer.draw(viewOf());
+  };
+  return { drawer, open, redraw, opener, head: () => drawer.element.querySelector(".plan-detail-head") };
+};
+
 const scenarios = {
+  async panelBack() {
+    await openRoadmap();
+    await press("epic:new-system");
+    check("the panel of the plan has no button to go back", !byKey("detail-back") && stage().classList.contains("drawer-host"));
+    await press("detail-close");
+    const trial = await trialDrawer("book");
+    trial.open("catalog");
+    check("no button to go back is shown unless asked", !byKey("book-back"));
+    const taken = [];
+    trial.redraw({ back: () => taken.push("first") });
+    const button = byKey("book-back");
+    check("the button to go back is left of the heading", trial.head().elements[0] === button && button.getAttribute("aria-label") === "前の項目に戻る");
+    trial.redraw({ back: () => taken.push("second") });
+    await press("book-back");
+    check("the latest way back is taken without a redraw", byKey("book-back") === button && taken.join() === "second");
+    trial.redraw({ back: undefined });
+    check("the button leaves when there is nothing to go back to", !byKey("book-back"));
+  },
+  async panelFocus() {
+    const trial = await trialDrawer("book");
+    trial.open("catalog", { focus: "book-shelf" });
+    check("the named element takes the focus on opening", document.activeElement === byKey("book-shelf"));
+    trial.open("atlas", { focus: "book-title" });
+    check("the named element takes the focus when the target changes", document.activeElement === byKey("book-title"));
+    trial.open("catalog", { back: () => trial.open("atlas", { focus: "book-shelf" }) });
+    check("the close button takes the focus without a name", document.activeElement === byKey("book-close"));
+    await press("book-back");
+    check("the named element takes the focus after going back", document.activeElement === byKey("book-shelf"));
+    trial.open("catalog", { focus: "book-opener" });
+    check("an element outside the panel is not searched", document.activeElement === byKey("book-close"));
+    await press("book-close");
+    check("closing returns the focus to the opener", !trial.drawer.element.open && document.activeElement === trial.opener);
+  },
+  async panelPair() {
+    const first = await trialDrawer("first");
+    const second = await trialDrawer("second");
+    first.open("catalog");
+    second.open("atlas");
+    check("each panel has its own close button", Boolean(byKey("first-close")) && Boolean(byKey("second-close")) && !byKey("detail-close"));
+    check("the panel opened last takes the focus", document.activeElement === byKey("second-close"));
+    first.open("almanac");
+    check("the focus stays inside the panel that was opened", document.activeElement === byKey("first-close"));
+    await press("second-close");
+    check("closing one panel leaves the other", !second.drawer.element.open && first.drawer.element.open && document.activeElement === second.opener);
+    await press("first-close");
+    check("the other returns the focus to its own opener", !first.drawer.element.open && document.activeElement === first.opener);
+  },
   async roadmapOutline() {
     await openRoadmap();
     check("the drawing of the server is not requested", !server.views.length);
@@ -2681,11 +2773,40 @@ const scenarios = {
     check("the list of businesses has its title", $("title").textContent === "業務とBUC");
     check("the BUCs and activities are nested under the business", names(".tree-business") === "貸出と返却" && names(".tree-business > .tree > .tree-buc") === "貸出を延長する" && names(".tree-buc > .tree > .tree-step") === "延長を申し出る");
   },
+  async infoDetail() {
+    await press("section:info");
+    await press("side:businesses");
+    const row = "row/all/lending-service/extension-flow/element:request-extension";
+    const heading = () => (shownDetail() ? detail().querySelector(".info-name").textContent : "");
+    await press(row);
+    check("a row of the list opens its detail", heading() === "延長を申し出る" && byKey(row).getAttribute("aria-current") === "true" && !byKey("info-back"));
+    await press("info-link:element:member");
+    await press("info-link:element:extend-loan");
+    check("the related elements switch the detail", heading() === "貸出を延長する");
+    await press("info-back");
+    await press("info-back");
+    check("going back twice returns to the first element", heading() === "延長を申し出る" && !byKey("info-back"));
+    await escape();
+    await flush();
+    check("closing by Escape returns the focus to the row", !shownDetail() && document.activeElement === byKey(row) && byKey(row).getAttribute("aria-current") === null);
+  },
   async sideConditions() {
     await press("section:info");
     await press("side:conditions");
     const text = $("stage").textContent;
     check("the side opens the conditions and variations with the values", $("title").textContent === "条件と区分" && text.includes("資料の区分") && text.includes("一般書、児童書、視聴覚資料"));
+  },
+  async sideInconsistencies() {
+    await press("section:info");
+    const count = byKey("side:inconsistencies").querySelector(".count");
+    check("the side shows the count of the inconsistencies", count?.textContent === "1" && count.getAttribute("aria-label") === "不整合1件");
+    await press("side:inconsistencies");
+    const texts = (selector) => $("stage").querySelectorAll(selector).map((node) => node.textContent).join();
+    check("the screen has the two headings", texts("h2") === "要見直しの論点,定義と図の不備");
+    check("only the questions that need a review are listed", texts(".row") === "延長の範囲,予約の順番");
+    check("the defects stay listed", texts("h3") === "定義のない参照: my-page");
+    await press("question:order");
+    check("a row opens its question", server.loads.at(-1).includes("question=order") && !$("stage").textContent.includes("定義と図の不備"));
   },
   async listRows() {
     check("the list starts open", opened() && $("toggle").getAttribute("aria-expanded") === "true");
@@ -3943,7 +4064,7 @@ const PRESETS = {
   roadmapLarge: () => { server.plan = largePlan(); },
   roadmapEmpty: () => { server.plan = emptyPlan(); },
   roadmapReturn: () => { server.plan = noticedPlan(1); },
-  ...Object.fromEntries(["panelOpen", "panelEscape", "panelScroll", "panelUnplan", "panelClash", "panelRefused", "panelTaskList", "panelBar"].map((name) => [name, () => { server.plan = libraryPlan(); }])),
+  ...Object.fromEntries(["panelOpen", "panelEscape", "panelScroll", "panelUnplan", "panelClash", "panelRefused", "panelTaskList", "panelBar", "panelBack"].map((name) => [name, () => { server.plan = libraryPlan(); }])),
   panelMove: () => {
     server.plan = libraryPlan();
     epicIn(server.plan, "online-extension").tasks = ["count-refusals", "extension-screen"];
@@ -3967,6 +4088,13 @@ const PRESETS = {
     server.plan = libraryPlan();
     taskIn(server.plan, "summarize-first-quarter").moves = ["in-progress"];
   }])),
+  sideInconsistencies: () => {
+    server.questions = [
+      { id: "scope", title: "延長の範囲", status: "needs-review", phase: "analysis" },
+      { id: "fee", title: "延滞の扱い", status: "decided", phase: "analysis" },
+      { id: "order", title: "予約の順番", status: "needs-review", phase: "analysis" },
+    ];
+  },
   panelLabels: () => {
     server.plan = libraryPlan();
     epicIn(server.plan, "online-extension").tasks = ["count-refusals", "extension-screen"];
@@ -3996,6 +4124,9 @@ priv fn write_screen(root: str) needs { std.sys.Fs } fails { std.sys.IoError } {
     std.sys.write_text("$root/side-plan.js", SIDE_PLAN_JS)?
     std.sys.write_text("$root/side-info.js", SIDE_INFO_JS)?
     std.sys.write_text("$root/info-list.js", INFO_LIST_JS)?
+    std.sys.write_text("$root/info-detail.js", INFO_DETAIL_JS)?
+    std.sys.write_text("$root/trail.js", TRAIL_JS)?
+    std.sys.write_text("$root/info-problems.js", INFO_PROBLEMS_JS)?
     std.sys.write_text("$root/unsent.js", UNSENT_JS)?
     std.sys.write_text("$root/focus.js", FOCUS_JS)?
     std.sys.write_text("$root/review.js", REVIEW_JS)?
@@ -4124,6 +4255,30 @@ test "the screen lists the items of the information on the sidebar and opens the
     }
 }
 
+test "the screen opens the detail of an item from the information list and goes back through it" {
+    provide { std.sys.Host } {
+        let temp = std.r#test.TempDir.with_prefix("maat-screen-info-detail")?
+        let root = temp.path()
+        defer std.r#test.TempDir.close_quiet(move temp)
+        write_screen(root)?
+        for scenario in ["infoDetail"] {
+            assert screen_output(root, scenario)? == "$scenario: passed\n"
+        }
+    }
+}
+
+test "the screen shows the inconsistencies of the information from the sidebar" {
+    provide { std.sys.Host } {
+        let temp = std.r#test.TempDir.with_prefix("maat-screen-problems")?
+        let root = temp.path()
+        defer std.r#test.TempDir.close_quiet(move temp)
+        write_screen(root)?
+        for scenario in ["sideInconsistencies"] {
+            assert screen_output(root, scenario)? == "$scenario: passed\n"
+        }
+    }
+}
+
 test "the screen shows the roadmap as rows of epics that open to their tasks" {
     provide { std.sys.Host } {
         let temp = std.r#test.TempDir.with_prefix("maat-screen-roadmap")?
@@ -4174,7 +4329,7 @@ test "the screen opens the epics and tasks of the roadmap in a side panel and sa
         write_screen(root)?
         assert PLAN_CSS.contains("@container stage (max-width: 1300px) {\n  .plan-detail { margin-left: -404px;")
         assert PLAN_CSS.contains(".plan-detail:modal { position: fixed; inset: 0; width: 100%; height: 100dvh;")
-        for scenario in ["panelOpen", "panelMove", "panelEscape", "panelScroll", "panelUndated", "panelUnplan", "panelTask", "panelCancel", "panelClash", "panelRefused", "panelQueued", "panelHeld", "panelTaskList", "panelBar", "panelBandClash", "panelBandMoved", "panelPartialDate", "panelHiddenFailure", "panelReopen", "panelChoose", "panelBandAfterDate", "panelBandBeforeDate", "panelBandDuringRefusal", "panelBandAfterRefusal", "panelTyping", "panelTrim", "panelHalted", "panelOvertaken", "panelStalled", "panelDialog", "panelLabels"] {
+        for scenario in ["panelOpen", "panelMove", "panelEscape", "panelScroll", "panelUndated", "panelUnplan", "panelTask", "panelCancel", "panelClash", "panelRefused", "panelQueued", "panelHeld", "panelTaskList", "panelBar", "panelBandClash", "panelBandMoved", "panelPartialDate", "panelHiddenFailure", "panelReopen", "panelChoose", "panelBandAfterDate", "panelBandBeforeDate", "panelBandDuringRefusal", "panelBandAfterRefusal", "panelTyping", "panelTrim", "panelHalted", "panelOvertaken", "panelStalled", "panelDialog", "panelLabels", "panelBack", "panelFocus", "panelPair"] {
             assert screen_output(root, scenario)? == "$scenario: passed\n"
         }
     }
