@@ -9,6 +9,8 @@ const DAY = 86400000;
 const SHOWN_DAYS = Object.freeze({ past: 730, future: 1095 });
 const PLANNED_DAYS = 14;
 const SHORT_BAR_PX = 28;
+const TIER_PX = 20;
+const NAME_CAP_PX = 220;
 export const OUTSIDE = "予定期間の外の日付のタスクがあります";
 
 export const Outline = Object.freeze({
@@ -209,6 +211,23 @@ function axisOf(plan, unit, room) {
   };
 }
 
+const textWidth = (text) => [...text].reduce((width, letter) => width + (letter.charCodeAt(0) < 0x2e80 ? 6.5 : 11), 0);
+
+function placement(x, name, date, width) {
+  const size = 11 + 3 + Math.min(textWidth(name), NAME_CAP_PX) + (date ? 3 + textWidth(date) : 0);
+  const flipped = x - 5 + size > width;
+  const from = flipped ? x + 6 - size : x - 5;
+  return Object.freeze({ x, date, flipped, from, to: from + size + 8 });
+}
+
+const overlapping = (one, other) => one.from < other.to && other.from < one.to;
+
+export const tiersOf = (extents) => extents.reduce((tiers, extent) => {
+  let tier = 0;
+  while (tiers.some((taken, at) => taken === tier && overlapping(extents[at], extent))) tier += 1;
+  return [...tiers, tier];
+}, []);
+
 function scale(plan, axis, milestones, ui, actions) {
   const { unit, px } = axis;
   const marks = [];
@@ -246,20 +265,23 @@ function scale(plan, axis, milestones, ui, actions) {
     lines.push(line(left), line(left + width));
   }
   const deadlines = milestones.filter((milestone) => milestone.due && axis.shows(milestone.due)).sort((a, b) => a.due.localeCompare(b.due));
+  const spots = deadlines.map((milestone) =>
+    placement(axis.x(milestone.due) + px / 2, milestone.name, unit === "quarter" ? "" : short(plan, milestone.due), axis.width));
+  const tiers = tiersOf(spots);
   deadlines.forEach((milestone, index) => {
-    const next = deadlines[index + 1];
-    const room = next ? Math.max(0, axis.x(next.due) - axis.x(milestone.due) - (unit === "quarter" ? 24 : 56)) : 220;
-    const left = axis.x(milestone.due) + px / 2;
+    const { x: left, date, flipped } = spots[index];
+    const side = flipped ? `right:${axis.width - left - 6}px` : `left:${left}px`;
+    const drop = tiers[index] ? `;margin-top:${tiers[index] * TIER_PX}px` : "";
     const label = `${milestone.name} ${short(plan, milestone.due)}`;
     const on = milestone.id === ui.view.milestone || picked(ui, "milestone", milestone.id);
     const key = "milestone:" + milestone.id;
     marks.push(h("button", {
-      type: "button", class: "rm-milestone" + (on ? " on" : ""), "data-key": key, "aria-label": label, "aria-current": current(on), title: label, style: `left:${left}px`,
+      type: "button", class: "rm-milestone" + (flipped ? " flipped" : "") + (on ? " on" : ""), "data-key": key, "aria-label": label, "aria-current": current(on), title: label, style: side + drop,
       onclick: () => actions.inspectMilestone(milestone.id, key),
     },
       h("i", {}),
-      h("span", { class: "rm-milestone-name", style: `max-width:${room}px` }, milestone.name),
-      unit === "quarter" ? null : h("span", {}, short(plan, milestone.due))));
+      h("span", { class: "rm-milestone-name", style: `max-width:${NAME_CAP_PX}px` }, milestone.name),
+      date ? h("span", {}, date) : null));
     lines.push(h("i", { class: "milestone" + (on ? " on" : ""), "data-milestone": milestone.id, "data-x": String(left), style: `left:${left}px` }));
   });
   const today = axis.x(plan.today) + px / 2;
@@ -270,6 +292,7 @@ function scale(plan, axis, milestones, ui, actions) {
       h("div", { class: "rm-corner" }, h("span", {}, "スプリント"), h("span", {}, "マイルストーン")),
       h("div", { class: "rm-scale", style: `width:${axis.width}px` }, marks)),
     lines: h("div", { class: "rm-lines", "aria-hidden": "true", style: `width:${axis.width}px` }, lines),
+    stack: Math.max(0, ...tiers) * TIER_PX,
   };
 }
 
@@ -407,6 +430,11 @@ export function epicConcerns(plan, narrowing, outline, id) {
   return concernsOf(epic, rowsOf(found.tasks, id, outline), unfolded(found, opened, id));
 }
 
+export function milestoneTargets(plan, id) {
+  const found = select(plan, Narrowing.linked("milestone=" + id), Outline.initial);
+  return Object.freeze({ epics: found?.epics || [], tasks: found?.tasks || [] });
+}
+
 function epicRows(epic, found, plan, axis, opened, ui, actions) {
   const toggles = found.expandable.includes(epic.id);
   const open = unfolded(found, opened, epic.id);
@@ -487,7 +515,7 @@ export function roadmap(saved, ui, actions, room) {
   if (!found) return missing();
   const axis = axisOf(plan, ui.scale.unit, room);
   const opened = Outline.opened(ui.outline, plan.epics.map((epic) => epic.id), found.matched);
-  const { head, lines } = scale(plan, axis, found.milestones, ui, actions);
+  const { head, lines, stack } = scale(plan, axis, found.milestones, ui, actions);
   const section = (name, epics) => group(axis, name, extent(epics), epics.map((epic) => epicRows(epic, found, plan, axis, opened, ui, actions)));
   const themeless = found.epics.filter((epic) => !epic.theme);
   const loose = rowsOf(found.tasks, "", ui.outline);
@@ -501,7 +529,7 @@ export function roadmap(saved, ui, actions, room) {
         class: "rm-scroll", role: "region", "aria-label": "ロードマップ", tabindex: "0", "data-key": "timeline",
         "data-unit": axis.unit, "data-from": String(axis.from), "data-to": String(axis.to), "data-px": String(axis.px), "data-today": String(axis.x(plan.today)),
       },
-        h("div", { class: "rm-sheet", style: `width:calc(var(--label) + ${axis.width}px)` },
+        h("div", { class: "rm-sheet", style: `width:calc(var(--label) + ${axis.width}px)` + (stack ? `;--stack:${stack}px` : "") },
           head,
           found.themes.map((theme) => section(theme.name, found.epics.filter((epic) => epic.theme?.id === theme.id))),
           themeless.length ? section("テーマなし", themeless) : null,
