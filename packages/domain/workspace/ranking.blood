@@ -31,6 +31,7 @@ pub struct Ranked {
     pub rank: Rank
     pub status: maat.core.DecisionStatus
     pub waiting_on: Vec<maat.core.QuestionId>
+    pub pins: Vec<maat.core.QuestionId>
     pub goals: Vec<GoalReach>
     pub due: Option<Deadline>
     pub holding: Vec<maat.plan.TaskId>
@@ -52,6 +53,7 @@ pub fn Workspace.ranking(workspace: Workspace) -> Ranking {
             rank: Rank { position: entries.len() + 1 },
             status: next.status,
             waiting_on: next.waiting_on.clone(),
+            pins: next.pins.clone(),
             goals: next.goals.clone(),
             due: next.due.clone(),
             holding: next.holding.clone(),
@@ -78,6 +80,7 @@ priv struct Asking {
     question: maat.core.QuestionId
     status: maat.core.DecisionStatus
     on: Vec<maat.core.QuestionId>
+    emphasis: Emphasis
 }
 
 priv struct Link {
@@ -92,6 +95,9 @@ priv struct Stop {
 
 @derive(Copy, std.Eq, std.Ord, std.Show)
 priv enum Blocking { Free, Blocked }
+
+@derive(Copy, std.Eq, std.Ord, std.Show)
+priv enum Emphasis { Pinned, Plain }
 
 @derive(Copy, std.Eq, std.Ord, std.Show)
 priv enum Aim { Toward, Apart }
@@ -111,6 +117,7 @@ priv enum Urgency { Review, Confirming, Untouched }
 @derive(std.Eq, std.Ord, std.Show)
 priv struct Precedence {
     blocking: Blocking
+    emphasis: Emphasis
     aim: Aim
     term: Term
     shortfall: Shortfall
@@ -121,6 +128,7 @@ priv struct Assessed {
     question: maat.core.QuestionId
     status: maat.core.DecisionStatus
     waiting_on: Vec<maat.core.QuestionId>
+    pins: Vec<maat.core.QuestionId>
     goals: Vec<GoalReach>
     due: Option<Deadline>
     holding: Vec<maat.plan.TaskId>
@@ -134,7 +142,8 @@ priv fn open_questions(decisions: maat.core.DecisionModel) -> Vec<Asking> {
         if status == .Decided || status == .Withdrawn { continue }
         let question = entry.question()
         let on = [d.on().to_owned() for d in question.dependencies()]
-        found.push(Asking { question: question.id().to_owned(), status, on })
+        let emphasis: Emphasis = if question.pin().is_some() { .Pinned } else { .Plain }
+        found.push(Asking { question: question.id().to_owned(), status, on, emphasis })
     }
     let open = [a.question.clone() for a in found]
     for at in 0..found.len() { found[at].on.retain { q => open.contains(q) } }
@@ -161,6 +170,11 @@ priv fn assessed(plan: maat.plan.Plan, asking: Vec<Asking>) -> Vec<Assessed> {
         let own: maat.plan.GoalSubject = .Question(a.question.clone())
         let stops = reach(downstream, own)
         let waiting_on = awaited(asking, upstream, own)
+        let pins: Vec<maat.core.QuestionId> = []
+        for stop in stops {
+            let .Question(id) = stop.subject else { continue }
+            if asking.any({ other => other.question == id && other.emphasis == .Pinned }) { pins.push(id.clone()) }
+        }
         let goals: Vec<GoalReach> = []
         for target in targets {
             for stop in stops {
@@ -188,6 +202,7 @@ priv fn assessed(plan: maat.plan.Plan, asking: Vec<Asking>) -> Vec<Assessed> {
         }
         let precedence = Precedence {
             blocking: if waiting_on.is_empty() { .Free } else { .Blocked },
+            emphasis: if pins.is_empty() { .Plain } else { .Pinned },
             aim: if goals.is_empty() { .Apart } else { .Toward },
             term,
             shortfall: Shortfall { tasks: plan.tasks().len() - holding.len() },
@@ -197,6 +212,7 @@ priv fn assessed(plan: maat.plan.Plan, asking: Vec<Asking>) -> Vec<Assessed> {
             question: a.question.clone(),
             status: a.status,
             waiting_on,
+            pins,
             goals,
             due,
             holding,
@@ -230,7 +246,8 @@ priv fn downstream_links(plan: maat.plan.Plan, asking: Vec<Asking>) -> Vec<Link>
         let to: Vec<maat.plan.GoalSubject> = [.Question(w.question.clone()) for w in asking if w.on.contains(a.question)]
         for task in plan.unfinished_tasks_of_question(a.question.clone()) { to.push(.Task(task.content().id.clone())) }
         for epic in plan.epics() {
-            if epic.based_on.contains(a.question) && plan.tasks_of_epic(epic.id).is_empty() { to.push(.Epic(epic.id.clone())) }
+            let planned = plan.tasks_of_epic(epic.id).any({ t => t.status() != .Cancelled })
+            if epic.based_on.contains(a.question) && !planned { to.push(.Epic(epic.id.clone())) }
         }
         to.sort()
         links.push(Link { from: .Question(a.question.clone()), to })
