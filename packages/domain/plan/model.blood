@@ -17,6 +17,8 @@ pub struct Epic {
     pub based_on: Vec<maat.core.QuestionId> = []
     pub milestone: Option<MilestoneId> = .None
     pub touches: Vec<maat.core.ElementRef> = []
+    pub start: Option<Date> = .None
+    pub due: Option<Date> = .None
 }
 
 @derive(std.Eq, std.Show)
@@ -32,9 +34,10 @@ pub struct Plan {
     priv epics: Vec<Epic>
     priv milestones: Vec<Milestone>
     priv tasks: Vec<Task>
+    priv sprints: Vec<Sprint>
 }
 
-pub fn Plan.empty() -> Plan { Plan { themes: [], epics: [], milestones: [], tasks: [] } }
+pub fn Plan.empty() -> Plan { Plan { themes: [], epics: [], milestones: [], tasks: [], sprints: [] } }
 
 /// 定義の順に関係なく参照できるように、全ての項目をそろえてから検証する
 pub fn Plan.restore(
@@ -42,8 +45,9 @@ pub fn Plan.restore(
     move epics: Vec<Epic>,
     move milestones: Vec<Milestone>,
     move tasks: Vec<Task>,
+    move sprints: Vec<Sprint>,
 ) -> Plan fails { PlanViolation } {
-    let plan = Plan { themes, epics, milestones, tasks }
+    let plan = Plan { themes, epics, milestones, tasks, sprints }
     require_consistent(plan)?
     plan
 }
@@ -80,6 +84,15 @@ pub fn Plan.milestone(plan: Plan, id: MilestoneId) -> Option<Milestone> {
 pub fn Plan.task(plan: Plan, id: TaskId) -> Option<Task> {
     for task in plan.tasks {
         if task.content().id == id { return .Some(task.clone()) }
+    }
+    .None
+}
+
+pub fn Plan.sprints(plan: Plan) -> view Vec<Sprint> { plan.sprints }
+
+pub fn Plan.sprint(plan: Plan, id: SprintId) -> Option<Sprint> {
+    for sprint in plan.sprints {
+        if sprint.content().id == id { return .Some(sprint.clone()) }
     }
     .None
 }
@@ -209,6 +222,7 @@ pub fn Plan.remove_milestone(move plan: Plan, id: MilestoneId) -> Plan fails { P
 }
 
 pub fn Plan.add_task(move plan: Plan, move content: TaskContent) -> Plan fails { PlanViolation } {
+    if content.sprint is .Some(sprint) { require_open_sprint(plan, sprint, content.id)? }
     let task = Task.new(move content)?
     let next = move plan
     next.tasks.push(task)
@@ -218,6 +232,9 @@ pub fn Plan.add_task(move plan: Plan, move content: TaskContent) -> Plan fails {
 
 pub fn Plan.replace_task(move plan: Plan, move content: TaskContent) -> Plan fails { PlanViolation } {
     let at = task_position(plan, content.id)?
+    if content.sprint != plan.tasks[at].content().sprint && content.sprint is .Some(sprint) {
+        require_open_sprint(plan, sprint, content.id)?
+    }
     let revised = Task.revise(plan.tasks[at].clone(), move content)?
     let next = move plan
     next.tasks[at] = revised
@@ -237,9 +254,160 @@ pub fn Plan.remove_task(move plan: Plan, id: TaskId) -> Plan fails { PlanViolati
 
 pub fn Plan.advance_task(move plan: Plan, id: TaskId, move to: Progress) -> Plan fails { PlanViolation } {
     let at = task_position(plan, id)?
-    let advanced = Task.advance(plan.tasks[at].clone(), move to)?
+    let advanced = released(plan, Task.advance(plan.tasks[at].clone(), move to)?)?
     let next = move plan
     next.tasks[at] = advanced
+    next
+}
+
+pub fn Plan.add_sprint(move plan: Plan, move content: SprintContent) -> Plan fails { PlanViolation } {
+    let sprint = Sprint.new(move content)?
+    let next = move plan
+    next.sprints.push(sprint)
+    require_consistent(next)?
+    next
+}
+
+pub fn Plan.replace_sprint(move plan: Plan, move content: SprintContent) -> Plan fails { PlanViolation } {
+    let at = sprint_position(plan, content.id)?
+    let revised = Sprint.revise(plan.sprints[at].clone(), move content)?
+    let next = move plan
+    next.sprints[at] = revised
+    require_consistent(next)?
+    next
+}
+
+pub fn Plan.remove_sprint(move plan: Plan, id: SprintId) -> Plan fails { PlanViolation } {
+    let at = sprint_position(plan, id)?
+    let status = plan.sprints[at].status()
+    if status != .Planned { fail .SprintNotRemovable { sprint: id.clone(), status } }
+    for task in plan.tasks {
+        if task.content().sprint == .Some(id.clone()) {
+            fail .InUse { subject: .Sprint(id.clone()), by: .Task(task.content().id.clone()) }
+        }
+    }
+    let next = move plan
+    next.sprints.retain { s => s.content().id != id }
+    next
+}
+
+pub fn Plan.start_sprint(move plan: Plan, id: SprintId) -> Plan fails { PlanViolation } {
+    let at = sprint_position(plan, id)?
+    let sprint = plan.sprints[at].clone()
+    let from = sprint.status()
+    let .Planned(state) = sprint else { fail .SprintRefused { sprint: id.clone(), from, to: .Active } }
+    for other in plan.sprints {
+        if other.status() == .Active { fail .SecondActiveSprint { sprint: id.clone(), active: other.content().id.clone() } }
+    }
+    let next = move plan
+    next.sprints[at] = .Active(PlannedSprint.start(state.clone()))
+    next
+}
+
+pub fn Plan.complete_sprint(
+    move plan: Plan,
+    id: SprintId,
+    move on: Date,
+    carry_to: Option<SprintId>,
+) -> Plan fails { PlanViolation } {
+    let at = sprint_position(plan, id)?
+    let sprint = plan.sprints[at].clone()
+    let from = sprint.status()
+    let .Active(state) = sprint else { fail .SprintRefused { sprint: id.clone(), from, to: .Completed } }
+    if carry_to is .Some(destination) {
+        let .Some(found) = plan.sprint(destination) else { fail .Unknown(.Sprint(destination.clone())) }
+        if found.status() != .Planned { fail .CarryToUnplanned { sprint: id.clone(), destination: destination.clone() } }
+    }
+    let tasks: Vec<Task> = []
+    for task in plan.tasks {
+        if task.content().sprint == .Some(id.clone()) && unfinished(task.status()) {
+            let content = task.content().to_owned()
+            content.sprint = carry_to.clone()
+            tasks.push(Task.revise(task.clone(), move content)?)
+        } else {
+            tasks.push(task.clone())
+        }
+    }
+    let next = move plan
+    next.tasks = tasks
+    next.sprints[at] = .Completed(ActiveSprint.complete(state.clone(), move on))
+    next
+}
+
+pub fn Plan.move_task(
+    move plan: Plan,
+    id: TaskId,
+    sprint: Option<SprintId>,
+    before: Option<TaskId>,
+) -> Plan fails { PlanViolation } {
+    let at = task_position(plan, id)?
+    if sprint is .Some(wanted) && plan.sprint(wanted) is .None { fail .Unknown(.Sprint(wanted.clone())) }
+    if before == .Some(id.clone()) { fail .PlacedBeforeItself(.Task(id.clone())) }
+    let anchor: Option<u64> = .None
+    if before is .Some(other) {
+        let found = task_position(plan, other)?
+        if plan.tasks[found].content().sprint != sprint {
+            fail .NotInDestination { subject: .Task(id.clone()), before: .Task(other.clone()) }
+        }
+        anchor = .Some(found)
+    }
+    let stays = plan.tasks[at].content().sprint == sprint
+    if !stays && sprint is .Some(wanted) { require_open_sprint(plan, wanted, id)? }
+    let peers: Vec<u64> = []
+    for index in 0..plan.tasks.len() {
+        if index != at && plan.tasks[index].content().sprint == sprint { peers.push(index) }
+    }
+    let .Some(place) = placement(peers, at, anchor, stays) else { return plan }
+    let content = plan.tasks[at].content().to_owned()
+    content.sprint = sprint.clone()
+    let moved = Task.revise(plan.tasks[at].clone(), move content)?
+    let next = move plan
+    next.tasks[at] = moved
+    next.tasks = reordered(next.tasks, at, place)
+    next
+}
+
+pub fn Plan.move_epic(
+    move plan: Plan,
+    id: EpicId,
+    theme: Option<ThemeId>,
+    before: Option<EpicId>,
+) -> Plan fails { PlanViolation } {
+    let at = epic_position(plan, id)?
+    if theme is .Some(wanted) && plan.theme(wanted) is .None { fail .Unknown(.Theme(wanted.clone())) }
+    if before == .Some(id.clone()) { fail .PlacedBeforeItself(.Epic(id.clone())) }
+    let anchor: Option<u64> = .None
+    if before is .Some(other) {
+        let found = epic_position(plan, other)?
+        if plan.epics[found].theme != theme {
+            fail .NotInDestination { subject: .Epic(id.clone()), before: .Epic(other.clone()) }
+        }
+        anchor = .Some(found)
+    }
+    let stays = plan.epics[at].theme == theme
+    let peers: Vec<u64> = []
+    for index in 0..plan.epics.len() {
+        if index != at && plan.epics[index].theme == theme { peers.push(index) }
+    }
+    let .Some(place) = placement(peers, at, anchor, stays) else { return plan }
+    let next = move plan
+    next.epics[at].theme = theme.clone()
+    next.epics = reordered(next.epics, at, place)
+    next
+}
+
+pub fn Plan.move_theme(move plan: Plan, id: ThemeId, before: Option<ThemeId>) -> Plan fails { PlanViolation } {
+    let at = theme_position(plan, id)?
+    if before == .Some(id.clone()) { fail .PlacedBeforeItself(.Theme(id.clone())) }
+    let anchor: Option<u64> = .None
+    if before is .Some(other) { anchor = .Some(theme_position(plan, other)?) }
+    let peers: Vec<u64> = []
+    for index in 0..plan.themes.len() {
+        if index != at { peers.push(index) }
+    }
+    let .Some(place) = placement(peers, at, anchor, true) else { return plan }
+    let next = move plan
+    next.themes = reordered(next.themes, at, place)
     next
 }
 
@@ -283,6 +451,61 @@ priv fn task_position(plan: Plan, id: TaskId) -> u64 fails { PlanViolation } {
     fail .Unknown(.Task(id.clone()))
 }
 
+priv fn sprint_position(plan: Plan, id: SprintId) -> u64 fails { PlanViolation } {
+    for index in 0..plan.sprints.len() {
+        if plan.sprints[index].content().id == id { return index }
+    }
+    fail .Unknown(.Sprint(id.clone()))
+}
+
+priv fn unfinished(status: TaskStatus) -> bool { status == .NotStarted || status == .InProgress }
+
+priv fn require_open_sprint(plan: Plan, sprint: SprintId, task: TaskId) fails { PlanViolation } {
+    if plan.sprint(sprint) is .Some(found) && found.status() == .Completed {
+        fail .SprintClosed { task: task.clone(), sprint: sprint.clone() }
+    }
+}
+
+priv fn released(plan: Plan, move task: Task) -> Task fails { PlanViolation } {
+    let .Some(id) = task.content().sprint else { return task }
+    let .Some(sprint) = plan.sprint(id) else { return task }
+    if sprint.status() != .Completed || !unfinished(task.status()) { return task }
+    let content = task.content().to_owned()
+    content.sprint = .None
+    Task.revise(move task, move content)?
+}
+
+priv fn placement(peers: Vec<u64>, at: u64, before: Option<u64>, stays: bool) -> Option<u64> {
+    if stays && following_peer(peers, at) == before { return .None }
+    let target = at
+    if before is .Some(index) {
+        target = index
+    } else if !peers.is_empty() {
+        target = peers[peers.len() - 1] + 1
+    }
+    .Some(if target > at { target - 1 } else { target })
+}
+
+priv fn following_peer(peers: Vec<u64>, at: u64) -> Option<u64> {
+    for index in peers {
+        if index > at { return .Some(index) }
+    }
+    .None
+}
+
+priv fn reordered<T: std.Clone>(items: Vec<T>, at: u64, place: u64) -> Vec<T> {
+    let out: Vec<T> = []
+    let kept: u64 = 0
+    for index in 0..items.len() {
+        if index == at { continue }
+        if kept == place { out.push(items[at].clone()) }
+        out.push(items[index].clone())
+        kept += 1
+    }
+    if place >= kept { out.push(items[at].clone()) }
+    out
+}
+
 priv fn first_repeated<T: std.Eq + std.Clone>(items: [T]) -> Option<T> {
     let seen: Vec<T> = []
     for item in items {
@@ -297,6 +520,9 @@ priv fn require_consistent(plan: Plan) fails { PlanViolation } {
     if first_repeated([e.id.clone() for e in plan.epics]) is .Some(id) { fail .Duplicate(.Epic(id.clone())) }
     if first_repeated([m.id.clone() for m in plan.milestones]) is .Some(id) { fail .Duplicate(.Milestone(id.clone())) }
     if first_repeated([t.content().id.clone() for t in plan.tasks]) is .Some(id) { fail .Duplicate(.Task(id.clone())) }
+    if first_repeated([s.content().id.clone() for s in plan.sprints]) is .Some(id) { fail .Duplicate(.Sprint(id.clone())) }
+    let active = [s.content().id.clone() for s in plan.sprints if s.status() == .Active]
+    if active.len() > 1 { fail .SecondActiveSprint { sprint: active[1].clone(), active: active[0].clone() } }
     for theme in plan.themes {
         if first_repeated(theme.achieves) is .Some(id) { fail .Duplicate(.Requirement(id.clone())) }
     }
@@ -305,6 +531,9 @@ priv fn require_consistent(plan: Plan) fails { PlanViolation } {
         if first_repeated(epic.touches) is .Some(id) { fail .Duplicate(.Element(id.clone())) }
         if epic.theme is .Some(id) && plan.theme(id) is .None { fail .Unknown(.Theme(id.clone())) }
         if epic.milestone is .Some(id) && plan.milestone(id) is .None { fail .Unknown(.Milestone(id.clone())) }
+        if epic.start is .Some(start) && epic.due is .Some(due) && start > due {
+            fail .EpicStartsAfterDue { epic: epic.id.clone(), start: start.clone(), due: due.clone() }
+        }
     }
     for task in plan.tasks {
         require_references(plan, task.content().to_owned())?
@@ -314,6 +543,7 @@ priv fn require_consistent(plan: Plan) fails { PlanViolation } {
 
 priv fn require_references(plan: Plan, content: TaskContent) fails { PlanViolation } {
     if content.milestone is .Some(id) && plan.milestone(id) is .None { fail .Unknown(.Milestone(id.clone())) }
+    if content.sprint is .Some(id) && plan.sprint(id) is .None { fail .Unknown(.Sprint(id.clone())) }
     for predecessor in content.after {
         if plan.task(predecessor) is .None { fail .Unknown(.Task(predecessor.clone())) }
     }

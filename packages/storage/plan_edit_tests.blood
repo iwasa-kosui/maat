@@ -1,0 +1,56 @@
+namespace maat.storage.spec
+
+priv fn prioritized() -> maat.app.PlanEdit fails { maat.plan.InvalidPlanId } {
+    .ReviseTask {
+        task: task_id()?,
+        revision: maat.plan.TaskRevision { priority: .Some(maat.plan.Revision { seen: .None, next: .Some(.High) }) },
+    }
+}
+
+test "a person's edit of the plan keeps its kind across a restart, and can be undone" {
+    provide { std.sys.Host } {
+        let dir = std.r#test.TempDir.with_prefix("maat-storage")?
+        defer dir.close()?
+        let root = dir.path()
+        seed_plan(root)?
+        let before = text_of("$root/plan.maat")?
+        provide { maat.storage.Directory(root), maat.storage.SystemTime } {
+            let _ = maat.app.edit_plan(at_version(4), prioritized()?)?
+        }
+        assert reopen(root)?.version() == at_version(5)
+        let .PlanEdit { .. } = records(root)?[4].action() else { assert false; return }
+        assert text_of("$root/history.jsonl")?.contains("\"action\":\"plan-edit\"")
+        assert text_of("$root/plan.maat")?.contains("priority high")
+        provide { maat.storage.Directory(root), maat.storage.SystemTime } {
+            let _ = maat.app.undo(at_version(5), at_version(5))?
+        }
+        assert text_of("$root/plan.maat")? == before
+    }
+}
+
+test "a person's operation recorded as a change set before plan edits is read and undone as before" {
+    provide { std.sys.Host } {
+        let dir = std.r#test.TempDir.with_prefix("maat-storage")?
+        defer dir.close()?
+        let root = dir.path()
+        seed(root)?
+        provide { maat.storage.Directory(root), maat.storage.SystemTime } {
+            let _ = maat.app.apply_change_set(at_version(2), planned()?)?
+        }
+        let before = text_of("$root/plan.maat")?
+        let started = maat.workspace.ChangeSet.new(
+            [.TransitionTask { task: task_id()?, to: .InProgress }],
+            prose("タスクの状態を変更")?,
+            prose("画面の操作")?,
+        )?
+        provide { maat.storage.Directory(root), maat.storage.SystemTime } {
+            let _ = maat.app.apply_change_set(at_version(3), started)?
+        }
+        let .ChangeSet { .. } = records(root)?[3].action() else { assert false; return }
+        provide { maat.storage.Directory(root), maat.storage.SystemTime } {
+            let _ = maat.app.undo(at_version(4), at_version(4))?
+        }
+        assert text_of("$root/plan.maat")? == before
+        assert !before.contains("sprint") && !before.contains("priority")
+    }
+}

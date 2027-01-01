@@ -1,0 +1,267 @@
+namespace maat.web
+
+priv struct PlanReply {
+    status: u32
+    body: str
+}
+
+priv fn plan_exchange(request: http.TestReq) -> PlanReply needs { http.Exchange } {
+    let response = http.call_exchange(request)
+    PlanReply { status: response.status.to_u32(), body: std.bytes.to_str(response.body.view_of()) ?? "" }
+}
+
+priv fn send_edit(path: str, body: str) -> PlanReply needs { http.Exchange } { plan_exchange(posted(path, body)) }
+
+priv fn read_plan() -> str needs { http.Exchange } { plan_exchange(fetched("/api/plan")).body.clone() }
+
+priv fn add_item(path: str, body: str) -> str needs { http.Exchange } fails { std.json.Bad } {
+    let reply = send_edit(path, body)
+    assert reply.status == 200
+    std.json.decode<WireAdded>(reply.body)?.id.clone()
+}
+
+priv fn apply_edit(path: str, body: str) needs { http.Exchange } {
+    let reply = send_edit(path, body)
+    if reply.status != 200 { dbg(reply.body.clone()) }
+    assert reply.status == 200
+}
+
+priv fn reject_edit(path: str, body: str, status: u32, said: str) needs { http.Exchange } {
+    let reply = send_edit(path, body)
+    if reply.status != status || !reply.body.contains(said) { dbg(reply.body.clone()) }
+    assert reply.status == status
+    assert reply.body.contains(said)
+}
+
+priv fn check_editing() needs { http.Exchange } fails { std.json.Bad } {
+    let theme = add_item("/api/theme/add", "{\"version\":0,\"name\":\"  来館せずに使える  \",\"achieves\":[\"extend-online\"]}")?
+    assert theme.starts_with("theme-")
+    let other = add_item("/api/theme/add", "{\"version\":1,\"name\":\"窓口を減らす\"}")?
+    let epic = add_item("/api/epic/add", "{\"version\":2,\"name\":\"延長の受付\",\"theme\":\"$theme\",\"based_on\":[\"extension-scope\"],\"start\":\"2027-01-11\",\"due\":\"2027-01-22\"}")?
+    let spare = add_item("/api/epic/add", "{\"version\":3,\"name\":\"通知\",\"theme\":\"$theme\"}")?
+    let milestone = add_item("/api/milestone/add", "{\"version\":4,\"name\":\"公開\",\"due\":\"2027-03-31\"}")?
+    let first = add_item("/api/sprint/add", "{\"version\":5,\"name\":\"第1スプリント\",\"goal\":\"公開する\",\"start\":\"2027-01-11\",\"end\":\"2027-01-22\"}")?
+    let second = add_item("/api/sprint/add", "{\"version\":6,\"name\":\"第2スプリント\",\"start\":\"2027-01-25\",\"end\":\"2027-02-05\"}")?
+    let task = add_item("/api/task/add", "{\"version\":7,\"name\":\"処理の追加\",\"epic\":\"$epic\",\"sprint\":\"$first\",\"priority\":\"high\",\"due\":\"2027-02-01\"}")?
+    let later = add_item("/api/task/add", "{\"version\":8,\"name\":\"案内\"}")?
+
+    let read = read_plan()
+    assert read.contains("\"version\":10")
+    assert read.contains("\"name\":\"来館せずに使える\"")
+    assert read.contains("\"sprint\":\"$first\",\"priority\":\"high\",\"based_on\":\"\",\"rank\":0")
+    assert read.contains("\"planned_start\":\"2027-01-11\",\"planned_due\":\"2027-01-22\"")
+    assert read.contains("\"achieves\":[\"extend-online\"]")
+    assert read.contains("\"status\":\"planned\",\"completed_on\":\"\",\"done\":0,\"total\":1,\"unfinished\":[\"$task\"],\"can_start\":true,\"can_complete\":false,\"can_remove\":false")
+    assert read.contains("開始日か期限がエピック「延長の受付」の予定期間を外れています")
+
+    reject_edit("/api/sprint/add", "{\"version\":9,\"name\":\"s\",\"start\":\"2027-01-11\"}", 400, "要求の形式が正しくありません")
+    reject_edit("/api/sprint/add", "{\"version\":9,\"name\":\"s\",\"start\":\"\",\"end\":\"2027-01-11\"}", 422, "開始日を入力してください")
+    reject_edit("/api/sprint/add", "{\"version\":9,\"name\":\"s\",\"start\":\"2027-01-12\",\"end\":\"2027-01-11\"}", 422, "終了日は開始日以降にしてください")
+    reject_edit("/api/task/add", "{\"version\":9,\"name\":\"  \"}", 422, "名称を入力してください")
+    reject_edit("/api/task/add", "{\"version\":9,\"name\":\"n\",\"priority\":\"urgent\"}", 422, "優先度の指定が正しくありません")
+    reject_edit("/api/task/add", "{\"version\":9,\"name\":\"n\",\"sprint\":\"ghost\"}", 422, "スプリント ghost は存在しません")
+    reject_edit("/api/task/edit", "{\"version\":9,\"id\":\"Bad Id\"}", 422, "タスクの指定が正しくありません")
+
+    reject_edit("/api/sprint/start", "{\"version\":9,\"id\":\"$first\"}", 409, "他の変更が先に適用されました")
+    apply_edit("/api/sprint/start", "{\"version\":10,\"id\":\"$first\"}")
+    reject_edit("/api/sprint/start", "{\"version\":11,\"id\":\"$second\"}", 422, "進行中のスプリントは1つまでです")
+
+    apply_edit("/api/task/edit", "{\"version\":0,\"id\":\"$task\",\"name\":{\"seen\":\"処理の追加\",\"next\":\"受付の処理\"}}")
+    apply_edit("/api/task/edit", "{\"version\":0,\"id\":\"$task\",\"priority\":{\"seen\":\"high\",\"next\":\"highest\"},\"description\":{\"seen\":\"\",\"next\":\"説明文\"},\"assignee\":{\"seen\":\"\",\"next\":\"開発担当\"}}")
+    assert read_plan().contains("\"name\":\"受付の処理\",\"status\":\"not-started\",\"done_on\":\"\",\"reason\":\"\",\"description\":\"説明文\",\"assignee\":\"開発担当\"")
+    reject_edit("/api/task/edit", "{\"version\":0,\"id\":\"$task\",\"name\":{\"seen\":\"処理の追加\",\"next\":\"別の名称\"},\"due\":{\"seen\":\"2027-02-01\",\"next\":\"2027-02-02\"}}", 409, "\"code\":\"edit-clash\"")
+    assert read_plan().contains("\"due\":\"2027-02-01\"")
+    reject_edit("/api/task/edit", "{\"version\":0,\"id\":\"$task\",\"name\":{\"seen\":\"処理の追加\",\"next\":\"別の名称\"}}", 409, "編集中に名称が変更されたため保存していません")
+
+    apply_edit("/api/theme/edit", "{\"version\":0,\"id\":\"$theme\",\"aim\":{\"seen\":\"\",\"next\":\"狙い\"},\"achieves\":{\"seen\":[\"extend-online\"],\"next\":[]}}")
+    apply_edit("/api/epic/edit", "{\"version\":0,\"id\":\"$epic\",\"milestone\":{\"seen\":\"\",\"next\":\"$milestone\"},\"due\":{\"seen\":\"2027-01-22\",\"next\":\"2027-02-05\"}}")
+    reject_edit("/api/epic/edit", "{\"version\":0,\"id\":\"$epic\",\"due\":{\"seen\":\"2027-01-22\",\"next\":\"2027-03-05\"}}", 409, "予定期間の終了日")
+    apply_edit("/api/milestone/edit", "{\"version\":0,\"id\":\"$milestone\",\"name\":{\"seen\":\"公開\",\"next\":\"春の公開\"}}")
+    apply_edit("/api/sprint/edit", "{\"version\":0,\"id\":\"$second\",\"goal\":{\"seen\":\"\",\"next\":\"通知\"},\"end\":{\"seen\":\"2027-02-05\",\"next\":\"2027-02-08\"}}")
+
+    apply_edit("/api/theme/move", "{\"version\":0,\"id\":\"$other\",\"before\":\"$theme\"}")
+    apply_edit("/api/epic/move", "{\"version\":0,\"id\":\"$spare\",\"theme\":{\"seen\":\"$theme\",\"next\":\"$theme\"},\"before\":\"$epic\"}")
+    reject_edit("/api/epic/move", "{\"version\":0,\"id\":\"$spare\",\"theme\":{\"seen\":\"$other\",\"next\":\"$other\"}}", 409, "編集中にテーマが変更されたため")
+    apply_edit("/api/task/move", "{\"version\":0,\"id\":\"$later\",\"sprint\":{\"seen\":\"\",\"next\":\"$first\"},\"before\":\"$task\"}")
+    assert read_plan().contains("\"sprint\":\"$first\",\"priority\":\"\",\"based_on\":\"\",\"rank\":0")
+    reject_edit("/api/task/move", "{\"version\":0,\"id\":\"$later\",\"sprint\":{\"seen\":\"\",\"next\":\"\"}}", 409, "スプリント")
+    reject_edit("/api/task/move", "{\"version\":0,\"id\":\"$later\",\"sprint\":{\"seen\":\"$first\",\"next\":\"$first\"},\"before\":\"$later\"}", 422, "直後の項目に指定できません")
+    reject_edit("/api/task/move", "{\"version\":0,\"id\":\"$later\",\"sprint\":{\"seen\":\"$first\",\"next\":\"\"},\"before\":\"$task\"}", 422, "移動先にありません")
+
+    let listed = plan_exchange(fetched("/api/workspace")).body.clone()
+    assert listed.contains("\"unrecorded\":[]")
+    assert listed.contains("\"source\":\"screen\"")
+    assert listed.contains("画面の操作")
+    assert !listed.contains("チャットの記録にない変更")
+    assert listed.contains("並び順を変更")
+
+    let version = std.json.decode<WireAdded>(send_edit("/api/task/add", "{\"version\":0,\"name\":\"最後\"}").body)?.version
+    reject_edit("/api/sprint/complete", "{\"version\":$version,\"id\":\"$first\"}", 400, "要求の形式が正しくありません")
+    apply_edit("/api/sprint/complete", "{\"version\":$version,\"id\":\"$first\",\"carry_to\":\"$second\"}")
+    let completed = read_plan()
+    assert completed.contains("\"status\":\"completed\"")
+    assert completed.contains("\"sprint\":\"$second\"")
+    reject_edit("/api/task/add", "{\"version\":0,\"name\":\"n\",\"sprint\":\"$first\"}", 422, "完了したスプリントにはタスクを追加できません")
+    let after = version + 1
+    reject_edit("/api/sprint/remove", "{\"version\":$after,\"id\":\"$first\"}", 422, "削除できるのは計画中のスプリントだけです")
+    reject_edit("/api/epic/remove", "{\"version\":$after,\"id\":\"$epic\"}", 422, "参照しているため削除できません")
+    apply_edit("/api/epic/remove", "{\"version\":$after,\"id\":\"$spare\"}")
+    let removed = after + 1
+    apply_edit("/api/theme/remove", "{\"version\":$removed,\"id\":\"$other\"}")
+    let further = removed + 1
+    apply_edit("/api/task/remove", "{\"version\":$further,\"id\":\"$task\"}")
+    let last = further + 1
+    apply_edit("/api/undo", "{\"version\":$last,\"target\":$last}")
+    assert read_plan().contains("受付の処理")
+}
+
+test "a person edits, moves and closes the plan through the api" {
+    provide { std.sys.Host } {
+        let temp = std.r#test.TempDir.with_prefix("maat-web-plan-edit")?
+        let root = temp.path()
+        defer std.r#test.TempDir.close_quiet(move temp)
+        seed(root, LIBRARY_DECISIONS, LIBRARY_RDRA)?
+        provide { maat.storage.Directory(root) } {
+            provide { maat.storage.SystemTime, maat.storage.RandomIds, maat.storage.TurnLog(root), maat.storage.ShortPause } {
+                provide {
+                    maat.app.AgentDesk.Live,
+                    maat.app.HostedAgent.None(.Disabled),
+                    maat.app.HostedTurns.Live,
+                    LiveChatDesk,
+                    Outbox,
+                    HubFeed,
+                    MaatExchange(site_of(false))
+                } {
+                    check_editing()?
+                }
+            }
+        }
+    }
+}
+
+priv fn milestones_of_task(id: str) -> (str, str) needs { http.Exchange } fails { std.json.Bad } {
+    let plan = std.json.decode<WirePlan>(read_plan())?
+    let own = ""
+    let shown = ""
+    for task in plan.tasks {
+        if task.id != id { continue }
+        own = task.own_milestone.clone()
+        if task.milestone is .Some(found) { shown = found.id.clone() }
+    }
+    (own, shown)
+}
+
+priv fn edit_milestone(task: str, seen: str, next: str) -> str {
+    "{\"version\":0,\"id\":\"$task\",\"milestone\":{\"seen\":\"$seen\",\"next\":\"$next\"}}"
+}
+
+priv fn check_inherited_milestone() needs { http.Exchange } fails { std.json.Bad } {
+    let first = add_item("/api/milestone/add", "{\"version\":0,\"name\":\"先行公開\"}")?
+    let second = add_item("/api/milestone/add", "{\"version\":0,\"name\":\"全体公開\"}")?
+    let epic = add_item("/api/epic/add", "{\"version\":0,\"name\":\"延長の受付\",\"milestone\":\"$first\"}")?
+    let task = add_item("/api/task/add", "{\"version\":0,\"name\":\"処理の追加\",\"epic\":\"$epic\"}")?
+
+    let (inherited_own, inherited_shown) = milestones_of_task(task)?
+    assert inherited_own == ""
+    assert inherited_shown == first
+
+    apply_edit("/api/task/edit", edit_milestone(task, inherited_own, second))
+    let (moved_own, moved_shown) = milestones_of_task(task)?
+    assert moved_own == second
+    assert moved_shown == second
+
+    apply_edit("/api/task/edit", edit_milestone(task, moved_own, first))
+    let (explicit_own, explicit_shown) = milestones_of_task(task)?
+    assert explicit_own == first
+    assert explicit_shown == first
+
+    apply_edit("/api/task/edit", edit_milestone(task, explicit_own, ""))
+    let (cleared_own, cleared_shown) = milestones_of_task(task)?
+    assert cleared_own == ""
+    assert cleared_shown == first
+}
+
+test "a task inheriting its epic's milestone is edited with its own value as seen" {
+    provide { std.sys.Host } {
+        let temp = std.r#test.TempDir.with_prefix("maat-web-plan-milestone")?
+        let root = temp.path()
+        defer std.r#test.TempDir.close_quiet(move temp)
+        seed(root, LIBRARY_DECISIONS, LIBRARY_RDRA)?
+        provide { maat.storage.Directory(root) } {
+            provide { maat.storage.SystemTime, maat.storage.RandomIds, maat.storage.TurnLog(root), maat.storage.ShortPause } {
+                provide {
+                    maat.app.AgentDesk.Live,
+                    maat.app.HostedAgent.None(.Disabled),
+                    maat.app.HostedTurns.Live,
+                    LiveChatDesk,
+                    Outbox,
+                    HubFeed,
+                    MaatExchange(site_of(false))
+                } {
+                    check_inherited_milestone()?
+                }
+            }
+        }
+    }
+}
+
+priv const PLAN_EDIT_PATHS: [str; 20] = [
+    "/api/theme/add", "/api/theme/edit", "/api/theme/remove", "/api/theme/move",
+    "/api/epic/add", "/api/epic/edit", "/api/epic/remove", "/api/epic/move",
+    "/api/milestone/add", "/api/milestone/edit", "/api/milestone/remove",
+    "/api/task/add", "/api/task/edit", "/api/task/remove", "/api/task/move",
+    "/api/sprint/add", "/api/sprint/edit", "/api/sprint/remove", "/api/sprint/start", "/api/sprint/complete",
+]
+
+priv fn check_refused_callers() needs { http.Exchange } {
+    for path in PLAN_EDIT_PATHS {
+        assert status_of(posted(path, "{}")) == 403
+    }
+}
+
+priv fn check_foreign_callers() needs { http.Exchange } {
+    for path in PLAN_EDIT_PATHS {
+        let foreign = http.TestReq.post(path)
+            .host("127.0.0.1:4700")
+            .header("origin", "http://evil.example")
+            .header("content-type", "application/json")
+            .body_bytes(std.bytes.of_str("{}"))
+        assert status_of(foreign) == 403
+        assert status_of(posted(path, "{}")) == 400
+    }
+}
+
+test "only a person on the same origin edits the plan" {
+    provide { std.sys.Host } {
+        let temp = std.r#test.TempDir.with_prefix("maat-web-plan-guard")?
+        let root = temp.path()
+        defer std.r#test.TempDir.close_quiet(move temp)
+        seed(root, LIBRARY_DECISIONS, LIBRARY_RDRA)?
+        provide { maat.storage.Directory(root) } {
+            provide { maat.storage.SystemTime, maat.storage.RandomIds, maat.storage.TurnLog(root), maat.storage.ShortPause } {
+                provide {
+                    maat.app.AgentDesk.Live,
+                    maat.app.HostedAgent.None(.Disabled),
+                    maat.app.HostedTurns.Live,
+                    LiveChatDesk,
+                    Outbox,
+                    HubFeed,
+                    MaatExchange(site_of(false).serving(.Service))
+                } {
+                    check_refused_callers()
+                }
+                provide {
+                    maat.app.AgentDesk.Live,
+                    maat.app.HostedAgent.None(.Disabled),
+                    maat.app.HostedTurns.Live,
+                    LiveChatDesk,
+                    Outbox,
+                    HubFeed,
+                    MaatExchange(site_of(false))
+                } {
+                    check_foreign_callers()
+                }
+            }
+        }
+    }
+}

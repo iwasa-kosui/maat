@@ -1,0 +1,217 @@
+namespace maat.spec.plan
+
+priv const SPRINTED: str = "plan\n\ntheme a \"A\"\n\ntheme b \"B\"\n\nepic e \"E\" {\n  theme a\n}\n\nepic f \"F\" {\n  theme a\n}\n\nsprint one \"1\" active {\n  start 2027-01-04\n  end 2027-01-15\n}\n\nsprint two \"2\" {\n  start 2027-01-18\n  end 2027-01-29\n}\n\nsprint old \"0\" completed 2027-01-01 {\n  start 2026-12-21\n  end 2027-01-01\n}\n\ntask a \"A\" {\n  sprint one\n}\n\ntask b \"B\" in-progress {\n  sprint one\n}\n\ntask c \"C\" done 2027-01-08 {\n  sprint one\n}\n\ntask d \"D\"\n\ntask e \"E\"\n\ntask f \"F\" done 2026-12-28 {\n  sprint old\n}\n"
+
+priv fn sprint(raw: str) -> maat.plan.SprintId fails { maat.plan.InvalidPlanId } { maat.plan.SprintId.parse(raw)? }
+
+priv fn epic_named(raw: str) -> maat.plan.EpicId fails { maat.plan.InvalidPlanId } { maat.plan.EpicId.parse(raw)? }
+
+priv fn theme_named(raw: str) -> maat.plan.ThemeId fails { maat.plan.InvalidPlanId } { maat.plan.ThemeId.parse(raw)? }
+
+priv fn refused(move result: Result<maat.plan.Plan, maat.plan.PlanViolation>) -> maat.plan.PlanViolation fails { NotFound } {
+    let .Some(found) = result.err() else { fail NotFound {} }
+    found
+}
+
+priv fn task_order(plan: maat.plan.Plan) -> str {
+    std.text.join([t.content().id.as_str().to_owned() for t in plan.tasks()], "")
+}
+
+priv fn epic_order(plan: maat.plan.Plan) -> str { std.text.join([e.id.as_str().to_owned() for e in plan.epics()], "") }
+
+priv fn theme_order(plan: maat.plan.Plan) -> str { std.text.join([t.id.as_str().to_owned() for t in plan.themes()], "") }
+
+priv fn placed_in(plan: maat.plan.Plan, raw: str) -> str fails { maat.plan.InvalidPlanId, NotFound } {
+    let .Some(found) = plan.task(task(raw)?) else { fail NotFound {} }
+    if found.content().sprint is .Some(id) { return id.as_str().to_owned() }
+    ""
+}
+
+priv fn progress_of_sprint(plan: maat.plan.Plan, raw: str) -> maat.plan.SprintProgress fails { maat.plan.InvalidPlanId, NotFound } {
+    let .Some(found) = plan.sprint(sprint(raw)?) else { fail NotFound {} }
+    found.progress()
+}
+
+priv fn content_in(raw: str, move placed: Option<maat.plan.SprintId>) -> maat.plan.TaskContent fails {
+    maat.plan.InvalidPlanId,
+    maat.core.BlankText,
+} {
+    maat.plan.TaskContent { id: task(raw)?, name: maat.core.DisplayName.parse("N")?, sprint: placed }
+}
+
+test "sprints, priorities and planned periods are parsed and printed with their comments" {
+    assert normalized(SPRINTED)? == SPRINTED
+    let source = "plan\n\nepic e \"E\" {\n  # 開始\n  start 2027-01-11 # 予定\n  due 2027-01-22 # 終了\n}\n\n# スプリント\nsprint one \"1\" completed 2027-01-15 { # 見出し\n  goal \"公開する\" # 目標\n  # 期間\n  start 2027-01-04\n  end 2027-01-15\n}\n\ntask t \"T\" {\n  sprint one # 所属\n  # 優先\n  priority highest\n}\n\ntask u \"U\" {\n  priority low\n}\n"
+    assert normalized(source)? == source
+    for word in ["high", "medium"] {
+        let written = "plan\n\ntask t \"T\" {\n  priority $word\n}\n"
+        assert normalized(written)? == written
+    }
+}
+
+test "a sprint without its period and a priority outside the four words are not parsed" {
+    for source in [
+        "plan\nsprint s \"S\"\n",
+        "plan\nsprint s \"S\" {\n  start 2027-01-04\n}\n",
+        "plan\nsprint s \"S\" {\n  end 2027-01-04\n}\n",
+        "plan\ntask t \"T\" {\n  priority urgent\n}\n",
+    ] {
+        assert (try maat.dsl.parser.parse_plan(maat.dsl.lexer.Source.from_str(source))).is_err()
+    }
+}
+
+test "a file is refused for a reversed period, an undefined sprint and a second active sprint" {
+    let reversed = rejected("plan\nsprint s \"S\" {\n  start 2027-01-05\n  end 2027-01-04\n}\n")?
+    assert reversed.violation == .SprintEndsBeforeStart { sprint: sprint("s")?, start: date("2027-01-05")?, end: date("2027-01-04")? }
+    assert reversed.span.line.to_u64() == 4
+    assert normalized("plan\n\nsprint s \"S\" {\n  start 2027-01-05\n  end 2027-01-05\n}\n")?.contains("end 2027-01-05")
+    let ghost = rejected("plan\ntask a \"A\" {\n  sprint ghost\n}\n")?
+    assert ghost.violation == .Unknown(.Sprint(sprint("ghost")?))
+    assert ghost.span.line.to_u64() == 3
+    let twice = rejected("plan\nsprint s \"S\" active {\n  start 2027-01-04\n  end 2027-01-05\n}\nsprint t \"T\" active {\n  start 2027-01-04\n  end 2027-01-05\n}\n")?
+    assert twice.violation == .SecondActiveSprint { sprint: sprint("t")?, active: sprint("s")? }
+    assert twice.span.line.to_u64() == 6
+    let epic = rejected("plan\nepic e \"E\" {\n  start 2027-01-05\n  due 2027-01-04\n}\n")?
+    assert epic.violation == .EpicStartsAfterDue { epic: epic_named("e")?, start: date("2027-01-05")?, due: date("2027-01-04")? }
+    assert epic.span.line.to_u64() == 4
+}
+
+test "a sprint moves from planned to active to completed, and one sprint is active at a time" {
+    let plan = load(SPRINTED)?
+    let today = date("2027-01-15")?
+    assert refused(try plan.clone().start_sprint(sprint("two")?))? ==
+        .SecondActiveSprint { sprint: sprint("two")?, active: sprint("one")? }
+    assert refused(try plan.clone().start_sprint(sprint("old")?))? ==
+        .SprintRefused { sprint: sprint("old")?, from: .Completed, to: .Active }
+    assert refused(try plan.clone().start_sprint(sprint("one")?))? ==
+        .SprintRefused { sprint: sprint("one")?, from: .Active, to: .Active }
+    assert refused(try plan.clone().complete_sprint(sprint("two")?, today.clone(), .None))? ==
+        .SprintRefused { sprint: sprint("two")?, from: .Planned, to: .Completed }
+    let done = plan.complete_sprint(sprint("one")?, today.clone(), .None)?
+    assert progress_of_sprint(done, "one")? == .Completed(today)
+    let next = done.start_sprint(sprint("two")?)?
+    assert progress_of_sprint(next, "two")? == .Active
+}
+
+test "completing a sprint carries the unfinished tasks to the backlog or a planned sprint" {
+    let plan = load(SPRINTED)?
+    let today = date("2027-01-15")?
+    let backlog = plan.clone().complete_sprint(sprint("one")?, today.clone(), .None)?
+    assert placed_in(backlog, "a")? == "" && placed_in(backlog, "b")? == "" && placed_in(backlog, "c")? == "one"
+    assert task_order(backlog) == "abcdef"
+    let carried = plan.clone().complete_sprint(sprint("one")?, today.clone(), .Some(sprint("two")?))?
+    assert placed_in(carried, "a")? == "two" && placed_in(carried, "b")? == "two" && placed_in(carried, "c")? == "one"
+    for destination in ["one", "old"] {
+        assert refused(try plan.clone().complete_sprint(sprint("one")?, today.clone(), .Some(sprint(destination)?)))? ==
+            .CarryToUnplanned { sprint: sprint("one")?, destination: sprint(destination)? }
+    }
+    assert refused(try plan.clone().complete_sprint(sprint("one")?, today.clone(), .Some(sprint("ghost")?)))? ==
+        .Unknown(.Sprint(sprint("ghost")?))
+}
+
+test "a completed sprint takes no more tasks, and a reopened task returns to the backlog" {
+    let plan = load(SPRINTED)?
+    let closed: maat.plan.PlanViolation = .SprintClosed { task: task("d")?, sprint: sprint("old")? }
+    assert refused(try plan.clone().move_task(task("d")?, .Some(sprint("old")?), .None))? == closed
+    assert refused(try plan.clone().replace_task(content_in("d", .Some(sprint("old")?))?))? == closed
+    assert refused(try plan.clone().add_task(content_in("g", .Some(sprint("old")?))?))? ==
+        .SprintClosed { task: task("g")?, sprint: sprint("old")? }
+    assert plan.clone().move_task(task("f")?, .Some(sprint("old")?), .None)? == plan
+    let reopened = plan.clone().advance_task(task("f")?, .InProgress)?
+    assert placed_in(reopened, "f")? == ""
+    let finished = plan.clone().advance_task(task("a")?, .Done(date("2027-01-15")?))?
+    assert placed_in(finished, "a")? == "one"
+}
+
+test "only a planned sprint without tasks is removed" {
+    let plan = load(SPRINTED)?
+    assert refused(try plan.clone().remove_sprint(sprint("one")?))? ==
+        .SprintNotRemovable { sprint: sprint("one")?, status: .Active }
+    assert refused(try plan.clone().remove_sprint(sprint("old")?))? ==
+        .SprintNotRemovable { sprint: sprint("old")?, status: .Completed }
+    assert plan.clone().remove_sprint(sprint("two")?)?.sprints().len() == 2
+    let used = plan.move_task(task("d")?, .Some(sprint("two")?), .None)?
+    assert refused(try used.remove_sprint(sprint("two")?))? ==
+        .InUse { subject: .Sprint(sprint("two")?), by: .Task(task("d")?) }
+}
+
+test "a task moves before another task or to the end of its destination" {
+    let plan = load(SPRINTED)?
+    assert task_order(plan.clone().move_task(task("b")?, .Some(sprint("one")?), .Some(task("a")?))?) == "bacdef"
+    let joined = plan.clone().move_task(task("d")?, .Some(sprint("one")?), .Some(task("c")?))?
+    assert task_order(joined) == "abdcef" && placed_in(joined, "d")? == "one"
+    let left = plan.clone().move_task(task("a")?, .None, .None)?
+    assert task_order(left) == "bcdeaf" && placed_in(left, "a")? == ""
+    let ahead = plan.clone().move_task(task("e")?, .None, .Some(task("d")?))?
+    assert task_order(ahead) == "abcedf"
+    let alone = plan.clone().move_task(task("d")?, .Some(sprint("two")?), .None)?
+    assert task_order(alone) == "abcdef" && placed_in(alone, "d")? == "two"
+}
+
+test "a move to the same place changes nothing, and an unclear destination is refused" {
+    let plan = load(SPRINTED)?
+    assert plan.clone().move_task(task("a")?, .Some(sprint("one")?), .Some(task("b")?))? == plan
+    assert plan.clone().move_task(task("c")?, .Some(sprint("one")?), .None)? == plan
+    assert plan.clone().move_task(task("e")?, .None, .None)? == plan
+    assert refused(try plan.clone().move_task(task("a")?, .Some(sprint("one")?), .Some(task("a")?)))? ==
+        .PlacedBeforeItself(.Task(task("a")?))
+    assert refused(try plan.clone().move_task(task("a")?, .Some(sprint("ghost")?), .None))? ==
+        .Unknown(.Sprint(sprint("ghost")?))
+    assert refused(try plan.clone().move_task(task("a")?, .None, .Some(task("ghost")?)))? == .Unknown(.Task(task("ghost")?))
+    assert refused(try plan.clone().move_task(task("ghost")?, .None, .None))? == .Unknown(.Task(task("ghost")?))
+    assert refused(try plan.clone().move_task(task("a")?, .None, .Some(task("b")?)))? ==
+        .NotInDestination { subject: .Task(task("a")?), before: .Task(task("b")?) }
+}
+
+test "epics move between themes and themes change their order" {
+    let plan = load(SPRINTED)?
+    let a = theme_named("a")?
+    let b = theme_named("b")?
+    assert epic_order(plan.clone().move_epic(epic_named("f")?, .Some(a.clone()), .Some(epic_named("e")?))?) == "fe"
+    let moved = plan.clone().move_epic(epic_named("e")?, .Some(b.clone()), .None)?
+    let .Some(found) = moved.epic(epic_named("e")?) else { assert false; return }
+    assert found.theme == .Some(b.clone()) && epic_order(moved) == "ef"
+    let freed = plan.clone().move_epic(epic_named("f")?, .None, .None)?
+    let .Some(loose) = freed.epic(epic_named("f")?) else { assert false; return }
+    assert loose.theme.is_none()
+    assert plan.clone().move_epic(epic_named("e")?, .Some(a.clone()), .Some(epic_named("f")?))? == plan
+    assert refused(try plan.clone().move_epic(epic_named("e")?, .Some(b.clone()), .Some(epic_named("f")?)))? ==
+        .NotInDestination { subject: .Epic(epic_named("e")?), before: .Epic(epic_named("f")?) }
+    assert refused(try plan.clone().move_epic(epic_named("e")?, .Some(theme_named("ghost")?), .None))? ==
+        .Unknown(.Theme(theme_named("ghost")?))
+    assert theme_order(plan.clone().move_theme(b, .Some(a.clone()))?) == "ba"
+    assert plan.clone().move_theme(b, .None)? == plan
+    assert plan.clone().move_theme(a, .Some(b.clone()))? == plan
+    assert refused(try plan.clone().move_theme(a, .Some(a.clone())))? == .PlacedBeforeItself(.Theme(a.clone()))
+}
+
+test "a planned period replaces the derived one, and tasks outside it draw attention" {
+    let plan = load("plan\nepic e \"E\" {\n  start 2027-01-11\n  due 2027-01-22\n}\ntask a \"A\" {\n  epic e\n  start 2027-01-11\n  due 2027-01-22\n}\ntask b \"B\" {\n  epic e\n  start 2027-01-08\n}\ntask c \"C\" {\n  epic e\n  due 2027-01-25\n}\ntask d \"D\" done 2027-01-08 {\n  epic e\n  due 2027-01-25\n}\ntask f \"F\" cancelled \"不要\" {\n  epic e\n  due 2027-01-25\n}\n")?
+    let found: Vec<maat.plan.Attention> = []
+    for attention in plan.attentions(decisions()?, date("2027-01-01")?) {
+        if attention is .OutsideEpicPeriod { .. } { found.push(attention.clone()) }
+    }
+    let expected: Vec<maat.plan.Attention> = [
+        .OutsideEpicPeriod { task: task("b")?, epic: epic_named("e")? },
+        .OutsideEpicPeriod { task: task("c")?, epic: epic_named("e")? },
+    ]
+    assert found == expected
+    assert plan.epic_period(epic_named("e")?) ==
+        maat.plan.Period { start: .Firm(date("2027-01-11")?), due: .Firm(date("2027-01-22")?) }
+}
+
+test "a planned edge never ends up after the derived edge" {
+    let unplanned = load("plan\nepic e \"E\"\ntask a \"A\" {\n  epic e\n  start 2027-02-01\n  due 2027-02-05\n}\n")?
+    assert unplanned.epic_period(epic_named("e")?) ==
+        maat.plan.Period { start: .Firm(date("2027-02-01")?), due: .Firm(date("2027-02-05")?) }
+    let later = load("plan\nepic e \"E\" {\n  start 2027-03-01\n}\ntask a \"A\" {\n  epic e\n  due 2027-02-05\n}\n")?
+    assert later.epic_period(epic_named("e")?) == maat.plan.Period { start: .Firm(date("2027-03-01")?), due: .Unset }
+    let earlier = load("plan\nepic e \"E\" {\n  due 2027-01-01\n}\ntask a \"A\" {\n  epic e\n  start 2027-02-01\n}\n")?
+    assert earlier.epic_period(epic_named("e")?) == maat.plan.Period { start: .Unset, due: .Firm(date("2027-01-01")?) }
+}
+
+test "a theme starts with the earliest start among its epics, planned or derived" {
+    let plan = load("plan\ntheme a \"A\"\ntheme b \"B\"\nepic e \"E\" {\n  theme a\n  start 2027-03-01\n}\nepic f \"F\" {\n  theme a\n}\ntask t \"T\" {\n  epic f\n  start 2027-02-01\n}\n")?
+    assert plan.theme_start(theme_named("a")?) == .Some(date("2027-02-01")?)
+    assert plan.theme_start(theme_named("b")?).is_none()
+}
