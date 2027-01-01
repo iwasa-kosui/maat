@@ -254,6 +254,7 @@ $("create").addEventListener("submit", async (event) => {
     const { project } = await send("POST", "/api/projects", { id: $("project-id").value, name: $("name").value });
     $("name").value = "";
     $("project-id").value = "";
+    location.assign("/p/" + project.id + "/#charter");
     await load();
     add(project);
     reveal();

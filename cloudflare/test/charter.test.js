@@ -30,6 +30,7 @@ test("サービスはテーマを取得できるが変更できず、人は変�
   cleanup.add(service.stop);
   const shown = await service.json("/api/charter");
   assert.ok(shown.in_scope.length > 1);
+  assert.equal(shown.editable, false);
   assert.equal((await service.post("/api/charter/edit", narrowed(shown))).status, 403);
   assert.deepEqual(await service.json("/api/charter"), shown);
   await service.stop({ keep: true });
@@ -39,6 +40,8 @@ test("サービスはテーマを取得できるが変更できず、人は変�
   const edited = await person.post("/api/charter/edit", narrowed(shown));
   assert.equal(edited.status, 200, await edited.clone().text());
   const found = await person.json("/api/charter");
+  assert.equal(found.editable, true);
+  assert.deepEqual(found.reason_required, ["in_scope", "out_of_scope"].filter((field) => found[field].length));
   assert.deepEqual(found.in_scope, shown.in_scope.slice(1));
   const stale = await person.post("/api/charter/edit", { version: shown.version, in_scope: { seen: shown.in_scope, next: [] }, reason: "全て外す" });
   assert.equal(stale.status, 409);

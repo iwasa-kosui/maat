@@ -1,0 +1,334 @@
+namespace maat.web
+
+priv const CHARTER_JS: str = r##"import { getCharter, post } from "./api.js";
+import { h, render } from "./dom.js";
+
+const FIELDS = Object.freeze({
+  background: Object.freeze({ label: "背景", about: "プロジェクトを始めた経緯と現在の状況を記入します。", lines: "6" }),
+  purpose: Object.freeze({ label: "目的", about: "プロジェクトで達成することを記入します。", lines: "3" }),
+  in_scope: Object.freeze({ label: "スコープ", about: "プロジェクトが対象にする項目を記入します。", listed: true }),
+  out_of_scope: Object.freeze({ label: "非スコープ", about: "プロジェクトが対象にしない項目を記入します。", listed: true }),
+});
+const NEAR = 0.1;
+
+const row = (id, text) => Object.freeze({ id, text });
+const editing = Object.freeze({ phase: "editing", fault: "", target: "" });
+
+export const Draft = Object.freeze({
+  open(field, current) {
+    const listed = FIELDS[field].listed;
+    const value = listed ? Object.freeze((current.length ? current : [""]).map((text, id) => row(id, text))) : current;
+    return Object.freeze({ field, seen: current, value, serial: listed ? value.length : 0, reason: "", ...editing });
+  },
+  typed: (draft, text, id) => Object.freeze({
+    ...draft,
+    value: id === undefined ? text : Object.freeze(draft.value.map((found) => (found.id === id ? row(id, text) : found))),
+  }),
+  inserted(draft, after) {
+    const at = after === undefined ? draft.value.length : draft.value.findIndex((found) => found.id === after) + 1;
+    const value = Object.freeze([...draft.value.slice(0, at), row(draft.serial, ""), ...draft.value.slice(at)]);
+    return Object.freeze({ ...draft, value, serial: draft.serial + 1 });
+  },
+  removed: (draft, id) => Object.freeze({ ...draft, value: Object.freeze(draft.value.filter((found) => found.id !== id)) }),
+  explained: (draft, reason) => Object.freeze({ ...draft, reason }),
+  sending: (draft) => Object.freeze({ ...draft, ...editing, phase: "saving" }),
+  refused: (draft, fault, target) => Object.freeze({ ...draft, phase: "editing", fault, target }),
+  clashed: (draft, fault) => Object.freeze({ ...draft, phase: "clashed", fault, target: "" }),
+  rebased: (draft, current) => Object.freeze({ ...draft, ...editing, seen: current }),
+  next: (draft) => (FIELDS[draft.field].listed ? draft.value.map((found) => found.text.trim()).filter(Boolean) : draft.value),
+  changes: (draft, current) => (FIELDS[draft.field].listed
+    ? JSON.stringify(Draft.next(draft)) !== JSON.stringify(current)
+    : draft.value.trim() !== current),
+});
+
+let charter = null;
+let drafts = Object.freeze({});
+let fault = "";
+let requested = -1;
+let tickets = 0;
+let applied = 0;
+let composing = false;
+let hooks = null;
+
+export const startCharter = (given) => {
+  hooks = given;
+};
+
+export const charterUnset = () => charter?.empty === true;
+
+export async function loadCharter() {
+  const ticket = ++tickets;
+  try {
+    const found = await getCharter();
+    if (ticket < applied) return true;
+    applied = ticket;
+    charter = Object.freeze(found);
+    fault = "";
+  } catch (error) {
+    if (ticket < applied) return false;
+    fault = error.message;
+    hooks.paint();
+    return false;
+  }
+  hooks.paint();
+  return true;
+}
+
+const put = (draft) => {
+  drafts = Object.freeze({ ...drafts, [draft.field]: draft });
+};
+
+const focus = (key) => {
+  const found = document.querySelector(`[data-key="${CSS.escape(key)}"]`);
+  found?.focus();
+  return found;
+};
+
+function settle(key) {
+  const active = document.activeElement;
+  if (!active || active === document.body || !active.isConnected || active.closest(".charter")) focus(key);
+}
+
+function entry(field) {
+  if (!FIELDS[field].listed) return "charter-text:" + field;
+  const first = drafts[field].value[0];
+  return first ? `charter-row:${field}:${first.id}` : "charter-add:" + field;
+}
+
+function open(field) {
+  put(Draft.open(field, charter[field]));
+  hooks.paint();
+  const input = focus(entry(field));
+  if (input && !FIELDS[field].listed) input.setSelectionRange(input.value.length, input.value.length);
+}
+
+function close(field) {
+  const { [field]: _, ...rest } = drafts;
+  drafts = Object.freeze(rest);
+  hooks.paint();
+  settle("charter-edit:" + field);
+}
+
+function refuse(draft, key) {
+  put(draft);
+  hooks.paint();
+  settle(key);
+}
+
+function add(field, after) {
+  const draft = drafts[field];
+  if (draft.phase === "saving" || draft.value.length >= charter.limits.scope_count) return;
+  put(Draft.inserted(draft, after));
+  hooks.paint();
+  focus(`charter-row:${field}:${draft.serial}`);
+}
+
+function remove(field, id) {
+  const draft = drafts[field];
+  const at = draft.value.findIndex((found) => found.id === id);
+  put(Draft.removed(draft, id));
+  hooks.paint();
+  const left = drafts[field].value;
+  const neighbor = left[Math.min(at, left.length - 1)];
+  focus(neighbor ? `charter-row:${field}:${neighbor.id}` : "charter-add:" + field);
+}
+
+const explains = (draft, current) => charter.reason_required.includes(draft.field) && Draft.changes(draft, current);
+
+async function save(field) {
+  const held = drafts[field];
+  if (!held || held.phase === "saving") return;
+  const draft = held.phase === "clashed" ? Draft.rebased(held, charter[field]) : held;
+  const explained = explains(draft, draft.seen);
+  if (explained && !draft.reason.trim()) return refuse(Draft.refused(draft, "変更の理由を入力してください", "reason"), "charter-reason:" + field);
+  put(Draft.sending(draft));
+  hooks.paint();
+  try {
+    await post("/api/charter/edit", {
+      version: charter.version,
+      [field]: { seen: draft.seen, next: Draft.next(draft) },
+      ...(explained ? { reason: draft.reason } : {}),
+    });
+  } catch (error) {
+    if (error.status === 409) return clash(field, error.message);
+    return refuse(Draft.refused(drafts[field], error.message, "value"), entry(field));
+  }
+  await loadCharter();
+  close(field);
+  await hooks.reload();
+}
+
+async function clash(field, message) {
+  const fresh = await loadCharter();
+  if (!fresh) return refuse(Draft.refused(drafts[field], message, "value"), entry(field));
+  refuse(Draft.clashed(drafts[field], message), "charter-latest:" + field);
+}
+
+function counter(id, limit) {
+  const node = h("p", { class: "charter-count", id });
+  const show = (text) => {
+    const left = limit - [...text.trim()].length;
+    node.hidden = left > limit * NEAR;
+    node.textContent = node.hidden ? "" : left < 0 ? `${-left}文字超過` : `残り${left}文字`;
+    node.classList.toggle("over", left < 0);
+  };
+  return { node, show };
+}
+
+const described = (...ids) => ids.filter(Boolean).join(" ") || null;
+
+const unset = () => h("p", { class: "charter-about" }, "未設定");
+
+const shown = (field, value) => (FIELDS[field].listed
+  ? h("ul", { class: "charter-items" }, value.map((text) => h("li", {}, text)))
+  : h("p", { class: "charter-prose" }, value));
+
+function prose(field, draft, faultId, reveal) {
+  const id = "charter-text-" + field;
+  const count = counter("charter-count-" + field, charter.limits[field]);
+  count.show(draft.value);
+  return [
+    h("textarea", {
+      id, "data-key": "charter-text:" + field, rows: FIELDS[field].lines, value: draft.value, readonly: draft.phase === "saving",
+      "aria-invalid": draft.target === "value" ? "true" : null, "aria-describedby": described("charter-count-" + field, faultId),
+      oninput: (event) => {
+        put(Draft.typed(drafts[field], event.target.value));
+        count.show(event.target.value);
+        reveal();
+      },
+    }),
+    count.node,
+  ];
+}
+
+function items(field, draft, faultId, reveal) {
+  const { label } = FIELDS[field];
+  const saving = draft.phase === "saving";
+  const full = draft.value.length >= charter.limits.scope_count;
+  return [
+    h("ul", { class: "charter-rows", "aria-labelledby": "charter-title-" + field }, draft.value.map((found, index) => {
+      const name = `${label}の項目${index + 1}`;
+      const id = `charter-row-${field}-${found.id}`;
+      const countId = `charter-count-${field}-${found.id}`;
+      const count = counter(countId, charter.limits.scope_item);
+      count.show(found.text);
+      return h("li", { class: "charter-row" },
+        h("label", { class: "sr", for: id }, name),
+        h("input", {
+          type: "text", id, "data-key": `charter-row:${field}:${found.id}`, value: found.text, autocomplete: "off", readonly: saving,
+          "aria-describedby": described(countId, faultId),
+          onkeydown: (event) => {
+            if (event.key !== "Enter") return;
+            event.preventDefault();
+            if (event.isComposing || event.keyCode === 229) return;
+            add(field, found.id);
+          },
+          oninput: (event) => {
+            put(Draft.typed(drafts[field], event.target.value, found.id));
+            count.show(event.target.value);
+            reveal();
+          },
+        }),
+        h("button", {
+          type: "button", class: "button quiet", "data-key": `charter-remove:${field}:${found.id}`, "aria-label": name + "を削除", disabled: saving,
+          onclick: () => remove(field, found.id),
+        }, "削除"),
+        count.node);
+    })),
+    h("div", { class: "actions" },
+      h("button", { type: "button", class: "button", "data-key": "charter-add:" + field, "aria-label": label + "の項目を追加", "aria-describedby": faultId || null, disabled: saving || full, onclick: () => add(field) }, "追加")),
+    full && h("p", { class: "charter-note" }, `${charter.limits.scope_count}件まで登録できます`),
+  ];
+}
+
+function form(field, draft) {
+  const saving = draft.phase === "saving";
+  const clashed = draft.phase === "clashed";
+  const faultId = draft.fault ? "charter-fault-" + field : "";
+  const reasonId = "charter-reason-" + field;
+  const reason = h("div", { class: "charter-reason" },
+    h("label", { for: reasonId }, "変更の理由"),
+    h("textarea", {
+      id: reasonId, rows: "2", "data-key": "charter-reason:" + field, value: draft.reason, readonly: saving, "aria-required": "true",
+      "aria-invalid": draft.target === "reason" ? "true" : null, "aria-describedby": draft.target === "reason" ? faultId : null,
+      oninput: (event) => put(Draft.explained(drafts[field], event.target.value)),
+    }));
+  const reveal = () => {
+    reason.hidden = !explains(drafts[field], clashed ? charter[field] : drafts[field].seen);
+  };
+  reveal();
+  const button = (key, label, type, primary, onclick) =>
+    h("button", { type, class: primary ? "button primary" : "button", "data-key": `charter-${key}:${field}`, disabled: saving, onclick }, label);
+  return h("form", {
+    class: "charter-form", novalidate: true, "aria-busy": String(saving),
+    onsubmit: (event) => {
+      event.preventDefault();
+      save(field);
+    },
+    oncompositionstart: () => {
+      composing = true;
+    },
+    oncompositionend: () => {
+      composing = false;
+      hooks.paint();
+    },
+  },
+    FIELDS[field].listed ? items(field, draft, faultId, reveal) : prose(field, draft, faultId, reveal),
+    reason,
+    draft.fault ? h("p", { class: "charter-fault", id: faultId, role: "alert" }, draft.fault) : null,
+    clashed ? h("section", { class: "charter-latest", tabindex: "-1", "data-key": "charter-latest:" + field, "aria-label": "最新の内容" },
+      h("h3", {}, "最新の内容"),
+      charter[field].length ? shown(field, charter[field]) : unset()) : null,
+    h("div", { class: "actions" }, clashed
+      ? [button("overwrite", "自分の入力で保存", "submit", true), button("discard", "破棄", "button", false, () => close(field))]
+      : [button("save", "保存", "submit", true), button("cancel", "キャンセル", "button", false, () => close(field))]));
+}
+
+function card(field) {
+  const { label, about, listed } = FIELDS[field];
+  const draft = drafts[field];
+  const value = charter[field];
+  const set = value.length > 0;
+  const heading = "charter-title-" + field;
+  const start = (text) => h("button", {
+    type: "button", class: set ? "button quiet" : "button", "data-key": "charter-edit:" + field, "aria-label": `${label}を${text}`,
+    onclick: () => open(field),
+  }, text);
+  const body = () => {
+    if (draft) return form(field, draft);
+    if (set) return shown(field, value);
+    return charter.editable ? [h("p", { class: "charter-about" }, about), start("入力")] : unset();
+  };
+  return h("section", { class: "sheet charter-field", "aria-labelledby": heading },
+    h("header", {},
+      h("h2", { id: heading }, draft && !listed ? h("label", { for: "charter-text-" + field }, label) : label),
+      !draft && set && charter.editable ? start("編集") : null),
+    body());
+}
+
+const retry = () => [
+  h("p", { class: "charter-fault", role: "alert" }, fault),
+  h("button", { type: "button", class: "button", "data-key": "charter-retry", onclick: loadCharter }, "再読み込み"),
+];
+
+function screen() {
+  if (!charter) return h("div", { class: "charter empty" }, fault ? retry() : "読み込み中です");
+  const [background, purpose, inScope, outOfScope] = Object.keys(FIELDS).map(card);
+  return h("div", { class: "charter tray" },
+    fault ? h("div", { class: "charter-stale" }, retry()) : null,
+    background,
+    purpose,
+    h("div", { class: "charter-scopes" }, inScope, outOfScope));
+}
+
+const outline = (draft) => [draft.field, draft.phase, draft.fault, draft.target, FIELDS[draft.field].listed ? draft.value.map((found) => found.id) : null];
+
+export function renderCharter(container, version) {
+  if (version !== requested) {
+    requested = version;
+    loadCharter();
+  }
+  if (composing && container.contains(document.activeElement)) return;
+  render(container, ["charter", charter, fault, Object.values(drafts).map(outline)], () => [screen()]);
+}
+"##
