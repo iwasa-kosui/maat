@@ -70,7 +70,8 @@ export function claimText(holding: Holding | undefined, project: ProjectId, orig
 
 export function writtenText(run: Run) {
   const reason = run.state === "human-waiting" ? `理由: ${cause(run.cause)}\n` : "";
-  return `状態: ${word(STATE, run.state)}\n${reason}`;
+  const detail = run.reason === "" ? "" : `詳細: ${cell(run.reason)}\n`;
+  return `状態: ${word(STATE, run.state)}\n${reason}${detail}`;
 }
 
 export function runsText(found: RunList) {
@@ -81,12 +82,13 @@ export function runsText(found: RunList) {
     cell(run.name),
     word(STATE, run.state),
     cause(run.cause),
+    cell(run.reason),
     run.attempts,
     run.occupancy === undefined ? "-" : word(ROLE, run.occupancy.role),
     cell(run.occupancy?.session ?? ""),
     run.occupancy === undefined ? "-" : time(run.occupancy.expires_at),
   ]);
-  return `${halted}${table([["タスク", "名称", "状態", "理由", "回数", "役割", "セッション", "期限"], ...rows])}`;
+  return `${halted}${table([["タスク", "名称", "状態", "理由", "詳細", "回数", "役割", "セッション", "期限"], ...rows])}`;
 }
 
 export function switchedText(intake: Intake) {

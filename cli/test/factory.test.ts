@@ -46,13 +46,14 @@ const occupancy = {
   expires_at: EXPIRES_AT,
   lease: "held",
 };
-const execution = (state: string, held: typeof occupancy | null, cause = "") => ({
+const execution = (state: string, held: typeof occupancy | null, cause = "", reason = "") => ({
   task: TASK,
   name: "分館へ予約の本を運ぶ曜日を決める\u001b[31m",
   planned: true,
   run: "run-1",
   state,
   cause,
+  reason,
   attempts: 0,
   repository: "https://github.com/example/library",
   branch: "",
@@ -152,14 +153,17 @@ describe("factory の記録と一覧", () => {
   });
 
   it("runs はタブ区切りで表示する", async () => {
-    answer(200, { halted: false, settings: { limit: 3, epics: [], tasks: [] }, runs: [execution("running", occupancy)] });
+    const waiting = execution("human-waiting", null, "merge-failed", "ブランチ保護\tで拒否されました");
+    const runs = [execution("running", occupancy), waiting];
+    answer(200, { halted: false, settings: { limit: 3, epics: [], tasks: [] }, runs });
     const listed = await factory(["runs", "library"]);
     assert.equal(listed.code, 0, listed.stderr);
     assert.equal(
       listed.stdout,
       [
-        "タスク\t名称\t状態\t理由\t回数\t役割\tセッション\t期限",
-        `${TASK}\t分館へ予約の本を運ぶ曜日を決める[31m\t実行中\t-\t0\t実行者\texec-1\t2027-01-02T03:10:00.000Z`,
+        "タスク\t名称\t状態\t理由\t詳細\t回数\t役割\tセッション\t期限",
+        `${TASK}\t分館へ予約の本を運ぶ曜日を決める[31m\t実行中\t-\t-\t0\t実行者\texec-1\t2027-01-02T03:10:00.000Z`,
+        `${TASK}\t分館へ予約の本を運ぶ曜日を決める[31m\t人の対応待ち\tmerge の失敗\tブランチ保護 で拒否されました\t0\t-\t-\t-`,
         "",
       ].join("\n"),
     );
@@ -179,10 +183,10 @@ describe("factory の記録と一覧", () => {
   });
 
   it("need-person は理由を送り、人の対応待ちの理由を表示する", async () => {
-    answer(200, { run: execution("human-waiting", null, "permission-required") });
+    answer(200, { run: execution("human-waiting", null, "permission-required", "依存の追加の許可") });
     const asked = await factory(["need-person", "library", TASK, "--occupancy", OCCUPANCY, "--reason", "依存の追加の許可"]);
     assert.equal(asked.code, 0, asked.stderr);
-    assert.equal(asked.stdout, "状態: 人の対応待ち\n理由: 許可されていない操作が必要\n");
+    assert.equal(asked.stdout, "状態: 人の対応待ち\n理由: 許可されていない操作が必要\n詳細: 依存の追加の許可\n");
     assert.deepEqual(sent(), [
       { path: "/p/library/api/factory/need-person", body: { task: TASK, occupancy: OCCUPANCY, reason: "依存の追加の許可" } },
     ]);
