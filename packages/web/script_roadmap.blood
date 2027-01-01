@@ -5,6 +5,7 @@ priv const ROADMAP_JS: str = r##"import { h, icon } from "./dom.js";
 export const STATUS = { "not-started": "未着手", "in-progress": "進行中", done: "完了", cancelled: "中止" };
 const UNITS = { week: { label: "週", px: 28 }, month: { label: "月", px: 9 }, quarter: { label: "四半期", px: 3.2 } };
 const DAY = 86400000;
+const SHOWN_DAYS = Object.freeze({ past: 730, future: 1095 });
 
 export const Outline = Object.freeze({
   initial: Object.freeze({ chosen: null, unfinishedOnly: false }),
@@ -87,14 +88,21 @@ function axisOf(plan, unit, room) {
   const lead = Math.max(14, Math.ceil(80 / px));
   const tail = Math.max(28, Math.ceil(260 / px));
   const first = Math.min(today - Math.ceil(160 / px), ...days.map((found) => found - lead));
-  const from = unit === "quarter" ? quarterStart(first, 0) : monday(first);
+  const from = Math.max(today - SHOWN_DAYS.past, unit === "quarter" ? quarterStart(first, 0) : monday(first));
   const last = Math.max(from + Math.ceil(room / px), today + Math.ceil(room / px), ...days.map((found) => found + tail));
-  const to = unit === "quarter" ? quarterStart(last - 1, 1) : monday(last + 6);
+  const to = Math.min(today + SHOWN_DAYS.future + 1, unit === "quarter" ? quarterStart(last - 1, 1) : monday(last + 6));
+  const before = (iso) => dayNumber(iso) < from;
+  const after = (iso) => dayNumber(iso) >= to;
   return {
-    unit, px, from, to,
+    unit, px, from, to, before, after,
     width: (to - from) * px,
+    beyond: days.some((number) => number < from || number >= to),
+    shows: (iso) => !before(iso) && !after(iso),
     x: (iso) => (dayNumber(iso) - from) * px,
-    widthOf: (start, end) => (dayNumber(end) - dayNumber(start) + 1) * px,
+    clip: (start, end) => {
+      const [head, tail] = [Math.max(dayNumber(start), from), Math.min(dayNumber(end), to - 1)];
+      return head > tail ? null : { left: (head - from) * px, width: (tail - head + 1) * px };
+    },
   };
 }
 
@@ -126,13 +134,15 @@ function scale(plan, axis, milestones) {
   starts.forEach((start, index) => marks.push(
     h("span", { class: "rm-major", style: `left:${start.left}px;width:${(starts[index + 1]?.left ?? axis.width) - start.left}px` }, start.label)));
   for (const sprint of plan.sprints) {
-    const [left, width] = [axis.x(sprint.start), axis.widthOf(sprint.start, sprint.end)];
+    const spot = axis.clip(sprint.start, sprint.end);
+    if (!spot) continue;
+    const { left, width } = spot;
     const label = `${sprint.name} ${range(plan, sprint.start, sprint.end)}`;
     marks.push(h("span", { class: "rm-sprint " + sprint.status, role: "img", "aria-label": label, title: label, style: `left:${left + 1}px;width:${width - 2}px` },
       width < 76 ? sprint.name.replace("スプリント ", "S") : sprint.name));
     lines.push(line(left), line(left + width));
   }
-  const deadlines = milestones.filter((milestone) => milestone.due).sort((a, b) => a.due.localeCompare(b.due));
+  const deadlines = milestones.filter((milestone) => milestone.due && axis.shows(milestone.due)).sort((a, b) => a.due.localeCompare(b.due));
   deadlines.forEach((milestone, index) => {
     const next = deadlines[index + 1];
     const room = next ? Math.max(0, axis.x(next.due) - axis.x(milestone.due) - (unit === "quarter" ? 24 : 56)) : 220;
@@ -162,20 +172,21 @@ function select(plan, narrowing) {
   if (portions.some((portion) => !portion)) return null;
   const within = (kind, id) => portions.every((portion) => portion[kind].includes(id));
   const text = narrowing.text.trim().toLowerCase();
+  const matches = (name) => name.toLowerCase().includes(text);
+  const named = new Set(text ? plan.epics.filter((epic) => matches(epic.name)).map((epic) => epic.id) : []);
   const fits = (value, wanted) => !wanted || (wanted === "none" ? !value : value === wanted);
   const listed = plan.tasks.filter((task) => task.disclosure !== "excluded").sort((a, b) => a.rank - b.rank);
   const tasks = listed.filter((task) => within("tasks", task.id)
     && (!narrowing.epic || task.epic?.id === narrowing.epic)
     && fits(task.priority, narrowing.priority)
     && fits(task.assignee, narrowing.assignee)
-    && (!text || task.name.toLowerCase().includes(text)));
+    && (!text || matches(task.name) || named.has(task.epic?.id)));
   const byTask = Boolean(narrowing.priority || narrowing.assignee);
   const epics = plan.epics.filter((epic) => within("epics", epic.id) && (!narrowing.epic || epic.id === narrowing.epic)
-    && ((!byTask && !text) || tasks.some((task) => task.epic?.id === epic.id) || (!byTask && epic.name.toLowerCase().includes(text))));
+    && ((!byTask && !text) || tasks.some((task) => task.epic?.id === epic.id) || (!byTask && matches(epic.name))));
   const themes = plan.themes.filter((theme) => within("themes", theme.id)
     && (!Narrowing.active(narrowing) || epics.some((epic) => epic.theme?.id === theme.id)));
-  const milestone = portions.find((portion) => portion.key.startsWith("milestone="));
-  const milestones = plan.milestones.filter((found) => !milestone || milestone.milestones.includes(found.id));
+  const milestones = plan.milestones.filter((found) => within("milestones", found.id));
   const expandable = epics.filter((epic) => listed.some((task) => task.epic?.id === epic.id)).map((epic) => epic.id);
   return { themes, epics, tasks, milestones, expandable };
 }
@@ -190,49 +201,63 @@ const rowsOf = (tasks, owner, outline) =>
 
 function lane(plan, axis, item, bar) {
   const { from, to } = item.span;
-  const content = dated(item) ? bar()
-    : from ? h("span", { class: "rm-date", style: `left:${axis.x(from)}px` }, range(plan, from, to))
-    : to ? h("span", { class: "rm-date due-only", style: `left:${axis.x(to) + axis.px}px` }, range(plan, from, to))
-    : h("span", { class: "rm-blank", role: "img", "aria-label": "期間未定" });
+  const written = (left, leftward) => h("span", { class: "rm-date" + (leftward ? " due-only" : ""), style: `left:${left}px` }, range(plan, from, to));
+  const content = !from && !to ? h("span", { class: "rm-blank", role: "img", "aria-label": "期間未定" })
+    : axis.before(to || from) ? written(0)
+    : axis.after(from || to) ? written(axis.width, true)
+    : dated(item) ? bar(axis.clip(from, to))
+    : from ? written(axis.x(from))
+    : written(axis.x(to) + axis.px, true);
   return h("div", { class: "rm-lane", style: `width:${axis.width}px` }, content);
 }
 
-const place = (axis, from, to) => `left:${axis.x(from)}px;width:${axis.widthOf(from, to)}px`;
+const placed = ({ left, width }) => `left:${left}px;width:${width}px`;
+
+function warning(messages) {
+  if (!messages.length) return null;
+  const caption = messages.join("\n");
+  return h("span", { class: "rm-warn", role: "img", "aria-label": caption, title: caption }, icon("alert", 14));
+}
 
 const nameButton = (key, name, onclick) => h("button", { type: "button", class: "rm-name", "data-key": key, title: name, onclick }, name);
 
 function taskRow(task, plan, axis, actions) {
   const open = () => actions.openTask(task.id);
   const derived = task.span.origin === "derived";
-  const bar = () => {
+  const bar = (spot) => {
     const label = `${task.name} ${range(plan, task.span.from, task.span.to)}${derived ? "（スプリントから導出）" : ""}`;
     return h("button", {
       type: "button", class: `rm-task-bar ${task.status}${derived ? " derived" : ""}`, "data-key": "task-bar:" + task.id,
-      "aria-label": label, title: label, style: place(axis, task.span.from, task.span.to), onclick: open,
+      "aria-label": label, title: label, style: placed(spot), onclick: open,
     });
   };
   return h("li", {}, h("div", { class: "rm-row rm-task" },
-    h("div", { class: "rm-label" }, stateMark(task.status, 14), nameButton("task:" + task.id, task.name, open)),
+    h("div", { class: "rm-label" }, stateMark(task.status, 14), nameButton("task:" + task.id, task.name, open), warning(task.attentions)),
     lane(plan, axis, task, bar)));
 }
 
-function epicBar(epic, plan, axis) {
+function epicBar(epic, plan, spot) {
   const { from, to, origin } = epic.span;
   const derived = origin === "derived";
   const label = `${epic.name} ${range(plan, from, to)}`;
   return h("span", {
     class: `rm-epic-bar${derived ? " derived" : ""}`, role: "img", "aria-label": label + (derived ? "（タスクから導出）" : ""), title: label,
-    style: place(axis, from, to),
+    style: placed(spot),
   },
     h("span", { class: "rm-fill", style: `width:${epic.total ? (epic.done / epic.total) * 100 : 0}%` }),
-    h("span", { class: "rm-text" }, axis.widthOf(from, to) < 72 ? "" : range(plan, from, to)));
+    h("span", { class: "rm-text" }, spot.width < 72 ? "" : range(plan, from, to)));
 }
 
 function epicRows(epic, found, plan, axis, opened, ui, actions) {
   const toggles = found.expandable.includes(epic.id);
   const open = toggles && opened.includes(epic.id);
   const list = "rm-tasks-" + epic.id;
-  const caption = "予定期間の外の日付のタスクがあります";
+  const rows = rowsOf(found.tasks, epic.id, ui.outline);
+  const messages = [
+    ...epic.attentions,
+    ...(epic.containment === "exceeded" ? ["予定期間の外の日付のタスクがあります"] : []),
+    ...(open ? [] : rows.flatMap((task) => task.attentions.map((message) => `${task.name}: ${message}`))),
+  ];
   return h("li", {},
     h("div", { class: "rm-row rm-epic" },
       h("div", { class: "rm-label" },
@@ -244,18 +269,19 @@ function epicRows(epic, found, plan, axis, opened, ui, actions) {
         epic.total
           ? h("span", { class: "rm-count", role: "img", "aria-label": `${epic.total}件中${epic.done}件完了` }, `${epic.done}/${epic.total}`)
           : h("span", { class: "rm-count" }, "タスクなし"),
-        epic.containment === "exceeded" ? h("span", { class: "rm-warn", role: "img", "aria-label": caption, title: caption }, icon("alert", 14)) : null),
-      lane(plan, axis, epic, () => epicBar(epic, plan, axis))),
+        warning(messages)),
+      lane(plan, axis, epic, (spot) => epicBar(epic, plan, spot))),
     open ? h("ul", { id: list, "aria-label": `「${epic.name}」のタスク` },
-      rowsOf(found.tasks, epic.id, ui.outline).map((task) => taskRow(task, plan, axis, actions))) : null);
+      rows.map((task) => taskRow(task, plan, axis, actions))) : null);
 }
 
 function group(axis, name, span, rows) {
+  const spot = span && axis.clip(span.from, span.to);
   return h("section", { class: "rm-group", "aria-label": name },
     h("div", { class: "rm-row rm-theme" },
       h("div", { class: "rm-label" }, h("h2", { class: "rm-name", title: name }, name)),
       h("div", { class: "rm-lane", style: `width:${axis.width}px` },
-        span ? h("span", { class: "rm-span", "aria-hidden": "true", style: place(axis, span.from, span.to) }) : null)),
+        spot ? h("span", { class: "rm-span", "aria-hidden": "true", style: placed(spot) }) : null)),
     h("ul", {}, rows));
 }
 
@@ -265,7 +291,7 @@ function extent(epics) {
   return { from: spans.map((span) => span.from).sort()[0], to: spans.map((span) => span.to).sort().at(-1) };
 }
 
-function tools(found, plan, opened, ui, actions) {
+function tools(found, plan, axis, opened, ui, actions) {
   const all = found.expandable.length > 0 && found.expandable.every((id) => opened.includes(id));
   const press = (key, label, pressed, onclick) =>
     h("button", { type: "button", class: "button", "data-key": key, "aria-pressed": String(pressed), onclick }, label);
@@ -277,7 +303,8 @@ function tools(found, plan, opened, ui, actions) {
     press("unfinished-only", "未完了のみ", ui.outline.unfinishedOnly, actions.toggleUnfinished),
     h("span", { class: "rm-legend" },
       h("span", {}, h("i", { class: "rm-swatch" }), "予定期間"),
-      h("span", {}, h("i", { class: "rm-swatch derived" }), "タスク・スプリントから導出")));
+      h("span", {}, h("i", { class: "rm-swatch derived" }), "タスク・スプリントから導出"),
+      axis.beyond ? h("span", {}, "表示範囲外の日付があります") : null));
 }
 
 function unscheduled(plan, epics, actions) {
@@ -305,7 +332,7 @@ export function roadmap(plan, ui, actions, room) {
   const none = Narrowing.active(ui.narrowing) && !found.epics.length && !loose.length;
   const aside = unscheduled(plan, found.epics, actions);
   return h("div", { class: "roadmap" + (aside ? "" : " rm-sole") },
-    tools(found, plan, opened, ui, actions),
+    tools(found, plan, axis, opened, ui, actions),
     h("div", { class: "rm-frame" },
       h("div", {
         class: "rm-scroll", role: "region", "aria-label": "ロードマップ", tabindex: "0", "data-key": "timeline",
