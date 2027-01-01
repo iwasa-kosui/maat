@@ -40,7 +40,7 @@ export const FACTORY_HELP = `  maatctl factory claim <プロジェクト> [--ses
   maatctl factory submit <プロジェクト> <タスク> --occupancy <ID> --branch <ブランチ> --pull-request <URL> --verification <文> [--json]
   maatctl factory send-back <プロジェクト> <タスク> --occupancy <ID> --reason <文> [--json]
   maatctl factory accept <プロジェクト> <タスク> --occupancy <ID> --head <SHA> --checks passed|missing [--json]
-  maatctl factory complete <プロジェクト> <タスク> --occupancy <ID> --merged <SHA> [--json]
+  maatctl factory complete <プロジェクト> <タスク> --occupancy <ID> --merged <合格した head の SHA> [--json]
   maatctl factory fail <プロジェクト> <タスク> --occupancy <ID> --reason <文> [--json]
   maatctl factory runs <プロジェクト> [--json]
   maatctl factory link <プロジェクト> (--epic <ID> | --task <ID>) --repository <URL> [--json]

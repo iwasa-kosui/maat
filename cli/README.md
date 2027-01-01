@@ -226,10 +226,10 @@ maatctl factory send-back <プロジェクト> <タスクID> --occupancy <占有
 maatctl factory accept <プロジェクト> <タスクID> --occupancy <占有ID> --head <SHA> --checks passed|missing
 ```
 
-検収者は、merge の後に完了を記録します。
+検収者は、merge の後に完了を記録します。`--merged` には、merge で作成されたコミットではなく合格を記録した PR の head のコミットを指定します。
 
 ```sh
-maatctl factory complete <プロジェクト> <タスクID> --occupancy <占有ID> --merged <SHA>
+maatctl factory complete <プロジェクト> <タスクID> --occupancy <占有ID> --merged <合格した head の SHA>
 ```
 
 作業を続けられないエージェントは、理由を添えて失敗を報告します。

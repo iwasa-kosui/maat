@@ -27,7 +27,7 @@ const CAUSE: Readonly<Record<string, string>> = {
 const NEXT_ACTIONS: Readonly<Record<string, readonly string[]>> = {
   execute: ["submit --branch <ブランチ> --pull-request <URL> --verification <検証の内容>"],
   review: ["send-back --reason <理由>", "accept --head <SHA> --checks <passed か missing>"],
-  merge: ["complete --merged <SHA>"],
+  merge: ["complete --merged <合格した head の SHA>"],
 };
 
 const cause = (code: string) => (code === "" ? "-" : word(CAUSE, code));
