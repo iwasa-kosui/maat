@@ -186,7 +186,7 @@ maatctl factory unlink <プロジェクト> --task <タスクID>
 maatctl factory limit <プロジェクト> <数>
 ```
 
-利用者は、次のコマンドで1つのタスクを割り当ての対象から外します。
+利用者は、次のコマンドで1つのタスクを割り当ての対象外にします。
 
 ```sh
 maatctl factory exclude <プロジェクト> <タスクID>
@@ -225,7 +225,7 @@ maatctl factory extend <プロジェクト> <タスクID> --occupancy <占有ID>
 maatctl factory submit <プロジェクト> <タスクID> --occupancy <占有ID> --branch <ブランチ> --pull-request <URL> --verification <検証の内容>
 ```
 
-検収者は、差し戻すか合格を記録します。`--checks` には、CI が成功した場合に `passed`、CI の検査がない場合に `missing` を指定します。
+検収者は、差し戻すか合格を記録します。`--checks` には、CI が成功した場合に `passed`、PR に CI の検査が未設定の場合に `missing` を指定します。
 
 ```sh
 maatctl factory send-back <プロジェクト> <タスクID> --occupancy <占有ID> --reason <理由>
@@ -258,11 +258,11 @@ maatctl factory need-person <プロジェクト> <タスクID> --occupancy <占�
 ```
 
 - `branch`: 実行者の作業ブランチと PR を記録します。
-- `merge-failed`: merge の失敗を記録します。実行は人の対応待ちになります。
+- `merge-failed`: merge の失敗を記録します。実行は要対応になります。
 - `conflict`: 競合を報告します。
 - `head-change`: PR の head の変更を報告します。実行は検収中に戻ります。
-- `time-out`: 60分の上限への到達を記録します。実行は人の対応待ちになります。
-- `need-person`: 許可されていない操作が必要なことを記録します。実行は人の対応待ちになります。
+- `time-out`: 60分の上限への到達を記録します。実行は要対応になります。
+- `need-person`: 許可されていない操作が必要なことを記録します。実行は要対応になります。
 
 ### 利用者の操作
 
@@ -276,7 +276,7 @@ maatctl factory lift-halt <プロジェクト>
 
 `stop-all` は、全ての実行と新しい割り当てを停止します。`lift-halt` は、新しい割り当てを再び許可します。`lift-halt` は、停止した実行を再開しません。
 
-利用者は、停止か人の対応待ちの実行に次の操作を選びます。
+利用者は、停止か要対応の実行に次の操作を選びます。
 
 ```sh
 maatctl factory resume <プロジェクト> <タスクID>
@@ -292,7 +292,7 @@ maatctl factory cancel <プロジェクト> <タスクID> --reason <理由>
 maatctl factory runs <プロジェクト>
 ```
 
-タスクごとの最新の実行を、タブ区切りで表示します。許可されていない操作か merge の失敗で人の対応待ちになった実行は、詳細の列に理由の文を表示します。結果の記録などの応答の表示も、同じ理由の文を「詳細」の行に表示します。利用者が `--json` を指定すると、`maatctl` はサーバーの応答を出力します。リポジトリの対応と並列数の上限は、`--json` の出力で確認します。
+タスクごとの最新の実行を、タブ区切りで表示します。許可されていない操作か merge の失敗で要対応になった実行は、詳細の列に理由の文を表示します。結果の記録などの応答の表示も、同じ理由の文を「詳細」の行に表示します。利用者が `--json` を指定すると、`maatctl` はサーバーの応答を出力します。リポジトリの対応と並列数の上限は、`--json` の出力で確認します。
 
 ### 通信の失敗
 
@@ -349,7 +349,7 @@ maatctl factory supervise <プロジェクト> --config <パス>
 
 常駐させる場合の launchd の設定のひな型は、[launchd/me.kosui.maat-factory.plist](launchd/me.kosui.maat-factory.plist) です。ひな型のパスは端末に合わせて書き換えます。
 
-監督プロセスは、作業ブランチと PR・時間の超過・merge の失敗・競合・head の変更・人の対応の必要性も maat に記録します。
+監督プロセスは、作業ブランチと PR・時間の超過・merge の失敗・競合・head の変更・要対応の理由も maat に記録します。
 
 監督プロセスは、一時的な失敗を次のように再試行します。
 
