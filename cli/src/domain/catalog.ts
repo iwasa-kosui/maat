@@ -43,9 +43,9 @@ export type Epic = Brand<EpicShape, "Epic">;
 export type Task = Brand<TaskShape, "Task">;
 export type Received<T> = Brand<Readonly<{ value: T; raw: unknown }>, "Received">;
 
-const record = <S, T extends S>(parsers: Parsers<S>) => (value: unknown) => Json.record<S>(value, parsers) as Result<T, Malformed>;
-const list = <T>(item: Parser<T>) => (value: unknown) => Json.list(value, item);
-const optional = <T>(parse: Parser<T>) => (value: unknown): Result<T | undefined, Malformed> =>
+export const record = <S, T extends S>(parsers: Parsers<S>) => (value: unknown) => Json.record<S>(value, parsers) as Result<T, Malformed>;
+export const list = <T>(item: Parser<T>) => (value: unknown) => Json.list(value, item);
+export const optional = <T>(parse: Parser<T>) => (value: unknown): Result<T | undefined, Malformed> =>
   value === null || value === undefined ? Result.ok(undefined) : parse(value);
 
 const project = record<ProjectShape, Project>({ id: Text.parse, name: Text.parse, createdAt: Natural.parse });

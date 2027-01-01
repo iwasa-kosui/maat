@@ -1,0 +1,163 @@
+namespace maat.web
+
+priv const SHELVING: str = """
+plan
+
+task choose-days "分館へ本を運ぶ曜日を決める" {
+  description "分館の開館日に合わせる"
+}
+"""
+
+priv const LINK_TASK: str = "{\"kind\":\"designate-task\",\"task\":\"choose-days\",\"repository\":\"https://github.com/example/library\"}"
+
+priv const SUBMITTED: str = "{\"task\":\"choose-days\",\"occupancy\":\"exec-1\",\"branch\":\"factory/days\",\"pull_request\":\"https://github.com/example/library/pull/1\",\"verification\":\"曜日の案を確認した\"}"
+
+priv const EXTENDED: str = "{\"task\":\"choose-days\",\"occupancy\":\"review-1\"}"
+
+priv const ACCEPTED: str = "{\"task\":\"choose-days\",\"occupancy\":\"review-1\",\"head\":\"0123456789abcdef0123456789abcdef01234567\",\"checks\":\"passed\"}"
+
+priv const COMPLETED: str = "{\"task\":\"choose-days\",\"occupancy\":\"review-1\",\"merged\":\"0123456789abcdef0123456789abcdef01234567\"}"
+
+priv fn answered(request: http.TestReq) -> (u32, str) needs { http.Exchange } {
+    let found = http.call_exchange(request)
+    let body = std.bytes.to_str(found.body.view_of()) ?? ""
+    (found.status.to_u32(), body.clone())
+}
+
+priv fn claimed_by(session: str, id: str) -> (u32, str) needs { http.Exchange } {
+    answered(posted("/api/factory/claim", "{\"session\":\"$session\",\"environment\":\"local\",\"run\":\"run-$id\",\"occupancy\":\"$id\"}"))
+}
+
+priv fn holding_of(session: str, id: str) -> WireHolding needs { http.Exchange } fails { std.json.Bad } {
+    let (status, body) = claimed_by(session, id)
+    assert status == 200
+    let found = std.json.decode<WireClaimed>(body)?
+    let holding = WireHolding {
+        task: "",
+        name: "",
+        description: "",
+        role: "",
+        occupancy: WireClaimedOccupancy { id: "", expires_at: 0 },
+        repository: "",
+        branch: "",
+        pull_request: "",
+        verification: "",
+        head: "",
+        returned_reason: "",
+        failed_reason: "",
+        setback: "",
+        basis: [],
+    }
+    assert found.holding.is_some()
+    if found.holding is .Some(held) { holding = held.clone() }
+    holding
+}
+
+priv fn recorded_result(path: str, body: str) -> WireRun needs { http.Exchange } fails { std.json.Bad } {
+    let (status, found) = answered(posted(path, body))
+    assert status == 200
+    std.json.decode<WireRunReply>(found)?.run.clone()
+}
+
+priv fn check_run_to_completion() needs { http.Exchange } fails { std.json.Bad } {
+    let (forbidden, _) = answered(posted("/api/factory/settings", LINK_TASK))
+    assert forbidden == 403
+    let execution = holding_of("executor", "exec-1")?
+    assert execution.role == "execute"
+    assert execution.name == "分館へ本を運ぶ曜日を決める"
+    assert execution.description == "分館の開館日に合わせる"
+    assert execution.occupancy.id == "exec-1"
+    assert holding_of("executor", "exec-2")?.occupancy.id == "exec-1"
+    let (nothing, none) = claimed_by("another", "exec-3")
+    assert nothing == 200
+    assert none == "{\"holding\":null}"
+    let submitted = recorded_result("/api/factory/submit", SUBMITTED)?
+    assert submitted.state == "awaiting-review"
+    assert submitted.occupancy.is_none()
+    let (refused, reason) = claimed_by("executor", "self-1")
+    assert refused == 422
+    assert reason.contains("\"code\":\"refused\"")
+    assert reason.contains("タスクを実行したセッションは検収できません")
+    let review = holding_of("reviewer", "review-1")?
+    assert review.role == "review"
+    assert review.verification == "曜日の案を確認した"
+    assert recorded_result("/api/factory/accept", ACCEPTED)?.state == "merging"
+    assert recorded_result("/api/factory/extend", EXTENDED)?.state == "merging"
+    assert recorded_result("/api/factory/complete", COMPLETED)?.state == "done"
+    let (_, plan) = answered(fetched("/api/plan"))
+    assert plan.contains("\"id\":\"choose-days\",\"name\":\"分館へ本を運ぶ曜日を決める\",\"status\":\"done\"")
+}
+
+priv fn check_removed_task(root: str) needs { http.Exchange, std.sys.Fs } fails { std.json.Bad, std.sys.IoError } {
+    let _ = holding_of("executor", "exec-1")?
+    std.sys.write_text("$root/plan.maat", "plan\n")?
+    let (status, body) = answered(fetched("/api/factory/runs"))
+    assert status == 200
+    let found = std.json.decode<WireRuns>(body)?
+    assert found.runs.len() == 1
+    assert found.runs[0].task == "choose-days"
+    assert !found.runs[0].planned
+    assert found.runs[0].name == ""
+}
+
+test "a run goes from claim to completion over HTTP, claimed and recorded by a service" {
+    provide { std.sys.Host } {
+        let temp = std.r#test.TempDir.with_prefix("maat-web-factory")?
+        let root = temp.path()
+        defer std.r#test.TempDir.close_quiet(move temp)
+        seed(root, LIBRARY_DECISIONS, LIBRARY_RDRA)?
+        std.sys.write_text("$root/plan.maat", SHELVING)?
+        provide { maat.storage.Directory(root) } {
+            provide { maat.storage.SystemTime, maat.storage.RandomIds, maat.storage.TurnLog(root), maat.storage.ShortPause } {
+                provide {
+                    maat.app.AgentDesk.Live,
+                    maat.app.HostedAgent.None(.Disabled),
+                    maat.app.HostedTurns.Live,
+                    LiveChatDesk,
+                    Outbox,
+                    HubFeed,
+                    MaatExchange(site_of(false))
+                } {
+                    assert status_of(posted("/api/factory/settings", LINK_TASK)) == 200
+                }
+                provide {
+                    maat.app.AgentDesk.Live,
+                    maat.app.HostedAgent.None(.Disabled),
+                    maat.app.HostedTurns.Live,
+                    LiveChatDesk,
+                    Outbox,
+                    HubFeed,
+                    MaatExchange(site_of(false).serving(.Service))
+                } {
+                    check_run_to_completion()?
+                }
+            }
+        }
+    }
+}
+
+test "the runs keep the run of a task removed from the plan" {
+    provide { std.sys.Host } {
+        let temp = std.r#test.TempDir.with_prefix("maat-web-factory-removed")?
+        let root = temp.path()
+        defer std.r#test.TempDir.close_quiet(move temp)
+        seed(root, LIBRARY_DECISIONS, LIBRARY_RDRA)?
+        std.sys.write_text("$root/plan.maat", SHELVING)?
+        provide { maat.storage.Directory(root) } {
+            provide { maat.storage.SystemTime, maat.storage.RandomIds, maat.storage.TurnLog(root), maat.storage.ShortPause } {
+                provide {
+                    maat.app.AgentDesk.Live,
+                    maat.app.HostedAgent.None(.Disabled),
+                    maat.app.HostedTurns.Live,
+                    LiveChatDesk,
+                    Outbox,
+                    HubFeed,
+                    MaatExchange(site_of(false))
+                } {
+                    assert status_of(posted("/api/factory/settings", LINK_TASK)) == 200
+                    check_removed_task(root)?
+                }
+            }
+        }
+    }
+}
