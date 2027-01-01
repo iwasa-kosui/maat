@@ -1,0 +1,236 @@
+namespace maat.spec.factory
+
+priv fn completed() -> World fails {
+    maat.core.BlankText,
+    maat.dsl.lexer.SyntaxError,
+    maat.dsl.assembler.PlanRejection,
+    maat.dsl.assembler.Rejection,
+    maat.factory.InvalidValue,
+    maat.factory.Refusal,
+    maat.plan.InvalidDate,
+    maat.plan.InvalidPlanId,
+    maat.plan.PlanViolation,
+} {
+    let passed = accepted()?
+    let settled = passed.ledger.clone().complete(passed.plan.clone(), task("extend-api")?, occupancy("review-1")?, today()?, minutes(4))?
+    World { ledger: settled.ledger.clone(), plan: settled.plan.clone() }
+}
+
+priv fn stopped_run() -> World fails {
+    maat.dsl.lexer.SyntaxError,
+    maat.dsl.assembler.PlanRejection,
+    maat.dsl.assembler.Rejection,
+    maat.factory.InvalidValue,
+    maat.factory.Refusal,
+    maat.plan.InvalidDate,
+    maat.plan.InvalidPlanId,
+    maat.plan.PlanViolation,
+} {
+    let world = running()?
+    World { ledger: world.ledger.clone().stop(task("extend-api")?, minutes(1))?, plan: world.plan.clone() }
+}
+
+priv fn revised(world: World, to: maat.plan.Progress, editor: maat.factory.Editor, at: maat.core.Timestamp) -> World fails {
+    maat.factory.Refusal,
+    maat.plan.InvalidPlanId,
+    maat.plan.PlanViolation,
+} {
+    let settled = world.ledger.clone().revise_task(world.plan.clone(), task("extend-api")?, to.clone(), editor, at)?
+    World { ledger: settled.ledger.clone(), plan: settled.plan.clone() }
+}
+
+priv fn moved(plan: maat.plan.Plan, to: maat.plan.Progress) -> maat.plan.Plan fails {
+    maat.plan.InvalidPlanId,
+    maat.plan.PlanViolation,
+} {
+    plan.clone().advance_task(task("extend-api")?, to.clone())?
+}
+
+priv fn every_status() -> Vec<maat.plan.Plan> fails {
+    maat.core.BlankText,
+    maat.dsl.lexer.SyntaxError,
+    maat.dsl.assembler.PlanRejection,
+    maat.plan.InvalidDate,
+    maat.plan.InvalidPlanId,
+    maat.plan.PlanViolation,
+} {
+    let before = fresh()?.plan.clone()
+    [
+        before.clone(),
+        moved(before, .InProgress)?,
+        moved(before, .Done(date("2026-12-01")?))?,
+        moved(before, .Cancelled(prose("不要")?))?,
+    ]
+}
+
+priv fn progress(plan: maat.plan.Plan) -> maat.plan.Progress fails { maat.plan.InvalidPlanId, NotFound } {
+    let .Some(found) = plan.task(task("extend-api")?) else { fail NotFound {} }
+    found.progress()
+}
+
+priv fn without_extend() -> maat.plan.Plan fails { maat.dsl.lexer.SyntaxError, maat.dsl.assembler.PlanRejection } {
+    plan_of("plan\ntask notify \"延長の結果を会員に案内する\"\n")?
+}
+
+priv fn sprinted(state: str) -> maat.plan.Plan fails { maat.dsl.lexer.SyntaxError, maat.dsl.assembler.PlanRejection } {
+    plan_of("plan\nsprint old \"0\" completed 2027-01-01 {\n  start 2026-12-21\n  end 2027-01-01\n}\ntask extend-api \"延長の処理を追加する\" $state {\n  sprint old\n}\n")?
+}
+
+test "the recorded state of an unfinished run wins over any restored plan" {
+    for world in [running()?, waiting()?, stopped_run()?] {
+        for restored in every_status()? {
+            let settled = reconciled(world, restored, minutes(5))?
+            assert progress(settled.plan)? == .InProgress
+            assert latest(settled, "extend-api")? == latest(world, "extend-api")?
+        }
+    }
+}
+
+test "a reclaimed task goes back to not started over any restored plan" {
+    let lost = reclaimed(running()?, minutes(10))?
+    for restored in every_status()? {
+        assert progress(reconciled(lost, restored, minutes(11))?.plan)? == .NotStarted
+    }
+}
+
+test "a completed task stays done over any restored plan" {
+    let done = completed()?
+    for restored in every_status()? {
+        assert progress(reconciled(done, restored, minutes(5))?.plan)? == .Done(today()?)
+    }
+}
+
+test "a completed task a person put back stays put back after an undo" {
+    let done = completed()?
+    let reopened = revised(done, .InProgress, .User, minutes(5))?
+    for restored in every_status()? {
+        assert progress(reconciled(reopened, restored, minutes(6))?.plan)? == .InProgress
+    }
+    let waiting_again = revised(reopened, .NotStarted, .User, minutes(7))?
+    for restored in [done.plan.clone(), reopened.plan.clone(), fresh()?.plan.clone()] {
+        assert progress(reconciled(waiting_again, restored, minutes(8))?.plan)? == .NotStarted
+    }
+}
+
+test "undoing the operation that put a completed task back keeps it put back" {
+    let done = completed()?
+    let reopened = revised(done, .InProgress, .User, minutes(5))?
+    let undone = reconciled(reopened, done.plan, minutes(6))?
+    assert progress(undone.plan)? == .InProgress
+}
+
+test "a task an agent reopened and a person put back stays not started after an undo" {
+    let done = completed()?
+    let reopened = revised(done, .InProgress, .Agent, minutes(5))?
+    let put_back = revised(reopened, .NotStarted, .User, minutes(6))?
+    for restored in [done.plan.clone(), reopened.plan.clone()] {
+        assert progress(reconciled(put_back, restored, minutes(7))?.plan)? == .NotStarted
+    }
+}
+
+test "a task put in progress by hand stays in progress after an undo" {
+    let lost = reclaimed(running()?, minutes(10))?
+    let manual = revised(lost, .InProgress, .User, minutes(11))?
+    assert progress(reconciled(manual, lost.plan, minutes(12))?.plan)? == .InProgress
+    let suspended = revised(manual, .NotStarted, .User, minutes(12))?
+    let again = reclaimed(claimed(suspended, "extend-api", "exec-2", "second", minutes(13))?, minutes(23))?
+    assert progress(reconciled(again, manual.plan, minutes(24))?.plan)? == .NotStarted
+}
+
+test "a claim is refused while the recorded state is not not-started, whatever the plan says" {
+    let done = completed()?
+    let stale = World { ledger: done.ledger.clone(), plan: fresh()?.plan.clone() }
+    let refused = try {
+        let _ = claimed(stale, "extend-api", "exec-2", "second", minutes(5))?
+        false
+    } catch { maat.factory.Refusal.NotReady => true, _ => ? }
+    assert refused
+}
+
+test "rewriting a finished state keeps the sprint of the task" {
+    let done = completed()?
+    for restored in [sprinted("done 2026-12-28")?, sprinted("cancelled \"不要\"")?] {
+        let settled = reconciled(done, restored, minutes(5))?
+        let .Some(found) = settled.plan.task(task("extend-api")?) else { assert false; continue }
+        assert found.progress() == .Done(today()?)
+        assert found.content().sprint == .Some(maat.plan.SprintId.parse("old")?)
+    }
+}
+
+test "a task removed from the plan ends its unfinished run and comes back not started" {
+    let removed = without_extend()?
+    for world in [running()?, waiting()?, reviewing()?, stopped_run()?] {
+        let gone = reconciled(world, removed, minutes(5))?
+        assert latest(gone, "extend-api")? is .Ended(_)
+        assert gone.plan == removed
+        let returned_plan = reconciled(gone, world.plan, minutes(6))?
+        assert progress(returned_plan.plan)? == .NotStarted
+    }
+    let working = reconciled(running()?, removed, minutes(5))?
+    assert latest(working, "extend-api")?.history()[0].outcome() == .Removed
+}
+
+test "a task without an unfinished run keeps its recorded state while it is not in the plan" {
+    let working = running()?
+    let dropped = working.ledger.clone().cancel_by_user(working.plan.clone(), task("extend-api")?, prose("窓口で対応します")?, minutes(1))?
+    let cancelled = World { ledger: dropped.ledger.clone(), plan: dropped.plan.clone() }
+    let lost = reclaimed(running()?, minutes(10))?
+    let manual = revised(lost, .InProgress, .User, minutes(11))?
+    let states: Vec<maat.plan.Progress> = [
+        .Done(today()?),
+        .Cancelled(prose("窓口で対応します")?),
+        .NotStarted,
+        .InProgress,
+    ]
+    let worlds = [completed()?, cancelled, lost, manual]
+    for index in 0..worlds.len() {
+        let gone = reconciled(worlds[index], without_extend()?, minutes(20))?
+        let .Some(found) = gone.ledger.task_runs(task("extend-api")?) else { assert false; continue }
+        assert found.progress() == states[index]
+        for restored in every_status()? {
+            assert progress(reconciled(gone, restored, minutes(21))?.plan)? == states[index]
+        }
+    }
+}
+
+test "tasks without a run are left as restored" {
+    let restored = moved(fresh()?.plan.clone(), .InProgress)?
+    let settled = reconciled(fresh()?, restored, minutes(1))?
+    assert settled.plan == restored
+}
+
+test "a task added under the id of a recorded task inherits nothing" {
+    let sent = returned(reviewing()?, "extend-api", "review-1", minutes(3))?
+    let ledger = sent.ledger.clone().task_added(task("extend-api")?, minutes(4))
+    let .Some(found) = ledger.task_runs(task("extend-api")?) else { assert false; return }
+    assert found.runs().is_empty()
+    assert found.archived().len() == 1
+    assert found.archived()[0] is .Ended(_)
+    assert found.attempts().to_u64() == 0
+    assert found.progress() == .NotStarted
+    assert found.work().is_none()
+    assert ledger.reasons(task("extend-api")?) == maat.factory.Reasons.none()
+    assert ledger.review_setback(task("extend-api")?).is_none()
+    let added = World { ledger, plan: fresh()?.plan.clone() }
+    let untouched = moved(added.plan, .InProgress)?
+    assert reconciled(added, untouched, minutes(5))?.plan == untouched
+    let started = added.ledger.clone().claim_new(
+        added.plan.clone(), decisions()?, settings()?, task("extend-api")?, run_id("run-2")?, claimant("exec-2", "second")?, today()?, minutes(5),
+    )?
+    assert started.handover.work.is_none()
+    assert started.handover.feedback == maat.factory.Reasons.none()
+    let claimed_again = World { ledger: started.ledger.clone(), plan: started.plan.clone() }
+    let submitted_again = submitted(claimed_again, "extend-api", "exec-2", minutes(6))?
+    let by_old = reviewed(submitted_again, "extend-api", "review-2", "executor", minutes(7))?
+    assert latest(by_old, "extend-api")? is .Reviewing(_)
+}
+
+test "finishing a task that has no unfinished run clears its attempts and reasons" {
+    let failed = broken(running()?, "exec-1", "起動に失敗しました", minutes(1))?
+    for to in [maat.plan.Progress.Done(today()?), .Cancelled(prose("窓口で対応します")?)] {
+        let finished = revised(failed, to, .User, minutes(2))?
+        assert attempts(finished, "extend-api")? == 0
+        assert finished.ledger.reasons(task("extend-api")?) == maat.factory.Reasons.none()
+        assert latest(finished, "extend-api")?.history()[0].outcome() == .Failed(prose("起動に失敗しました")?)
+    }
+}

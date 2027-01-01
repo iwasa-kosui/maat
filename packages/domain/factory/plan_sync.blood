@@ -1,35 +1,57 @@
 namespace maat.factory
 
-priv fn put_in_progress(move plan: maat.plan.Plan, task: maat.plan.TaskId) -> maat.plan.Plan fails { maat.plan.PlanViolation } {
-    let .Some(found) = plan.task(task) else { return plan }
-    match found.status() {
-        .InProgress => plan,
-        .NotStarted | .Done => plan.advance_task(task, .InProgress)?,
-        .Cancelled => {
-            let revived = plan.advance_task(task, .NotStarted)?
-            revived.advance_task(task, .InProgress)?
-        },
-    }
+priv fn settled(move ledger: Ledger, move plan: maat.plan.Plan, task: maat.plan.TaskId) -> Settled fails { maat.plan.PlanViolation } {
+    let .Some(found) = ledger.task_runs(task) else { return Settled { ledger, plan } }
+    let next = synced(move plan, task, found.progress().to_owned())?
+    Settled { ledger, plan: next }
 }
 
-priv fn put_back(move plan: maat.plan.Plan, task: maat.plan.TaskId) -> maat.plan.Plan fails { maat.plan.PlanViolation } {
-    let .Some(found) = plan.task(task) else { return plan }
-    if found.status() != .InProgress { return plan }
-    plan.advance_task(task, .NotStarted)?
-}
-
-priv fn put_done(
+priv fn synced(
     move plan: maat.plan.Plan,
     task: maat.plan.TaskId,
-    move on: maat.plan.Date,
+    move to: maat.plan.Progress,
 ) -> maat.plan.Plan fails { maat.plan.PlanViolation } {
     let .Some(found) = plan.task(task) else { return plan }
+    if found.progress() == to { return plan }
     match found.status() {
-        .Done => plan,
-        .NotStarted | .InProgress => plan.advance_task(task, .Done(on))?,
-        .Cancelled => {
-            let revived = plan.advance_task(task, .NotStarted)?
-            revived.advance_task(task, .Done(on))?
+        .NotStarted | .InProgress => plan.advance_task(task, move to)?,
+        .Done => match to {
+            .InProgress => plan.advance_task(task, .InProgress)?,
+            .NotStarted => {
+                let reopened = plan.advance_task(task, .InProgress)?
+                reopened.advance_task(task, .NotStarted)?
+            },
+            .Done(_) | .Cancelled(_) => rewritten(move plan, task, move to)?,
+        },
+        .Cancelled => match to {
+            .NotStarted => plan.advance_task(task, .NotStarted)?,
+            .InProgress => {
+                let revived = plan.advance_task(task, .NotStarted)?
+                revived.advance_task(task, .InProgress)?
+            },
+            .Done(_) | .Cancelled(_) => rewritten(move plan, task, move to)?,
         },
     }
+}
+
+priv fn rewritten(
+    move plan: maat.plan.Plan,
+    task: maat.plan.TaskId,
+    move to: maat.plan.Progress,
+) -> maat.plan.Plan fails { maat.plan.PlanViolation } {
+    let tasks: Vec<maat.plan.Task> = []
+    for found in plan.tasks() {
+        if found.content().id == task {
+            tasks.push(maat.plan.Task.restore(found.content().to_owned(), to.clone())?)
+        } else {
+            tasks.push(found.clone())
+        }
+    }
+    maat.plan.Plan.restore(
+        plan.themes().to_owned(),
+        plan.epics().to_owned(),
+        plan.milestones().to_owned(),
+        tasks,
+        plan.sprints().to_owned(),
+    )?
 }

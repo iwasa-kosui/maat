@@ -3,9 +3,15 @@ namespace maat.factory
 @derive(std.Eq, std.Show)
 pub struct Handover {
     pub repository: RepositoryUrl
-    pub branch: Option<BranchName>
-    pub pull_request: Option<PullRequestUrl>
+    pub work: Option<Work>
     pub feedback: Reasons
+}
+
+@derive(std.Eq, std.Show)
+pub struct ReviewHandover {
+    pub repository: RepositoryUrl
+    pub work: Option<Work>
+    pub setback: Option<maat.core.Prose>
 }
 
 @derive(std.Eq, std.Show)
@@ -19,6 +25,12 @@ pub struct Started {
 pub struct Assigned {
     pub ledger: Ledger
     pub handover: Handover
+}
+
+@derive(std.Eq, std.Show)
+pub struct ReviewAssigned {
+    pub ledger: Ledger
+    pub handover: ReviewHandover
 }
 
 @derive(std.Eq, std.Show)
@@ -41,13 +53,10 @@ pub fn Ledger.claim_new(
 ) -> Started fails { Refusal, maat.plan.PlanViolation } {
     let repository = startable(ledger, plan, decisions, settings, task, today)?
     require_capacity(ledger, settings)?
-    let handover = handover_of(ledger, task, move repository, ledger.reasons(task))
+    let handover = Handover { repository, work: work_of(ledger, task), feedback: ledger.reasons(task) }
     let running = Running.claim(move run, task.clone(), move claimant, at)
-    Started {
-        ledger: with_started_run(move ledger, task.clone(), .Running(running)),
-        plan: plan.advance_task(task, .InProgress)?,
-        handover,
-    }
+    let started = settled(with_started_run(move ledger, task.clone(), .Running(running)), move plan, task)?
+    Started { ledger: started.ledger.clone(), plan: started.plan.clone(), handover }
 }
 
 pub fn Ledger.claim_rerun(
@@ -62,7 +71,7 @@ pub fn Ledger.claim_rerun(
     let .AwaitingRerun(state) = run else { fail Refusal.NotAwaitingRerun }
     let repository = repository_of(plan, settings, task)?
     require_capacity(ledger, settings)?
-    let handover = handover_of(ledger, task, move repository, ledger.reasons(task))
+    let handover = Handover { repository, work: work_of(ledger, task), feedback: ledger.reasons(task) }
     let running = state.clone().rerun(move claimant, at)
     Assigned { ledger: with_run(move ledger, task, .Running(running)), handover }
 }
@@ -74,15 +83,15 @@ pub fn Ledger.claim_review(
     task: maat.plan.TaskId,
     move claimant: Claimant,
     at: maat.core.Timestamp,
-) -> Assigned fails { Refusal } {
+) -> ReviewAssigned fails { Refusal } {
     let .Some(run) = ledger.latest(task) else { fail Refusal.NotAwaitingReview }
     let .AwaitingReview(state) = run else { fail Refusal.NotAwaitingReview }
     let .Some(found) = ledger.task_runs(task) else { fail Refusal.NotAwaitingReview }
     let reviewing = state.clone().review(move claimant, found.runs().to_owned(), at)?
     let repository = repository_of(plan, settings, task)?
     require_capacity(ledger, settings)?
-    let handover = handover_of(ledger, task, move repository, Reasons.none())
-    Assigned { ledger: with_run(move ledger, task, .Reviewing(reviewing)), handover }
+    let handover = ReviewHandover { repository, work: work_of(ledger, task), setback: ledger.review_setback(task) }
+    ReviewAssigned { ledger: with_run(move ledger, task, .Reviewing(reviewing)), handover }
 }
 
 pub fn Ledger.next_assignment(
@@ -122,6 +131,9 @@ priv fn startable(
     today: maat.plan.Date,
 ) -> RepositoryUrl fails { Refusal } {
     if open_of(ledger, task).is_some() { fail Refusal.RunOpen }
+    if ledger.task_runs(task) is .Some(found) && !found.runs().is_empty() && found.progress().status() != .NotStarted {
+        fail Refusal.NotReady
+    }
     if !plan.ready_by_urgency(decisions).contains(task) { fail Refusal.NotReady }
     if plan.task(task) is .Some(found) && found.content().start is .Some(start) && start > today {
         fail Refusal.BeforeStartDate
@@ -139,15 +151,7 @@ priv fn require_capacity(ledger: Ledger, settings: Settings) fails { Refusal } {
     if occupied_count(ledger) >= settings.limit().to_u64() { fail Refusal.ParallelLimitReached }
 }
 
-priv fn handover_of(
-    ledger: Ledger,
-    task: maat.plan.TaskId,
-    move repository: RepositoryUrl,
-    move feedback: Reasons,
-) -> Handover {
-    let handover = Handover { repository, branch: .None, pull_request: .None, feedback }
-    let .Some(found) = ledger.task_runs(task) else { return handover }
-    handover.branch = found.branch().to_owned()
-    handover.pull_request = found.pull_request().to_owned()
-    handover
+priv fn work_of(ledger: Ledger, task: maat.plan.TaskId) -> Option<Work> {
+    let .Some(found) = ledger.task_runs(task) else { return .None }
+    found.work().to_owned()
 }
