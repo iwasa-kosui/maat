@@ -62,7 +62,7 @@ export const status: (typeof decisions)["extension-scope"]["status"] = "decided"
 - `RequirementId`・`QuestionId`・`DecisionId`
 - `CriterionId`・`OptionId`・`AssumptionId`・`EvidenceId`
 
-要求の型は、要求元の要素を `sources` に、出典を `citations` に持ちます。出典は文書名を持ち、指定した場合は節と URL も持ちます。`goal` を書いた要求の型は、上位の目的の識別子を `goal` に持ちます。content mapper は、要求の説明を公開しません。
+要求の型は、要求元の要素を `sources` に持ちます。`source` を書いた要求の型は、出典を `citations` に持ちます。出典は文書名を持ち、指定した場合は節と URL も持ちます。`goal` を書いた要求の型は、上位の目的の識別子を `goal` に持ちます。content mapper は、要求の説明を公開しません。
 
 ```ts
 import type { requirements } from "./library.maat";
