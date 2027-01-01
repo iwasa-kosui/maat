@@ -163,7 +163,7 @@ describe("factory の記録と一覧", () => {
       [
         "タスク\t名称\t状態\t理由\t詳細\t回数\t役割\tセッション\t期限",
         `${TASK}\t分館へ予約の本を運ぶ曜日を決める[31m\t実行中\t-\t-\t0\t実行者\texec-1\t2027-01-02T03:10:00.000Z`,
-        `${TASK}\t分館へ予約の本を運ぶ曜日を決める[31m\t人の対応待ち\tmerge の失敗\tブランチ保護 で拒否されました\t0\t-\t-\t-`,
+        `${TASK}\t分館へ予約の本を運ぶ曜日を決める[31m\t要対応\tmerge の失敗\tブランチ保護 で拒否されました\t0\t-\t-\t-`,
         "",
       ].join("\n"),
     );
@@ -182,14 +182,23 @@ describe("factory の記録と一覧", () => {
     ]);
   });
 
-  it("need-person は理由を送り、人の対応待ちの理由を表示する", async () => {
+  it("need-person は理由を送り、要対応の理由を表示する", async () => {
     answer(200, { run: execution("human-waiting", null, "permission-required", "依存の追加の許可") });
     const asked = await factory(["need-person", "library", TASK, "--occupancy", OCCUPANCY, "--reason", "依存の追加の許可"]);
     assert.equal(asked.code, 0, asked.stderr);
-    assert.equal(asked.stdout, "状態: 人の対応待ち\n理由: 許可されていない操作が必要\n詳細: 依存の追加の許可\n");
+    assert.equal(asked.stdout, "状態: 要対応\n理由: 許可されていない操作が必要\n詳細: 依存の追加の許可\n");
     assert.deepEqual(sent(), [
       { path: "/p/library/api/factory/need-person", body: { task: TASK, occupancy: OCCUPANCY, reason: "依存の追加の許可" } },
     ]);
+  });
+
+  it("reason のない応答は、理由の文がないものとして読む", async () => {
+    const run = execution("human-waiting", null, "merge-failed");
+    Reflect.deleteProperty(run, "reason");
+    answer(200, { run });
+    const stopped = await factory(["stop", "library", TASK]);
+    assert.equal(stopped.code, 0, stopped.stderr);
+    assert.equal(stopped.stdout, "状態: 要対応\n理由: merge の失敗\n");
   });
 
   it("stop と cancel と exclude はタスクを指定して送る", async () => {
@@ -206,13 +215,13 @@ describe("factory の記録と一覧", () => {
     ]);
   });
 
-  it("stop-all と lift-halt は全体の停止の状態を表示する", async () => {
+  it("stop-all と lift-halt は全体停止の状態を表示する", async () => {
     answer(200, { halted: true });
     const halted = await factory(["stop-all", "library"]);
-    assert.equal(halted.stdout, "全体の停止中です。新しい割り当てはありません\n", halted.stderr);
+    assert.equal(halted.stdout, "全体停止中です。新規の割り当てを停止しています\n", halted.stderr);
     answer(200, { halted: false });
     const lifted = await factory(["lift-halt", "library"]);
-    assert.equal(lifted.stdout, "全体の停止を解除しました\n", lifted.stderr);
+    assert.equal(lifted.stdout, "全体停止を解除しました\n", lifted.stderr);
     assert.deepEqual(sent(), [
       { path: "/p/library/api/factory/stop-all", body: {} },
       { path: "/p/library/api/factory/lift-halt", body: {} },
