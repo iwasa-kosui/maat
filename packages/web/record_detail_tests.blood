@@ -1,0 +1,86 @@
+namespace maat.web
+
+priv const LOAN_DETAIL: str = r#"{"kind":"element","id":"loan","type":"information","typeLabel":"情報","name":"貸出","description":null,"attributes":["貸出日","返却期限","延長した回数"],"questions":[{"id":"reservation-extension","title":"予約が入っている本の延長を認めるか","status":"considering"},{"id":"reading-history","title":"借りた本の履歴を読書記録として残すか","status":"withdrawn"}],"related":[{"type":"information","label":"情報","items":[{"id":"material","name":"資料","missing":false}]},{"type":"state-model","label":"状態モデル","items":[{"id":"loan-status","name":"貸出の状態","missing":false}]},{"type":"activity","label":"アクティビティ","items":[{"id":"update-due-date","name":"返却期限を2週間延ばす","missing":false}]},{"type":"usecase","label":"ユースケース","items":[{"id":"extend-loan","name":"貸出を延長する","missing":false},{"id":"lend-book","name":"本を貸し出す","missing":false},{"id":"return-book","name":"返却を受け付ける","missing":false},{"id":"remind-overdue","name":"返却の遅れを督促する","missing":false}]},{"type":"context","label":"コンテキスト","items":[{"id":"circulation","name":"貸出と予約","missing":false}]}],"requirements":[],"constraints":[],"tasks":[{"id":"list-migration-items","title":"移行する会員と蔵書のデータ項目を洗い出す","status":"done"},{"id":"build-migration","title":"データの移行プログラムを作る","status":"in-progress"},{"id":"rehearse-migration","title":"休館日に移行の予行演習をする","status":"not-started"},{"id":"switch-over","title":"蔵書点検の休館中に本番のデータを移行する","status":"not-started"},{"id":"prototype-reading-record","title":"読書記録の画面を試作する","status":"cancelled"}]}"#
+
+priv const ACTIVITY_DETAIL: str = r#"{"kind":"element","id":"request-extension","type":"activity","typeLabel":"アクティビティ","name":"延長を申し出る","description":null,"attributes":[],"questions":[],"related":[{"type":"actor","label":"アクター","items":[{"id":"member","name":"会員","missing":false}]},{"type":"usecase","label":"ユースケース","items":[{"id":"extend-loan","name":"貸出を延長する","missing":false}]},{"type":"screen","label":"画面","items":[{"id":"my-page","name":"会員のマイページ","missing":false}]},{"type":"activity","label":"アクティビティ","items":[{"id":"check-holds","name":"次の予約があるかを確かめる","missing":false},{"id":"explain-refusal","name":"延長できないことを伝える","missing":false}]},{"type":"buc","label":"BUC","items":[{"id":"extension-flow","name":"貸出を延長する","missing":false}]}],"requirements":[],"constraints":[],"tasks":[]}"#
+
+priv const REQUIREMENT_DETAIL: str = r#"{"kind":"requirement","id":"extend-without-visit","type":"requirement","typeLabel":"要求","name":"会員は、来館せずに貸出を延長したい","description":null,"attributes":[],"questions":[{"id":"reservation-extension","title":"予約が入っている本の延長を認めるか","status":"considering"}],"related":[{"type":"actor","label":"アクター","items":[{"id":"member","name":"会員","missing":false}]}],"requirements":[],"constraints":[],"tasks":[{"id":"count-refusals","title":"延長を断った件数を窓口の記録から数える","status":"done"},{"id":"simulate-extension","title":"延長の3案を過去の予約記録で試算する","status":"in-progress"}]}"#
+
+priv const CONSTRAINT_DETAIL: str = r#"{"kind":"constraint","id":"borrowed-titles-hidden","type":"constraint","typeLabel":"制約","name":"会員が借りる本の書名を、他の利用者に見える形で示さない","description":"法令「架空の市の図書館条例 第7条」による禁止の制約（確認済み）","attributes":[],"questions":[{"id":"pickup-locker","title":"開館時間の外に受け取れる予約ロッカーを置くか","status":"decided"}],"related":[{"type":"variation","label":"バリエーション","items":[{"id":"pickup-place","name":"受け取り場所","missing":false}]}],"requirements":[],"constraints":[],"tasks":[]}"#
+
+priv fn detail_text(workspace: maat.workspace.Workspace, query: str) -> str fails { Refusal } {
+    std.json.encode(wire_detail(workspace, detail_reference(query)?)?)
+}
+
+priv fn refused_status(workspace: maat.workspace.Workspace, query: str) -> u16 {
+    let found = try detail_text(workspace, query)
+    match found {
+        .Ok(_) => 200,
+        .Err(refused) => refused.status,
+    }
+}
+
+test "the detail of the library example shows data, an activity, a requirement and a constraint" {
+    provide { std.sys.Host } {
+        let workspace = library()?
+        assert detail_text(workspace, "kind=element&id=loan")? == LOAN_DETAIL
+        assert detail_text(workspace, "kind=element&id=request-extension")? == ACTIVITY_DETAIL
+        assert detail_text(workspace, "kind=requirement&id=extend-without-visit")? == REQUIREMENT_DETAIL
+        assert detail_text(workspace, "kind=constraint&id=borrowed-titles-hidden")? == CONSTRAINT_DETAIL
+    }
+}
+
+test "the detail query is refused when it is incomplete or unknown, and the last repeated value wins" {
+    provide { std.sys.Host } {
+        let workspace = library()?
+        for query in [
+            "", "id=loan", "kind=element", "kind=element&id=", "kind=question&id=reservation-extension",
+            "kind=element&id=Loan", "kind=element&id=loan&extra=1", "kind=element&id",
+        ] {
+            assert refused_status(workspace, query) == 400
+        }
+        for query in ["kind=element&id=nobody", "kind=requirement&id=loan", "kind=constraint&id=loan"] {
+            assert refused_status(workspace, query) == 404
+        }
+        assert detail_text(workspace, "kind=constraint&id=nobody&kind=element&id=loan")? == LOAN_DETAIL
+    }
+}
+
+priv fn check_detail() needs { http.Exchange } {
+    let found = http.call_exchange(fetched("/api/info/detail?kind=element&id=loan"))
+    assert found.status.to_u32() == 200
+    assert (std.bytes.to_str(found.body.view_of()) ?? "") == LOAN_DETAIL
+    let missing = http.call_exchange(fetched("/api/info/detail?kind=element&id=nobody"))
+    assert missing.status.to_u32() == 404
+    assert (std.bytes.to_str(missing.body.view_of()) ?? "") == r#"{"error":"該当する内容がありません","code":"not-found"}"#
+    let refused = http.call_exchange(fetched("/api/info/detail?kind=element"))
+    assert refused.status.to_u32() == 400
+    assert (std.bytes.to_str(refused.body.view_of()) ?? "") == r#"{"error":"詳細の指定が正しくありません","code":"invalid-detail"}"#
+    assert status_of(fetched("/api/info/detail")) == 400
+}
+
+test "a service reads the detail of a record" {
+    provide { std.sys.Host } {
+        let temp = std.r#test.TempDir.with_prefix("maat-web-detail")?
+        let root = temp.path()
+        defer std.r#test.TempDir.close_quiet(move temp)
+        for name in ["decisions.maat", "rdra.maat", "plan.maat", "figures.maat"] {
+            std.sys.write_text("$root/$name", std.sys.Fs.read_text("examples/library/$name")?)?
+        }
+        provide { maat.storage.Directory(root) } {
+            provide { maat.storage.SystemTime, maat.storage.RandomIds, maat.storage.TurnLog(root), maat.storage.ShortPause } {
+                provide {
+                    maat.app.AgentDesk.Live,
+                    maat.app.HostedAgent.None(.Disabled),
+                    maat.app.HostedTurns.Live,
+                    LiveChatDesk,
+                    Outbox,
+                    HubFeed,
+                    MaatExchange(site_of(false).serving(.Service))
+                } {
+                    check_detail()
+                }
+            }
+        }
+    }
+}
