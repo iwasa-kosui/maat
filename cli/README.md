@@ -225,7 +225,7 @@ maatctl factory extend <プロジェクト> <タスクID> --occupancy <占有ID>
 maatctl factory submit <プロジェクト> <タスクID> --occupancy <占有ID> --branch <ブランチ> --pull-request <URL> --verification <検証の内容>
 ```
 
-検収者は、差し戻すか合格を記録します。`--checks` には、CI が成功した場合に `passed`、PR の CI 検査が未実施の場合に `missing` を指定します。
+検収者は、差し戻すか合格を記録します。`--checks` には、CI が成功した場合に `passed`、PR に CI の検査が未設定の場合に `missing` を指定します。
 
 ```sh
 maatctl factory send-back <プロジェクト> <タスクID> --occupancy <占有ID> --reason <理由>

@@ -22,7 +22,7 @@ const CAUSE: Readonly<Record<string, string>> = {
   "attempt-limit": "再試行と差し戻しの回数の上限を超過",
   "basis-undecided": "根拠の論点が未決",
   "merge-failed": "merge の失敗",
-  "checks-missing": "PR の CI 検査が未実施",
+  "checks-missing": "PR に CI の検査が未設定",
   "permission-required": "許可されていない操作が必要",
 };
 const NEXT_ACTIONS: Readonly<Record<string, readonly string[]>> = {
