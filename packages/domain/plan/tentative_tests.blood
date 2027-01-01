@@ -1,0 +1,142 @@
+namespace maat.spec.plan
+
+priv fn limit() -> maat.core.QuestionId fails { maat.core.InvalidId } { maat.core.QuestionId.parse("extension-scope")? }
+
+priv fn chosen(raw: str) -> maat.core.OptionId fails { maat.core.InvalidId } { maat.core.OptionId.parse(raw)? }
+
+priv fn proceeding() -> str {
+    "plan\ntask moving \"窓口の案内を作る\" in-progress {\n  tentative extension-scope reject\n}\ntask finished \"掲示を作る\" done 2027-01-08 {\n  tentative extension-scope reject\n}\ntask dropped \"申込書を作る\" cancelled \"不要\" {\n  tentative extension-scope reject\n}\n"
+}
+
+priv fn adopting_other() -> maat.core.DecisionModel fails { maat.dsl.lexer.SyntaxError, maat.dsl.assembler.Rejection } {
+    maat.spec.model(maat.spec.example().replace("adopt reject", "adopt allow-once"))?
+}
+
+priv fn attended(plan: maat.plan.Plan, decisions: maat.core.DecisionModel) -> Vec<maat.plan.Attention> fails { maat.plan.InvalidDate } {
+    plan.attentions(decisions, date("2027-01-20")?)
+}
+
+priv fn overturned() -> Vec<maat.plan.Attention> fails { maat.plan.InvalidPlanId, maat.core.InvalidId } {
+    [
+        .TentativeOverturned { task: task("moving")?, question: limit()? },
+        .TentativeOverturned { task: task("finished")?, question: limit()? },
+        .DecisionWithoutWork(limit()?),
+    ]
+}
+
+test "a tentative option is read and written unchanged" {
+    for source in [
+        "plan\n\ntask a \"A\" {\n  tentative extension-scope reject\n}\n",
+        "plan\n\ntask a \"A\" {\n  based-on reservation-limit\n  # 仮の判断\n  tentative extension-scope reject\n  tentative pickup-hours yes # 確認待ち\n  due 2027-02-01\n}\n",
+    ] {
+        assert normalized(source)? == source
+    }
+    let plan = load("plan\ntask a \"A\" { tentative extension-scope reject }\n")?
+    let .Some(found) = plan.task(task("a")?) else { assert false; return }
+    let records = found.content().tentative.clone()
+    assert records == [maat.plan.TentativeOption.new(limit()?, chosen("reject")?)]
+    let missing = maat.dsl.lexer.Source.from_str("plan\ntask a \"A\" {\n  tentative extension-scope\n}\n")
+    assert (try maat.dsl.parser.parse_plan(missing)).is_err()
+}
+
+test "a repeated question and an overlap with a basis are refused with their position" {
+    let source = "plan\ntask a \"A\" {\n  tentative extension-scope reject\n  tentative extension-scope allow-once\n}\n"
+    let twice = rejected(source)?
+    assert twice.violation == .Duplicate(.Question(limit()?))
+    assert twice.span.line.to_u64() == 4
+    let tree = maat.dsl.parser.parse_plan(maat.dsl.lexer.Source.from_str(source))?
+    assert maat.dsl.assembler.plan_repeats(tree)[0] == twice.span
+
+    let own = rejected("plan\ntask a \"A\" {\n  based-on extension-scope\n  tentative extension-scope reject\n}\n")?
+    assert own.violation == .TentativeOnBasis { task: task("a")?, question: limit()? }
+    assert own.span.line.to_u64() == 4
+
+    let inherited = rejected("plan\nepic e \"E\" { based-on extension-scope }\ntask a \"A\" {\n  epic e\n  tentative extension-scope reject\n}\n")?
+    assert inherited.violation == .TentativeOnEpicBasis { task: task("a")?, question: limit()? }
+    assert inherited.span.line.to_u64() == 5
+}
+
+test "a tentative option must name a known question and one of its options" {
+    for (source, unknown, line) in [
+        (
+            "plan\ntask a \"A\" {\n  tentative missing reject\n}\n",
+            maat.plan.PlanSubject.Question(maat.core.QuestionId.parse("missing")?),
+            3u64,
+        ),
+        (
+            "plan\ntask a \"A\" {\n  tentative extension-scope ghost\n}\n",
+            maat.plan.PlanSubject.Alternative { question: limit()?, alternative: chosen("ghost")? },
+            3,
+        ),
+    ] {
+        let tree = maat.dsl.parser.parse_plan(maat.dsl.lexer.Source.from_str(source))?
+        let document = maat.dsl.assembler.assemble_plan(tree)?
+        let plan = document.model().to_owned()
+        let outcome = try maat.dsl.assembler.require_known_references(tree, plan, decisions()?)
+        let .Some(found) = outcome.err() else { assert false; continue }
+        assert found.violation == .Unknown(unknown.clone())
+        assert found.span.line.to_u64() == line
+    }
+}
+
+test "a task proceeding on a tentative option stays ready and blocks no question" {
+    let plan = load("plan\ntask a \"A\" { tentative extension-scope reject }\n")?
+    let undecided = maat.spec.model(maat.spec.undecided())?
+    assert plan.ready(undecided) == [task("a")?]
+    assert plan.unfinished_tasks_of_question(limit()?).is_empty()
+    assert plan.tasks_of_question(limit()?).is_empty()
+    assert plan.work_of_question(limit()?, undecided).is_empty()
+    assert attended(plan, undecided)?.is_empty()
+}
+
+test "a tentative option is compared with the decision in four ways" {
+    let option = maat.plan.TentativeOption.new(limit()?, chosen("reject")?)
+    let undecided = maat.spec.model(maat.spec.undecided())?
+    assert option.standing(undecided) == .Pending
+    assert option.standing(decisions()?) == .Confirmed
+    assert option.standing(adopting_other()?) == .Overturned
+    assert option.standing(withdrawn()?) == .Withdrawn
+    assert option.standing(maat.spec.stale(decisions()?)?) == .Pending
+}
+
+test "a different or withdrawn decision draws attention to tasks that are not cancelled" {
+    let plan = load(proceeding())?
+    assert attended(plan, decisions()?)?.is_empty()
+    assert attended(plan, adopting_other()?)? == overturned()?
+    assert attended(plan, withdrawn()?)? == [
+        .TentativeWithdrawn { task: task("moving")?, question: limit()? },
+        .TentativeWithdrawn { task: task("finished")?, question: limit()? },
+    ]
+}
+
+test "a decision under review clears the attention until the question is decided again" {
+    let plan = load(proceeding())?
+    let at = maat.core.Timestamp.from_millis(5)
+    for (before, expected) in [(decisions()?, Vec<maat.plan.Attention>.new()), (adopting_other()?, overturned()?)] {
+        assert attended(plan, before)? == expected
+        let reviewed = maat.spec.stale(before)?
+        assert attended(plan, reviewed)?.is_empty()
+        let (again, _) = reviewed.reaffirm(limit()?, [], at)?
+        assert attended(plan, again)? == expected
+    }
+    let (reopened, _) = maat.spec.stale(decisions()?)?.reopen(limit()?, at)?
+    assert attended(plan, reopened)?.is_empty()
+    let resolution = maat.core.Resolution.new(chosen("allow-once")?, maat.core.Prose.parse("理由")?, maat.core.Prose.parse("代わり")?)
+    let (changed, _) = reopened.decide(limit()?, resolution, at)?
+    assert attended(plan, changed)? == overturned()?
+}
+
+test "only a task confirmed by the decision counts as work for it" {
+    let confirmed = load("plan\ntask a \"A\" { tentative extension-scope reject }\n")?
+    assert confirmed.attentions(decisions()?, date("2027-03-01")?).is_empty()
+    assert [t.content().id.clone() for t in confirmed.work_of_question(limit()?, decisions()?)] == [task("a")?]
+    assert confirmed.question_tally(limit()?, decisions()?).completion().total.to_u64() == 1
+    assert confirmed.tasks_of_question(limit()?).is_empty()
+
+    let dropped = load("plan\ntask a \"A\" cancelled \"不要\" { tentative extension-scope reject }\n")?
+    assert dropped.attentions(decisions()?, date("2027-03-01")?) == [.DecisionWithoutWork(limit()?)]
+
+    let other = load("plan\ntask a \"A\" { tentative extension-scope allow-once }\n")?
+    assert other.work_of_question(limit()?, decisions()?).is_empty()
+    assert other.attentions(decisions()?, date("2027-03-01")?).contains(.DecisionWithoutWork(limit()?))
+}
