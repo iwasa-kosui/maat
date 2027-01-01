@@ -1,0 +1,127 @@
+namespace maat.app.spec
+
+priv fn delivery() -> maat.workspace.ChangeSet fails {
+    maat.core.BlankText,
+    maat.plan.InvalidPlanId,
+    maat.workspace.ChangeSetRefusal,
+} {
+    change([.AddTask(maat.plan.TaskContent { id: task_id("extend-api")?, name: label("延長の処理を追加する")? })])?
+}
+
+priv fn start_run() needs { maat.app.ModelStore, maat.app.HistoryStore, maat.app.Timekeeper } fails {
+    maat.app.AppError,
+    maat.app.StoreError,
+    maat.factory.InvalidValue,
+    maat.factory.Refusal,
+    maat.plan.InvalidDate,
+    maat.plan.InvalidPlanId,
+    maat.plan.PlanViolation,
+} {
+    let opened = maat.app.open()?
+    let plan = opened.workspace().plan().to_owned()
+    let read = maat.app.HistoryStore.factory()?
+    let settings = maat.factory.Settings.standard().designate_task(maat.factory.TaskDesignation {
+        task: task_id("extend-api")?,
+        designation: .Repository(maat.factory.RepositoryUrl.parse("https://github.com/example/library")?),
+    })
+    let claimant = maat.factory.Claimant {
+        occupancy: maat.factory.OccupancyId.parse("exec-1")?,
+        session: maat.factory.SessionId.parse("executor")?,
+        environment: .Local,
+    }
+    let started = read.ledger().to_owned().claim_new(
+        move plan,
+        maat.core.DecisionModel.empty(),
+        settings,
+        task_id("extend-api")?,
+        maat.factory.RunId.parse("run-1")?,
+        move claimant,
+        date("2027-01-20")?,
+        maat.core.Timestamp.from_millis(1),
+    )?
+    maat.app.HistoryStore.keep_factory(read.revision().to_owned(), .Ledger(started.ledger.clone()))?
+}
+
+priv fn recorded_run() -> maat.factory.Run needs { maat.app.HistoryStore } fails {
+    maat.app.StoreError,
+    maat.plan.InvalidPlanId,
+    NotFound,
+} {
+    let .Some(run) = maat.app.HistoryStore.factory()?.ledger().latest(task_id("extend-api")?) else { fail NotFound {} }
+    run.clone()
+}
+
+test "a project without execution records never writes the ledger" {
+    provide { Probe.Memory } {
+        let _ = maat.app.apply_change_set(at_version(0), delivery()?)?
+        let _ = maat.app.change_task_progress(at_version(1), task_id("extend-api")?, .InProgress)?
+        assert maat.app.undo(at_version(2), at_version(2))?.version() == at_version(3)
+        assert maat.app.HistoryStore.factory()?.revision().as_str() == "0"
+        assert Probe.records().len() == 3
+    }
+}
+
+test "completing a running task on the screen completes the recorded run" {
+    provide { Probe.Memory } {
+        let _ = maat.app.apply_change_set(at_version(0), delivery()?)?
+        start_run()?
+        let opened = maat.app.open()?
+        assert task_of(opened)?.progress() == .InProgress
+        assert Probe.records()[1].action() == .FactoryRun
+        let _ = maat.app.change_task_progress(opened.version(), task_id("extend-api")?, .Done(date("2027-01-20")?))?
+        assert recorded_run()? is .Done(_)
+    }
+}
+
+test "a change of the agent to the state of a running task is refused and changes nothing" {
+    provide { Probe.Memory } {
+        let _ = maat.app.apply_change_set(at_version(0), delivery()?)?
+        start_run()?
+        let opened = maat.app.open()?
+        let files = Probe.files()
+        let run = recorded_run()?
+        let finishing = change([.TransitionTask { task: task_id("extend-api")?, to: .Done(date("2027-01-20")?) }])?
+        assert refusal(try maat.app.apply_change_set(opened.version(), finishing))? ==
+            .FactoryRefused { task: task_id("extend-api")?, refusal: .RunOpen }
+        assert Probe.files() == files
+        assert Probe.records().len() == 2
+        assert recorded_run()? == run
+    }
+}
+
+test "the recorded state of a task is kept over an undo and a manual edit" {
+    provide { Probe.Memory } {
+        let _ = maat.app.apply_change_set(at_version(0), delivery()?)?
+        let _ = maat.app.edit_plan(at_version(1), .ReviseTask {
+            task: task_id("extend-api")?,
+            revision: maat.plan.TaskRevision { priority: .Some(maat.core.Revision { seen: .None, next: .Some(.High) }) },
+        })?
+        let stale = Probe.files()
+        start_run()?
+        let opened = maat.app.open()?
+        let back = maat.app.undo(opened.version(), at_version(2))?
+        assert task_of(back)?.progress() == .InProgress
+        assert task_of(back)?.content().priority.is_none()
+        assert Probe.records().len() == 4
+        Probe.edit(stale)
+        let edited = maat.app.open()?
+        assert task_of(edited)?.progress() == .InProgress
+        assert task_of(edited)?.content().priority == .Some(.High)
+        assert recorded_run()? is .Running(_)
+    }
+}
+
+test "a plan that was not written after the ledger is brought to the ledger on the next open" {
+    provide { Probe.Memory } {
+        let _ = maat.app.apply_change_set(at_version(0), delivery()?)?
+        start_run()?
+        let opened = maat.app.open()?
+        Probe.break_append(true)
+        let error = refusal(try maat.app.change_task_progress(opened.version(), task_id("extend-api")?, .Done(date("2027-01-20")?)))?
+        assert error is .Store(_)
+        assert recorded_run()? is .Done(_)
+        Probe.break_append(false)
+        assert task_of(maat.app.open()?)?.progress() == .Done(date("2027-01-20")?)
+        assert Probe.records()[2].action() == .FactoryRun
+    }
+}
