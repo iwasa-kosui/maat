@@ -1,0 +1,244 @@
+import assert from "node:assert/strict";
+import { describe, it } from "node:test";
+import { Change, PullRequest } from "../src/domain/delivery.ts";
+import { FactoryConfig, SlotId } from "../src/domain/factory-config.ts";
+import { Factory, SessionId } from "../src/domain/factory.ts";
+import { Instant } from "../src/domain/instant.ts";
+import { Flag, Text } from "../src/domain/json.ts";
+import { AgentProcess, Fleet, type Command, type FleetDecision, type SlotEvent } from "../src/domain/supervisor.ts";
+
+function must<T>(result: Readonly<{ ok: true; value: T }> | Readonly<{ ok: false }>): T {
+  assert.ok(result.ok);
+  return result.value;
+}
+
+const REPOSITORY = "https://github.com/example/library";
+const PULL = `${REPOSITORY}/pull/1`;
+const TASK = "choose-delivery-days";
+const BRANCH = `factory/${TASK}-1`;
+const HEAD = "0123456789abcdef0123456789abcdef01234567";
+const START = Date.UTC(2027, 0, 2, 3, 0);
+
+const agentModel = { model: "claude-sonnet-5-6", effort: "medium" };
+const config = must(
+  FactoryConfig.parse(
+    JSON.stringify({
+      url: "http://127.0.0.1:8787",
+      project: "library",
+      repository: REPOSITORY,
+      maxParallel: 2,
+      checks: ["node --test"],
+      claude: "/opt/claude/bin/claude",
+      executor: agentModel,
+      reviewer: agentModel,
+    }),
+    "library",
+  ),
+);
+const [FIRST, SECOND] = SlotId.within(config.maxParallel);
+
+const at = (minutes: number) => must(Instant.parse(START + minutes * 60_000));
+const text = (value: string) => must(Text.parse(value));
+
+const claimed = (role: "execute" | "review"): SlotEvent => {
+  const holding = {
+    task: TASK,
+    name: "分館へ予約の本を運ぶ曜日を決める",
+    description: "",
+    role,
+    occupancy: { id: "occupancy-1", expires_at: at(10) },
+    repository: REPOSITORY,
+    branch: role === "execute" ? "" : BRANCH,
+    pull_request: role === "execute" ? "" : PULL,
+    verification: "",
+    head: "",
+    returned_reason: "",
+    failed_reason: "",
+    setback: "",
+    basis: [],
+  };
+  const found = must(Factory.claimed(JSON.stringify({ holding }))).value;
+  assert.ok(found);
+  return { kind: "claimed", holding: found };
+};
+
+const agent = must(AgentProcess.parse({ pid: 100, startedAt: at(0) }));
+const started: SlotEvent = { kind: "agent-started", agent };
+const exited = (output: unknown, subtype = "success"): SlotEvent => {
+  const stream = JSON.stringify({ type: "result", subtype, is_error: subtype !== "success", structured_output: output });
+  return { kind: "agent-observed", observation: { kind: "exited", stream: text(stream) } };
+};
+const done = exited({ outcome: "done", summary: "曜日の案を書いた", verification: "node --test が成功した" });
+const passed = exited({ verdict: "pass", reason: "内容が合う" });
+const recorded = (state: string): SlotEvent => ({ kind: "recorded", state: text(state) });
+
+const pulled = (conclusion: string, status = "COMPLETED"): SlotEvent => ({
+  kind: "pull-request-observed",
+  pull: must(
+    PullRequest.parse(
+      JSON.stringify({
+        url: PULL,
+        number: 1,
+        state: "OPEN",
+        baseRefName: "main",
+        headRefName: BRANCH,
+        headRefOid: HEAD,
+        isCrossRepository: false,
+        mergeable: "MERGEABLE",
+        statusCheckRollup: [{ status, conclusion }],
+      }),
+    ),
+  ),
+});
+
+const names = (commands: readonly Command[]) =>
+  commands.map((command) => (command.kind === "record" ? `record:${command.outcome.kind}` : command.kind));
+
+function supervising() {
+  let fleet = Fleet.start(config);
+  const apply = (decision: FleetDecision) => {
+    fleet = decision.next;
+    return decision.commands;
+  };
+  return {
+    admit: (session = "exec-1") => apply(Fleet.admit(fleet, must(SessionId.parse(session)), at(0))),
+    send: (event: SlotEvent, minute = 0, slot = FIRST) => {
+      assert.ok(slot);
+      return apply(Fleet.step(fleet, slot, event, at(minute)));
+    },
+    halt: () => {
+      fleet = Fleet.halt(fleet, must(Flag.parse(true)));
+    },
+  };
+}
+
+function working() {
+  const factory = supervising();
+  factory.admit();
+  factory.send(claimed("execute"));
+  factory.send({ kind: "prepared" });
+  factory.send(started);
+  return factory;
+}
+
+function reviewing() {
+  const factory = supervising();
+  factory.admit("review-1");
+  factory.send(claimed("review"));
+  factory.send({ kind: "prepared" });
+  return factory;
+}
+
+describe("監督の一連", () => {
+  it("実行者は割り当てから結果の記録までを順に要求する", () => {
+    const factory = supervising();
+    assert.deepEqual(names(factory.admit()), ["claim"]);
+    assert.deepEqual(names(factory.send(claimed("execute"))), ["prepare"]);
+    assert.deepEqual(names(factory.send({ kind: "prepared" })), ["start-agent"]);
+    assert.deepEqual(names(factory.send(started)), []);
+    assert.deepEqual(names(factory.send(done)), ["inspect-changes"]);
+    const change = must(Change.parse({ path: "docs/delivery.md", added: "火曜と金曜" }));
+    const [publish] = factory.send({ kind: "changes-inspected", changes: [change] });
+    assert.ok(publish?.kind === "publish");
+    assert.equal(publish.push.refspec, `HEAD:refs/heads/${BRANCH}`);
+    assert.deepEqual(names(factory.send({ kind: "published", pullRequest: text(PULL) })), ["record:branch", "record:submit"]);
+    assert.deepEqual(names(factory.send(recorded("awaiting-review"))), ["close"]);
+    assert.deepEqual(names(factory.send({ kind: "closed" })), []);
+    assert.deepEqual(names(factory.admit("exec-2")), ["claim"]);
+  });
+
+  it("検収者は CI を待ち、合格を記録してから merge して完了する", () => {
+    const factory = supervising();
+    factory.admit("review-1");
+    factory.send(claimed("review"));
+    assert.deepEqual(names(factory.send({ kind: "prepared" })), ["observe-pull-request"]);
+    assert.deepEqual(names(factory.send(pulled("", "IN_PROGRESS"))), []);
+    assert.deepEqual(names(factory.send(pulled("SUCCESS"))), ["start-agent"]);
+    factory.send(started);
+    assert.deepEqual(names(factory.send(passed)), ["record:accept"]);
+    assert.deepEqual(names(factory.send(recorded("merging"))), ["observe-pull-request"]);
+    const [merge] = factory.send(pulled("SUCCESS"));
+    assert.ok(merge?.kind === "merge");
+    assert.deepEqual({ repository: merge.merge.repository, number: merge.merge.number, head: merge.merge.head }, {
+      repository: "example/library",
+      number: 1,
+      head: HEAD,
+    });
+    assert.deepEqual(names(factory.send({ kind: "merged" })), ["record:complete"]);
+    assert.deepEqual(names(factory.send(recorded("done"))), ["close"]);
+  });
+
+  it("合格の記録の応答が人の対応待ちなら merge せずに終了する", () => {
+    const factory = reviewing();
+    factory.send(pulled("SUCCESS"));
+    factory.send(started);
+    factory.send(passed);
+    const commands = factory.send(recorded("human-waiting"));
+    assert.deepEqual(commands.map((command) => [command.kind, command.kind === "close" && command.keep]), [["close", "keep"]]);
+    assert.deepEqual(names(factory.send(pulled("SUCCESS"))), []);
+  });
+
+  it("CI が失敗したら検収者を起動せずに差し戻す", () => {
+    const factory = reviewing();
+    assert.deepEqual(names(factory.send(pulled("FAILURE"))), ["record:send-back"]);
+  });
+});
+
+describe("割り当ての要求", () => {
+  it("並列数の2を超えて要求しない", () => {
+    const factory = supervising();
+    assert.deepEqual(names(factory.admit("exec-1")), ["claim"]);
+    factory.send(claimed("execute"));
+    assert.deepEqual(names(factory.admit("exec-2")), ["claim"]);
+    factory.send(claimed("execute"), 0, SECOND);
+    assert.deepEqual(names(factory.admit("exec-3")), []);
+  });
+
+  it("全体の停止中は要求しない", () => {
+    const factory = supervising();
+    factory.halt();
+    assert.deepEqual(names(factory.admit()), []);
+  });
+});
+
+describe("実行中の監視", () => {
+  it("2分ごとに期限を延長する", () => {
+    const factory = working();
+    assert.deepEqual(names(factory.send({ kind: "tick" }, 1)), ["observe-agent"]);
+    assert.deepEqual(names(factory.send({ kind: "tick" }, 2)), ["extend", "observe-agent"]);
+    factory.send({ kind: "lease-extended", expiresAt: at(12) }, 2);
+    assert.deepEqual(names(factory.send({ kind: "tick" }, 3)), ["observe-agent"]);
+    assert.deepEqual(names(factory.send({ kind: "tick" }, 4)), ["extend", "observe-agent"]);
+  });
+
+  it("延長が拒否されたら子を停止する", () => {
+    const factory = working();
+    assert.deepEqual(names(factory.send({ kind: "lease-refused", state: undefined }, 2)), ["stop-agent", "close"]);
+  });
+
+  it("60分で時間の超過を記録する", () => {
+    const factory = working();
+    factory.send({ kind: "lease-extended", expiresAt: at(60) }, 55);
+    factory.send({ kind: "agent-observed", observation: { kind: "alive", outputAt: at(58) } }, 58);
+    assert.ok(!names(factory.send({ kind: "tick" }, 59)).includes("record:time-out"));
+    assert.deepEqual(names(factory.send({ kind: "tick" }, 60)), ["stop-agent", "record:time-out"]);
+  });
+
+  it("異常終了は失敗を記録する", () => {
+    const factory = working();
+    assert.deepEqual(names(factory.send(exited(undefined, "error_during_execution"))), ["record:fail"]);
+  });
+
+  it("権限が足りなければ人の対応待ちを要求する", () => {
+    const factory = working();
+    const blocked = { outcome: "needs-permission", summary: "依存を追加できない", needed_operation: "npm install" };
+    assert.deepEqual(names(factory.send(exited(blocked))), ["record:need-person"]);
+  });
+
+  it("再起動の後は生存中の子を引き継ぎ、いなければ起動し直す", () => {
+    const factory = working();
+    const alive: SlotEvent = { kind: "restarted", observation: { kind: "alive", outputAt: at(1) } };
+    assert.deepEqual(names(factory.send(alive, 1)), []);
+    assert.deepEqual(names(factory.send({ kind: "restarted", observation: undefined }, 1)), ["start-agent"]);
+  });
+});

@@ -1,0 +1,534 @@
+import { AgentExit, Reason, type AgentRole } from "./agent-report.ts";
+import type { Brand } from "./brand.ts";
+import {
+  CommitSha,
+  Delivery,
+  FactoryBranch,
+  PullRequestUrl,
+  Repository,
+  type Change,
+  type Merge,
+  type PullRequest,
+  type Push,
+} from "./delivery.ts";
+import { SlotId, type FactoryConfig, type Parallel } from "./factory-config.ts";
+import type { AssignmentKind, Holding, OccupancyId, SessionId, TaskId } from "./factory.ts";
+import { Instant, Span } from "./instant.ts";
+import { Natural, type Flag, type Malformed, type Text } from "./json.ts";
+import { Result } from "./result.ts";
+
+export type Pid = Brand<number, "Pid">;
+export type AgentProcess = Brand<Readonly<{ pid: Pid; startedAt: Instant }>, "AgentProcess">;
+export type KeepTree = Brand<"remove" | "keep" | "keep-week", "KeepTree">;
+export type PublishFailures = Brand<number, "PublishFailures">;
+export type Pause = Brand<
+  Readonly<{ kind: "none" } | { kind: "until"; until: Instant } | { kind: "manual" }>,
+  "Pause"
+>;
+export type Claimed = Brand<
+  Readonly<{
+    slot: SlotId;
+    session: SessionId;
+    task: TaskId;
+    role: AssignmentKind;
+    occupancy: OccupancyId;
+    expiresAt: Instant;
+    deadline: Instant;
+    renewAt: Instant;
+    repository: Repository;
+    branch: FactoryBranch;
+    pullRequest: PullRequestUrl | undefined;
+    head: CommitSha | undefined;
+    holding: Holding;
+  }>,
+  "Claimed"
+>;
+export type Outcome = Readonly<
+  | { kind: "branch"; branch: FactoryBranch; pullRequest: PullRequestUrl }
+  | { kind: "submit"; branch: FactoryBranch; pullRequest: PullRequestUrl; verification: Reason }
+  | { kind: "accept"; head: CommitSha; checks: "passed" | "missing" }
+  | { kind: "complete"; merged: CommitSha }
+  | { kind: "head-change"; head: CommitSha }
+  | { kind: "send-back" | "fail" | "need-person" | "merge-failed" | "conflict"; reason: Reason }
+  | { kind: "time-out" }
+>;
+
+type Report = Readonly<{ summary: Reason; verification: Reason }>;
+type SlotShape = Readonly<
+  | { kind: "claiming"; slot: SlotId; session: SessionId; repository: Repository }
+  | { kind: "preparing"; base: Claimed }
+  | { kind: "starting"; base: Claimed }
+  | { kind: "awaiting-checks"; base: Claimed; pullRequest: PullRequestUrl; since: Instant }
+  | { kind: "working"; base: Claimed; agent: AgentProcess; lastOutputAt: Instant }
+  | { kind: "publishing"; base: Claimed; report: Report; failures: PublishFailures }
+  | { kind: "judging"; base: Claimed; pullRequest: PullRequestUrl; checks: "passed" | "missing"; head: CommitSha }
+  | { kind: "merging"; base: Claimed; pullRequest: PullRequestUrl; head: CommitSha }
+  | { kind: "reporting"; base: Claimed; outcome: Outcome }
+  | { kind: "closing"; slot: SlotId; keep: KeepTree }
+>;
+
+export type Slot = Brand<SlotShape, "Slot">;
+export type Released = Brand<Readonly<{ kind: "released"; slot: SlotId }>, "Released">;
+export type Command = Readonly<
+  | { kind: "claim"; slot: SlotId; session: SessionId }
+  | { kind: "prepare"; slot: SlotId; base: Claimed }
+  | { kind: "start-agent"; slot: SlotId; base: Claimed; role: AgentRole }
+  | { kind: "observe-agent"; slot: SlotId; agent: AgentProcess }
+  | { kind: "stop-agent"; slot: SlotId; agent: AgentProcess }
+  | { kind: "extend"; slot: SlotId; task: TaskId; occupancy: OccupancyId }
+  | { kind: "inspect-changes"; slot: SlotId; base: Claimed }
+  | { kind: "publish"; slot: SlotId; base: Claimed; push: Push; summary: Reason; verification: Reason }
+  | { kind: "observe-pull-request"; slot: SlotId; pullRequest: PullRequestUrl }
+  | { kind: "merge"; slot: SlotId; merge: Merge }
+  | { kind: "record"; slot: SlotId; task: TaskId; occupancy: OccupancyId; outcome: Outcome }
+  | { kind: "close"; slot: SlotId; keep: KeepTree }
+  | { kind: "pause"; slot: SlotId; pause: Pause }
+>;
+export type Observation = Readonly<{ kind: "alive"; outputAt: Instant } | { kind: "exited"; stream: Text }>;
+export type SlotEvent = Readonly<
+  | { kind: "claimed"; holding: Holding }
+  | { kind: "nothing-to-claim" }
+  | { kind: "prepared" }
+  | { kind: "agent-started"; agent: AgentProcess }
+  | { kind: "agent-observed"; observation: Observation }
+  | { kind: "restarted"; observation: Observation | undefined }
+  | { kind: "broken"; reason: Reason }
+  | { kind: "changes-inspected"; changes: readonly Change[] }
+  | { kind: "published"; pullRequest: Text }
+  | { kind: "pull-request-observed"; pull: PullRequest }
+  | { kind: "merged" }
+  | { kind: "merge-rejected"; pull: PullRequest; reason: Reason }
+  | { kind: "recorded"; state: Text }
+  | { kind: "record-refused" }
+  | { kind: "lease-extended"; expiresAt: Instant }
+  | { kind: "lease-refused"; state: Text | undefined }
+  | { kind: "unreachable"; command: Command["kind"] }
+  | { kind: "closed" }
+  | { kind: "tick" }
+  | { kind: "shutdown-requested" }
+>;
+export type Decision = Readonly<{ next: Slot | Released; commands: readonly Command[] }>;
+
+type Claiming = Extract<SlotShape, { kind: "claiming" }> & Slot;
+type Working = Extract<SlotShape, { kind: "working" }> & Slot;
+type Merging = Extract<SlotShape, { kind: "merging" }> & Slot;
+
+const RENEW_EVERY = Span.minutes(2);
+const LIMIT_AFTER_FIRST_EXPIRY = Span.minutes(50);
+const SILENCE_LIMIT = Span.minutes(10);
+const CHECKS_GRACE = Span.minutes(2);
+const CHECKS_LIMIT = Span.minutes(20);
+const USAGE_PAUSE = Span.minutes(30);
+const TIME_OUT_REPORT_LIMIT = Span.minutes(10);
+const PUBLISH_LIMIT = 3;
+const KEPT_STATES = new Set<unknown>(["human-waiting", "stopped"]);
+const CLOSED_STATES = new Set<unknown>(["done", "ended"]);
+
+const slot = (shape: SlotShape) => shape as Slot;
+const claimed = (shape: unknown) => shape as Claimed;
+const keepTree = (keep: "remove" | "keep" | "keep-week") => keep as KeepTree;
+
+const roleOf = (base: Claimed): AgentRole => (base.role === "review" ? "reviewer" : "executor");
+const exitOf = (base: Claimed, stream: Text) => AgentExit.of(roleOf(base), stream);
+
+const slotIdOf = (current: Slot): SlotId => ("base" in current ? current.base.slot : current.slot);
+
+const record = (base: Claimed, outcome: Outcome): Command => ({
+  kind: "record",
+  slot: base.slot,
+  task: base.task,
+  occupancy: base.occupancy,
+  outcome,
+});
+
+function pending(current: Slot): readonly Command[] {
+  switch (current.kind) {
+    case "claiming":
+      return [{ kind: "claim", slot: current.slot, session: current.session }];
+    case "preparing":
+      return [{ kind: "prepare", slot: current.base.slot, base: current.base }];
+    case "starting":
+      return [{ kind: "start-agent", slot: current.base.slot, base: current.base, role: roleOf(current.base) }];
+    case "working":
+      return [{ kind: "observe-agent", slot: current.base.slot, agent: current.agent }];
+    case "publishing":
+      return [{ kind: "inspect-changes", slot: current.base.slot, base: current.base }];
+    case "awaiting-checks":
+    case "merging":
+      return [{ kind: "observe-pull-request", slot: current.base.slot, pullRequest: current.pullRequest }];
+    case "judging":
+      return [record(current.base, { kind: "accept", head: current.head, checks: current.checks })];
+    case "reporting": {
+      const { base, outcome } = current;
+      if (outcome.kind !== "submit") return [record(base, outcome)];
+      const { branch, pullRequest } = outcome;
+      return [record(base, { kind: "branch", branch, pullRequest }), record(base, outcome)];
+    }
+    case "closing":
+      return [{ kind: "close", slot: current.slot, keep: current.keep }];
+  }
+}
+
+const stay = (current: Slot, commands: readonly Command[] = []): Decision => ({ next: current, commands });
+const enter = (next: Slot, before: readonly Command[] = []): Decision => ({
+  next,
+  commands: next.kind === "working" ? before : [...before, ...pending(next)],
+});
+const released = (current: Slot): Decision => ({
+  next: { kind: "released", slot: slotIdOf(current) } as Released,
+  commands: [],
+});
+
+const stopping = (current: Slot): readonly Command[] =>
+  current.kind === "working" ? [{ kind: "stop-agent", slot: current.base.slot, agent: current.agent }] : [];
+
+const report = (base: Claimed, outcome: Outcome, before: readonly Command[] = []) =>
+  enter(slot({ kind: "reporting", base, outcome }), before);
+const fail = (base: Claimed, reason: unknown, before: readonly Command[] = []) =>
+  report(base, { kind: "fail", reason: Reason.of(reason) }, before);
+const needPerson = (base: Claimed, reason: unknown, before: readonly Command[] = []) =>
+  report(base, { kind: "need-person", reason: Reason.of(reason) }, before);
+const close = (id: SlotId, keep: KeepTree, before: readonly Command[] = []) =>
+  enter(slot({ kind: "closing", slot: id, keep }), before);
+
+const timingOut = (current: Slot) => current.kind === "reporting" && current.outcome.kind === "time-out";
+
+function overdue(current: Slot, now: Instant): Decision | undefined {
+  if (!("base" in current)) return undefined;
+  const { base } = current;
+  if (current.kind === "reporting") {
+    const limit = timingOut(current) ? Instant.after(base.deadline, TIME_OUT_REPORT_LIMIT) : base.expiresAt;
+    if (!Instant.reached(now, limit)) return undefined;
+    return close(base.slot, keepTree(timingOut(current) ? "keep" : "keep-week"));
+  }
+  if (Instant.reached(now, base.deadline)) return report(base, { kind: "time-out" }, stopping(current));
+  if (Instant.reached(now, base.expiresAt)) return close(base.slot, keepTree("keep-week"), stopping(current));
+  return undefined;
+}
+
+function tick(current: Slot, now: Instant): Decision {
+  const late = overdue(current, now);
+  if (late !== undefined) return late;
+  if (!("base" in current)) return stay(current);
+  const { base } = current;
+  const renew: readonly Command[] =
+    !timingOut(current) && Instant.reached(now, base.renewAt)
+      ? [{ kind: "extend", slot: base.slot, task: base.task, occupancy: base.occupancy }]
+      : [];
+  switch (current.kind) {
+    case "working":
+      return Instant.reached(now, Instant.after(current.lastOutputAt, SILENCE_LIMIT))
+        ? fail(base, "エージェントの出力が10分間ありません", stopping(current))
+        : stay(current, [...renew, ...pending(current)]);
+    case "awaiting-checks":
+      return Instant.reached(now, Instant.after(current.since, CHECKS_LIMIT))
+        ? fail(base, "CI が20分以内に完了しません")
+        : stay(current, [...renew, ...pending(current)]);
+    case "merging":
+      return stay(current, [...renew, ...pending(current)]);
+    default:
+      return stay(current, renew);
+  }
+}
+
+function assigned(current: Claiming, holding: Holding, now: Instant): Decision {
+  const { repository } = current;
+  const expiresAt = holding.occupancy.expires_at as unknown as Instant;
+  const known = FactoryBranch.parse(holding.branch);
+  const pull = PullRequestUrl.within(repository, holding.pull_request);
+  const head = CommitSha.parse(holding.head);
+  const base = claimed({
+    slot: current.slot,
+    session: current.session,
+    task: holding.task,
+    role: holding.role,
+    occupancy: holding.occupancy.id,
+    expiresAt,
+    deadline: Instant.after(expiresAt, LIMIT_AFTER_FIRST_EXPIRY),
+    renewAt: Instant.after(now, RENEW_EVERY),
+    repository,
+    branch: known.ok ? known.value : FactoryBranch.of(holding.task, current.slot),
+    pullRequest: pull.ok ? pull.value : undefined,
+    head: undefined,
+    holding,
+  });
+  const reject = (reason: unknown) =>
+    holding.role === "merge" ? report(base, { kind: "merge-failed", reason: Reason.of(reason) }) : needPerson(base, reason);
+  const foreign =
+    !Repository.matches(repository, holding.repository) ||
+    (String(holding.branch) !== "" && !known.ok) ||
+    (String(holding.pull_request) !== "" && !pull.ok);
+  if (foreign) return reject("割り当てのリポジトリかブランチか PR が許可の範囲外です");
+  if (holding.role === "execute") return enter(slot({ kind: "preparing", base }));
+  if (!known.ok || !pull.ok) return reject("割り当てにブランチと PR がありません");
+  if (holding.role === "review") return enter(slot({ kind: "preparing", base }));
+  if (!head.ok) return reject("割り当てに合格した head がありません");
+  return enter(slot({ kind: "merging", base, pullRequest: pull.value, head: head.value }));
+}
+
+function finished(current: Working, exit: AgentExit, now: Instant): Decision {
+  const { base } = current;
+  const pause = (shape: unknown): readonly Command[] => [{ kind: "pause", slot: base.slot, pause: shape as Pause }];
+  switch (exit.kind) {
+    case "done":
+      if (base.role !== "execute") break;
+      return enter(
+        slot({
+          kind: "publishing",
+          base,
+          report: { summary: exit.summary, verification: exit.verification },
+          failures: 0 as PublishFailures,
+        }),
+      );
+    case "passed":
+      if (base.role !== "review" || base.head === undefined || base.pullRequest === undefined) break;
+      return enter(slot({ kind: "judging", base, pullRequest: base.pullRequest, checks: "passed", head: base.head }));
+    case "rejected":
+      if (base.role !== "review") break;
+      return report(base, { kind: "send-back", reason: exit.reason });
+    case "needs-permission":
+      return needPerson(base, `許可されていない操作が必要です: ${exit.operation}`);
+    case "unauthenticated":
+      return needPerson(base, "claude にログインできません", pause({ kind: "manual" }));
+    case "usage-limited":
+      return fail(
+        base,
+        "claude の利用枠を超過しました",
+        pause({ kind: "until", until: exit.until ?? Instant.after(now, USAGE_PAUSE) }),
+      );
+    case "blocked":
+    case "failed":
+      return fail(base, exit.reason);
+    case "no-result":
+      return fail(base, "エージェントが報告せずに終了しました");
+  }
+  return fail(base, "役割に合わない報告です");
+}
+
+function merging(current: Merging, pull: PullRequest, refusal: Reason | undefined): Decision {
+  const { base, head } = current;
+  const merge = Delivery.merge(base.repository, base.branch, pull, head);
+  if (merge.ok) {
+    return refusal === undefined
+      ? stay(current, [{ kind: "merge", slot: base.slot, merge: merge.value }])
+      : report(base, { kind: "merge-failed", reason: refusal });
+  }
+  switch (merge.error) {
+    case "merged":
+      return report(base, { kind: "complete", merged: head });
+    case "head-changed":
+      return report(base, { kind: "head-change", head: pull.head });
+    case "conflict":
+      return report(base, { kind: "conflict", reason: Reason.of("main と競合しています") });
+    case "pending":
+      return stay(current);
+    default:
+      return report(base, { kind: "merge-failed", reason: Reason.of(refusal ?? `merge の条件を満たしません: ${merge.error}`) });
+  }
+}
+
+function observed(current: Slot, pull: PullRequest, now: Instant): Decision {
+  if (current.kind === "merging") return merging(current, pull, undefined);
+  if (current.kind !== "awaiting-checks") return stay(current);
+  const { base, pullRequest, since } = current;
+  switch (Delivery.standing(base.repository, base.branch, pull)) {
+    case "passed":
+      return enter(slot({ kind: "starting", base: claimed({ ...base, head: pull.head }) }));
+    case "failed":
+      return report(base, { kind: "send-back", reason: Reason.of("CI が失敗しました") });
+    case "conflict":
+      return report(base, { kind: "send-back", reason: Reason.of("main と競合しています") });
+    case "pending":
+      return stay(current);
+    case "missing":
+      return Instant.reached(now, Instant.after(since, CHECKS_GRACE))
+        ? enter(slot({ kind: "judging", base, pullRequest, checks: "missing", head: pull.head }))
+        : stay(current);
+    default:
+      return fail(base, "検収できる PR ではありません");
+  }
+}
+
+function recorded(current: Slot, state: Text): Decision {
+  const kept = KEPT_STATES.has(state);
+  if (current.kind === "judging") {
+    const { base, pullRequest, head } = current;
+    return String(state) === "merging"
+      ? enter(slot({ kind: "merging", base, pullRequest, head }))
+      : close(base.slot, keepTree(kept ? "keep" : "remove"));
+  }
+  if (current.kind !== "reporting") return stay(current);
+  const { base, outcome } = current;
+  if (outcome.kind === "head-change" && String(state) === "reviewing") {
+    return enter(slot({ kind: "preparing", base: claimed({ ...base, role: "review", head: undefined }) }));
+  }
+  return close(base.slot, keepTree(kept ? "keep" : outcome.kind === "fail" ? "keep-week" : "remove"));
+}
+
+function unreachable(current: Slot, command: Command["kind"]): Decision {
+  if (command === "extend") return stay(current);
+  if (current.kind !== "publishing") return stay(current, pending(current));
+  const failures = (current.failures + 1) as PublishFailures;
+  return failures >= PUBLISH_LIMIT
+    ? fail(current.base, "push か PR の作成が続けて失敗しました")
+    : enter(slot({ kind: "publishing", base: current.base, report: current.report, failures }));
+}
+
+export const AgentProcess = {
+  parse(input: Readonly<{ pid: unknown; startedAt: unknown }>): Result<AgentProcess, Malformed> {
+    const pid = Natural.parse(input.pid);
+    const startedAt = Instant.parse(input.startedAt);
+    if (!pid.ok || pid.value === 0 || !startedAt.ok) return Result.err("malformed");
+    return Result.ok({ pid: pid.value as unknown as Pid, startedAt: startedAt.value } as AgentProcess);
+  },
+};
+
+export const Slot = {
+  decide(current: Slot, event: SlotEvent, now: Instant): Decision {
+    switch (event.kind) {
+      case "claimed":
+        return current.kind === "claiming" ? assigned(current, event.holding, now) : stay(current);
+      case "nothing-to-claim":
+        return current.kind === "claiming" ? released(current) : stay(current);
+      case "prepared": {
+        if (current.kind !== "preparing") return stay(current);
+        const { base } = current;
+        if (base.role !== "review") return enter(slot({ kind: "starting", base }));
+        if (base.pullRequest === undefined) return fail(base, "検収する PR がありません");
+        return enter(slot({ kind: "awaiting-checks", base, pullRequest: base.pullRequest, since: now }));
+      }
+      case "agent-started": {
+        if (current.kind === "starting") {
+          return enter(slot({ kind: "working", base: current.base, agent: event.agent, lastOutputAt: now }));
+        }
+        if (current.kind === "working") return stay(current);
+        return stay(current, [{ kind: "stop-agent", slot: slotIdOf(current), agent: event.agent }]);
+      }
+      case "agent-observed": {
+        if (current.kind !== "working") return stay(current);
+        const { observation } = event;
+        if (observation.kind === "exited") return finished(current, exitOf(current.base, observation.stream), now);
+        const lastOutputAt = Instant.reached(observation.outputAt, current.lastOutputAt)
+          ? observation.outputAt
+          : current.lastOutputAt;
+        return stay(slot({ kind: "working", base: current.base, agent: current.agent, lastOutputAt }));
+      }
+      case "restarted": {
+        const late = overdue(current, now);
+        if (late !== undefined) return late;
+        if (current.kind !== "working") return stay(current, pending(current));
+        const { observation } = event;
+        if (observation?.kind === "alive") return stay(current);
+        const exit = observation === undefined ? undefined : exitOf(current.base, observation.stream);
+        if (exit !== undefined && exit.kind !== "no-result") return finished(current, exit, now);
+        return enter(slot({ kind: "starting", base: current.base }));
+      }
+      case "broken":
+        return current.kind === "preparing" || current.kind === "starting" ? fail(current.base, event.reason) : stay(current);
+      case "changes-inspected": {
+        if (current.kind !== "publishing") return stay(current);
+        const { base } = current;
+        const push = Delivery.push(base.repository, base.branch, event.changes);
+        if (push.ok) {
+          const { summary, verification } = current.report;
+          return stay(current, [{ kind: "publish", slot: base.slot, base, push: push.value, summary, verification }]);
+        }
+        const { error } = push;
+        if (error.reason === "no-change") return fail(base, "変更がありません");
+        if (error.reason === "conflict-marker") return fail(base, `競合の印が残っています: ${error.path}`);
+        return needPerson(base, `push できない内容があります（${error.reason}）: ${error.path}`);
+      }
+      case "published": {
+        if (current.kind !== "publishing") return stay(current);
+        const { base } = current;
+        const pull = PullRequestUrl.within(base.repository, event.pullRequest);
+        if (!pull.ok) return needPerson(base, "PR が許可されたリポジトリにありません");
+        const { verification } = current.report;
+        return report(base, { kind: "submit", branch: base.branch, pullRequest: pull.value, verification });
+      }
+      case "pull-request-observed":
+        return observed(current, event.pull, now);
+      case "merged":
+        return current.kind === "merging" ? report(current.base, { kind: "complete", merged: current.head }) : stay(current);
+      case "merge-rejected":
+        return current.kind === "merging" ? merging(current, event.pull, event.reason) : stay(current);
+      case "recorded":
+        return recorded(current, event.state);
+      case "record-refused":
+        if (current.kind === "claiming") return released(current);
+        return "base" in current ? close(current.base.slot, keepTree("keep"), stopping(current)) : stay(current);
+      case "lease-extended": {
+        if (!("base" in current)) return stay(current);
+        const base = claimed({ ...current.base, expiresAt: event.expiresAt, renewAt: Instant.after(now, RENEW_EVERY) });
+        return stay(slot({ ...current, base }));
+      }
+      case "lease-refused": {
+        if (!("base" in current) || timingOut(current)) return stay(current);
+        if (Instant.reached(now, current.base.deadline)) return overdue(current, now) ?? stay(current);
+        const keep = keepTree(CLOSED_STATES.has(event.state) ? "remove" : "keep");
+        return close(current.base.slot, keep, stopping(current));
+      }
+      case "unreachable":
+        return unreachable(current, event.command);
+      case "closed":
+        return current.kind === "closing" ? released(current) : stay(current);
+      case "tick":
+        return tick(current, now);
+      case "shutdown-requested":
+        return stay(current, stopping(current));
+    }
+  },
+};
+
+export type Fleet = Brand<
+  Readonly<{ repository: Repository; limit: Parallel; slots: readonly Slot[]; halted: Flag; pause: Pause }>,
+  "Fleet"
+>;
+export type FleetDecision = Readonly<{ next: Fleet; commands: readonly Command[] }>;
+
+const fleetWith = (fleet: Fleet, change: Partial<Pick<Fleet, "slots" | "halted" | "pause">>) =>
+  ({ ...fleet, ...change }) as Fleet;
+
+const isPaused = (pause: Pause, now: Instant) =>
+  pause.kind === "manual" || (pause.kind === "until" && !Instant.reached(now, pause.until));
+
+const longer = (current: Pause, next: Pause) => {
+  if (current.kind === "none" || next.kind === "manual") return next;
+  if (current.kind === "manual" || next.kind === "none") return current;
+  return Instant.reached(current.until, next.until) ? current : next;
+};
+
+export const Fleet = {
+  start(config: FactoryConfig): Fleet {
+    return {
+      repository: config.repository,
+      limit: config.maxParallel,
+      slots: [] as readonly Slot[],
+      halted: false as unknown as Flag,
+      pause: { kind: "none" } as Pause,
+    } as Fleet;
+  },
+
+  halt(fleet: Fleet, halted: Flag): Fleet {
+    return fleetWith(fleet, { halted });
+  },
+
+  admit(fleet: Fleet, session: SessionId, now: Instant): FleetDecision {
+    const idle = { next: fleet, commands: [] };
+    if (fleet.halted || isPaused(fleet.pause, now) || fleet.slots.some((found) => found.kind === "claiming")) return idle;
+    const taken = new Set(fleet.slots.map(slotIdOf));
+    const free = SlotId.within(fleet.limit).find((id) => !taken.has(id));
+    if (free === undefined) return idle;
+    const added = slot({ kind: "claiming", slot: free, session, repository: fleet.repository });
+    return { next: fleetWith(fleet, { slots: [...fleet.slots, added] }), commands: pending(added) };
+  },
+
+  step(fleet: Fleet, id: SlotId, event: SlotEvent, now: Instant): FleetDecision {
+    const current = fleet.slots.find((found) => slotIdOf(found) === id);
+    if (current === undefined) return { next: fleet, commands: [] };
+    const { next, commands } = Slot.decide(current, event, now);
+    const slots = fleet.slots.flatMap((found) => (found !== current ? [found] : next.kind === "released" ? [] : [next]));
+    const pause = commands.reduce((held, command) => (command.kind === "pause" ? longer(held, command.pause) : held), fleet.pause);
+    return { next: fleetWith(fleet, { slots, pause }), commands: commands.filter((command) => command.kind !== "pause") };
+  },
+};
