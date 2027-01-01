@@ -9,10 +9,16 @@ import { short, stateMark } from "./roadmap.js";
 import { Trail } from "./trail.js";
 
 export const OrderForm = Object.freeze({
-  closed: Object.freeze({ pinning: false, reason: "", adding: false }),
+  closed: Object.freeze({ pinning: false, reason: "", adding: false, sending: false, failure: "" }),
   pinToggled: (form) => Object.freeze({ ...form, pinning: !form.pinning, reason: "" }),
   typed: (form, reason) => Object.freeze({ ...form, reason }),
   addToggled: (form) => Object.freeze({ ...form, adding: !form.adding }),
+  sent: (form) => Object.freeze({ ...form, sending: true, failure: "" }),
+  saved: (form) => Object.freeze({ ...form, sending: false }),
+  failed: (form, failure) => Object.freeze({ ...form, sending: false, failure }),
+  pinClosed: (form) => Object.freeze({ ...form, pinning: false, reason: "" }),
+  addClosed: (form) => Object.freeze({ ...form, adding: false }),
+  kept: (form) => form,
 });
 
 const part = (title, ...content) => h("section", { class: "item-section" }, h("h2", {}, title), ...content);
@@ -135,14 +141,22 @@ export function createQuestionEditor({ operate, paint, reload, root }) {
   let form = OrderForm.closed;
   let turn = 0;
   const focus = (key) => root.querySelector(`[data-key="${CSS.escape(key)}"]`)?.focus({ preventScroll: true });
-  const send = async (path, body, saved, refused) => {
+  const send = async (path, body, close, saved, refused) => {
+    if (form.sending) return;
     const started = turn;
-    const done = await operate(path, body, false);
-    if (done) await reload();
-    if (started !== turn) return;
-    if (done) form = OrderForm.closed;
-    paint();
-    focus(done ? saved : refused);
+    let done = false;
+    let failure = "";
+    form = OrderForm.sent(form);
+    try {
+      done = await operate(path, body, false, (error) => { failure = error.message; });
+      if (done) await reload();
+    } finally {
+      if (started === turn) {
+        form = done ? close(OrderForm.saved(form)) : OrderForm.failed(form, failure);
+        paint();
+        focus(done ? saved : refused);
+      }
+    }
   };
   return Object.freeze({
     form: () => form,
@@ -161,15 +175,15 @@ export function createQuestionEditor({ operate, paint, reload, root }) {
       },
       pin() {
         const reason = form.reason.trim();
-        if (reason) send("/api/question/pin", { question, reason }, "question-pin", "question-pin-submit");
+        if (reason) send("/api/question/pin", { question, reason }, OrderForm.pinClosed, "question-pin", "question-pin-submit");
       },
-      unpin: () => send("/api/question/unpin", { question }, "question-pin", "question-pin"),
+      unpin: () => send("/api/question/unpin", { question }, OrderForm.pinClosed, "question-pin", "question-pin"),
       toggleAdding() {
         form = OrderForm.addToggled(form);
         paint();
       },
-      addPremise: (on) => send("/api/question/dependency/add", { question, on }, "premise-add", "premise-pick:" + on),
-      removePremise: (on) => send("/api/question/dependency/remove", { question, on }, "premise-add", "premise-remove:" + on),
+      addPremise: (on) => send("/api/question/dependency/add", { question, on }, OrderForm.addClosed, "premise-add", "premise-pick:" + on),
+      removePremise: (on) => send("/api/question/dependency/remove", { question, on }, OrderForm.kept, "premise-add", "premise-remove:" + on),
     }),
   });
 }
@@ -188,6 +202,7 @@ export function createQuestionDetail({ view, plan, busy, paint, fallback, operat
   let place = "";
   let choices = 0;
   let reads = 0;
+  let latest = Promise.resolve();
   const area = h("div", { class: "question-area" });
   const drawer = createDrawer({
     name: "question-detail",
@@ -202,16 +217,19 @@ export function createQuestionDetail({ view, plan, busy, paint, fallback, operat
     },
   });
 
-  const reload = async () => {
+  const reread = async () => {
     const { target } = shown;
     if (!target) return;
     const choice = choices;
     const turn = ++reads;
     const found = await read(target);
-    if (choice !== choices || turn !== reads || !Drawer.shows(shown, target.kind, target.id)) return;
+    if (choice !== choices) return;
+    if (turn !== reads) return latest;
+    if (!Drawer.shows(shown, target.kind, target.id)) return;
     inspection = Inspection.reread(inspection, found);
     paint();
   };
+  const reload = () => (latest = reread());
 
   const editor = createQuestionEditor({ operate, paint, reload, root: drawer.element });
 
@@ -245,22 +263,24 @@ export function createQuestionDetail({ view, plan, busy, paint, fallback, operat
       label: "論点の詳細",
       focus: "question-title",
       back: trail.length ? goBack : undefined,
-      signature: [found, form.pinning, form.adding, busy(), talk || "", plan().today],
-      content: () => (detail
-        ? {
+      signature: [found, form.pinning, form.adding, form.sending, form.failure, busy(), talk || "", plan().today],
+      content: (modal) => {
+        const notices = modal && form.failure ? [h("p", { class: "item-unsaved", role: "alert" }, form.failure)] : [];
+        if (!detail) return { path: "論点", body: [...notices, h("p", { class: "empty" }, failure)] };
+        return {
           path: `論点（${STATUS[detail.status]}）`,
-          body: [questionDetailBody(detail, {
+          body: [...notices, questionDetailBody(detail, {
             ...editor.actions(id),
             form,
             plan: plan(),
-            busy: busy(),
+            busy: busy() || form.sending,
             openQuestion: (next) => choose(next),
             openTask,
             openTalk: talk ? () => openTalk(talk) : undefined,
             openScreen: () => openScreen(id),
           })],
-        }
-        : { path: "論点", body: [h("p", { class: "empty" }, failure)] }),
+        };
+      },
     };
   };
 
