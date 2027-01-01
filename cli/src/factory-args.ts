@@ -1,4 +1,4 @@
-import { EpicId, OccupancyId, TaskId, type RunAction, type SettingsChange } from "./domain/factory.ts";
+import { EpicId, OccupancyId, TaskId, type HaltAction, type RunAction, type SettingsChange, type TaskAction } from "./domain/factory.ts";
 import { Natural, Text } from "./domain/json.ts";
 import { ProjectId } from "./domain/project-id.ts";
 import { Result } from "./domain/result.ts";
@@ -8,6 +8,8 @@ export type Operation =
   | Readonly<{ kind: "runs" }>
   | Readonly<{ kind: "extend"; task: TaskId; occupancy: OccupancyId; keep: boolean }>
   | Readonly<{ kind: "record"; action: RunAction; body: Readonly<Record<string, string>> }>
+  | Readonly<{ kind: "control"; action: TaskAction; body: Readonly<Record<string, string>> }>
+  | Readonly<{ kind: "halt"; action: HaltAction }>
   | Readonly<{ kind: "configure"; change: SettingsChange }>;
 
 export type FactoryCommand = Readonly<{
@@ -42,6 +44,19 @@ export const FACTORY_HELP = `  maatctl factory claim <プロジェクト> [--ses
   maatctl factory accept <プロジェクト> <タスク> --occupancy <ID> --head <SHA> --checks passed|missing [--json]
   maatctl factory complete <プロジェクト> <タスク> --occupancy <ID> --merged <合格した head の SHA> [--json]
   maatctl factory fail <プロジェクト> <タスク> --occupancy <ID> --reason <文> [--json]
+  maatctl factory branch <プロジェクト> <タスク> --occupancy <ID> --branch <ブランチ> [--pull-request <URL>] [--json]
+  maatctl factory merge-failed <プロジェクト> <タスク> --occupancy <ID> --reason <文> [--json]
+  maatctl factory conflict <プロジェクト> <タスク> --occupancy <ID> --reason <文> [--json]
+  maatctl factory head-change <プロジェクト> <タスク> --occupancy <ID> --head <SHA> [--json]
+  maatctl factory time-out <プロジェクト> <タスク> --occupancy <ID> [--json]
+  maatctl factory need-person <プロジェクト> <タスク> --occupancy <ID> --reason <文> [--json]
+  maatctl factory stop <プロジェクト> <タスク> [--json]
+  maatctl factory stop-all <プロジェクト> [--json]
+  maatctl factory lift-halt <プロジェクト> [--json]
+  maatctl factory resume <プロジェクト> <タスク> [--json]
+  maatctl factory complete-by-user <プロジェクト> <タスク> [--json]
+  maatctl factory cancel <プロジェクト> <タスク> --reason <文> [--json]
+  maatctl factory exclude <プロジェクト> <タスク> [--json]
   maatctl factory runs <プロジェクト> [--json]
   maatctl factory link <プロジェクト> (--epic <ID> | --task <ID>) --repository <URL> [--json]
   maatctl factory unlink <プロジェクト> (--epic <ID> | --task <ID>) [--json]
@@ -53,6 +68,15 @@ const REPORTS: Readonly<Record<RunAction, Readonly<Record<string, TextOption>>>>
   accept: { head: "head", checks: "checks" },
   complete: { merged: "merged" },
   fail: { reason: "reason" },
+  branch: { branch: "branch" },
+  "merge-failed": { reason: "reason" },
+  conflict: { reason: "reason" },
+  "head-change": { head: "head" },
+  "time-out": {},
+  "need-person": { reason: "reason" },
+};
+const OPTIONAL_REPORTS: Readonly<Partial<Record<RunAction, Readonly<Record<string, TextOption>>>>> = {
+  branch: { pull_request: "pull-request" },
 };
 const CHECKS = new Set(["passed", "missing"]);
 
@@ -60,7 +84,19 @@ const INVALID_TASK = "タスクの ID は英小文字・数字と区切りのハ
 const INVALID_EPIC = "エピックの ID は英小文字・数字と区切りのハイフンで指定してください";
 const INVALID_OCCUPANCY = "占有の ID は英小文字・数字と区切りのハイフンで指定してください";
 
-const REPORT_ACTIONS: readonly RunAction[] = ["submit", "send-back", "accept", "complete", "fail"];
+const REPORT_ACTIONS: readonly RunAction[] = [
+  "submit",
+  "send-back",
+  "accept",
+  "complete",
+  "fail",
+  "branch",
+  "merge-failed",
+  "conflict",
+  "head-change",
+  "time-out",
+  "need-person",
+];
 
 export function parseFactory(values: Values, positionals: readonly string[]): Result<FactoryCommand, string> {
   const [action = "", name, argument] = positionals;
@@ -108,10 +144,28 @@ export function parseFactory(values: Values, positionals: readonly string[]): Re
   const configured = (change: Result<SettingsChange, string>) =>
     change.ok ? built({ kind: "configure", change: change.value }) : change;
 
+  const controlled = (control: TaskAction, reason?: string) => {
+    if (!takes(3)) return wrong;
+    const task = TaskId.parse(argument);
+    if (!task.ok) return Result.err(INVALID_TASK);
+    const body: Readonly<Record<string, string>> =
+      reason === undefined ? { task: task.value } : { task: task.value, reason };
+    return built({ kind: "control", action: control, body });
+  };
+
+  const excluded = () => {
+    if (!takes(3)) return wrong;
+    const task = TaskId.parse(argument);
+    if (!task.ok) return Result.err(INVALID_TASK);
+    const none = Text.parse("");
+    return none.ok ? configured(Result.ok({ kind: "designate-task", task: task.value, repository: none.value })) : wrong;
+  };
+
   const report = REPORT_ACTIONS.find((known) => known === action);
   if (report !== undefined) {
     const fields = Object.entries(REPORTS[report]);
-    if (!allows("occupancy", ...fields.map(([, option]) => option))) return wrong;
+    const optional = Object.entries(OPTIONAL_REPORTS[report] ?? {});
+    if (!allows("occupancy", ...[...fields, ...optional].map(([, option]) => option))) return wrong;
     return occupied((task, occupancy) => {
       const body: [string, string][] = [
         ["task", task],
@@ -121,6 +175,10 @@ export function parseFactory(values: Values, positionals: readonly string[]): Re
         const value = values[option];
         if (value === undefined) return wrong;
         body.push([key, value]);
+      }
+      for (const [key, option] of optional) {
+        const value = values[option];
+        if (value !== undefined) body.push([key, value]);
       }
       if (report === "accept" && !CHECKS.has(values.checks ?? "")) return Result.err("--checks には passed か missing を指定してください");
       return Result.ok({ kind: "record", action: report, body: Object.fromEntries(body) });
@@ -135,6 +193,17 @@ export function parseFactory(values: Values, positionals: readonly string[]): Re
     case "extend":
       if (!allows("occupancy", "keep")) return wrong;
       return occupied((task, occupancy) => Result.ok({ kind: "extend", task, occupancy, keep: values.keep === true }));
+    case "stop":
+    case "resume":
+    case "complete-by-user":
+      return allows() ? controlled(action) : wrong;
+    case "cancel":
+      return allows("reason") && values.reason !== undefined ? controlled(action, values.reason) : wrong;
+    case "stop-all":
+    case "lift-halt":
+      return allows() && takes(2) ? built({ kind: "halt", action }) : wrong;
+    case "exclude":
+      return allows() ? excluded() : wrong;
     case "link":
       return allows("epic", "task", "repository") ? configured(target("link")) : wrong;
     case "unlink":

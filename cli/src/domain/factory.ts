@@ -9,7 +9,20 @@ export type EpicId = Brand<string, "EpicId">;
 export type OccupancyId = Brand<string, "OccupancyId">;
 export type SessionRejection = "unspecified" | "invalid";
 export type AssignmentKind = Brand<"execute" | "review" | "merge", "AssignmentKind">;
-export type RunAction = "submit" | "send-back" | "accept" | "complete" | "fail";
+export type RunAction =
+  | "submit"
+  | "send-back"
+  | "accept"
+  | "complete"
+  | "fail"
+  | "branch"
+  | "merge-failed"
+  | "conflict"
+  | "head-change"
+  | "time-out"
+  | "need-person";
+export type TaskAction = "stop" | "resume" | "complete-by-user" | "cancel";
+export type HaltAction = "stop-all" | "lift-halt";
 export type SettingsChange = Readonly<
   | { kind: "limit"; limit: Natural }
   | { kind: "link-epic"; epic: EpicId; repository: Text }
@@ -51,6 +64,7 @@ type RunShape = Readonly<{
   run: Text;
   state: Text;
   cause: Text;
+  reason: Text;
   attempts: Natural;
   repository: Text;
   branch: Text;
@@ -58,6 +72,7 @@ type RunShape = Readonly<{
   occupancy: Occupancy | undefined;
 }>;
 type RunListShape = Readonly<{ halted: Flag; runs: readonly Run[] }>;
+type IntakeShape = Readonly<{ halted: Flag }>;
 
 export type Basis = Brand<BasisShape, "Basis">;
 export type ClaimedOccupancy = Brand<ClaimedOccupancyShape, "ClaimedOccupancy">;
@@ -65,6 +80,7 @@ export type Holding = Brand<HoldingShape, "Holding">;
 export type Occupancy = Brand<OccupancyShape, "Occupancy">;
 export type Run = Brand<RunShape, "Run">;
 export type RunList = Brand<RunListShape, "RunList">;
+export type Intake = Brand<IntakeShape, "Intake">;
 
 const SLUG = /^[a-z0-9]+(?:-[a-z0-9]+)*$/;
 const ASSIGNMENTS = new Set<unknown>(["execute", "review", "merge"]);
@@ -122,6 +138,7 @@ const run = record<RunShape, Run>({
   run: Text.parse,
   state: Text.parse,
   cause: Text.parse,
+  reason: Text.parse,
   attempts: Natural.parse,
   repository: Text.parse,
   branch: Text.parse,
@@ -129,6 +146,7 @@ const run = record<RunShape, Run>({
   occupancy: optional(occupancy),
 });
 const runList = record<RunListShape, RunList>({ halted: Flag.parse, runs: list(run) });
+const intake = record<IntakeShape, Intake>({ halted: Flag.parse });
 
 function received<T>(body: unknown, parse: Parser<T>): Result<Received<T>, Malformed> {
   const json = Json.parse(body);
@@ -153,6 +171,9 @@ export const Factory = {
   },
   runs(body: unknown): Result<Received<RunList>, Malformed> {
     return received(body, runList);
+  },
+  switched(body: unknown): Result<Received<Intake>, Malformed> {
+    return received(body, intake);
   },
   configured(body: unknown): Result<Received<unknown>, Malformed> {
     return received(body, (value) => Result.ok(value));

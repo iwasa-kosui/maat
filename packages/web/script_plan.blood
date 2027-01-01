@@ -1,11 +1,12 @@
 namespace maat.web
 
 priv const PLAN_JS: str = r##"import { h, icon, render } from "./dom.js";
-import { alignToday, captionOf, crowded, day, isoOf, missing, Narrowing, NoticeList, Outline, OUTSIDE, Pending, Period, placed, positionOf, PRIORITY, range, restorePosition, revealMilestone, roadmap, Scale, short, Spotlight, spotOf, STATUS, stateMark } from "./roadmap.js";
+import { alignToday, captionOf, crowded, day, isoOf, missing, Narrowing, Outline, OUTSIDE, Pending, Period, placed, positionOf, PRIORITY, range, restorePosition, revealMilestone, roadmap, Scale, short, Spotlight, spotOf, STATUS, stateMark } from "./roadmap.js";
 import { Backlog, backlog, backlogPosition, restoreBacklog } from "./backlog.js";
 import { Drafts } from "./detail.js";
 import { createDrawer, Drawer } from "./drawer.js";
 import { HEADINGS } from "./menu.js";
+import { attentionView, Browsing } from "./attention.js";
 
 const DECISION = { considering: "検討中", drafted: "決定案", decided: "決定済み", "needs-review": "要見直し", withdrawn: "取り下げ" };
 const MOVES = { "not-started": "未着手に戻す", "in-progress": "進行中にする", done: "完了にする", cancelled: "中止する" };
@@ -119,8 +120,10 @@ function basisList(basis, actions) {
 
 function taskLinks(prefix, tasks, actions) {
   if (!tasks.length) return "なし";
-  return h("ul", {}, tasks.map((task) =>
-    h("li", {}, link(`${prefix}:${task.id}`, task.name, () => actions.openTask(task.id), stateMark(task.status)))));
+  return h("ul", {}, tasks.map((task) => {
+    const key = `${prefix}:${task.id}`;
+    return h("li", {}, link(key, task.name, () => actions.openTask(task.id, key), stateMark(task.status)));
+  }));
 }
 
 const fact = (term, ...content) => [h("dt", {}, term), h("dd", {}, ...content)];
@@ -191,7 +194,11 @@ function epicDetail(epic, plan, ui, actions) {
       tasks.length ? h("ul", { class: "tasks" }, tasks.map((task) => taskRow(task, plan, ui, actions))) : h("p", { class: "muted" }, "タスクはありません")));
 }
 
-const itemOf = (plan, { kind, id }) => (kind === "task" ? plan.tasks : plan.epics).find((found) => found.id === id);
+const ITEMS = Object.freeze({ task: (plan) => plan.tasks, epic: (plan) => plan.epics });
+const itemOf = (plan, { kind, id }) => ITEMS[kind]?.(plan).find((found) => found.id === id);
+const presentIn = (plan, ui) => (target) => Boolean(itemOf(plan, target) || attentionView(plan, ui, target));
+const screenOf = (view) => (view.kind === "plan" ? view.screen : view.kind);
+const lasting = (drawer) => (ITEMS[drawer.target?.kind] ? drawer : Drawer.closed);
 
 function savedValue(plan, periods, { kind, id, field }) {
   const item = itemOf(plan, { kind, id });
@@ -308,14 +315,17 @@ const part = (title, content, count) =>
 const none = () => h("p", { class: "muted" }, "なし");
 
 const members = (tasks, actions) => (tasks.length
-  ? h("ul", { class: "item-list" }, tasks.map((task) =>
-    h("li", {}, link("detail-member:" + task.id, task.name, () => actions.inspectTask(task.id), stateMark(task.status)))))
+  ? h("ul", { class: "item-list" }, tasks.map((task) => {
+    const key = "detail-member:" + task.id;
+    return h("li", {}, link(key, task.name, () => actions.followTask(task.id, key), stateMark(task.status)));
+  }))
   : none());
 
 const unsavedNotices = (plan, ui, target, actions) => Drafts.stuck(ui.items, target).map((other) => {
-  const open = other.kind === "task" ? actions.inspectTask : actions.inspectEpic;
+  const open = other.kind === "task" ? actions.followTask : actions.followEpic;
+  const key = `unsaved:${other.kind}:${other.id}`;
   return h("p", { class: "item-unsaved", role: "alert" },
-    link(`unsaved:${other.kind}:${other.id}`, itemOf(plan, other).name, () => open(other.id)),
+    link(key, itemOf(plan, other).name, () => open(other.id, key)),
     h("span", {}, "の変更を保存できませんでした"));
 });
 
@@ -376,7 +386,7 @@ function taskItem(task, plan, state, ui, actions) {
   return {
     path: [
       task.theme && h("span", {}, task.theme.name), task.theme && h("span", { "aria-hidden": "true" }, "/"),
-      task.epic && link("detail-epic:" + task.epic.id, task.epic.name, () => actions.inspectEpic(task.epic.id)),
+      task.epic && link("detail-epic:" + task.epic.id, task.epic.name, () => actions.followEpic(task.epic.id, "detail-epic:" + task.epic.id)),
       task.epic && h("span", { "aria-hidden": "true" }, "/"), h("span", {}, "タスク"),
     ],
     body: [
@@ -395,26 +405,56 @@ function taskItem(task, plan, state, ui, actions) {
         edit.text("description", "説明", "textarea", { rows: "2" })),
       warnings(task.attentions),
       part("根拠の論点", basisList(task.basis, actions)),
-      part("先行タスク", taskLinks("detail-before", task.predecessors, { openTask: actions.inspectTask })),
-      part("後続タスク", taskLinks("detail-after", task.successors, { openTask: actions.inspectTask })),
+      part("先行タスク", taskLinks("detail-before", task.predecessors, { openTask: actions.followTask })),
+      part("後続タスク", taskLinks("detail-after", task.successors, { openTask: actions.followTask })),
       part("対象要素", task.touches.length ? elementList(task.touches, state, actions) : none()),
       part("履歴", steps(task, plan)),
     ],
   };
 }
 
+const ITEM_PANELS = Object.freeze({
+  task: Object.freeze({ label: "タスクの詳細", build: taskItem }),
+  epic: Object.freeze({ label: "エピックの詳細", build: epicItem }),
+});
+
+function itemPanel(state, plan, ui, actions, target) {
+  const panel = ITEM_PANELS[target.kind];
+  const item = panel && itemOf(plan, target);
+  if (!item) return null;
+  return {
+    label: panel.label,
+    signature: [target, ui.items, ui.periods, plan, state.elements, ui.delivery.halted],
+    content: () => {
+      const { path, body } = panel.build(item, plan, state, ui, actions);
+      return { path, body: [h("fieldset", { class: "item-fields", disabled: ui.delivery.halted }, body)] };
+    },
+  };
+}
+
+function attentionPanel(plan, ui, actions, target) {
+  const view = attentionView(plan, ui, target);
+  return view && {
+    label: view.label,
+    signature: [target, ui.items, plan, ui.narrowing, ui.outline],
+    content: () => view.content(actions, { part, fact, link, members, none }),
+  };
+}
+
 function detailView(state, plan, ui, actions) {
   const { target } = ui.detail;
-  const item = target && itemOf(plan, target);
-  if (!item) return null;
-  const build = target.kind === "task" ? taskItem : epicItem;
+  const panel = target && (itemPanel(state, plan, ui, actions, target) || attentionPanel(plan, ui, actions, target));
+  if (!panel) return null;
+  const { landing } = ui.browsing;
   return {
-    label: target.kind === "task" ? "タスクの詳細" : "エピックの詳細",
-    signature: [target, ui.items, ui.periods, plan, state.elements, ui.delivery.halted],
+    label: panel.label,
+    signature: panel.signature,
+    focus: landing?.focus,
+    top: landing?.top,
+    back: Browsing.returned(ui.browsing, presentIn(plan, ui)) ? actions.retrace : undefined,
     content: (modal) => {
-      const { path, body } = build(item, plan, state, ui, actions);
-      const fields = h("fieldset", { class: "item-fields", disabled: ui.delivery.halted }, body);
-      return { path, body: [...(modal ? unsavedNotices(plan, ui, target, actions) : []), fields] };
+      const { path, body } = panel.content();
+      return { path, body: [...(modal ? unsavedNotices(plan, ui, target, actions) : []), ...body] };
     },
   };
 }
@@ -437,7 +477,10 @@ let mounts = 0;
 
 function renderBeside(container, state, plan, ui, actions, pane) {
   ui.items = Drafts.loaded(ui.items, plan.version, (entry) => Boolean(itemOf(plan, entry)));
-  if (ui.detail.target && !itemOf(plan, ui.detail.target)) ui.detail = Drawer.closed;
+  if (ui.detail.target && !presentIn(plan, ui)(ui.detail.target)) {
+    ui.detail = Drawer.closed;
+    ui.browsing = Browsing.initial;
+  }
   ui.view = Spotlight.loaded(ui.view, plan.milestones);
   if (ui.delivery.halted) ui.items = Drafts.halted(ui.items, HALTED);
   const held = pane.position(container);
@@ -557,15 +600,14 @@ export function renderPlanHead(title, tabs, plan, ui, actions) {
 }
 
 export function renderPlanNotices(container, toggle, plan, ui, actions) {
-  const found = ["roadmap", "tasks"].includes(ui.view.screen) ? plan.notices : [];
-  const folding = ui.view.screen === "roadmap";
-  const shown = folding && !ui.noticeList.open ? [] : found;
-  const count = folding ? found.length : 0;
-  render(toggle, ["notice-list", count, ui.noticeList], () => count
-    ? [h("button", { type: "button", class: "button", "data-key": "notice-list", "aria-expanded": String(ui.noticeList.open), "aria-controls": container.id, onclick: actions.toggleNoticeList },
+  const shown = ui.view.screen === "tasks" ? plan.notices : [];
+  const count = ui.view.screen === "roadmap" ? plan.notices.length : 0;
+  const expanded = Drawer.shows(ui.detail, "notices", "");
+  render(toggle, ["notice-list", count, expanded], () => count
+    ? [h("button", { type: "button", class: "button", "data-key": "notice-list", "aria-expanded": String(expanded), "aria-controls": actions.drawer.element.id, onclick: actions.toggleNoticeList },
       h("span", {}, "要注意"), h("span", { class: "count" }, String(count)))]
     : []);
-  render(container, ["notices", folding, shown, ui.allNotices], () => {
+  render(container, ["notices", shown, ui.allNotices], () => {
     if (!shown.length) return [];
     const open = {
       task: actions.openTask,
@@ -575,7 +617,7 @@ export function renderPlanNotices(container, toggle, plan, ui, actions) {
     };
     const listed = ui.allNotices ? shown : shown.slice(0, SHOWN_NOTICES);
     return [h("section", { class: "panel notices", "aria-label": "要注意" },
-      folding ? null : h("h2", {}, h("span", {}, "要注意"), h("span", { class: "count" }, String(shown.length))),
+      h("h2", {}, h("span", {}, "要注意"), h("span", { class: "count" }, String(shown.length))),
       h("ul", {}, listed.map((notice, index) =>
         h("li", {}, h("button", { type: "button", "data-key": "notice:" + index, onclick: () => open[notice.target](notice.id) },
           icon("alert", 14), h("span", {}, h("b", {}, notice.name), h("span", {}, notice.message)))))),
@@ -1159,11 +1201,28 @@ export function planActions({ ui, show, paint, operate, content, latest, planned
   };
   const openEpic = (id) => open({ screen: "epic", id, from: origin() });
   const items = itemActions({ ui, paint, operate, planned, dismiss, reload, hold: (on) => drawer.hold(on) });
-  const drawer = createDrawer({ read: () => ui.detail, write: (next) => { ui.detail = next; }, paint, fallback: content, closed: items.commitItems });
-  const inspect = (target, from) => {
+  const drawer = createDrawer({
+    read: () => ui.detail,
+    write: (next) => { ui.detail = next; },
+    paint,
+    fallback: content,
+    closed: () => {
+      items.commitItems();
+      ui.browsing = Browsing.initial;
+    },
+  });
+  const reveal = (target, from) => {
     ui.menu = null;
     ui.view = Spotlight.off(ui.view);
     drawer.open(target, from);
+  };
+  const inspect = (target, from) => {
+    ui.browsing = Browsing.initial;
+    reveal(target, from);
+  };
+  const follow = (target, pressed) => {
+    ui.browsing = Browsing.followed(ui.browsing, ui.detail.target, { focus: pressed, top: drawer.element.scrollTop });
+    reveal(target);
   };
   const inspectTask = (id, from) => inspect({ kind: "task", id }, from);
   const inspectEpic = (id, from) => inspect({ kind: "epic", id }, from);
@@ -1175,6 +1234,22 @@ export function planActions({ ui, show, paint, operate, content, latest, planned
     drawer,
     inspectTask,
     inspectEpic,
+    inspectMilestone: (id, from) => inspect({ kind: "milestone", id }, from),
+    inspectTaskConcerns: (id, from) => inspect({ kind: "task-concerns", id }, from),
+    inspectEpicConcerns: (id, from) => inspect({ kind: "epic-concerns", id }, from),
+    followTask: (id, pressed) => follow({ kind: "task", id }, pressed),
+    followEpic: (id, pressed) => follow({ kind: "epic", id }, pressed),
+    leaveScreen(next) {
+      if (screenOf(next) === screenOf(ui.view)) return;
+      ui.detail = lasting(ui.detail);
+      ui.browsing = Browsing.initial;
+    },
+    retrace() {
+      const back = Browsing.returned(ui.browsing, presentIn(planned(), ui));
+      if (!back) return;
+      ui.browsing = back.browsing;
+      reveal(back.target);
+    },
     escapeDetail(event) {
       if (ui.view.kind === "plan" && PANED[ui.view.screen]) drawer.escape(event);
     },
@@ -1334,9 +1409,8 @@ export function planActions({ ui, show, paint, operate, content, latest, planned
       focus("save:" + task.id);
     },
     toggleNoticeList() {
-      ui.noticeList = NoticeList.toggled(ui.noticeList);
-      paint();
-      focus("notice-list");
+      if (Drawer.shows(ui.detail, "notices", "")) return drawer.close();
+      inspect({ kind: "notices", id: "" }, "notice-list");
     },
     toggleNotices() {
       ui.allNotices = !ui.allNotices;
