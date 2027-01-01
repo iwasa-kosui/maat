@@ -1,0 +1,542 @@
+namespace maat.web
+
+priv const ISSUED_DIGITS: u64 = 12
+
+@derive(std.Json)
+priv struct WireListRevision {
+    seen: Vec<str>
+    next: Vec<str>
+}
+
+@derive(std.Json)
+priv struct WireThemeAdd {
+    version: u64
+    name: str
+    aim: Option<str>
+    achieves: Option<Vec<str>>
+}
+
+@derive(std.Json)
+priv struct WireThemeEdit {
+    version: u64
+    id: str
+    name: Option<WireRevision>
+    aim: Option<WireRevision>
+    achieves: Option<WireListRevision>
+}
+
+@derive(std.Json)
+priv struct WireEpicAdd {
+    version: u64
+    name: str
+    aim: Option<str>
+    theme: Option<str>
+    based_on: Option<Vec<str>>
+    milestone: Option<str>
+    touches: Option<Vec<str>>
+    start: Option<str>
+    due: Option<str>
+}
+
+@derive(std.Json)
+priv struct WireEpicEdit {
+    version: u64
+    id: str
+    name: Option<WireRevision>
+    aim: Option<WireRevision>
+    theme: Option<WireRevision>
+    based_on: Option<WireListRevision>
+    milestone: Option<WireRevision>
+    touches: Option<WireListRevision>
+    start: Option<WireRevision>
+    due: Option<WireRevision>
+}
+
+@derive(std.Json)
+priv struct WireMilestoneAdd {
+    version: u64
+    name: str
+    due: Option<str>
+}
+
+@derive(std.Json)
+priv struct WireMilestoneEdit {
+    version: u64
+    id: str
+    name: Option<WireRevision>
+    due: Option<WireRevision>
+}
+
+@derive(std.Json)
+priv struct WireTaskAdd {
+    version: u64
+    name: str
+    description: Option<str>
+    epic: Option<str>
+    based_on: Option<str>
+    milestone: Option<str>
+    sprint: Option<str>
+    priority: Option<str>
+    assignee: Option<str>
+    start: Option<str>
+    due: Option<str>
+    after: Option<Vec<str>>
+    touches: Option<Vec<str>>
+}
+
+@derive(std.Json)
+priv struct WireTaskEdit {
+    version: u64
+    id: str
+    name: Option<WireRevision>
+    description: Option<WireRevision>
+    epic: Option<WireRevision>
+    based_on: Option<WireRevision>
+    milestone: Option<WireRevision>
+    sprint: Option<WireRevision>
+    priority: Option<WireRevision>
+    assignee: Option<WireRevision>
+    start: Option<WireRevision>
+    due: Option<WireRevision>
+    after: Option<WireListRevision>
+    touches: Option<WireListRevision>
+}
+
+@derive(std.Json)
+priv struct WireSprintAdd {
+    version: u64
+    name: str
+    goal: Option<str>
+    start: str
+    end: str
+}
+
+@derive(std.Json)
+priv struct WireSprintEdit {
+    version: u64
+    id: str
+    name: Option<WireRevision>
+    goal: Option<WireRevision>
+    start: Option<WireRevision>
+    end: Option<WireRevision>
+}
+
+@derive(std.Json)
+priv struct WireItemRef {
+    version: u64
+    id: str
+}
+
+@derive(std.Json)
+priv struct WireThemeMove {
+    version: u64
+    id: str
+    before: Option<str>
+}
+
+@derive(std.Json)
+priv struct WireEpicMove {
+    version: u64
+    id: str
+    theme: WireRevision
+    before: Option<str>
+}
+
+@derive(std.Json)
+priv struct WireTaskMove {
+    version: u64
+    id: str
+    sprint: WireRevision
+    before: Option<str>
+}
+
+@derive(std.Json)
+priv struct WireSprintComplete {
+    version: u64
+    id: str
+    carry_to: str
+}
+
+@derive(std.Json)
+priv struct WireAdded {
+    version: u64
+    id: str
+}
+
+priv fn is_plan_addition_route(route: u32) -> bool {
+    route == ROUTE_THEME_ADD || route == ROUTE_EPIC_ADD || route == ROUTE_MILESTONE_ADD || route == ROUTE_TASK_ADD
+        || route == ROUTE_SPRINT_ADD
+}
+
+priv fn is_plan_edit_route(route: u32) -> bool { route >= ROUTE_THEME_ADD && route <= ROUTE_SPRINT_COMPLETE }
+
+priv fn addition_reply(route: u32, body: str) -> http.Response
+    needs { maat.app.ModelStore, maat.app.HistoryStore, maat.app.Timekeeper, maat.app.Identifiers, std.sys.Clock }
+    fails { Refusal }
+{
+    let seed = maat.app.Identifiers.next_message_id() catch {
+        error => fail app_refusal(.Store(error.clone())),
+    }
+    let digits = ""
+    let count: u64 = 0
+    for c in seed.as_str().chars() {
+        if count == ISSUED_DIGITS { break }
+        std.text.push_scalar(mut digits, c)
+        count += 1
+    }
+    let (command, id) = addition_of(route, body, digits)?
+    let done = try execute(command)
+    match move done {
+        .Ok(snapshot) => json_reply(200, std.json.encode(WireAdded { version: snapshot.version().to_u64(), id: id.clone() })),
+        .Err(error) => fail app_refusal(error),
+    }
+}
+
+priv fn edit_command(version: u64, move edit: maat.app.PlanEdit) -> Command {
+    Command { expected: maat.history.Sequence.from_u64(version), op: .Plan(.Edit(edit)) }
+}
+
+priv fn addition_of(route: u32, body: str, digits: str) -> (Command, str) fails { Refusal } {
+    if route == ROUTE_THEME_ADD {
+        let wire = decode<WireThemeAdd>(body)?
+        let id = "theme-$digits"
+        let theme = maat.plan.Theme {
+            id: theme_id_of(id)?,
+            name: added_name(wire.name.trim())?,
+            aim: entered_text(wire.aim ?? "", "目的")?,
+            achieves: requirements_of(wire.achieves)?,
+        }
+        return (edit_command(wire.version, .AddTheme(theme)), id)
+    }
+    if route == ROUTE_EPIC_ADD {
+        let wire = decode<WireEpicAdd>(body)?
+        let id = "epic-$digits"
+        let epic = maat.plan.Epic {
+            id: epic_id_of(id)?,
+            name: added_name(wire.name.trim())?,
+            aim: entered_text(wire.aim ?? "", "目的")?,
+            theme: theme_choice(wire.theme ?? "")?,
+            based_on: questions_of(wire.based_on)?,
+            milestone: milestone_choice(wire.milestone ?? "")?,
+            touches: elements_of(wire.touches)?,
+            start: date_of(wire.start ?? "", "予定期間の開始日")?,
+            due: date_of(wire.due ?? "", "予定期間の終了日")?,
+        }
+        return (edit_command(wire.version, .AddEpic(epic)), id)
+    }
+    if route == ROUTE_MILESTONE_ADD {
+        let wire = decode<WireMilestoneAdd>(body)?
+        let id = "milestone-$digits"
+        let milestone = maat.plan.Milestone {
+            id: milestone_id_of(id)?,
+            name: added_name(wire.name.trim())?,
+            due: date_of(wire.due ?? "", "目標日")?,
+        }
+        return (edit_command(wire.version, .AddMilestone(milestone)), id)
+    }
+    if route == ROUTE_TASK_ADD {
+        let wire = decode<WireTaskAdd>(body)?
+        let id = "task-$digits"
+        let content = maat.plan.TaskContent {
+            id: task_id_of(id)?,
+            name: added_name(wire.name.trim())?,
+            description: entered_text(wire.description ?? "", "説明")?,
+            epic: epic_choice(wire.epic ?? "")?,
+            based_on: question_choice(wire.based_on ?? "")?,
+            milestone: milestone_choice(wire.milestone ?? "")?,
+            sprint: sprint_choice(wire.sprint ?? "")?,
+            priority: priority_choice(wire.priority ?? "")?,
+            assignee: assignee_of(wire.assignee ?? "")?,
+            start: date_of(wire.start ?? "", "開始日")?,
+            due: date_of(wire.due ?? "", "期限")?,
+            after: predecessors_of(wire.after)?,
+            touches: elements_of(wire.touches)?,
+        }
+        return (edit_command(wire.version, .AddTask(content)), id)
+    }
+    let wire = decode<WireSprintAdd>(body)?
+    let id = "sprint-$digits"
+    let content = maat.plan.SprintContent {
+        id: sprint_id_of(id)?,
+        name: added_name(wire.name.trim())?,
+        goal: entered_text(wire.goal ?? "", "目標")?,
+        start: required_date(wire.start, "開始日")?,
+        end: required_date(wire.end, "終了日")?,
+    }
+    (edit_command(wire.version, .AddSprint(content)), id)
+}
+
+priv fn plan_edit_command(route: u32, body: str) -> Command fails { Refusal } {
+    if route == ROUTE_THEME_EDIT { return theme_edit(body)? }
+    if route == ROUTE_EPIC_EDIT { return epic_edit(body)? }
+    if route == ROUTE_MILESTONE_EDIT { return milestone_edit(body)? }
+    if route == ROUTE_TASK_EDIT { return task_edit(body)? }
+    if route == ROUTE_SPRINT_EDIT { return sprint_edit(body)? }
+    if route == ROUTE_THEME_MOVE {
+        let wire = decode<WireThemeMove>(body)?
+        let theme = theme_id_of(wire.id)?
+        let before = theme_choice(wire.before ?? "")?
+        return edit_command(wire.version, .MoveTheme { theme, before })
+    }
+    if route == ROUTE_EPIC_MOVE {
+        let wire = decode<WireEpicMove>(body)?
+        let epic = epic_id_of(wire.id)?
+        let theme = maat.plan.Revision { seen: theme_choice(wire.theme.seen)?, next: theme_choice(wire.theme.next)? }
+        let before = epic_choice(wire.before ?? "")?
+        return edit_command(wire.version, .MoveEpic { epic, theme, before })
+    }
+    if route == ROUTE_TASK_MOVE {
+        let wire = decode<WireTaskMove>(body)?
+        let task = task_id_of(wire.id)?
+        let sprint = maat.plan.Revision { seen: sprint_choice(wire.sprint.seen)?, next: sprint_choice(wire.sprint.next)? }
+        let before: Option<maat.plan.TaskId> = .None
+        if wire.before is .Some(raw) && !raw.is_empty() { before = .Some(task_id_of(raw)?) }
+        return edit_command(wire.version, .MoveTask { task, sprint, before })
+    }
+    if route == ROUTE_SPRINT_COMPLETE {
+        let wire = decode<WireSprintComplete>(body)?
+        let sprint = sprint_id_of(wire.id)?
+        let carry_to = sprint_choice(wire.carry_to)?
+        return edit_command(wire.version, .CompleteSprint { sprint, carry_to })
+    }
+    let wire = decode<WireItemRef>(body)?
+    let edit: maat.app.PlanEdit = if route == ROUTE_THEME_REMOVE {
+        .RemoveTheme(theme_id_of(wire.id)?)
+    } else if route == ROUTE_EPIC_REMOVE {
+        .RemoveEpic(epic_id_of(wire.id)?)
+    } else if route == ROUTE_MILESTONE_REMOVE {
+        .RemoveMilestone(milestone_id_of(wire.id)?)
+    } else if route == ROUTE_TASK_REMOVE {
+        .RemoveTask(task_id_of(wire.id)?)
+    } else if route == ROUTE_SPRINT_REMOVE {
+        .RemoveSprint(sprint_id_of(wire.id)?)
+    } else if route == ROUTE_SPRINT_START {
+        .StartSprint(sprint_id_of(wire.id)?)
+    } else {
+        fail refusal(404, "not-found", "該当する内容がありません")
+    }
+    edit_command(wire.version, move edit)
+}
+
+priv fn theme_edit(body: str) -> Command fails { Refusal } {
+    let wire = decode<WireThemeEdit>(body)?
+    let theme = theme_id_of(wire.id)?
+    let revision = maat.plan.ThemeRevision {}
+    if wire.name is .Some(found) {
+        revision.name = .Some(maat.plan.Revision { seen: added_name(found.seen)?, next: added_name(found.next.trim())? })
+    }
+    if wire.aim is .Some(found) {
+        revision.aim = .Some(maat.plan.Revision { seen: entered_text(found.seen, "目的")?, next: entered_text(found.next, "目的")? })
+    }
+    if wire.achieves is .Some(found) {
+        revision.achieves = .Some(maat.plan.Revision {
+            seen: requirements_of(.Some(found.seen.clone()))?,
+            next: requirements_of(.Some(found.next.clone()))?,
+        })
+    }
+    edit_command(wire.version, .ReviseTheme { theme, revision })
+}
+
+priv fn epic_edit(body: str) -> Command fails { Refusal } {
+    let wire = decode<WireEpicEdit>(body)?
+    let epic = epic_id_of(wire.id)?
+    let revision = maat.plan.EpicRevision {}
+    if wire.name is .Some(found) {
+        revision.name = .Some(maat.plan.Revision { seen: added_name(found.seen)?, next: added_name(found.next.trim())? })
+    }
+    if wire.aim is .Some(found) {
+        revision.aim = .Some(maat.plan.Revision { seen: entered_text(found.seen, "目的")?, next: entered_text(found.next, "目的")? })
+    }
+    if wire.theme is .Some(found) {
+        revision.theme = .Some(maat.plan.Revision { seen: theme_choice(found.seen)?, next: theme_choice(found.next)? })
+    }
+    if wire.based_on is .Some(found) {
+        revision.based_on = .Some(maat.plan.Revision {
+            seen: questions_of(.Some(found.seen.clone()))?,
+            next: questions_of(.Some(found.next.clone()))?,
+        })
+    }
+    if wire.milestone is .Some(found) {
+        revision.milestone = .Some(maat.plan.Revision { seen: milestone_choice(found.seen)?, next: milestone_choice(found.next)? })
+    }
+    if wire.touches is .Some(found) {
+        revision.touches = .Some(maat.plan.Revision {
+            seen: elements_of(.Some(found.seen.clone()))?,
+            next: elements_of(.Some(found.next.clone()))?,
+        })
+    }
+    revision.start = date_revision(wire.start, "予定期間の開始日")?
+    revision.due = date_revision(wire.due, "予定期間の終了日")?
+    edit_command(wire.version, .ReviseEpic { epic, revision })
+}
+
+priv fn milestone_edit(body: str) -> Command fails { Refusal } {
+    let wire = decode<WireMilestoneEdit>(body)?
+    let milestone = milestone_id_of(wire.id)?
+    let revision = maat.plan.MilestoneRevision {}
+    if wire.name is .Some(found) {
+        revision.name = .Some(maat.plan.Revision { seen: added_name(found.seen)?, next: added_name(found.next.trim())? })
+    }
+    revision.due = date_revision(wire.due, "目標日")?
+    edit_command(wire.version, .ReviseMilestone { milestone, revision })
+}
+
+priv fn task_edit(body: str) -> Command fails { Refusal } {
+    let wire = decode<WireTaskEdit>(body)?
+    let task = task_id_of(wire.id)?
+    let revision = maat.plan.TaskRevision {}
+    if wire.name is .Some(found) {
+        revision.name = .Some(maat.plan.Revision { seen: added_name(found.seen)?, next: added_name(found.next.trim())? })
+    }
+    if wire.description is .Some(found) {
+        revision.description = .Some(maat.plan.Revision {
+            seen: entered_text(found.seen, "説明")?,
+            next: entered_text(found.next, "説明")?,
+        })
+    }
+    if wire.epic is .Some(found) {
+        revision.epic = .Some(maat.plan.Revision { seen: epic_choice(found.seen)?, next: epic_choice(found.next)? })
+    }
+    if wire.based_on is .Some(found) {
+        revision.based_on = .Some(maat.plan.Revision { seen: question_choice(found.seen)?, next: question_choice(found.next)? })
+    }
+    if wire.milestone is .Some(found) {
+        revision.milestone = .Some(maat.plan.Revision { seen: milestone_choice(found.seen)?, next: milestone_choice(found.next)? })
+    }
+    if wire.sprint is .Some(found) {
+        revision.sprint = .Some(maat.plan.Revision { seen: sprint_choice(found.seen)?, next: sprint_choice(found.next)? })
+    }
+    if wire.priority is .Some(found) {
+        revision.priority = .Some(maat.plan.Revision { seen: priority_choice(found.seen)?, next: priority_choice(found.next)? })
+    }
+    revision.assignee = assignee_revision(wire.assignee)?
+    revision.start = date_revision(wire.start, "開始日")?
+    revision.due = date_revision(wire.due, "期限")?
+    if wire.after is .Some(found) {
+        revision.after = .Some(maat.plan.Revision {
+            seen: predecessors_of(.Some(found.seen.clone()))?,
+            next: predecessors_of(.Some(found.next.clone()))?,
+        })
+    }
+    if wire.touches is .Some(found) {
+        revision.touches = .Some(maat.plan.Revision {
+            seen: elements_of(.Some(found.seen.clone()))?,
+            next: elements_of(.Some(found.next.clone()))?,
+        })
+    }
+    edit_command(wire.version, .ReviseTask { task, revision })
+}
+
+priv fn sprint_edit(body: str) -> Command fails { Refusal } {
+    let wire = decode<WireSprintEdit>(body)?
+    let sprint = sprint_id_of(wire.id)?
+    let revision = maat.plan.SprintRevision {}
+    if wire.name is .Some(found) {
+        revision.name = .Some(maat.plan.Revision { seen: added_name(found.seen)?, next: added_name(found.next.trim())? })
+    }
+    if wire.goal is .Some(found) {
+        revision.goal = .Some(maat.plan.Revision { seen: entered_text(found.seen, "目標")?, next: entered_text(found.next, "目標")? })
+    }
+    if wire.start is .Some(found) {
+        revision.start = .Some(maat.plan.Revision { seen: required_date(found.seen, "開始日")?, next: required_date(found.next, "開始日")? })
+    }
+    if wire.end is .Some(found) {
+        revision.end = .Some(maat.plan.Revision { seen: required_date(found.seen, "終了日")?, next: required_date(found.next, "終了日")? })
+    }
+    edit_command(wire.version, .ReviseSprint { sprint, revision })
+}
+
+priv fn added_name(raw: str) -> maat.core.DisplayName fails { Refusal } {
+    maat.core.DisplayName.parse(raw) catch { _blank => fail bad_input("名称を入力してください") }
+}
+
+priv fn entered_text(raw: str, label: str) -> Option<maat.core.Prose> fails { Refusal } {
+    if raw.trim().is_empty() { return .None }
+    .Some(prose(raw, label)?)
+}
+
+priv fn required_date(raw: str, label: str) -> maat.plan.Date fails { Refusal } {
+    let .Some(found) = date_of(raw, label)? else { fail bad_input("${label}を入力してください") }
+    found.clone()
+}
+
+priv fn theme_id_of(raw: str) -> maat.plan.ThemeId fails { Refusal } {
+    maat.plan.ThemeId.parse(raw) catch { _invalid => fail bad_input("テーマの指定が正しくありません") }
+}
+
+priv fn epic_id_of(raw: str) -> maat.plan.EpicId fails { Refusal } {
+    maat.plan.EpicId.parse(raw) catch { _invalid => fail bad_input("エピックの指定が正しくありません") }
+}
+
+priv fn milestone_id_of(raw: str) -> maat.plan.MilestoneId fails { Refusal } {
+    maat.plan.MilestoneId.parse(raw) catch { _invalid => fail bad_input("マイルストーンの指定が正しくありません") }
+}
+
+priv fn sprint_id_of(raw: str) -> maat.plan.SprintId fails { Refusal } {
+    maat.plan.SprintId.parse(raw) catch { _invalid => fail bad_input("スプリントの指定が正しくありません") }
+}
+
+priv fn theme_choice(raw: str) -> Option<maat.plan.ThemeId> fails { Refusal } {
+    if raw.is_empty() { return .None }
+    .Some(theme_id_of(raw)?)
+}
+
+priv fn epic_choice(raw: str) -> Option<maat.plan.EpicId> fails { Refusal } {
+    if raw.is_empty() { return .None }
+    .Some(epic_id_of(raw)?)
+}
+
+priv fn milestone_choice(raw: str) -> Option<maat.plan.MilestoneId> fails { Refusal } {
+    if raw.is_empty() { return .None }
+    .Some(milestone_id_of(raw)?)
+}
+
+priv fn sprint_choice(raw: str) -> Option<maat.plan.SprintId> fails { Refusal } {
+    if raw.is_empty() { return .None }
+    .Some(sprint_id_of(raw)?)
+}
+
+priv fn question_choice(raw: str) -> Option<maat.core.QuestionId> fails { Refusal } {
+    if raw.is_empty() { return .None }
+    .Some(question_id(raw)?)
+}
+
+priv fn priority_choice(raw: str) -> Option<maat.plan.Priority> fails { Refusal } {
+    if raw.is_empty() { return .None }
+    for priority in maat.plan.Priority.all() {
+        if maat.dsl.parser.priority_word(priority).as_str() == raw { return .Some(priority) }
+    }
+    fail bad_input("優先度の指定が正しくありません")
+}
+
+priv fn questions_of(raw: Option<Vec<str>>) -> Vec<maat.core.QuestionId> fails { Refusal } {
+    let found: Vec<maat.core.QuestionId> = []
+    let .Some(items) = raw else { return found }
+    for item in items { found.push(question_id(item)?) }
+    found
+}
+
+priv fn requirements_of(raw: Option<Vec<str>>) -> Vec<maat.core.RequirementId> fails { Refusal } {
+    let found: Vec<maat.core.RequirementId> = []
+    let .Some(items) = raw else { return found }
+    for item in items {
+        found.push(maat.core.RequirementId.parse(item) catch { _invalid => fail bad_input("要求の指定が正しくありません") })
+    }
+    found
+}
+
+priv fn elements_of(raw: Option<Vec<str>>) -> Vec<maat.core.ElementRef> fails { Refusal } {
+    let found: Vec<maat.core.ElementRef> = []
+    let .Some(items) = raw else { return found }
+    for item in items {
+        found.push(maat.core.ElementRef.parse(item) catch { _invalid => fail bad_input("対象要素の指定が正しくありません") })
+    }
+    found
+}
+
+priv fn predecessors_of(raw: Option<Vec<str>>) -> Vec<maat.plan.TaskId> fails { Refusal } {
+    let found: Vec<maat.plan.TaskId> = []
+    let .Some(items) = raw else { return found }
+    for item in items { found.push(task_id_of(item)?) }
+    found
+}

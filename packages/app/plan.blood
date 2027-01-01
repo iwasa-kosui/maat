@@ -10,9 +10,8 @@ pub fn change_task_progress(
     defer HistoryStore.release()
     let session = synchronize_at(expected)?
     let content = task_content(session.manuscript.workspace(), task)?
-    let change = person_change(.TransitionTask { task: task.clone(), to }, "タスク「${content.name.as_str()}」の状態を変更")?
-    let action = change_set_action(change)
-    commit_change(move session, move action, change)?
+    let operation: maat.workspace.Operation = .TransitionTask { task: task.clone(), to }
+    commit_person_change(move session, move operation, "タスク「${content.name.as_str()}」の状態を変更")?
 }
 
 // 利用者が編集した項目を最新のタスクに重ねるので、版ではなく項目ごとの値で競合を調べる
@@ -28,22 +27,175 @@ pub fn reschedule_task(
     let scheduled = content.clone().rescheduled(revision) catch {
         clash => fail AppError.ScheduleClash(clash.clone()),
     }
-    let change = person_change(.ReplaceTask(scheduled), reason)?
-    let action = change_set_action(change)
-    commit_change(move session, move action, change)?
+    commit_person_change(move session, .ReplaceTask(scheduled), reason)?
+}
+
+pub enum PlanEdit {
+    AddTheme(maat.plan.Theme),
+    AddEpic(maat.plan.Epic),
+    AddMilestone(maat.plan.Milestone),
+    AddTask(maat.plan.TaskContent),
+    AddSprint(maat.plan.SprintContent),
+    ReviseTheme { theme: maat.plan.ThemeId, revision: maat.plan.ThemeRevision },
+    ReviseEpic { epic: maat.plan.EpicId, revision: maat.plan.EpicRevision },
+    ReviseMilestone { milestone: maat.plan.MilestoneId, revision: maat.plan.MilestoneRevision },
+    ReviseTask { task: maat.plan.TaskId, revision: maat.plan.TaskRevision },
+    ReviseSprint { sprint: maat.plan.SprintId, revision: maat.plan.SprintRevision },
+    RemoveTheme(maat.plan.ThemeId),
+    RemoveEpic(maat.plan.EpicId),
+    RemoveMilestone(maat.plan.MilestoneId),
+    RemoveTask(maat.plan.TaskId),
+    RemoveSprint(maat.plan.SprintId),
+    MoveTheme { theme: maat.plan.ThemeId, before: Option<maat.plan.ThemeId> },
+    MoveEpic {
+        epic: maat.plan.EpicId,
+        theme: maat.plan.Revision<Option<maat.plan.ThemeId>>,
+        before: Option<maat.plan.EpicId>,
+    },
+    MoveTask {
+        task: maat.plan.TaskId,
+        sprint: maat.plan.Revision<Option<maat.plan.SprintId>>,
+        before: Option<maat.plan.TaskId>,
+    },
+    StartSprint(maat.plan.SprintId),
+    CompleteSprint { sprint: maat.plan.SprintId, carry_to: Option<maat.plan.SprintId> },
+}
+
+pub fn edit_plan(
+    expected: maat.history.Sequence,
+    edit: PlanEdit,
+) -> Snapshot needs { ModelStore, HistoryStore, Timekeeper } fails { AppError } {
+    claim()?
+    defer HistoryStore.release()
+    let session = match edit {
+        .RemoveTheme(_) | .RemoveEpic(_) | .RemoveMilestone(_) | .RemoveTask(_) | .RemoveSprint(_)
+        | .StartSprint(_) | .CompleteSprint { .. } => synchronize_at(expected)?,
+        _ => synchronize()?,
+    }
+    let (operation, reason) = planned_operation(session.manuscript.workspace(), edit)?
+    commit_person_change(move session, move operation, reason)?
+}
+
+priv fn planned_operation(
+    workspace: maat.workspace.Workspace,
+    edit: PlanEdit,
+) -> (maat.workspace.Operation, str) needs { Timekeeper } fails { AppError } {
+    match edit {
+        .AddTheme(theme) => (.AddTheme(theme.clone()), "テーマ「${theme.name.as_str()}」を追加"),
+        .AddEpic(epic) => (.AddEpic(epic.clone()), "エピック「${epic.name.as_str()}」を追加"),
+        .AddMilestone(milestone) => (.AddMilestone(milestone.clone()), "マイルストーン「${milestone.name.as_str()}」を追加"),
+        .AddTask(content) => (.AddTask(content.clone()), "タスク「${content.name.as_str()}」を追加"),
+        .AddSprint(content) => (.AddSprint(content.clone()), "スプリント「${content.name.as_str()}」を追加"),
+        .ReviseTheme { theme, revision } => {
+            let found = theme_item(workspace, theme)?
+            let reason = "テーマ「${found.name.as_str()}」を変更"
+            let next = found.clone().revised(revision) catch { clash => fail AppError.EditClash(clash.clone()) }
+            (.ReplaceTheme(next), reason)
+        },
+        .ReviseEpic { epic, revision } => {
+            let found = epic_item(workspace, epic)?
+            let reason = "エピック「${found.name.as_str()}」を変更"
+            let next = found.clone().revised(revision) catch { clash => fail AppError.EditClash(clash.clone()) }
+            (.ReplaceEpic(next), reason)
+        },
+        .ReviseMilestone { milestone, revision } => {
+            let found = milestone_item(workspace, milestone)?
+            let reason = "マイルストーン「${found.name.as_str()}」を変更"
+            let next = found.clone().revised(revision) catch { clash => fail AppError.EditClash(clash.clone()) }
+            (.ReplaceMilestone(next), reason)
+        },
+        .ReviseTask { task, revision } => {
+            let found = task_content(workspace, task)?
+            let reason = "タスク「${found.name.as_str()}」を変更"
+            let next = found.clone().revised(revision) catch { clash => fail AppError.EditClash(clash.clone()) }
+            (.ReplaceTask(next), reason)
+        },
+        .ReviseSprint { sprint, revision } => {
+            let found = sprint_content(workspace, sprint)?
+            let reason = "スプリント「${found.name.as_str()}」を変更"
+            let next = found.clone().revised(revision) catch { clash => fail AppError.EditClash(clash.clone()) }
+            (.ReplaceSprint(next), reason)
+        },
+        .RemoveTheme(id) => (.RemoveTheme(id.clone()), "テーマ「${theme_item(workspace, id)?.name.as_str()}」を削除"),
+        .RemoveEpic(id) => (.RemoveEpic(id.clone()), "エピック「${epic_item(workspace, id)?.name.as_str()}」を削除"),
+        .RemoveMilestone(id) =>
+            (.RemoveMilestone(id.clone()), "マイルストーン「${milestone_item(workspace, id)?.name.as_str()}」を削除"),
+        .RemoveTask(id) => (.RemoveTask(id.clone()), "タスク「${task_content(workspace, id)?.name.as_str()}」を削除"),
+        .RemoveSprint(id) => (.RemoveSprint(id.clone()), "スプリント「${sprint_content(workspace, id)?.name.as_str()}」を削除"),
+        .MoveTheme { theme, before } => {
+            let found = theme_item(workspace, theme)?
+            (.MoveTheme { theme: theme.clone(), before: before.clone() }, "テーマ「${found.name.as_str()}」を移動")
+        },
+        .MoveEpic { epic, theme, before } => {
+            let found = epic_item(workspace, epic)?
+            let destination = found.relocated(theme) catch { clash => fail AppError.EditClash(clash.clone()) }
+            let reason = "エピック「${found.name.as_str()}」を移動"
+            (.MoveEpic { epic: epic.clone(), theme: destination, before: before.clone() }, reason)
+        },
+        .MoveTask { task, sprint, before } => {
+            let found = task_content(workspace, task)?
+            let destination = found.relocated(sprint) catch { clash => fail AppError.EditClash(clash.clone()) }
+            let reason = "タスク「${found.name.as_str()}」を移動"
+            (.MoveTask { task: task.clone(), sprint: destination, before: before.clone() }, reason)
+        },
+        .StartSprint(id) => (.StartSprint(id.clone()), "スプリント「${sprint_content(workspace, id)?.name.as_str()}」を開始"),
+        .CompleteSprint { sprint, carry_to } => {
+            let found = sprint_content(workspace, sprint)?
+            let today = Timekeeper.today() catch {
+                error => fail AppError.Store(error.clone()),
+            }
+            let operation: maat.workspace.Operation = .CompleteSprint { sprint: sprint.clone(), on: today, carry_to: carry_to.clone() }
+            (move operation, "スプリント「${found.name.as_str()}」を完了")
+        },
+    }
+}
+
+priv fn missing_item(subject: maat.plan.PlanSubject) -> AppError {
+    .Rejected(maat.workspace.ApplyRefusal {
+        operation: maat.workspace.OperationNumber.from_u64(1),
+        fault: .Plan(.Unknown(subject.clone())),
+    })
+}
+
+priv fn theme_item(workspace: maat.workspace.Workspace, id: maat.plan.ThemeId) -> maat.plan.Theme fails { AppError } {
+    let .Some(found) = workspace.plan().theme(id) else { fail missing_item(.Theme(id.clone())) }
+    found.clone()
+}
+
+priv fn epic_item(workspace: maat.workspace.Workspace, id: maat.plan.EpicId) -> maat.plan.Epic fails { AppError } {
+    let .Some(found) = workspace.plan().epic(id) else { fail missing_item(.Epic(id.clone())) }
+    found.clone()
+}
+
+priv fn milestone_item(workspace: maat.workspace.Workspace, id: maat.plan.MilestoneId) -> maat.plan.Milestone fails { AppError } {
+    let .Some(found) = workspace.plan().milestone(id) else { fail missing_item(.Milestone(id.clone())) }
+    found.clone()
 }
 
 priv fn task_content(
     workspace: maat.workspace.Workspace,
     task: maat.plan.TaskId,
 ) -> maat.plan.TaskContent fails { AppError } {
-    let .Some(found) = workspace.plan().task(task) else {
-        fail AppError.Rejected(maat.workspace.ApplyRefusal {
-            operation: maat.workspace.OperationNumber.from_u64(1),
-            fault: .Plan(.Unknown(.Task(task.clone()))),
-        })
-    }
+    let .Some(found) = workspace.plan().task(task) else { fail missing_item(.Task(task.clone())) }
     found.content().to_owned()
+}
+
+priv fn sprint_content(
+    workspace: maat.workspace.Workspace,
+    id: maat.plan.SprintId,
+) -> maat.plan.SprintContent fails { AppError } {
+    let .Some(found) = workspace.plan().sprint(id) else { fail missing_item(.Sprint(id.clone())) }
+    found.content().to_owned()
+}
+
+priv fn commit_person_change(
+    move session: Session,
+    move operation: maat.workspace.Operation,
+    reason: str,
+) -> Snapshot needs { ModelStore, HistoryStore, Timekeeper } fails { AppError } {
+    let change = person_change(move operation, reason)?
+    let action: maat.history.Action = .PlanEdit { reason: change.reason().to_owned() }
+    commit_change(move session, move action, change)?
 }
 
 priv fn person_change(move operation: maat.workspace.Operation, reason: str) -> maat.workspace.ChangeSet fails { AppError } {

@@ -19,7 +19,14 @@ pub fn assemble_plan(
         }
         tasks.push(task)
     }
-    let plan = maat.plan.Plan.restore(move themes, move epics, move milestones, move tasks) catch {
+    let sprints: Vec<maat.plan.Sprint> = []
+    for block in tree.sprints {
+        let sprint = maat.plan.Sprint.restore(sprint_content_of(block), block.progress.clone()) catch {
+            violation => fail PlanRejection { span: block.end.span, violation: violation.clone() },
+        }
+        sprints.push(sprint)
+    }
+    let plan = maat.plan.Plan.restore(move themes, move epics, move milestones, move tasks, move sprints) catch {
         violation => fail PlanRejection { span: plan_span(tree, violation), violation: violation.clone() },
     }
     maat.dsl.Document.new(move plan, tree.notes.clone())
@@ -57,6 +64,8 @@ pub fn plan_repeats(tree: maat.plan.dsl.Tree) -> Vec<maat.dsl.lexer.Span> {
         repeated_names(block.after, mut found)
         repeated_names(block.touches, mut found)
     }
+    let sprints: Vec<maat.plan.SprintId> = []
+    for block in tree.sprints { note(mut sprints, block.id.value, block.id.span, mut found) }
     found
 }
 
@@ -78,6 +87,10 @@ priv fn epic_of(block: maat.plan.dsl.EpicBlock) -> maat.plan.Epic {
     if block.theme is .Some(name) { theme = .Some(name.value.clone()) }
     let milestone: Option<maat.plan.MilestoneId> = .None
     if block.milestone is .Some(name) { milestone = .Some(name.value.clone()) }
+    let start: Option<maat.plan.Date> = .None
+    if block.start is .Some(date) { start = .Some(date.value.clone()) }
+    let due: Option<maat.plan.Date> = .None
+    if block.due is .Some(date) { due = .Some(date.value.clone()) }
     maat.plan.Epic {
         id: block.id.value.clone(),
         name: block.name.value.clone(),
@@ -86,6 +99,8 @@ priv fn epic_of(block: maat.plan.dsl.EpicBlock) -> maat.plan.Epic {
         based_on: [q.value.clone() for q in block.based_on],
         milestone,
         touches: [e.value.clone() for e in block.touches],
+        start,
+        due,
     }
 }
 
@@ -106,9 +121,22 @@ priv fn content_of(block: maat.plan.dsl.TaskBlock) -> maat.plan.TaskContent {
     if block.epic is .Some(name) { content.epic = .Some(name.value.clone()) }
     if block.based_on is .Some(name) { content.based_on = .Some(name.value.clone()) }
     if block.milestone is .Some(name) { content.milestone = .Some(name.value.clone()) }
+    if block.sprint is .Some(name) { content.sprint = .Some(name.value.clone()) }
+    if block.priority is .Some(word) { content.priority = .Some(word.value) }
     if block.assignee is .Some(text) { content.assignee = .Some(text.value.clone()) }
     if block.start is .Some(date) { content.start = .Some(date.value.clone()) }
     if block.due is .Some(date) { content.due = .Some(date.value.clone()) }
+    content
+}
+
+priv fn sprint_content_of(block: maat.plan.dsl.SprintBlock) -> maat.plan.SprintContent {
+    let content = maat.plan.SprintContent {
+        id: block.id.value.clone(),
+        name: block.name.value.clone(),
+        start: block.start.value.clone(),
+        end: block.end.value.clone(),
+    }
+    if block.goal is .Some(text) { content.goal = .Some(text.value.clone()) }
     content
 }
 
@@ -134,6 +162,7 @@ priv fn repeat_of(tree: maat.plan.dsl.Tree, subject: maat.plan.PlanSubject) -> m
         .Epic(id) => found = second([block.id.clone() for block in tree.epics], id),
         .Milestone(id) => found = second([block.id.clone() for block in tree.milestones], id),
         .Task(id) => found = second([block.id.clone() for block in tree.tasks], id),
+        .Sprint(id) => found = second([block.id.clone() for block in tree.sprints], id),
         .Requirement(id) => {
             for block in tree.themes {
                 if found.is_none() { found = second(block.achieves, id) }
@@ -188,6 +217,22 @@ priv fn plan_span(tree: maat.plan.dsl.Tree, violation: maat.plan.PlanViolation) 
             first_of(spans)
         },
         .Refused { task, .. } => first_of(mentions(tree, .Task(task.clone()))),
+        .EpicStartsAfterDue { epic, .. } => {
+            let spans: Vec<maat.dsl.lexer.Span> = []
+            for block in tree.epics {
+                if block.id.value != epic { continue }
+                if block.due is .Some(date) { spans.push(date.span) }
+            }
+            first_of(spans)
+        },
+        .SprintEndsBeforeStart { sprint, .. } => first_of(mentions(tree, .Sprint(sprint.clone()))),
+        .SecondActiveSprint { sprint, .. } => first_of(mentions(tree, .Sprint(sprint.clone()))),
+        .SprintRefused { sprint, .. } => first_of(mentions(tree, .Sprint(sprint.clone()))),
+        .SprintClosed { task, .. } => first_of(mentions(tree, .Task(task.clone()))),
+        .SprintNotRemovable { sprint, .. } => first_of(mentions(tree, .Sprint(sprint.clone()))),
+        .CarryToUnplanned { sprint, .. } => first_of(mentions(tree, .Sprint(sprint.clone()))),
+        .PlacedBeforeItself(subject) => first_of(mentions(tree, subject)),
+        .NotInDestination { subject, .. } => first_of(mentions(tree, subject)),
     }
 }
 
@@ -246,6 +291,14 @@ priv fn mentions(tree: maat.plan.dsl.Tree, subject: maat.plan.PlanSubject) -> Ve
                 for name in block.achieves {
                     if name.value == id { spans.push(name.span) }
                 }
+            }
+        },
+        .Sprint(id) => {
+            for block in tree.sprints {
+                if block.id.value == id { spans.push(block.id.span) }
+            }
+            for block in tree.tasks {
+                if block.sprint is .Some(name) && name.value == id { spans.push(name.span) }
             }
         },
         .Element(id) => {
