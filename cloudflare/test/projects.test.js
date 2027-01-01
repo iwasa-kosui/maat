@@ -130,11 +130,11 @@ test("プロジェクトの画面と資源は、接頭辞の下で返す", async
   for (const [, asset] of html.matchAll(/(?:href|src)="(assets\/[^"]+)"/g)) {
     assert.equal((await worker.get(`/p/archive/${asset}`)).status, 200, asset);
   }
-  assert.equal(html.match(/(?:href|src)="assets\//g).length, 4);
+  assert.equal(html.match(/(?:href|src)="assets\//g).length, 5);
   assert.doesNotMatch(html, /(?:href|src)="\/assets/);
 });
 
-test("2つのプロジェクトのモデルと履歴とチャットは混ざらない", async () => {
+test("2つのプロジェクトのモデルと履歴と会話は混ざらない", async () => {
   await withCleanup(async (cleanup) => {
     const model = await startModel([async ({ text, finish }) => { text("資料室の応答です"); finish("stop"); }]);
     cleanup.add(model.stop);
