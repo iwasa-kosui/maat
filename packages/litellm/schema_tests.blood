@@ -4,6 +4,7 @@ priv fn sample(tag: OperationTag) -> str {
     let element = r#""element":{"id":"loan","kind":"information","name":"貸出","attributes":["返却期限"]}"#
     let relation = r#""relation":{"source":"lend","relation":"access","target":"loan","operations":["create"]}"#
     let requirement = r#""requirement":{"id":"extend","statement":"延長したい","sources":["member"]}"#
+    let whole_requirement = r#""requirement":{"id":"extend","statement":"延長したい","sources":["member"],"description":null,"goal":null,"citations":[]}"#
     let question = r#""question":{"id":"scope","title":"延長を認めるか","requirement_id":"extend","options":[{"id":"reject","label":"認めない"}],"assumptions":[{"id":"few","statement":"少ない"}],"evidence":[{"id":"count","summary":"集計","supports":["reject"]}]}"#
     let criterion = r#""question_id":"scope","criterion":{"id":"fairness","label":"公平さ"}"#
     let option = r#""question_id":"scope","option":{"id":"reject","label":"認めない","affects":["loan"],"assessments":[{"criterion_id":"fairness","statement":"待ち時間は延びない"}],"compliances":[{"constraint_id":"privacy","verdict":"violates","reason":"記録を残さない"}]}"#
@@ -34,8 +35,8 @@ priv fn sample(tag: OperationTag) -> str {
         .RemoveElement => r#""id":"loan""#,
         .AddRelation => relation.clone(),
         .RemoveRelation => relation.clone(),
-        .AddRequirement => requirement.clone(),
-        .ReplaceRequirement => requirement.clone(),
+        .AddRequirement => requirement,
+        .ReplaceRequirement => whole_requirement,
         .RemoveRequirement => r#""id":"extend""#,
         .AddQuestion => question,
         .ReviseQuestion => r#""question_id":"scope","title":"延長","requirement_id":"extend""#,
@@ -212,7 +213,7 @@ test "a goal target tool call names each kind of target and cannot say who confi
 test "a replacement that omits fields is refused with the names of the fields" {
     let cases: Vec<(str, str)> = [
         (r#""op":"replace_element","element":{"id":"loan","kind":"information","name":"貸出"}"#, "description, attributes, values, state_mark"),
-        (r#""op":"replace_requirement","requirement":{"id":"extend","statement":"延長したい"}"#, "sources"),
+        (r#""op":"replace_requirement","requirement":{"id":"extend","statement":"延長したい"}"#, "sources, description, goal, citations"),
         (r#""op":"replace_option","question_id":"scope","option":{"id":"reject","label":"認めない"}"#, "affects, assessments"),
         (r#""op":"replace_assessment","question_id":"scope","option_id":"reject","assessment":{"criterion_id":"fairness"}"#, "statement"),
         (r#""op":"replace_evidence","question_id":"scope","evidence":{"id":"count","summary":"集計"}"#, "supports"),
@@ -474,4 +475,65 @@ test "a confirmation of drafts is converted and takes nothing but the headline" 
     }
     let empty = arguments.replace("[\"scope\"]", "[]")
     assert request_of("ask", empty) is .Unreadable { .. }
+}
+
+test "a requirement takes a description, a goal and citations, and may omit them when added" {
+    let arguments = r#"{"reason":"r","operations":[{"op":"add_requirement","requirement":{"id":"extend","statement":"延長したい","description":"来館できない","goal":"reduce-overdue","citations":[{"document":"窓口の記録","section":"2026年12月"},{"document":"Issue #12","url":"https://example.com/issues/12"}]}},{"op":"add_requirement","requirement":{"id":"renew","statement":"更新したい"}}]}"#
+    let .Propose { operations, .. } = request_of("propose_changes", arguments) else { assert false; return }
+    let cited = maat.core.RequirementCitation.new(
+        maat.core.Prose.parse("窓口の記録")?,
+        .Some(maat.core.Prose.parse("2026年12月")?),
+        .None,
+    )
+    let linked = maat.core.RequirementCitation.new(
+        maat.core.Prose.parse("Issue #12")?,
+        .None,
+        .Some(maat.core.WebAddress.parse("https://example.com/issues/12")?),
+    )
+    let detailed = maat.core.Requirement.new(maat.core.RequirementId.parse("extend")?, maat.core.Prose.parse("延長したい")?, [])?
+        .annotated(
+            .Some(maat.core.Prose.parse("来館できない")?),
+            .Some(maat.core.RequirementId.parse("reduce-overdue")?),
+            [cited, linked],
+        )
+    assert operations[0] == .AddRequirement(detailed)
+    let bare = maat.core.Requirement.new(maat.core.RequirementId.parse("renew")?, maat.core.Prose.parse("更新したい")?, [])?
+    assert operations[1] == .AddRequirement(bare)
+}
+
+test "a replacement of a requirement clears the optional items only when null or an empty list says so" {
+    let cleared = r#"{"reason":"r","operations":[{"op":"replace_requirement","requirement":{"id":"extend","statement":"延長したい","sources":[],"description":null,"goal":null,"citations":[]}}]}"#
+    let .Propose { operations, .. } = request_of("propose_changes", cleared) else { assert false; return }
+    let bare = maat.core.Requirement.new(maat.core.RequirementId.parse("extend")?, maat.core.Prose.parse("延長したい")?, [])?
+    assert operations[0] == .ReplaceRequirement(bare)
+    let omitted = r#"{"reason":"r","operations":[{"op":"replace_requirement","requirement":{"id":"extend","statement":"延長したい","sources":[]}}]}"#
+    let .Unreadable { detail, .. } = request_of("propose_changes", omitted) else { assert false; return }
+    assert detail.contains("不足する項目: description, goal, citations")
+    assert operation_schema(.ReplaceRequirement).contains(r#""required":["id","statement","sources","description","goal","citations"]"#)
+    assert operation_schema(.AddRequirement).contains(r#""required":["id","statement"]"#)
+}
+
+test "a replacement of a requirement requires the section and the url of every citation" {
+    let replacing = r#"{"reason":"r","operations":[{"op":"replace_requirement","requirement":{"id":"extend","statement":"延長したい","sources":[],"description":null,"goal":null,"citations":CITATIONS}}]}"#
+    let cases: Vec<(str, str)> = [
+        (r#"[{"document":"窓口の記録","section":"2026年12月"}]"#, "不足する項目: citations[0].url"),
+        (r#"[{"document":"窓口の記録","section":null,"url":null},{"document":"利用者の声"}]"#, "不足する項目: citations[1].section, citations[1].url"),
+    ]
+    for case in cases {
+        let decoded = request_of("propose_changes", replacing.replace("CITATIONS", case.0))
+        let .Unreadable { detail, .. } = decoded else {
+            dbg(decoded)
+            assert false
+            return
+        }
+        assert detail.contains(case.1)
+    }
+    let cleared = replacing.replace("CITATIONS", r#"[{"document":"窓口の記録","section":null,"url":null}]"#)
+    let .Propose { operations, .. } = request_of("propose_changes", cleared) else { assert false; return }
+    let cited = maat.core.RequirementCitation.new(maat.core.Prose.parse("窓口の記録")?, .None, .None)
+    let expected = maat.core.Requirement.new(maat.core.RequirementId.parse("extend")?, maat.core.Prose.parse("延長したい")?, [])?
+        .annotated(.None, .None, [cited])
+    assert operations[0] == .ReplaceRequirement(expected)
+    assert operation_schema(.ReplaceRequirement).contains(r#""required":["document","section","url"]"#)
+    assert operation_schema(.AddRequirement).contains(r#""required":["document"]"#)
 }
