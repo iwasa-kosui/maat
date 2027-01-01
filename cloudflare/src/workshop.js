@@ -153,6 +153,7 @@ export class Workshop extends DurableObject {
     return {
       read: (name) => this.#shelf.read(scoped(name)),
       write: (name, body) => this.#shelf.write(scoped(name), body),
+      remove: (name) => this.#shelf.remove(scoped(name)),
       append: (name, line) => this.#shelf.append(name, line),
       line: (name, number) => this.#shelf.line(name, number),
       stamp: (name) => this.#shelf.stamp(name),

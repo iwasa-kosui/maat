@@ -1,0 +1,201 @@
+namespace maat.storage.spec
+
+priv fn logged_entry(seq: u64, kind: maat.factory.LogKind, text: str) -> maat.factory.LogEntry fails {
+    maat.factory.InvalidValue,
+} {
+    maat.factory.LogEntry {
+        seq: maat.factory.EntrySequence.from_u64(seq),
+        at: minute(1),
+        kind,
+        text: maat.factory.LogText.parse(text)?,
+    }
+}
+
+priv fn logged_batch(entries: Vec<maat.factory.LogEntry>) -> maat.factory.LogBatch fails {
+    maat.factory.InvalidValue,
+    maat.plan.InvalidPlanId,
+} {
+    maat.factory.LogBatch {
+        task: tid("reserve-api")?,
+        occupancy: holding("exec-1")?,
+        stream: minute(0),
+        entries: entries.clone(),
+        omitted: maat.factory.OmittedCount.from_u64(2),
+    }
+}
+
+priv fn logged_run_id() -> maat.factory.RunId fails { maat.factory.InvalidValue } {
+    maat.factory.RunId.parse("run-exec-1")?
+}
+
+priv fn first_chunk() -> maat.factory.ChunkNumber { maat.factory.ChunkNumber.from_u64(1) }
+
+priv fn start_logged_run() needs { maat.app.HistoryStore } fails {
+    maat.app.StoreError,
+    maat.dsl.lexer.SyntaxError,
+    maat.dsl.assembler.PlanRejection,
+    maat.factory.InvalidValue,
+    maat.factory.Refusal,
+    maat.plan.InvalidDate,
+    maat.plan.InvalidPlanId,
+    maat.plan.PlanViolation,
+} {
+    let floor = started_at(reservation_floor()?, "reserve-api", "exec-1", "executor", .Local, minute(0))?
+    let empty = maat.app.HistoryStore.factory()?
+    maat.app.HistoryStore.keep_factory(empty.revision().to_owned(), .Ledger(floor.ledger.clone()))?
+}
+
+priv fn log_round_trip() needs { maat.app.HistoryStore, maat.app.ExecutionLogStore, maat.app.Timekeeper } fails {
+    maat.app.AppError,
+    maat.factory.InvalidValue,
+    maat.plan.InvalidPlanId,
+    NotFound,
+} {
+    assert maat.app.list_execution_logs()?.is_empty()
+    let entries: Vec<maat.factory.LogEntry> = [
+        logged_entry(1, .Message, "予約の処理を確認します")?,
+        logged_entry(2, .Command, "node --test")?,
+        logged_entry(3, .Output, "\"予約\" の検査が\n成功しました")?,
+        logged_entry(4, .Lookup, "src/reserve.js")?,
+        logged_entry(5, .Edit, "src/reserve.js")?,
+        logged_entry(6, .Failure, "予約棚がありません")?,
+        logged_entry(7, .Report, "予約の処理を追加しました")?,
+    ]
+    let appended = maat.app.append_execution_log(logged_batch(entries)?)?
+    let .Some(write) = appended.write else { fail NotFound {} }
+    let resent = maat.app.append_execution_log(logged_batch([logged_entry(7, .Report, "予約の処理を追加しました")?])?)?
+    assert resent.write.is_none()
+    let listed = maat.app.list_execution_logs()?
+    assert listed.len() == 1
+    assert listed[0] == write.log.runs()[0]
+    let .Some(page) = maat.app.read_execution_log(logged_run_id()?, .Latest)? else { fail NotFound {} }
+    assert page.chunks == [write.chunk.clone()]
+    assert maat.app.read_execution_log(maat.factory.RunId.parse("run-absent")?, .Latest)?.is_none()
+}
+
+// 次の追記で1件目のまとまりが上限を超えるように、索引のバイト数だけを大きくする
+priv fn fill_first_chunk() needs { maat.app.HistoryStore, maat.app.ExecutionLogStore, maat.app.Timekeeper } fails {
+    maat.app.AppError,
+    maat.app.StoreError,
+    maat.factory.InvalidValue,
+    maat.plan.InvalidPlanId,
+} {
+    let _ = maat.app.append_execution_log(logged_batch([logged_entry(1, .Message, "蔵書を確認します")?])?)?
+    let log = maat.app.ExecutionLogStore.log_index()?
+    let held = log.runs()[0].clone()
+    let full = maat.factory.RunLogIndex.restore(
+        held.run().to_owned(),
+        held.task().to_owned(),
+        held.first(),
+        [maat.factory.ChunkSize.restore(maat.factory.EntryCount.from_u64(1), maat.factory.LogBytes.from_u64(1048576))],
+        held.updated_at(),
+        held.cursors().to_owned(),
+    )
+    maat.app.ExecutionLogStore.keep_log(maat.factory.LogWrite {
+        chunk: maat.app.ExecutionLogStore.log_chunk(logged_run_id()?, first_chunk())?,
+        log: maat.factory.ProjectLog.restore([full], log.day(), log.sends()),
+        removed: [],
+    })?
+}
+
+priv fn append_past_limit() needs { maat.app.HistoryStore, maat.app.ExecutionLogStore, maat.app.Timekeeper } fails {
+    maat.app.AppError,
+    maat.factory.InvalidValue,
+    maat.plan.InvalidPlanId,
+} {
+    let _ = maat.app.append_execution_log(logged_batch([logged_entry(2, .Message, "返却棚を確認します")?])?)?
+}
+
+priv fn trimmed_page() needs { maat.app.HistoryStore, maat.app.ExecutionLogStore } fails {
+    maat.app.AppError,
+    maat.factory.InvalidValue,
+    NotFound,
+} {
+    let .Some(page) = maat.app.read_execution_log(logged_run_id()?, .Latest)? else { fail NotFound {} }
+    assert page.index.retention() == .Trimmed
+    assert page.chunks.len() == 1
+    assert page.chunks[0].number().to_u64() == 2
+}
+
+test "execution log: a directory reads back what was appended" {
+    provide { std.sys.Host } {
+        let dir = std.r#test.TempDir.with_prefix("maat-runlog")?
+        defer dir.close()?
+        let root = dir.path()
+        provide { maat.storage.Directory(root), maat.storage.SystemTime } {
+            start_logged_run()?
+            log_round_trip()?
+        }
+        provide { maat.storage.Directory(root) } {
+            assert maat.app.ExecutionLogStore.log_index()?.runs()[0].entries().to_u64() == 7
+            assert maat.app.ExecutionLogStore.log_chunk(logged_run_id()?, first_chunk())?.entries().len() == 7
+        }
+        assert text_of("$root/factory.jsonl")?.lines().len() == 1
+        assert !std.sys.Fs.exists("$root/history.jsonl")?
+    }
+}
+
+test "execution log: a cabinet reads back what was appended" {
+    provide { std.sys.Host, MemoryShelf, maat.storage.Cabinet, maat.storage.SystemTime } {
+        start_logged_run()?
+        log_round_trip()?
+        assert shelved("factory.jsonl").lines().len() == 1
+        assert shelved("history.jsonl") == ""
+    }
+}
+
+test "execution log: a directory removes the chunk file past the limit" {
+    provide { std.sys.Host } {
+        let dir = std.r#test.TempDir.with_prefix("maat-runlog-trim")?
+        defer dir.close()?
+        let root = dir.path()
+        provide { maat.storage.Directory(root), maat.storage.SystemTime } {
+            start_logged_run()?
+            fill_first_chunk()?
+            append_past_limit()?
+            trimmed_page()?
+        }
+        assert !std.sys.Fs.exists("$root/runlog/run-exec-1/1.json")?
+        assert std.sys.Fs.exists("$root/runlog/run-exec-1/2.json")?
+    }
+}
+
+test "execution log: a cabinet removes the chunk past the limit" {
+    provide { std.sys.Host, MemoryShelf, maat.storage.Cabinet, maat.storage.SystemTime } {
+        start_logged_run()?
+        fill_first_chunk()?
+        append_past_limit()?
+        trimmed_page()?
+        assert maat.storage.Shelf.read("runlog/run-exec-1/1.json").is_none()
+        assert maat.storage.Shelf.read("runlog/run-exec-1/2.json").is_some()
+    }
+}
+
+test "execution log: a directory keeps the old chunk when the index cannot be replaced" {
+    provide { std.sys.Host } {
+        let dir = std.r#test.TempDir.with_prefix("maat-runlog-stop")?
+        defer dir.close()?
+        let root = dir.path()
+        provide { maat.storage.Directory(root), maat.storage.SystemTime } {
+            start_logged_run()?
+            fill_first_chunk()?
+        }
+        provide { FailRename("index.json"), maat.storage.Directory(root), maat.storage.SystemTime } {
+            let stopped: Option<()> = try append_past_limit()
+            assert stopped.is_none()
+            let .Some(page) = maat.app.read_execution_log(logged_run_id()?, .Latest)? else { fail NotFound {} }
+            assert page.chunks.len() == 1
+            assert page.chunks[0].number() == first_chunk()
+        }
+    }
+}
+
+test "execution log: the list does not read chunks" {
+    provide { std.sys.Host, MemoryShelf, maat.storage.Cabinet, maat.storage.SystemTime } {
+        start_logged_run()?
+        let _ = maat.app.append_execution_log(logged_batch([logged_entry(1, .Message, "蔵書を確認します")?])?)?
+        maat.storage.Shelf.write("runlog/run-exec-1/1.json", "{")
+        assert maat.app.list_execution_logs()?.len() == 1
+        assert (try maat.app.read_execution_log(logged_run_id()?, .Latest)).is_err()
+    }
+}

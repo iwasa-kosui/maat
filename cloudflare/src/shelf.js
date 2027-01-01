@@ -69,7 +69,10 @@ export class Shelf {
     try {
       this.#save(() => {
         for (const { name, line } of staged.lines) this.#insertLine(name, line);
-        for (const [name, body] of staged.files) this.#insertFile(name, body);
+        for (const [name, body] of staged.files) {
+          if (body === null) this.#deleteFile(name);
+          else this.#insertFile(name, body);
+        }
       });
     } catch (error) {
       if (essential) throw error;
@@ -124,6 +127,14 @@ export class Shelf {
     }
   }
 
+  remove(name) {
+    if (this.#staged) {
+      this.#staged.files.set(name, null);
+      return;
+    }
+    this.#save(() => this.#deleteFile(name));
+  }
+
   append(name, line) {
     if (this.#staged) {
       this.#staged.lines.push({ name, line });
@@ -141,6 +152,11 @@ export class Shelf {
     this.#sql.exec("INSERT INTO files (name, body) VALUES (?, ?) ON CONFLICT (name) DO UPDATE SET body = excluded.body", name, head);
     this.#sql.exec("DELETE FROM file_parts WHERE name = ?", name);
     rest.forEach((part, at) => this.#sql.exec("INSERT INTO file_parts (name, part, body) VALUES (?, ?, ?)", name, at + 1, part));
+  }
+
+  #deleteFile(name) {
+    this.#sql.exec("DELETE FROM files WHERE name = ?", name);
+    this.#sql.exec("DELETE FROM file_parts WHERE name = ?", name);
   }
 
   #insertLine(name, line) {
