@@ -1,0 +1,235 @@
+namespace maat.storage
+
+priv const LOG_FORMAT: u64 = 1
+
+@derive(std.Json)
+priv struct WireLogIndex {
+    format: u64
+    day: u64
+    sends: u64
+    runs: Vec<WireRunLog>
+}
+
+// まとまりごとのオブジェクトにすると索引が2行に分かれやすくなるので、件数とバイト数は並列の配列にする
+@derive(std.Json)
+priv struct WireRunLog {
+    run: str
+    task: str
+    first: u64
+    entries: Vec<u64>
+    bytes: Vec<u64>
+    updated_at: u64
+    cursors: Vec<WireLogCursor>
+}
+
+@derive(std.Json)
+priv struct WireLogCursor {
+    occupancy: str
+    stream: u64
+    last: u64
+}
+
+@derive(std.Json)
+priv struct WireLogChunk {
+    format: u64
+    run: str
+    number: u64
+    occupancy: str
+    role: str
+    entries: Vec<WireLogEntry>
+    omitted: u64
+}
+
+@derive(std.Json)
+priv struct WireLogEntry {
+    seq: u64
+    at: u64
+    kind: str
+    text: str
+}
+
+priv fn unreadable_log(path: str) -> maat.app.StoreError {
+    .Unavailable { path: path.clone(), detail: "not a readable execution log" }
+}
+
+priv fn encode_log_index(log: maat.factory.ProjectLog) -> str {
+    let runs: Vec<WireRunLog> = []
+    for index in log.runs() {
+        runs.push(WireRunLog {
+            run: index.run().as_str().to_owned(),
+            task: index.task().as_str().to_owned(),
+            first: index.first().to_u64(),
+            entries: [size.entries().to_u64() for size in index.chunks()],
+            bytes: [size.bytes().to_u64() for size in index.chunks()],
+            updated_at: index.updated_at().to_millis(),
+            cursors: [
+                WireLogCursor {
+                    occupancy: cursor.occupancy().as_str().to_owned(),
+                    stream: cursor.stream().to_millis(),
+                    last: cursor.last().to_u64(),
+                }
+                for cursor in index.cursors()
+            ],
+        })
+    }
+    std.json.encode(WireLogIndex { format: LOG_FORMAT, day: log.day().to_u64(), sends: log.sends().to_u64(), runs })
+}
+
+priv fn log_index_of(stored: Option<Vec<u8>>) -> maat.factory.ProjectLog fails { maat.app.StoreError } {
+    let .Some(bytes) = stored else { return maat.factory.ProjectLog.empty() }
+    let path = maat.app.log_index_file_name()
+    require_log_format(bytes, path)?
+    decode_log_index(bytes) catch {
+        _unreadable => fail unreadable_log(path),
+    }
+}
+
+priv fn log_chunk_of(stored: Option<Vec<u8>>, path: str) -> maat.factory.LogChunk fails { maat.app.StoreError } {
+    let .Some(bytes) = stored else { fail unreadable_log(path) }
+    require_log_format(bytes, path)?
+    decode_log_chunk(bytes) catch {
+        _unreadable => fail unreadable_log(path),
+    }
+}
+
+priv fn require_log_format(bytes: Vec<u8>, path: str) fails { maat.app.StoreError } {
+    let format = format_of(bytes) catch {
+        _unreadable => fail unreadable_log(path),
+    }
+    if format != LOG_FORMAT { fail maat.app.StoreError.UnsupportedFormat { line: 1, format } }
+}
+
+priv fn decode_log_index(bytes: Vec<u8>) -> maat.factory.ProjectLog fails { Unreadable } {
+    let text = std.bytes.to_str(bytes) catch { _malformed => fail Unreadable {} }
+    let wire = std.json.decode<WireLogIndex>(text) catch { _bad => fail Unreadable {} }
+    let runs: Vec<maat.factory.RunLogIndex> = []
+    for stored in wire.runs { runs.push(decode_run_log(stored)?) }
+    maat.factory.ProjectLog.restore(
+        move runs,
+        maat.factory.LogDay.from_u64(wire.day),
+        maat.factory.SendCount.from_u64(wire.sends),
+    )
+}
+
+priv fn decode_run_log(wire: WireRunLog) -> maat.factory.RunLogIndex fails { Unreadable } {
+    if wire.entries.len() != wire.bytes.len() { fail Unreadable {} }
+    let chunks: Vec<maat.factory.ChunkSize> = []
+    for at in 0..wire.entries.len() {
+        chunks.push(maat.factory.ChunkSize.restore(
+            maat.factory.EntryCount.from_u64(wire.entries[at]),
+            maat.factory.LogBytes.from_u64(wire.bytes[at]),
+        ))
+    }
+    let cursors: Vec<maat.factory.LogCursor> = []
+    for cursor in wire.cursors {
+        cursors.push(maat.factory.LogCursor.restore(
+            logged_occupancy(cursor.occupancy)?,
+            maat.core.Timestamp.from_millis(cursor.stream),
+            maat.factory.EntrySequence.from_u64(cursor.last),
+        ))
+    }
+    maat.factory.RunLogIndex.restore(
+        logged_run(wire.run)?,
+        maat.plan.TaskId.parse(wire.task) catch { _invalid => fail Unreadable {} },
+        maat.factory.ChunkNumber.from_u64(wire.first),
+        move chunks,
+        maat.core.Timestamp.from_millis(wire.updated_at),
+        move cursors,
+    )
+}
+
+priv fn encode_log_chunk(chunk: maat.factory.LogChunk) -> str {
+    let role = match chunk.role() {
+        .Executor => "executor",
+        .Reviewer => "reviewer",
+    }
+    std.json.encode(WireLogChunk {
+        format: LOG_FORMAT,
+        run: chunk.run().as_str().to_owned(),
+        number: chunk.number().to_u64(),
+        occupancy: chunk.occupancy().as_str().to_owned(),
+        role: role.clone(),
+        entries: [
+            WireLogEntry {
+                seq: entry.seq.to_u64(),
+                at: entry.at.to_millis(),
+                kind: log_kind_word(entry.kind),
+                text: entry.text.as_str().to_owned(),
+            }
+            for entry in chunk.entries()
+        ],
+        omitted: chunk.omitted().to_u64(),
+    })
+}
+
+priv fn decode_log_chunk(bytes: Vec<u8>) -> maat.factory.LogChunk fails { Unreadable } {
+    let text = std.bytes.to_str(bytes) catch { _malformed => fail Unreadable {} }
+    let wire = std.json.decode<WireLogChunk>(text) catch { _bad => fail Unreadable {} }
+    let role: maat.factory.Role = if wire.role == "executor" {
+        .Executor
+    } else if wire.role == "reviewer" {
+        .Reviewer
+    } else {
+        fail Unreadable {}
+    }
+    let entries: Vec<maat.factory.LogEntry> = []
+    for entry in wire.entries {
+        let .Some(kind) = log_kind_of(entry.kind) else { fail Unreadable {} }
+        entries.push(maat.factory.LogEntry {
+            seq: maat.factory.EntrySequence.from_u64(entry.seq),
+            at: maat.core.Timestamp.from_millis(entry.at),
+            kind,
+            text: maat.factory.LogText.parse(entry.text) catch { _invalid => fail Unreadable {} },
+        })
+    }
+    maat.factory.LogChunk.restore(
+        logged_run(wire.run)?,
+        maat.factory.ChunkNumber.from_u64(wire.number),
+        logged_occupancy(wire.occupancy)?,
+        role,
+        move entries,
+        maat.factory.OmittedCount.from_u64(wire.omitted),
+    )
+}
+
+priv fn logged_run(raw: str) -> maat.factory.RunId fails { Unreadable } {
+    maat.factory.RunId.parse(raw) catch { _invalid => fail Unreadable {} }
+}
+
+priv fn logged_occupancy(raw: str) -> maat.factory.OccupancyId fails { Unreadable } {
+    maat.factory.OccupancyId.parse(raw) catch { _invalid => fail Unreadable {} }
+}
+
+pub fn log_kind_word(kind: maat.factory.LogKind) -> str {
+    let word = match kind {
+        .Message => "message",
+        .Command => "command",
+        .Output => "output",
+        .Lookup => "lookup",
+        .Edit => "edit",
+        .Failure => "failure",
+        .Report => "report",
+    }
+    word.clone()
+}
+
+pub fn log_kind_of(word: str) -> Option<maat.factory.LogKind> {
+    let kind: maat.factory.LogKind = if word == "message" {
+        .Message
+    } else if word == "command" {
+        .Command
+    } else if word == "output" {
+        .Output
+    } else if word == "lookup" {
+        .Lookup
+    } else if word == "edit" {
+        .Edit
+    } else if word == "failure" {
+        .Failure
+    } else if word == "report" {
+        .Report
+    } else {
+        return .None
+    }
+    .Some(kind)
+}

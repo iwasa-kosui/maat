@@ -1,0 +1,293 @@
+namespace maat.web
+
+priv const ROUTE_FACTORY_LOGS: u32 = 92
+priv const ROUTE_FACTORY_LOG: u32 = 93
+priv const ROUTE_FACTORY_LOG_APPEND: u32 = 94
+
+priv fn add_factory_log_routes(mut b: http.RouterBuilder) fails { http.RouteConflict } {
+    add_get(mut b, "/api/factory/logs", ROUTE_FACTORY_LOGS)?
+    add_get(mut b, "/api/factory/log", ROUTE_FACTORY_LOG)?
+    add_post(mut b, "/api/factory/log", ROUTE_FACTORY_LOG_APPEND)?
+}
+
+@derive(std.Json)
+priv struct WireLogList {
+    logs: Vec<WireLogSummary>
+}
+
+@derive(std.Json)
+priv struct WireLogSummary {
+    run: str
+    task: str
+    name: str
+    state: str
+    entries: u64
+    updated_at: u64
+    trimmed: bool
+}
+
+@derive(std.Json)
+priv struct WireLogPage {
+    run: str
+    first: u64
+    next: u64
+    trimmed: bool
+    entries: Vec<WireLogShown>
+    omitted: u64
+}
+
+@derive(std.Json)
+priv struct WireLogShown {
+    occupancy: str
+    role: str
+    at: u64
+    kind: str
+    text: str
+}
+
+@derive(std.Json)
+priv struct WireLogBatch {
+    task: str
+    occupancy: str
+    stream: u64
+    entries: Vec<WireLogLine>
+    omitted: u64
+}
+
+@derive(std.Json)
+priv struct WireLogLine {
+    seq: u64
+    at: u64
+    kind: str
+    text: str
+}
+
+@derive(std.Json)
+priv struct WireLogAppended {
+    run: str
+    accepted: u64
+}
+
+@derive(std.Json)
+priv struct WireLogNotice {
+    run: str
+    next: u64
+}
+
+priv fn factory_log_reply(route: u32, req: http.Request) -> http.Response
+    needs { maat.app.ModelStore, maat.app.HistoryStore, maat.app.ExecutionLogStore, maat.app.Timekeeper, std.sys.Clock, http.SseHub }
+    fails { Refusal }
+{
+    if route == ROUTE_FACTORY_LOGS { return log_list_reply()? }
+    if route == ROUTE_FACTORY_LOG {
+        let query = std.bytes.to_str(req.query()) catch { _malformed => fail bad_log() }
+        return log_page_reply(query)?
+    }
+    log_append_reply(body_text(req)?)?
+}
+
+priv fn log_list_reply() -> http.Response
+    needs { maat.app.ModelStore, maat.app.HistoryStore, maat.app.ExecutionLogStore, maat.app.Timekeeper, std.sys.Clock }
+    fails { Refusal }
+{
+    let loaded = try current()
+    let snapshot = match move loaded {
+        .Ok(found) => found,
+        .Err(error) => fail app_refusal(error),
+    }
+    let listed = try listed_logs()
+    let logs = match move listed {
+        .Ok(found) => found,
+        .Err(error) => fail app_refusal(error),
+    }
+    let found = try kept_factory()
+    let factory = match move found {
+        .Ok(factory) => factory,
+        .Err(error) => fail app_refusal(error),
+    }
+    let plan = snapshot.workspace().plan().to_owned()
+    json_reply(200, std.json.encode(WireLogList { logs: [wire_log_summary(factory.ledger(), plan, index) for index in logs] }))
+}
+
+priv fn wire_log_summary(
+    ledger: maat.factory.Ledger,
+    plan: maat.plan.Plan,
+    index: maat.factory.RunLogIndex,
+) -> WireLogSummary {
+    let name = ""
+    if plan.task(index.task()) is .Some(found) { name = found.content().name.as_str().to_owned() }
+    let state = ""
+    if ledger.run(index.task(), index.run()) is .Some(run) { state = run_state_code(run) }
+    WireLogSummary {
+        run: index.run().as_str().to_owned(),
+        task: index.task().as_str().to_owned(),
+        name,
+        state,
+        entries: index.entries().to_u64(),
+        updated_at: index.updated_at().to_millis(),
+        trimmed: index.retention() == .Trimmed,
+    }
+}
+
+priv fn log_page_reply(query: str) -> http.Response
+    needs { maat.app.HistoryStore, maat.app.ExecutionLogStore, std.sys.Clock }
+    fails { Refusal }
+{
+    let (run, position) = log_query(query)?
+    let found = try log_page(run, position)
+    let page = match move found {
+        .Ok(page) => page,
+        .Err(error) => fail app_refusal(error),
+    }
+    let .Some(shown) = page else { fail refusal(404, "not-found", "該当する内容がありません") }
+    json_reply(200, std.json.encode(wire_log_page(shown)))
+}
+
+priv fn log_query(query: str) -> (maat.factory.RunId, maat.factory.LogPosition) fails { Refusal } {
+    let .Some(pairs) = query_pairs(query) else { fail bad_log() }
+    let asked = ""
+    let before: Option<str> = .None
+    let after: Option<str> = .None
+    for pair in pairs {
+        if pair.0 == "run" {
+            asked = pair.1.clone()
+        } else if pair.0 == "before" {
+            before = .Some(pair.1.clone())
+        } else if pair.0 == "after" {
+            after = .Some(pair.1.clone())
+        } else {
+            fail bad_log()
+        }
+    }
+    if before.is_some() && after.is_some() { fail bad_log() }
+    let position: maat.factory.LogPosition = .Latest
+    if before is .Some(raw) { position = .Before(chunk_number(raw)?) }
+    if after is .Some(raw) { position = .After(chunk_number(raw)?) }
+    let run = maat.factory.RunId.parse(asked) catch { _invalid => fail bad_log() }
+    (run, position)
+}
+
+priv fn chunk_number(raw: str) -> maat.factory.ChunkNumber fails { Refusal } {
+    for c in raw.chars() {
+        if c < '0' || c > '9' { fail bad_log() }
+    }
+    let parsed: Option<u64> = try std.num.parse_u64(raw)
+    let .Some(number) = parsed else { fail bad_log() }
+    maat.factory.ChunkNumber.from_u64(number)
+}
+
+priv fn bad_log() -> Refusal { refusal(400, "invalid-log", "実行ログの指定が正しくありません") }
+
+priv fn wire_log_page(page: maat.app.LogPage) -> WireLogPage {
+    let entries: Vec<WireLogShown> = []
+    for chunk in page.chunks {
+        for entry in chunk.entries() {
+            entries.push(WireLogShown {
+                occupancy: chunk.occupancy().as_str().to_owned(),
+                role: role_code(chunk.role()),
+                at: entry.at.to_millis(),
+                kind: maat.storage.log_kind_word(entry.kind),
+                text: entry.text.as_str().to_owned(),
+            })
+        }
+    }
+    WireLogPage {
+        run: page.index.run().as_str().to_owned(),
+        first: page.range.first().to_u64(),
+        next: page.range.next().to_u64(),
+        trimmed: page.index.retention() == .Trimmed,
+        entries,
+        omitted: maat.factory.OmittedCount.total(page.chunks).to_u64(),
+    }
+}
+
+priv fn log_append_reply(body: str) -> http.Response
+    needs { maat.app.HistoryStore, maat.app.ExecutionLogStore, maat.app.Timekeeper, std.sys.Clock, http.SseHub }
+    fails { Refusal }
+{
+    let batch = log_batch_of(decode<WireLogBatch>(body)?)?
+    let found = try appended_log(batch)
+    let appended = match move found {
+        .Ok(appended) => appended,
+        .Err(error) => fail app_refusal(error),
+    }
+    if appended.write is .Some(_) {
+        announce("log", std.json.encode(WireLogNotice { run: appended.run.as_str().to_owned(), next: appended.next.to_u64() }))
+    }
+    json_reply(200, std.json.encode(WireLogAppended {
+        run: appended.run.as_str().to_owned(),
+        accepted: appended.accepted.to_u64(),
+    }))
+}
+
+priv fn log_batch_of(wire: WireLogBatch) -> maat.factory.LogBatch fails { Refusal } {
+    let entries: Vec<maat.factory.LogEntry> = []
+    for line in wire.entries {
+        let .Some(kind) = maat.storage.log_kind_of(line.kind) else {
+            fail bad_input("実行ログの種類の指定が正しくありません")
+        }
+        entries.push(maat.factory.LogEntry {
+            seq: maat.factory.EntrySequence.from_u64(line.seq),
+            at: maat.core.Timestamp.from_millis(line.at),
+            kind,
+            text: maat.factory.LogText.parse(line.text) catch {
+                _long => fail bad_input("実行ログの本文は1件あたり 4 KiB 以下にしてください")
+            },
+        })
+    }
+    maat.factory.LogBatch {
+        task: task_of_run(wire.task)?,
+        occupancy: occupancy_id(wire.occupancy)?,
+        stream: maat.core.Timestamp.from_millis(wire.stream),
+        entries,
+        omitted: maat.factory.OmittedCount.from_u64(wire.omitted),
+    }
+}
+
+priv fn listed_logs() -> Vec<maat.factory.RunLogIndex>
+    needs { maat.app.HistoryStore, maat.app.ExecutionLogStore, std.sys.Clock }
+    fails { maat.app.AppError }
+{
+    loop (waited: u64 = 0) {
+        let found = try maat.app.list_execution_logs()
+        match move found {
+            .Ok(logs) => break logs,
+            .Err(error) => {
+                pause_while_busy(move error, waited)?
+                continue(waited + 1)
+            },
+        }
+    }
+}
+
+priv fn log_page(run: maat.factory.RunId, position: maat.factory.LogPosition) -> Option<maat.app.LogPage>
+    needs { maat.app.HistoryStore, maat.app.ExecutionLogStore, std.sys.Clock }
+    fails { maat.app.AppError }
+{
+    loop (waited: u64 = 0) {
+        let found = try maat.app.read_execution_log(run, position)
+        match move found {
+            .Ok(page) => break page,
+            .Err(error) => {
+                pause_while_busy(move error, waited)?
+                continue(waited + 1)
+            },
+        }
+    }
+}
+
+priv fn appended_log(batch: maat.factory.LogBatch) -> maat.factory.Appended
+    needs { maat.app.HistoryStore, maat.app.ExecutionLogStore, maat.app.Timekeeper, std.sys.Clock }
+    fails { maat.app.AppError }
+{
+    loop (waited: u64 = 0) {
+        let found = try maat.app.append_execution_log(batch)
+        match move found {
+            .Ok(appended) => break appended,
+            .Err(error) => {
+                pause_while_busy(move error, waited)?
+                continue(waited + 1)
+            },
+        }
+    }
+}

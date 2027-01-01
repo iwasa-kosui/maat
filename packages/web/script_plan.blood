@@ -11,7 +11,6 @@ import { attentionView, Browsing, concerns, Lookup } from "./attention.js";
 const DECISION = { considering: "検討中", drafted: "決定案", decided: "決定済み", "needs-review": "要見直し", withdrawn: "取り下げ" };
 const MOVES = { "not-started": "未着手に戻す", "in-progress": "進行中にする", done: "完了にする", cancelled: "中止する" };
 const TIME = new Intl.DateTimeFormat("ja-JP", { dateStyle: "long", timeStyle: "short" });
-const SHOWN_NOTICES = 3;
 const HOLD_DELAY = 500;
 const WORKING_DELAY = 100;
 const RELOAD_AFTER = 10;
@@ -20,7 +19,11 @@ const HALTED = "maat の再起動が必要なため、保存していません";
 const STALE = "最新の計画を取得できないため、保存していません";
 const DRAG_START = 4;
 const SCROLL_EDGE = 48;
-const PANED = Object.freeze({ roadmap: "#stage .rm-scroll", backlog: "#stage .bl-scroll" });
+const PANED = Object.freeze({ roadmap: "#stage .rm-scroll", backlog: "#stage .bl-scroll", tasks: "#stage .tl-scroll" });
+const ROWS = Object.freeze({
+  backlog: Object.freeze({ opener: "backlog-task:", fields: Object.freeze(["status", "priority"]) }),
+  tasks: Object.freeze({ opener: "row:", fields: Object.freeze(["status"]) }),
+});
 
 const sideOf = (x, [low, high]) => (x < low ? -1 : x > high ? 1 : 0);
 const edgeStep = ({ x0, x, heading, grabbed }, edges) => {
@@ -47,16 +50,16 @@ function warnings(messages) {
   return h("ul", { class: "warnings", "aria-label": "要注意" }, messages.map((message) => h("li", {}, icon("alert", 14), h("span", {}, message))));
 }
 
-function statusControl(task, ui, actions) {
+function statusControl(task, ui, actions, { shown = task.status, disabled = ui.working, choose = (to) => actions.move(task.id, to) } = {}) {
   const open = ui.menu === task.id;
   return h("div", { class: "state-control" },
     h("button", {
-      type: "button", class: "state-button state " + task.status, "data-key": "status:" + task.id, "aria-expanded": String(open),
-      "aria-label": `状態: ${STATUS[task.status]}。「${task.name}」の状態を変更`, title: STATUS[task.status],
-      disabled: ui.working || !task.moves.length, onclick: () => actions.toggleMenu(task.id),
-    }, icon(task.status, 20)),
+      type: "button", class: "state-button state " + shown, "data-key": "status:" + task.id, "aria-expanded": String(open),
+      "aria-label": `状態: ${STATUS[shown]}。「${task.name}」の状態を変更`, title: STATUS[shown],
+      disabled: disabled || !task.moves.length, onclick: () => actions.toggleMenu(task.id),
+    }, icon(shown, 20)),
     open && h("div", { class: "state-menu", role: "group", "aria-label": "状態の変更" }, task.moves.map((to) =>
-      h("button", { type: "button", "data-key": `move:${task.id}:${to}`, onclick: () => actions.move(task.id, to) },
+      h("button", { type: "button", "data-key": `move:${task.id}:${to}`, onclick: () => choose(to) },
         h("span", { class: "state " + to }, icon(to)), h("span", {}, moveLabel(task.status, to))))));
 }
 
@@ -84,20 +87,38 @@ function scheduleForm(task, ui, actions) {
     h("button", { type: "submit", class: "button", "data-key": "save:" + task.id, disabled: ui.working }, "保存"));
 }
 
+const taskMeta = (task, plan) => h("div", { class: "task-meta" },
+  h("span", {}, task.assignee ? "担当 " + task.assignee : "担当 未定"),
+  h("span", {}, period(plan, task.start, task.due)),
+  task.epic ? h("span", {}, task.epic.name) : null);
+
 function taskRow(task, plan, ui, actions) {
   const open = ui.editing === task.id;
   return h("li", { class: "task " + task.status },
     statusControl(task, ui, actions),
     h("div", { class: "task-body" },
       h("button", { type: "button", class: "task-name", "data-key": "row:" + task.id, "aria-expanded": String(open), onclick: () => actions.toggleRow(task.id) }, task.name),
-      h("div", { class: "task-meta" },
-        h("span", {}, task.assignee ? "担当 " + task.assignee : "担当 未定"),
-        h("span", {}, period(plan, task.start, task.due)),
-        task.epic ? h("span", {}, task.epic.name) : null),
+      taskMeta(task, plan),
       warnings(task.attentions),
       cancelForm(task, ui, actions),
       open && scheduleForm(task, ui, actions),
       open && h("button", { type: "button", class: "button quiet", "data-key": "detail:" + task.id, onclick: () => actions.openTask(task.id) }, "詳細を表示")));
+}
+
+function listedRow(task, plan, ui, actions) {
+  const status = editors("task", task.id, plan, ui, actions).at("status");
+  const shown = status.entry && status.entry.phase !== "editing" ? status.shown : status.saved;
+  const opener = "row:" + task.id;
+  const control = "status:" + task.id;
+  const selected = Drawer.shows(ui.detail, "task", task.id);
+  const choose = (to) => (to === "cancelled" ? actions.cancelRow(status, control) : actions.chooseRow({ ...status, name: control }, to));
+  return h("li", { class: `task ${shown}${selected ? " selected" : ""}` },
+    statusControl(task, ui, actions, { shown, disabled: ui.delivery.halted, choose }),
+    h("div", { class: "task-body" },
+      h("button", { type: "button", class: "task-name", "data-key": opener, "aria-current": selected ? "true" : null, onclick: () => actions.inspectTask(task.id, opener) }, task.name),
+      taskMeta(task, plan),
+      warnings(task.attentions),
+      outcome({ ...status, name: control }, actions, (value) => STATUS[value])));
 }
 
 const tasksOf = (plan, ids) => ids.map((id) => plan.tasks.find((task) => task.id === id)).filter(Boolean);
@@ -107,10 +128,23 @@ function taskList(plan, ui, actions) {
   const rows = plan.tasks.filter((task) =>
     (!epic || task.epic?.id === epic) && (!question || task.basis.some((basis) => basis.id === question)) && (!attention || task.attentions.length));
   if (!rows.length) {
-    return h("div", { class: "empty" }, plan.tasks.length ? "該当するタスクはありません" : "タスクはありません。会話で追加できます。");
+    return h("div", { class: "tl-empty" }, h("div", { class: "empty" }, plan.tasks.length ? "該当するタスクはありません" : "タスクはありません。会話で追加できます。"));
   }
-  return h("ul", { class: "tasks" }, rows.map((task) => taskRow(task, plan, ui, actions)));
+  return h("div", { class: "tl-scroll", role: "region", "aria-label": "タスク一覧", tabindex: "0", "data-key": "task-list-scroll" },
+    h("ul", { class: "tasks" }, rows.map((task) => listedRow(task, plan, ui, actions))));
 }
+
+function taskListPosition(container) {
+  const scroller = container.querySelector(".tl-scroll");
+  return scroller ? Object.freeze({ top: scroller.scrollTop }) : null;
+}
+
+function restoreTaskList(container, position) {
+  const scroller = container.querySelector(".tl-scroll");
+  if (scroller && position) scroller.scrollTop = position.top;
+}
+
+const panelBasis = (actions) => ({ selectQuestion: (id) => actions.followRecord({ kind: "question", id }, "basis:" + id) });
 
 function basisList(basis, actions) {
   if (!basis.length) return "なし";
@@ -195,9 +229,11 @@ function epicDetail(epic, plan, ui, actions) {
 }
 
 const ITEMS = Object.freeze({ task: (plan) => plan.tasks, epic: (plan) => plan.epics });
-const RECORD_KINDS = Object.freeze(["element", "requirement", "constraint"]);
+const RECORD_KINDS = Object.freeze(["element", "requirement", "constraint", "question"]);
 const itemOf = (plan, { kind, id }) => ITEMS[kind]?.(plan).find((found) => found.id === id);
-const presentIn = (plan, ui) => (target) => Boolean(RECORD_KINDS.includes(target.kind) || itemOf(plan, target) || attentionView(plan, ui, target));
+const presentIn = (plan, ui) => (target) => (RECORD_KINDS.includes(target.kind)
+  ? !Lookup.gone(ui.record, target)
+  : Boolean(itemOf(plan, target) || attentionView(plan, ui, target)));
 const screenOf = (view) => (view.kind === "plan" ? view.screen : view.kind);
 const lasting = (drawer) => (ITEMS[drawer.target?.kind] ? drawer : Drawer.closed);
 
@@ -355,7 +391,7 @@ function epicItem(epic, plan, state, ui, actions) {
         edit.select("milestone", "マイルストーン", milestoneChoices(plan, "なし")),
         edit.text("aim", "目的", "textarea", { rows: "2" })),
       warnings([...epic.attentions, ...(epic.containment === "exceeded" ? [OUTSIDE] : [])]),
-      part("根拠の論点", basisList(epic.basis, actions)),
+      part("根拠の論点", basisList(epic.basis, panelBasis(actions))),
       part("対象要素", epic.touches.length ? elementList(epic.touches, state, actions) : none()),
       part("タスク", members(tasks, actions), tasks.length),
     ],
@@ -405,7 +441,7 @@ function taskItem(task, plan, state, ui, actions) {
         edit.select("milestone", "マイルストーン", milestoneChoices(plan, inherited)),
         edit.text("description", "説明", "textarea", { rows: "2" })),
       warnings(task.attentions),
-      part("根拠の論点", basisList(task.basis, actions)),
+      part("根拠の論点", basisList(task.basis, panelBasis(actions))),
       part("先行タスク", taskLinks("detail-before", task.predecessors, { openTask: actions.followTask })),
       part("後続タスク", taskLinks("detail-after", task.successors, { openTask: actions.followTask })),
       part("対象要素", task.touches.length ? elementList(task.touches, state, actions) : none()),
@@ -439,7 +475,7 @@ function recordPanel(ui, actions, target) {
   const { detail, failure } = found;
   const links = {
     choose: (next) => actions.followRecord(next, `info-link:${next.kind}:${next.id}`),
-    openQuestion: (id) => actions.selectQuestion(id),
+    openQuestion: (id) => actions.followRecord({ kind: "question", id }, "info-question:" + id),
     openTask: (id) => actions.followTask(id, "info-task:" + id),
     showImpact: (id) => actions.showImpact(id),
   };
@@ -450,6 +486,24 @@ function recordPanel(ui, actions, target) {
       ? { path: h("span", {}, detail.typeLabel), body: [actions.recordBody(detail, links)] }
       : { path: h("span", {}, "詳細"), body: [h("p", { class: "empty" }, failure)] }),
   };
+}
+
+function questionPanel(state, plan, ui, actions, target) {
+  const found = target.kind === "question" && Lookup.of(ui.record, target);
+  if (!found) return null;
+  const { id } = target;
+  const view = actions.questionView(found, {
+    ...actions.questionEditing(id),
+    form: actions.questionForm(),
+    plan,
+    busy: ui.working,
+    talk: state.questions.find((question) => question.id === id)?.conversation,
+    openQuestion: (next) => actions.followRecord({ kind: "question", id: next }, "question-link:" + next),
+    openTask: (task) => actions.followTask(task, "question-task:" + task),
+    openTalk: actions.openListed,
+    openScreen: () => actions.selectQuestion(id),
+  });
+  return { label: view.label, signature: [view.signature, ui.items], content: view.content };
 }
 
 function attentionPanel(plan, ui, actions, target) {
@@ -463,7 +517,8 @@ function attentionPanel(plan, ui, actions, target) {
 
 function detailView(state, plan, ui, actions) {
   const { target } = ui.detail;
-  const panel = target && (itemPanel(state, plan, ui, actions, target) || recordPanel(ui, actions, target) || attentionPanel(plan, ui, actions, target));
+  const panel = target && (itemPanel(state, plan, ui, actions, target) || questionPanel(state, plan, ui, actions, target)
+    || recordPanel(ui, actions, target) || attentionPanel(plan, ui, actions, target));
   if (!panel) return null;
   const { landing } = ui.browsing;
   return {
@@ -473,15 +528,14 @@ function detailView(state, plan, ui, actions) {
     top: landing?.top,
     back: Browsing.returned(ui.browsing, presentIn(plan, ui)) ? actions.retrace : undefined,
     content: (modal) => {
-      const { path, body } = panel.content();
-      return { path, body: [...(modal ? unsavedNotices(plan, ui, target, actions) : []), ...body] };
+      const { path, body, alerts = [] } = panel.content(modal);
+      return { path, body: [...(modal ? [...alerts, ...unsavedNotices(plan, ui, target, actions)] : []), ...body] };
     },
   };
 }
 
 function screen(state, plan, ui, actions) {
   const view = ui.view;
-  if (view.screen === "tasks") return taskList(plan, ui, actions);
   if (view.screen === "task") {
     const task = plan.tasks.find((found) => found.id === view.id);
     return task ? taskDetail(task, plan, state, ui, actions) : missing();
@@ -539,11 +593,20 @@ const backlogPane = (plan, ui, actions) => ({
   }),
 });
 
+const taskListPane = (plan, ui, actions) => ({
+  position: taskListPosition,
+  restore: restoreTaskList,
+  busy: () => false,
+  signature: () => ["tasks", plan, ui.view.epic, ui.view.question, ui.view.attention, ui.menu, ui.items, ui.detail.target, ui.delivery.halted],
+  build: () => taskList(plan, ui, actions),
+});
+
 export function renderPlanStage(container, state, plan, ui, actions) {
   const shown = ui.view.screen;
   if (actions.keepsStage(shown)) return;
   if (shown === "roadmap") return renderBeside(container, state, plan, ui, actions, roadmapPane(plan, ui, actions));
   if (shown === "backlog") return renderBeside(container, state, plan, ui, actions, backlogPane(plan, ui, actions));
+  if (shown === "tasks") return renderBeside(container, state, plan, ui, actions, taskListPane(plan, ui, actions));
   render(container, ["plan", plan, ui.view, ui.menu, ui.cancelling, ui.editing, ui.working, state.elements], () => screen(state, plan, ui, actions));
 }
 
@@ -622,31 +685,13 @@ export function renderPlanHead(title, tabs, plan, ui, actions) {
   tabs.querySelector('[data-key="clear-narrowing"]').hidden = !Narrowing.active(ui.narrowing);
 }
 
-export function renderPlanNotices(container, toggle, plan, ui, actions) {
-  const shown = ui.view.screen === "tasks" ? plan.notices : [];
-  const count = ui.view.screen === "roadmap" ? concerns(plan.notices).length : 0;
+export function renderPlanNotices(toggle, plan, ui, actions) {
+  const count = ui.view.screen === "roadmap" || ui.view.screen === "tasks" ? concerns(plan.notices).length : 0;
   const expanded = Drawer.shows(ui.detail, "notices", "");
   render(toggle, ["notice-list", count, expanded], () => count
     ? [h("button", { type: "button", class: "button", "data-key": "notice-list", "aria-expanded": String(expanded), "aria-controls": actions.drawer.element.id, onclick: actions.toggleNoticeList },
       h("span", {}, "要注意"), h("span", { class: "count" }, String(count)))]
     : []);
-  render(container, ["notices", shown, ui.allNotices], () => {
-    if (!shown.length) return [];
-    const open = {
-      task: actions.openTask,
-      epic: actions.openEpic,
-      question: actions.selectQuestion,
-      constraint: () => actions.showList("constraints"),
-    };
-    const listed = ui.allNotices ? shown : shown.slice(0, SHOWN_NOTICES);
-    return [h("section", { class: "panel notices", "aria-label": "要注意" },
-      h("h2", {}, h("span", {}, "要注意"), h("span", { class: "count" }, String(shown.length))),
-      h("ul", {}, listed.map((notice, index) =>
-        h("li", {}, h("button", { type: "button", "data-key": "notice:" + index, onclick: () => open[notice.target](notice.id) },
-          icon("alert", 14), h("span", {}, h("b", {}, notice.name), h("span", {}, notice.message)))))),
-      shown.length > SHOWN_NOTICES && h("button", { type: "button", class: "button quiet", "data-key": "notices-more", "aria-expanded": String(ui.allNotices), onclick: actions.toggleNotices },
-        ui.allNotices ? "一部を表示" : `残り${shown.length - SHOWN_NOTICES}件を表示`))];
-  });
 }
 
 export function decisionWork(question, state, plan, actions) {
@@ -1027,8 +1072,11 @@ function itemActions({ ui, paint, operate, planned, dismiss, reload, hold }) {
   let sending = false;
   let floor = 0;
   const showing = ({ kind, id }) => ui.view.kind === "plan" && Boolean(PANED[ui.view.screen]) && Drawer.shows(ui.detail, kind, id);
-  const inRow = (batch) => ui.view.kind === "plan" && ui.view.screen === "backlog" && batch.every(({ field }) => field === "status" || field === "priority")
-    && Boolean(document.querySelector(`[data-key="${CSS.escape("backlog-task:" + batch[0].id)}"]`));
+  const inRow = (batch) => {
+    const row = ui.view.kind === "plan" && ROWS[ui.view.screen];
+    return Boolean(row) && batch.every(({ field }) => row.fields.includes(field))
+      && Boolean(document.querySelector(`[data-key="${CSS.escape(row.opener + batch[0].id)}"]`));
+  };
   const focus = (key) => document.querySelector(`[data-key="${CSS.escape(key)}"]`)?.focus({ preventScroll: true });
   const swap = (next) => {
     const changed = next !== ui.items;
@@ -1181,7 +1229,7 @@ function itemActions({ ui, paint, operate, planned, dismiss, reload, hold }) {
   };
 }
 
-export function planActions({ ui, show, paint, operate, content, latest, planned, announce, dismiss, reload, report, readRecord, recordBody }) {
+export function planActions({ ui, show, paint, operate, content, latest, planned, announce, dismiss, reload, report, readRecord, recordBody, questionView, createQuestionEditor }) {
   const close = () => {
     ui.menu = ui.cancelling = ui.editing = null;
   };
@@ -1201,7 +1249,7 @@ export function planActions({ ui, show, paint, operate, content, latest, planned
     focus(ui.cancelling === task ? "cancel-reason" : "status:" + task);
   };
   const origin = () => {
-    const reader = { roadmap: positionOf, backlog: backlogPosition }[ui.view.screen];
+    const reader = { roadmap: positionOf, backlog: backlogPosition, tasks: taskListPosition }[ui.view.screen];
     const position = reader?.(document.querySelector("#stage"));
     return position ? { ...ui.view, scroll: { ...position, page: content.scrollTop } } : ui.view;
   };
@@ -1234,38 +1282,61 @@ export function planActions({ ui, show, paint, operate, content, latest, planned
       ui.browsing = Browsing.initial;
     },
   });
-  const reveal = (target, from) => {
+  const editor = createQuestionEditor({ operate, paint, reload: () => rereadQuestion(), root: drawer.element });
+  const reveal = (target, from, stays) => {
     ui.menu = null;
     ui.view = Spotlight.off(ui.view);
-    drawer.open(target, from);
+    editor.reset();
+    drawer.open(target, from, stays);
   };
   const inspect = (target, from) => {
     ui.browsing = Browsing.initial;
     reveal(target, from);
   };
-  const follow = (target, pressed) => {
+  const follow = (target, pressed, stays) => {
     ui.browsing = Browsing.followed(ui.browsing, ui.detail.target, { focus: pressed, top: drawer.element.scrollTop });
-    reveal(target);
+    reveal(target, undefined, stays);
+  };
+  const retrace = (stays) => {
+    const back = Browsing.returned(ui.browsing, presentIn(planned(), ui));
+    if (!back) return;
+    ui.browsing = back.browsing;
+    reveal(back.target, undefined, stays);
   };
   const followRecord = async (target, pressed) => {
+    const held = document.activeElement;
     const request = Object.freeze({ drawer: ui.detail });
-    const { version } = planned();
+    const plan = planned();
     ui.record = Lookup.asked(ui.record, request);
     const answer = await readRecord(target);
     if (ui.record.asked !== request || ui.detail !== request.drawer) return;
-    ui.record = Lookup.kept(ui.record, answer, version);
-    follow(target, pressed);
+    ui.record = Lookup.kept(ui.record, answer, plan.version);
+    if (answer.failure && !answer.missing) ui.record = Lookup.missed(ui.record, target, plan);
+    const active = document.activeElement;
+    follow(target, pressed, active !== held && active !== document.body && !drawer.element.contains(active));
   };
-  const refreshRecord = async () => {
-    const { target } = ui.detail;
-    const found = target && Lookup.of(ui.record, target);
-    const { version } = planned();
-    if (!found || found.version === version) return;
-    ui.record = Lookup.kept(ui.record, found, version);
+  let newest = null;
+  const reread = async (target) => {
+    const plan = planned();
+    const turn = Object.freeze({});
+    ui.record = Lookup.reading(ui.record, target, plan.version, turn);
     const answer = await readRecord(target);
-    if (Lookup.of(ui.record, target).version !== version) return;
-    ui.record = Lookup.kept(ui.record, answer, version);
+    const found = Lookup.of(ui.record, target);
+    if (found.turn !== turn) return found.turn && newest;
+    if (answer.missing) ui.record = Lookup.removed(ui.record, target);
+    else if (answer.failure) ui.record = Lookup.missed(ui.record, target, plan);
+    else ui.record = Lookup.kept(ui.record, answer, plan.version);
+    const lost = answer.missing && Drawer.shows(ui.detail, target.kind, target.id);
+    if (lost && Browsing.returned(ui.browsing, presentIn(planned(), ui))) return retrace(!drawer.element.contains(document.activeElement));
     paint();
+  };
+  const refreshRecord = () => {
+    const { target } = ui.detail;
+    if (target && Lookup.outdated(ui.record, target, planned())) newest = reread(target);
+  };
+  const rereadQuestion = () => {
+    const { target } = ui.detail;
+    if (target?.kind === "question") return (newest = reread(target));
   };
   const inspectTask = (id, from) => inspect({ kind: "task", id }, from);
   const inspectEpic = (id, from) => inspect({ kind: "epic", id }, from);
@@ -1285,17 +1356,16 @@ export function planActions({ ui, show, paint, operate, content, latest, planned
     followRecord,
     refreshRecord,
     recordBody,
+    questionView,
+    questionForm: editor.form,
+    questionEditing: editor.actions,
     leaveScreen(next) {
       if (screenOf(next) === screenOf(ui.view)) return;
+      ui.record = Lookup.asked(ui.record, null);
       ui.detail = lasting(ui.detail);
       ui.browsing = Browsing.initial;
     },
-    retrace() {
-      const back = Browsing.returned(ui.browsing, presentIn(planned(), ui));
-      if (!back) return;
-      ui.browsing = back.browsing;
-      reveal(back.target);
-    },
+    retrace: () => retrace(),
     escapeDetail(event) {
       if (ui.view.kind === "plan" && PANED[ui.view.screen]) drawer.escape(event);
     },
@@ -1416,6 +1486,7 @@ export function planActions({ ui, show, paint, operate, content, latest, planned
     toggleMenu(task) {
       ui.menu = ui.menu === task ? null : task;
       paint();
+      document.querySelector("#stage .tl-scroll .state-menu")?.scrollIntoView({ block: "nearest" });
     },
     closeMenu(refocus) {
       const opened = ui.menu;
@@ -1465,10 +1536,6 @@ export function planActions({ ui, show, paint, operate, content, latest, planned
     toggleNoticeList() {
       if (Drawer.shows(ui.detail, "notices", "")) return drawer.close();
       inspect({ kind: "notices", id: "" }, "notice-list");
-    },
-    toggleNotices() {
-      ui.allNotices = !ui.allNotices;
-      paint();
     },
   };
 }
