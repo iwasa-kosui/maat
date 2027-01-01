@@ -1,0 +1,73 @@
+namespace maat.web
+
+priv const QUEUED: str = """
+plan
+
+task unranked "優先度なし"
+
+task later "期限が後" {
+  priority high
+  due 2027-03-01
+}
+
+task sooner "期限が先" {
+  priority high
+  due 2027-02-01
+}
+
+task top "最優先" {
+  priority highest
+}
+
+task blocked "先行タスク待ち" {
+  priority highest
+  after unranked
+}
+
+task undecided "論点が未決" {
+  priority highest
+  based-on extension-scope
+}
+
+task doing "進行中" in-progress {
+  priority highest
+}
+"""
+
+priv fn check_ready() needs { http.Exchange } fails { std.json.Bad } {
+    let found = http.call_exchange(fetched("/api/tasks/ready"))
+    assert found.status.to_u32() == 200
+    let body = std.bytes.to_str(found.body.view_of()) ?? ""
+    assert body.starts_with("{\"version\":1,\"tasks\":[{\"id\":\"top\",")
+    let ready = std.json.decode<WireReady>(body)?
+    assert [t.id.clone() for t in ready.tasks] == ["top", "sooner", "later", "unranked"]
+    let whole = http.call_exchange(fetched("/api/plan"))
+    let planned = std.bytes.to_str(whole.body.view_of()) ?? ""
+    for task in ready.tasks { assert planned.contains(std.json.encode(task.clone())) }
+}
+
+test "a service reads the tasks ready to start in the order to start them" {
+    assert operation_of(ROUTE_READY) == .View
+    provide { std.sys.Host } {
+        let temp = std.r#test.TempDir.with_prefix("maat-web-ready")?
+        let root = temp.path()
+        defer std.r#test.TempDir.close_quiet(move temp)
+        seed(root, LIBRARY_DECISIONS, LIBRARY_RDRA)?
+        std.sys.write_text("$root/plan.maat", QUEUED)?
+        provide { maat.storage.Directory(root) } {
+            provide { maat.storage.SystemTime, maat.storage.RandomIds, maat.storage.TurnLog(root), maat.storage.ShortPause } {
+                provide {
+                    maat.app.AgentDesk.Live,
+                    maat.app.HostedAgent.None(.Disabled),
+                    maat.app.HostedTurns.Live,
+                    LiveChatDesk,
+                    Outbox,
+                    HubFeed,
+                    MaatExchange(site_of(false).serving(.Service))
+                } {
+                    check_ready()?
+                }
+            }
+        }
+    }
+}
