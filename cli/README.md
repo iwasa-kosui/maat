@@ -226,10 +226,10 @@ maatctl factory send-back <プロジェクト> <タスクID> --occupancy <占有
 maatctl factory accept <プロジェクト> <タスクID> --occupancy <占有ID> --head <SHA> --checks passed|missing
 ```
 
-検収者は、merge の後に完了を記録します。
+検収者は、merge の後に完了を記録します。`--merged` には、merge で作成されたコミットではなく合格を記録した PR の head のコミットを指定します。
 
 ```sh
-maatctl factory complete <プロジェクト> <タスクID> --occupancy <占有ID> --merged <SHA>
+maatctl factory complete <プロジェクト> <タスクID> --occupancy <占有ID> --merged <合格した head の SHA>
 ```
 
 作業を続けられないエージェントは、理由を添えて失敗を報告します。
@@ -255,7 +255,7 @@ maatctl factory runs <プロジェクト>
 
 ## 競合
 
-書き出し後に画面や MCP がモデルを変更すると、`push` は終了コード 4 で中止します。利用者は次の順で対応します。
+書き出し後に画面や MCP がプロジェクトの内容を変更すると、`push` は終了コード 4 で中止します。利用者は次の順で対応します。
 
 1. 手元の変更を別の場所に保存します。
 2. `maatctl pull <プロジェクト> <ディレクトリ> --force` でサーバーの内容を取得し直します。

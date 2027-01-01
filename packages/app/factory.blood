@@ -1,0 +1,464 @@
+namespace maat.app
+
+pub fn claim_next(
+    claimant: maat.factory.Claimant,
+    run: maat.factory.RunId,
+) -> Option<maat.factory.Holding> needs { ModelStore, HistoryStore, Timekeeper } fails { AppError } {
+    claim()?
+    defer HistoryStore.release()
+    let session = synchronize()?
+    let at = Timekeeper.now()
+    let current = reclaimed(move session, at)?
+    let read = read_factory()?
+    let held = read.ledger().holding(claimant.session, at)
+    if held.is_some() { return held }
+    let workspace = current.manuscript.workspace().to_owned()
+    let today = read_today()?
+    let next = read.ledger().next_assignment(
+        workspace.plan(),
+        workspace.decisions(),
+        read.settings(),
+        today,
+    )
+    let .Some(assignment) = next else { return .None }
+    let command: Command = .Assign {
+        assignment: assignment.clone(),
+        decisions: workspace.decisions().to_owned(),
+        settings: read.settings().to_owned(),
+        run: run.clone(),
+        claimant: claimant.clone(),
+        today,
+    }
+    let settled = settle(assigned_task(assignment), read.ledger().to_owned(), workspace.plan().to_owned(), command, at)?
+    let holding = settled.ledger.holding(claimant.session, at)
+    keep_settled(move current, read, settled, at)?
+    holding
+}
+
+pub fn extend_occupancy(
+    task: maat.plan.TaskId,
+    id: maat.factory.OccupancyId,
+) needs { HistoryStore, Timekeeper } fails { AppError } {
+    claim()?
+    defer HistoryStore.release()
+    let read = read_factory()?
+    let next = read.ledger().to_owned().extend(task, id, Timekeeper.now()) catch {
+        refusal => fail factory_refused(task, refusal),
+    }
+    keep_ledger(read, next)?
+}
+
+pub fn record_work(
+    task: maat.plan.TaskId,
+    id: maat.factory.OccupancyId,
+    work: maat.factory.Work,
+) needs { HistoryStore, Timekeeper } fails { AppError } {
+    claim()?
+    defer HistoryStore.release()
+    let read = read_factory()?
+    let next = read.ledger().to_owned().record_work(task, id, work.clone(), Timekeeper.now()) catch {
+        refusal => fail factory_refused(task, refusal),
+    }
+    keep_ledger(read, next)?
+}
+
+pub fn submit_result(
+    task: maat.plan.TaskId,
+    id: maat.factory.OccupancyId,
+    submission: maat.factory.Submission,
+) needs { ModelStore, HistoryStore, Timekeeper } fails { AppError } {
+    claim()?
+    defer HistoryStore.release()
+    let _ = synchronize()?
+    let read = read_factory()?
+    if read.ledger().receipt(task, id) == .Some(.Submitted) { return }
+    let next = read.ledger().to_owned().submit(task, id, submission.clone(), Timekeeper.now()) catch {
+        refusal => fail factory_refused(task, refusal),
+    }
+    keep_ledger(read, next)?
+}
+
+pub fn send_back_result(
+    task: maat.plan.TaskId,
+    id: maat.factory.OccupancyId,
+    reason: maat.core.Prose,
+) needs { ModelStore, HistoryStore, Timekeeper } fails { AppError } {
+    claim()?
+    defer HistoryStore.release()
+    let _ = synchronize()?
+    let read = read_factory()?
+    let next = read.ledger().to_owned().send_back(task, id, reason.clone(), Timekeeper.now()) catch {
+        refusal => fail factory_refused(task, refusal),
+    }
+    keep_ledger(read, next)?
+}
+
+pub fn accept_result(
+    task: maat.plan.TaskId,
+    id: maat.factory.OccupancyId,
+    head: maat.factory.CommitSha,
+    checks: maat.factory.Checks,
+) needs { ModelStore, HistoryStore, Timekeeper } fails { AppError } {
+    claim()?
+    defer HistoryStore.release()
+    let session = synchronize()?
+    let workspace = session.manuscript.workspace().to_owned()
+    let basis = maat.factory.Basis.of(workspace.plan(), workspace.decisions(), task)
+    let read = read_factory()?
+    let next = read.ledger().to_owned().accept(task, id, head.clone(), checks, basis, Timekeeper.now()) catch {
+        refusal => fail factory_refused(task, refusal),
+    }
+    keep_ledger(read, next)?
+}
+
+pub fn complete_run(
+    task: maat.plan.TaskId,
+    id: maat.factory.OccupancyId,
+    merged: maat.factory.CommitSha,
+) needs { ModelStore, HistoryStore, Timekeeper } fails { AppError } {
+    claim()?
+    defer HistoryStore.release()
+    let session = synchronize()?
+    let read = read_factory()?
+    if read.ledger().receipt(task, id) == .Some(.Completed) { return }
+    let command: Command = .Complete { task: task.clone(), id: id.clone(), merged: merged.clone(), today: read_today()? }
+    let plan = session.manuscript.workspace().plan().to_owned()
+    let at = Timekeeper.now()
+    let settled = settle(task, read.ledger().to_owned(), move plan, command, at)?
+    keep_settled(move session, read, settled, at)?
+}
+
+pub fn fail_merge(
+    task: maat.plan.TaskId,
+    id: maat.factory.OccupancyId,
+    reason: maat.core.Prose,
+) needs { ModelStore, HistoryStore, Timekeeper } fails { AppError } {
+    claim()?
+    defer HistoryStore.release()
+    let _ = synchronize()?
+    let read = read_factory()?
+    let next = read.ledger().to_owned().fail_merge(task, id, reason.clone(), Timekeeper.now()) catch {
+        refusal => fail factory_refused(task, refusal),
+    }
+    keep_ledger(read, next)?
+}
+
+pub fn report_conflict(
+    task: maat.plan.TaskId,
+    id: maat.factory.OccupancyId,
+    reason: maat.core.Prose,
+) needs { ModelStore, HistoryStore, Timekeeper } fails { AppError } {
+    claim()?
+    defer HistoryStore.release()
+    let _ = synchronize()?
+    let read = read_factory()?
+    let next = read.ledger().to_owned().report_conflict(task, id, reason.clone(), Timekeeper.now()) catch {
+        refusal => fail factory_refused(task, refusal),
+    }
+    keep_ledger(read, next)?
+}
+
+pub fn report_head_change(
+    task: maat.plan.TaskId,
+    id: maat.factory.OccupancyId,
+    head: maat.factory.CommitSha,
+) needs { ModelStore, HistoryStore, Timekeeper } fails { AppError } {
+    claim()?
+    defer HistoryStore.release()
+    let _ = synchronize()?
+    let read = read_factory()?
+    let next = read.ledger().to_owned().report_head_change(task, id, head, Timekeeper.now()) catch {
+        refusal => fail factory_refused(task, refusal),
+    }
+    keep_ledger(read, next)?
+}
+
+pub fn report_failure(
+    task: maat.plan.TaskId,
+    id: maat.factory.OccupancyId,
+    reason: maat.core.Prose,
+) needs { ModelStore, HistoryStore, Timekeeper } fails { AppError } {
+    claim()?
+    defer HistoryStore.release()
+    let session = synchronize()?
+    let read = read_factory()?
+    let command: Command = .Fail { task: task.clone(), id: id.clone(), reason: reason.clone() }
+    let plan = session.manuscript.workspace().plan().to_owned()
+    let at = Timekeeper.now()
+    let settled = settle(task, read.ledger().to_owned(), move plan, command, at)?
+    keep_settled(move session, read, settled, at)?
+}
+
+pub fn time_out(
+    task: maat.plan.TaskId,
+    id: maat.factory.OccupancyId,
+) needs { ModelStore, HistoryStore, Timekeeper } fails { AppError } {
+    claim()?
+    defer HistoryStore.release()
+    let _ = synchronize()?
+    let read = read_factory()?
+    let next = read.ledger().to_owned().time_out(task, id, Timekeeper.now()) catch {
+        refusal => fail factory_refused(task, refusal),
+    }
+    keep_ledger(read, next)?
+}
+
+pub fn stop_run(task: maat.plan.TaskId) needs { HistoryStore, Timekeeper } fails { AppError } {
+    claim()?
+    defer HistoryStore.release()
+    let read = read_factory()?
+    let next = read.ledger().to_owned().stop(task, Timekeeper.now()) catch {
+        refusal => fail factory_refused(task, refusal),
+    }
+    keep_ledger(read, next)?
+}
+
+pub fn stop_all_runs() needs { HistoryStore, Timekeeper } fails { AppError } {
+    claim()?
+    defer HistoryStore.release()
+    let read = read_factory()?
+    let next = read.ledger().to_owned().stop_all(Timekeeper.now())
+    keep_ledger(read, next)?
+}
+
+pub fn lift_halt() needs { HistoryStore } fails { AppError } {
+    claim()?
+    defer HistoryStore.release()
+    let read = read_factory()?
+    let next = read.ledger().to_owned().lift_halt()
+    keep_ledger(read, next)?
+}
+
+pub fn resume_run(task: maat.plan.TaskId) needs { ModelStore, HistoryStore, Timekeeper } fails { AppError } {
+    claim()?
+    defer HistoryStore.release()
+    let session = synchronize()?
+    let read = read_factory()?
+    let command: Command = .Resume(task.clone())
+    let plan = session.manuscript.workspace().plan().to_owned()
+    let at = Timekeeper.now()
+    let settled = settle(task, read.ledger().to_owned(), move plan, command, at)?
+    keep_settled(move session, read, settled, at)?
+}
+
+pub fn complete_task_by_user(task: maat.plan.TaskId) needs { ModelStore, HistoryStore, Timekeeper } fails { AppError } {
+    claim()?
+    defer HistoryStore.release()
+    let session = synchronize()?
+    let read = read_factory()?
+    let command: Command = .CompleteByUser { task: task.clone(), today: read_today()? }
+    let plan = session.manuscript.workspace().plan().to_owned()
+    let at = Timekeeper.now()
+    let settled = settle(task, read.ledger().to_owned(), move plan, command, at)?
+    keep_settled(move session, read, settled, at)?
+}
+
+pub fn cancel_task_by_user(
+    task: maat.plan.TaskId,
+    reason: maat.core.Prose,
+) needs { ModelStore, HistoryStore, Timekeeper } fails { AppError } {
+    claim()?
+    defer HistoryStore.release()
+    let session = synchronize()?
+    let read = read_factory()?
+    let command: Command = .Cancel { task: task.clone(), reason: reason.clone() }
+    let plan = session.manuscript.workspace().plan().to_owned()
+    let at = Timekeeper.now()
+    let settled = settle(task, read.ledger().to_owned(), move plan, command, at)?
+    keep_settled(move session, read, settled, at)?
+}
+
+pub enum SettingsEdit {
+    Limit(maat.factory.ParallelLimit),
+    LinkEpic(maat.factory.EpicRepository),
+    DesignateTask(maat.factory.TaskDesignation),
+    UnlinkEpic(maat.plan.EpicId),
+    UnlinkTask(maat.plan.TaskId),
+}
+
+pub fn configure_factory(edit: SettingsEdit) -> maat.factory.Settings needs { HistoryStore } fails { AppError } {
+    claim()?
+    defer HistoryStore.release()
+    let read = read_factory()?
+    let settings = read.settings().to_owned()
+    let next = match edit {
+        .Limit(limit) => settings.limited(limit),
+        .LinkEpic(link) => settings.link_epic(link.clone()),
+        .DesignateTask(designation) => settings.designate_task(designation.clone()),
+        .UnlinkEpic(epic) => settings.unlink_epic(epic),
+        .UnlinkTask(task) => settings.unlink_task(task),
+    }
+    HistoryStore.keep_factory(read.revision().to_owned(), .Settings(next.clone())) catch {
+        error => fail AppError.Store(error.clone()),
+    }
+    next
+}
+
+pub fn recorded_factory() -> Factory needs { HistoryStore } fails { AppError } {
+    claim()?
+    defer HistoryStore.release()
+    read_factory()?
+}
+
+pub fn factory_state() -> Factory needs { ModelStore, HistoryStore, Timekeeper } fails { AppError } {
+    claim()?
+    defer HistoryStore.release()
+    let _ = synchronize()?
+    read_factory()?
+}
+
+priv fn reclaimed(move session: Session, at: maat.core.Timestamp) -> Session needs { ModelStore, HistoryStore } fails {
+    AppError,
+} {
+    let read = read_factory()?
+    let settled = read.ledger().to_owned().reclaim(session.manuscript.workspace().plan().to_owned(), at) catch {
+        violation => fail plan_rejection(violation),
+    }
+    keep_ledger(read, settled.ledger)?
+    reflect_plan(move session, settled.plan.clone(), at)?
+}
+
+priv fn keep_settled(
+    move session: Session,
+    read: Factory,
+    settled: maat.factory.Settled,
+    at: maat.core.Timestamp,
+) needs { ModelStore, HistoryStore } fails { AppError } {
+    keep_ledger(read, settled.ledger)?
+    let _ = reflect_plan(move session, settled.plan.clone(), at)?
+}
+
+priv fn factory_refused(task: maat.plan.TaskId, refusal: maat.factory.Refusal) -> AppError {
+    .FactoryRefused { task: task.clone(), refusal }
+}
+
+priv fn read_today() -> maat.plan.Date needs { Timekeeper } fails { AppError } {
+    Timekeeper.today() catch {
+        error => fail AppError.Store(error.clone()),
+    }
+}
+
+priv enum Command {
+    Assign {
+        assignment: maat.factory.Assignment,
+        decisions: maat.core.DecisionModel,
+        settings: maat.factory.Settings,
+        run: maat.factory.RunId,
+        claimant: maat.factory.Claimant,
+        today: maat.plan.Date,
+    },
+    Complete {
+        task: maat.plan.TaskId,
+        id: maat.factory.OccupancyId,
+        merged: maat.factory.CommitSha,
+        today: maat.plan.Date,
+    },
+    Fail { task: maat.plan.TaskId, id: maat.factory.OccupancyId, reason: maat.core.Prose },
+    Resume(maat.plan.TaskId),
+    CompleteByUser { task: maat.plan.TaskId, today: maat.plan.Date },
+    Cancel { task: maat.plan.TaskId, reason: maat.core.Prose },
+}
+
+priv fn assigned_task(assignment: maat.factory.Assignment) -> maat.plan.TaskId {
+    match assignment {
+        .Merge(task) | .Review(task) | .Rerun(task) | .Start(task) => task.clone(),
+    }
+}
+
+priv fn executed(
+    move ledger: maat.factory.Ledger,
+    move plan: maat.plan.Plan,
+    command: Command,
+    at: maat.core.Timestamp,
+) -> maat.factory.Settled fails { maat.factory.Refusal, maat.plan.PlanViolation } {
+    match command {
+        .Assign { assignment, decisions, settings, run, claimant, today } => match assignment {
+            .Start(task) => {
+                let started = ledger.claim_new(
+                    move plan,
+                    decisions,
+                    settings,
+                    task,
+                    run.clone(),
+                    claimant.clone(),
+                    today,
+                    at,
+                )?
+                maat.factory.Settled { ledger: started.ledger.clone(), plan: started.plan.clone() }
+            },
+            .Rerun(task) => {
+                let assigned = ledger.claim_rerun(plan, settings, task, claimant.clone(), at)?
+                maat.factory.Settled { ledger: assigned.ledger.clone(), plan }
+            },
+            .Review(task) => {
+                let assigned = ledger.claim_review(plan, settings, task, claimant.clone(), at)?
+                maat.factory.Settled { ledger: assigned.ledger.clone(), plan }
+            },
+            .Merge(task) => {
+                let assigned = ledger.claim_merge(plan, settings, task, claimant.clone(), at)?
+                maat.factory.Settled { ledger: assigned.ledger.clone(), plan }
+            },
+        },
+        .Complete { task, id, merged, today } =>
+            ledger.complete(move plan, task, id, merged, today.clone(), at)?,
+        .Fail { task, id, reason } => ledger.report_failure(move plan, task, id, reason.clone(), at)?,
+        .Resume(task) => ledger.resume(move plan, task, at)?,
+        .CompleteByUser { task, today } => ledger.complete_by_user(move plan, task, today.clone(), at)?,
+        .Cancel { task, reason } => ledger.cancel_by_user(move plan, task, reason.clone(), at)?,
+    }
+}
+
+priv struct Unsettled { violation: maat.plan.PlanViolation }
+
+priv fn screened(
+    move ledger: maat.factory.Ledger,
+    move plan: maat.plan.Plan,
+    command: Command,
+    at: maat.core.Timestamp,
+) -> maat.factory.Settled fails { maat.factory.Refusal, Unsettled } {
+    executed(move ledger, move plan, command, at) catch {
+        maat.plan.PlanViolation.Duplicate(subject) => fail Unsettled { violation: .Duplicate(subject.clone()) },
+        maat.plan.PlanViolation.Unknown(subject) => fail Unsettled { violation: .Unknown(subject.clone()) },
+        maat.plan.PlanViolation.InUse { subject, by } =>
+            fail Unsettled { violation: .InUse { subject: subject.clone(), by: by.clone() } },
+        maat.plan.PlanViolation.Cycle(tasks) => fail Unsettled { violation: .Cycle(tasks.clone()) },
+        maat.plan.PlanViolation.StartsAfterDue { task, start, due } =>
+            fail Unsettled { violation: .StartsAfterDue { task: task.clone(), start: start.clone(), due: due.clone() } },
+        maat.plan.PlanViolation.RedundantBasis { task, question } =>
+            fail Unsettled { violation: .RedundantBasis { task: task.clone(), question: question.clone() } },
+        maat.plan.PlanViolation.Refused { task, from, to } =>
+            fail Unsettled { violation: .Refused { task: task.clone(), from, to } },
+        maat.plan.PlanViolation.EpicStartsAfterDue { epic, start, due } =>
+            fail Unsettled { violation: .EpicStartsAfterDue { epic: epic.clone(), start: start.clone(), due: due.clone() } },
+        maat.plan.PlanViolation.SprintEndsBeforeStart { sprint, start, end } =>
+            fail Unsettled { violation: .SprintEndsBeforeStart { sprint: sprint.clone(), start: start.clone(), end: end.clone() } },
+        maat.plan.PlanViolation.SecondActiveSprint { sprint, active } =>
+            fail Unsettled { violation: .SecondActiveSprint { sprint: sprint.clone(), active: active.clone() } },
+        maat.plan.PlanViolation.SprintRefused { sprint, from, to } =>
+            fail Unsettled { violation: .SprintRefused { sprint: sprint.clone(), from, to } },
+        maat.plan.PlanViolation.SprintClosed { task, sprint } =>
+            fail Unsettled { violation: .SprintClosed { task: task.clone(), sprint: sprint.clone() } },
+        maat.plan.PlanViolation.SprintNotRemovable { sprint, status } =>
+            fail Unsettled { violation: .SprintNotRemovable { sprint: sprint.clone(), status } },
+        maat.plan.PlanViolation.CarryToUnplanned { sprint, destination } =>
+            fail Unsettled { violation: .CarryToUnplanned { sprint: sprint.clone(), destination: destination.clone() } },
+        maat.plan.PlanViolation.PlacedBeforeItself(subject) =>
+            fail Unsettled { violation: .PlacedBeforeItself(subject.clone()) },
+        maat.plan.PlanViolation.NotInDestination { subject, before } =>
+            fail Unsettled { violation: .NotInDestination { subject: subject.clone(), before: before.clone() } },
+        _ => ?,
+    }
+}
+
+priv fn settle(
+    task: maat.plan.TaskId,
+    move ledger: maat.factory.Ledger,
+    move plan: maat.plan.Plan,
+    command: Command,
+    at: maat.core.Timestamp,
+) -> maat.factory.Settled fails { AppError } {
+    screened(move ledger, move plan, command, at) catch {
+        Unsettled { violation } => fail plan_rejection(violation),
+        refusal => fail factory_refused(task, refusal),
+    }
+}

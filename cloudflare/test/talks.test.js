@@ -5,7 +5,7 @@ import { JSPI, openStorage, openWorkshop } from "./inprocess.js";
 
 const reply = (words) => async ({ text, finish }) => { text(words); finish("stop"); };
 
-test("再起動しても、チャットの一覧と発言と題名が残る", async () => {
+test("再起動しても、会話の一覧と発言と題名が残る", async () => {
   await withCleanup(async (cleanup) => {
     const model = await startModel([reply("一つ目の応答です"), reply("二つ目の応答です")]);
     cleanup.add(model.stop);
@@ -53,7 +53,7 @@ test("プロジェクトの識別子は、再起動しても同じで、保存�
   assert.notEqual(await identityOn(openStorage()), first);
 });
 
-test("応答中に Durable Object が失敗しても、応答していたチャットに理由を残して次を受け付ける", { skip: !JSPI }, async (t) => {
+test("応答中に Durable Object が失敗しても、応答していた会話に理由を残して次を受け付ける", { skip: !JSPI }, async (t) => {
   t.mock.method(console, "error", () => {});
   const storage = openStorage();
   const exec = storage.sql.exec;
@@ -95,7 +95,7 @@ test("応答中に Durable Object が失敗しても、応答していたチャ�
   }
 });
 
-test("再起動した後の画面の取得も、変わっていないチャットの記録を読み直さない", { skip: !JSPI }, async () => {
+test("再起動した後の画面の取得も、変わっていない会話の記録を読み直さない", { skip: !JSPI }, async () => {
   const storage = openStorage();
   const exec = storage.sql.exec;
   let read = [];
