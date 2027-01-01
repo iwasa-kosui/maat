@@ -40,27 +40,37 @@ const limits = (checks: readonly CheckCommand[]) => [
   "- 作業を続けられない場合は blocked で報告してください。",
 ];
 
-const ROLES: Readonly<Record<AgentRole, (head: CommitSha | undefined) => readonly unknown[]>> = {
-  executor: () => [
+const grounded = (holding: Holding) => holding.basis.length > 0;
+
+const ROLES: Readonly<Record<AgentRole, (holding: Holding, head: CommitSha | undefined) => readonly unknown[]>> = {
+  executor: (holding) => [
     "あなたは実行者です。作業ディレクトリのファイルを編集して、依頼を完了してください。",
     "",
     "- .github/、.claude/、CLAUDE.md、.mcp.json、.gitattributes、.gitmodules、.factory/ は変更しないでください。",
     "- ファイルに競合の印（<<<<<<< と >>>>>>>）がある場合は、競合を解消してください。",
     "- 完了した場合は done で報告し、summary に変更の内容、verification に検証の内容と結果を書いてください。",
     "- summary と verification は公開リポジトリの PR の本文になります。秘密の値、端末の絶対パス、個人の情報を書かないでください。",
+    ...(grounded(holding)
+      ? []
+      : ["- この依頼には根拠の論点がありません。依頼で決まっていない点は、既存の文書と矛盾しない範囲で決めて、決めた内容を summary に書いてください。事実や数値を作らないでください。"]),
   ],
-  reviewer: (head) => [
+  reviewer: (holding, head) => [
     "あなたは検収者です。作業ディレクトリのファイルは変更せずに、実行者の変更を検収してください。",
     "",
     "- 変更の差分は .factory/diff.patch にあります。",
     `- CI の結果: head のコミット ${head} の検査は全て成功しました。`,
-    "- 基準は3つです。変更が依頼の内容を満たすこと。変更が根拠の論点の決定に合うこと。CI が成功していること。",
+    ...(grounded(holding)
+      ? ["- 基準は3つです。変更が依頼の内容を満たすこと。変更が根拠の論点の決定に合うこと。CI が成功していること。"]
+      : [
+          "- 基準は2つです。変更が依頼の内容を満たすこと。CI が成功していること。",
+          "- この依頼には根拠の論点がありません。実行者が自分で決めた内容は、依頼の範囲にあり既存の文書と矛盾しなければ合格にしてください。",
+        ]),
     "- 合格は pass、不合格は fail で報告し、reason に理由を書いてください。",
   ],
 };
 
 export const Prompt = {
   of(role: AgentRole, holding: Holding, head: CommitSha | undefined, checks: readonly CheckCommand[]): Prompt {
-    return [...ROLES[role](head), "", ...limits(checks), "", ...request(holding), ""].join("\n") as Prompt;
+    return [...ROLES[role](holding, head), "", ...limits(checks), "", ...request(holding), ""].join("\n") as Prompt;
   },
 };

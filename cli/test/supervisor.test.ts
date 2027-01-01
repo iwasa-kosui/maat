@@ -4,6 +4,7 @@ import { Change, PullRequest } from "../src/domain/delivery.ts";
 import { FactoryConfig, SlotId } from "../src/domain/factory-config.ts";
 import { Factory, SessionId } from "../src/domain/factory.ts";
 import { Instant } from "../src/domain/instant.ts";
+import { Prompt } from "../src/domain/instructions.ts";
 import { Flag, Text } from "../src/domain/json.ts";
 import { AgentProcess, Fleet, type Command, type FleetDecision, type SlotEvent } from "../src/domain/supervisor.ts";
 
@@ -40,7 +41,7 @@ const [FIRST, SECOND] = SlotId.within(config.maxParallel);
 const at = (minutes: number) => must(Instant.parse(START + minutes * 60_000));
 const text = (value: string) => must(Text.parse(value));
 
-const claimed = (role: "execute" | "review"): SlotEvent => {
+const claimed = (role: "execute" | "review", basis: readonly unknown[] = []): SlotEvent => {
   const holding = {
     task: TASK,
     name: "分館へ予約の本を運ぶ曜日を決める",
@@ -55,7 +56,7 @@ const claimed = (role: "execute" | "review"): SlotEvent => {
     returned_reason: "",
     failed_reason: "",
     setback: "",
-    basis: [],
+    basis,
   };
   const found = must(Factory.claimed(JSON.stringify({ holding }))).value;
   assert.ok(found);
@@ -250,5 +251,23 @@ describe("実行中の監視", () => {
     const alive: SlotEvent = { kind: "restarted", observation: { kind: "alive", outputAt: at(1) } };
     assert.deepEqual(names(factory.send(alive, 1)), []);
     assert.deepEqual(names(factory.send({ kind: "restarted", observation: undefined }, 1)), ["start-agent"]);
+  });
+});
+
+describe("指示文", () => {
+  it("根拠の論点の有無で、基準と実行者への指示を分ける", () => {
+    const prompt = (role: "executor" | "reviewer", basis: readonly unknown[]) => {
+      const event = claimed("execute", basis);
+      assert.ok(event.kind === "claimed");
+      return String(Prompt.of(role, event.holding, undefined, config.checks));
+    };
+    const grounds = [{ id: "delivery-days", title: "運ぶ曜日", status: "decided" }];
+    const absent = /この依頼には根拠の論点がありません/;
+    for (const role of ["executor", "reviewer"] as const) {
+      assert.match(prompt(role, []), absent);
+      assert.doesNotMatch(prompt(role, grounds), absent);
+    }
+    assert.match(prompt("reviewer", []), /基準は2つです/);
+    assert.match(prompt("reviewer", grounds), /基準は3つです/);
   });
 });
