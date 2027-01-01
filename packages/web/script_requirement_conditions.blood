@@ -12,6 +12,13 @@ const STATUSES = Object.freeze([
   Object.freeze({ key: "decided", name: "決定済み" }),
 ]);
 
+const DELIVERIES = Object.freeze([
+  Object.freeze({ key: "delivered", name: "提供済み" }),
+  Object.freeze({ key: "partial", name: "一部提供" }),
+  Object.freeze({ key: "undelivered", name: "未提供" }),
+  Object.freeze({ key: "unset", name: "未登録" }),
+]);
+
 const statusOf = (row) => (row.questions.state === "settled" ? "decided" : row.questions.state);
 
 const named = ({ id, name }) => ({ key: id, name });
@@ -30,7 +37,9 @@ export const FIELDS = Object.freeze([
     unset: "上位の目的なし",
   }),
   field("status", "状態", { values: (row) => STATUSES.filter((status) => status.key === statusOf(row)), fixed: STATUSES }),
+  field("delivery", "提供の状態", { values: ({ delivery }) => [{ key: delivery.state, name: delivery.name }], fixed: DELIVERIES }),
   field("business", "業務", { values: (row) => row.businesses.map(named) }),
+  field("external", "外部システム", { values: (row) => row.externals.map(named), byCount: true }),
   field("plan", "計画", { values: (row) => row.epics.map(named), missing: "なし" }),
   field("from", "要求元", { values: (row) => row.sources.map((source) => ({ key: source.id || source.name, name: source.name })), byCount: true }),
 ]);
@@ -39,8 +48,8 @@ const fieldOf = (key) => FIELDS.find((one) => one.key === key);
 
 const grouping = (key) => Object.freeze({ key, label: fieldOf(key)?.label || "なし" });
 
-export const GROUPS = Object.freeze(["goal", "actor", "business", "from", "status", "plan", "none"].map(grouping));
-export const SUBS = Object.freeze(["none", "business", "goal", "status"].map(grouping));
+export const GROUPS = Object.freeze(["none", "goal", "actor", "business", "external", "delivery", "from", "status", "plan"].map(grouping));
+export const SUBS = Object.freeze(["none", "business", "goal", "delivery", "status"].map(grouping));
 
 const order = (key, label, value) => Object.freeze({ key, label, value });
 
@@ -49,8 +58,10 @@ export const SORTS = Object.freeze([
   order("title", "要求", (row) => row.name),
   order("actor", "アクター", (row) => row.actors[0]?.name),
   order("open", "論点", ({ questions }) => (questions.total ? questions.open * 1000 + questions.total : null)),
+  order("delivery", "提供", ({ delivery }) => (delivery.state === "unset" ? null : DELIVERIES.findIndex(({ key }) => key === delivery.state))),
   order("decided", "決定", ({ questions }) => (questions.total ? questions.total - questions.open : null)),
   order("business", "業務", (row) => row.businesses[0]?.name),
+  order("external", "外部システム", (row) => row.externals[0]?.name),
   order("plan", "計画", (row) => row.epics[0]?.name),
   order("goal", "目的", (row) => (row.purpose.kind === "unset" ? null : row.values.goal[0].name)),
   order("from", "要求元", (row) => row.sources[0]?.name),
@@ -62,16 +73,21 @@ const DIRECTIONS = Object.freeze(["asc", "desc"]);
 
 const emptyFilters = () => Object.fromEntries(FIELDS.map(({ key }) => [key, Object.freeze([])]));
 
-const conditionsOf = ({ filters, columns, sort, ...rest }) => Object.freeze({
+const SEARCHED = Object.freeze(["title", "goal", "open", "delivery", "business", "actor", "external", "plan", "from", "id"]);
+
+export const searchable = (column) => SEARCHED.includes(column);
+
+const conditionsOf = ({ filters, columns, within, sort, ...rest }) => Object.freeze({
   query: "",
   lacksEvidence: false,
   near: false,
-  group: "goal",
+  group: "none",
   sub: "none",
   ...rest,
   sort: sort ? Object.freeze({ column: sort.column, direction: sort.direction }) : null,
   filters: Object.freeze({ ...emptyFilters(), ...filters }),
   columns: Object.freeze({ ...columns }),
+  within: Object.freeze(Object.fromEntries(SEARCHED.filter((column) => within?.[column]).map((column) => [column, within[column]]))),
 });
 
 const listing = (key, label, preset) => Object.freeze({ key, label, preset: conditionsOf(preset) });
@@ -83,19 +99,23 @@ export const VIEWS = Object.freeze([
   listing("noev", "根拠なし", { lacksEvidence: true, sort: ranked, group: "none" }),
   listing("near", "期限間近", { near: true, sort: { column: "due", direction: "asc" }, group: "none" }),
   listing("noq", "論点なし", { filters: { status: Object.freeze(["none"]) } }),
+  listing("undelivered", "未提供", { filters: { delivery: Object.freeze(["undelivered"]) } }),
+  listing("partial", "一部提供", { filters: { delivery: Object.freeze(["partial"]) } }),
+  listing("nodelivery", "提供未登録", { filters: { delivery: Object.freeze(["unset"]) } }),
   listing("noactor", "アクター未登録", { filters: { actor: Object.freeze([NONE]) }, group: "none" }),
 ]);
 
 const changed = (conditions, patch) => conditionsOf({ ...conditions, ...patch });
 
-const signature = ({ filters, lacksEvidence, near, sort, group, sub }) =>
-  JSON.stringify([FIELDS.map(({ key }) => [...filters[key]].sort()), lacksEvidence, near, sort, group, sub]);
+const signature = ({ filters, lacksEvidence, near, within, sort, group, sub }) =>
+  JSON.stringify([FIELDS.map(({ key }) => [...filters[key]].sort()), lacksEvidence, near, within, sort, group, sub]);
 
 const initial = VIEWS[0].preset;
 
 export const Conditions = Object.freeze({
   initial,
   searched: (conditions, query) => changed(conditions, { query }),
+  searchedWithin: (conditions, column, text) => changed(conditions, { within: { ...conditions.within, [column]: text } }),
   toggled: (conditions, key, value) => {
     const chosen = conditions.filters[key];
     const next = chosen.includes(value) ? chosen.filter((one) => one !== value) : [...chosen, value];
@@ -118,6 +138,7 @@ export const Conditions = Object.freeze({
   encode: (conditions) => {
     const params = new URLSearchParams();
     if (conditions.query) params.set("q", conditions.query);
+    for (const [column, text] of Object.entries(conditions.within)) params.set("in." + column, text);
     for (const { key } of FIELDS) for (const value of conditions.filters[key]) params.append(key, value);
     if (conditions.lacksEvidence) params.set("noev", "1");
     if (conditions.near) params.set("near", "1");
@@ -133,6 +154,7 @@ export const Conditions = Object.freeze({
     const known = (table, name, fallback) => (table.some((one) => one.key === params.get(name)) ? params.get(name) : fallback);
     return conditionsOf({
       query: params.get("q") || "",
+      within: Object.fromEntries(SEARCHED.map((column) => [column, params.get("in." + column)])),
       filters: Object.fromEntries(FIELDS.map(({ key }) => [key, Object.freeze([...new Set(params.getAll(key))])])),
       lacksEvidence: params.get("noev") === "1",
       near: params.get("near") === "1",
@@ -165,25 +187,28 @@ function optionsOf({ key, fixed, byCount, leading }, rows, purposes) {
   return Object.freeze(ordered.map((one) => Object.freeze({ key: one, name: names.get(one) })));
 }
 
+export const goalName = (row, values = row.values) => (row.purpose.kind === "unset" ? "未登録" : values.goal[0].name);
+
 export function readRequirements(table) {
   const purposes = new Map(table.purposes.map((purpose) => [purpose.id, purpose.name]));
-  const rows = Object.freeze(table.rows.map((row, position) => Object.freeze({
-    ...row,
-    position,
-    status: statusOf(row),
-    values: Object.freeze(Object.fromEntries(FIELDS.map(({ key, values, missing }) => {
-      const found = values(row, purposes);
+  const rows = Object.freeze(table.rows.map((row, position) => {
+    const values = Object.freeze(Object.fromEntries(FIELDS.map(({ key, values: read, missing }) => {
+      const found = read(row, purposes);
       return [key, found.length ? found : [{ key: NONE, name: missing }]];
-    }))),
-    text: fold([row.name, ...row.actors.map((actor) => actor.name), ...row.businesses.map((business) => business.name), ...row.questionTitles, row.id].join("\n")),
-  })));
+    })));
+    const shown = { ...Object.fromEntries(FIELDS.map(({ key }) => [key, values[key].map((value) => value.name)])), goal: [goalName(row, values)], title: [row.name], open: [...row.questionTitles, values.status[0].name], id: [row.id] };
+    const texts = Object.freeze(Object.fromEntries(SEARCHED.map((column) => [column, fold(shown[column].join("\n"))])));
+    return Object.freeze({ ...row, position, status: statusOf(row), values, texts, text: Object.values(texts).join("\n") });
+  }));
   return Object.freeze({ rows, options: Object.freeze(Object.fromEntries(FIELDS.map((one) => [one.key, optionsOf(one, rows, purposes)]))) });
 }
 
 export function matching(requirements, conditions, except) {
   const sought = terms(conditions.query);
+  const within = Object.entries(conditions.within).map(([column, text]) => [column, terms(text)]);
   return requirements.rows.filter((row) =>
     sought.every((term) => row.text.includes(term)) &&
+    within.every(([column, found]) => found.every((term) => row.texts[column].includes(term))) &&
     FIELDS.every(({ key }) => key === except || !conditions.filters[key].length || row.values[key].some((value) => conditions.filters[key].includes(value.key))) &&
     (!conditions.lacksEvidence || row.lacksEvidence) &&
     (!conditions.near || row.near));
