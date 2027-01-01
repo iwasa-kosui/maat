@@ -186,6 +186,12 @@ maatctl factory unlink <プロジェクト> --task <タスクID>
 maatctl factory limit <プロジェクト> <数>
 ```
 
+利用者は、次のコマンドで1つのタスクを割り当ての対象から外します。
+
+```sh
+maatctl factory exclude <プロジェクト> <タスクID>
+```
+
 ### 割り当て
 
 エージェントは、セッションの ID を指定して割り当てを受け取ります。
@@ -237,6 +243,48 @@ maatctl factory complete <プロジェクト> <タスクID> --occupancy <占有I
 ```sh
 maatctl factory fail <プロジェクト> <タスクID> --occupancy <占有ID> --reason <理由>
 ```
+
+### 監督の記録
+
+エージェントを起動する側は、次のコマンドで作業の経過を記録します。
+
+```sh
+maatctl factory branch <プロジェクト> <タスクID> --occupancy <占有ID> --branch <ブランチ> [--pull-request <URL>]
+maatctl factory merge-failed <プロジェクト> <タスクID> --occupancy <占有ID> --reason <理由>
+maatctl factory conflict <プロジェクト> <タスクID> --occupancy <占有ID> --reason <理由>
+maatctl factory head-change <プロジェクト> <タスクID> --occupancy <占有ID> --head <SHA>
+maatctl factory time-out <プロジェクト> <タスクID> --occupancy <占有ID>
+maatctl factory need-person <プロジェクト> <タスクID> --occupancy <占有ID> --reason <理由>
+```
+
+- `branch`: 実行者の作業ブランチと PR を記録します。
+- `merge-failed`: merge の失敗を記録します。実行は人の対応待ちになります。
+- `conflict`: 競合を報告します。
+- `head-change`: PR の head の変更を報告します。実行は検収中に戻ります。
+- `time-out`: 60分の上限への到達を記録します。実行は人の対応待ちになります。
+- `need-person`: 許可されていない操作が必要なことを記録します。実行は人の対応待ちになります。
+
+### 利用者の操作
+
+利用者は、次のコマンドで実行を停止します。
+
+```sh
+maatctl factory stop <プロジェクト> <タスクID>
+maatctl factory stop-all <プロジェクト>
+maatctl factory lift-halt <プロジェクト>
+```
+
+`stop-all` は、全ての実行と新しい割り当てを停止します。`lift-halt` は、新しい割り当てを再び許可します。`lift-halt` は、停止した実行を再開しません。
+
+利用者は、停止か人の対応待ちの実行に次の操作を選びます。
+
+```sh
+maatctl factory resume <プロジェクト> <タスクID>
+maatctl factory complete-by-user <プロジェクト> <タスクID>
+maatctl factory cancel <プロジェクト> <タスクID> --reason <理由>
+```
+
+`resume` は、実行を再開します。`complete-by-user` はタスクを完了にします。`cancel` はタスクを中止にします。
 
 ### 一覧
 

@@ -100,6 +100,145 @@ priv fn check_removed_task(root: str) needs { http.Exchange, std.sys.Fs } fails 
     assert found.runs[0].name == ""
 }
 
+priv const CHOSEN: str = "{\"task\":\"choose-days\"}"
+
+priv const EXECUTING: str = "{\"task\":\"choose-days\",\"occupancy\":\"exec-1\"}"
+
+priv fn refused_as(path: str, body: str, code: str) -> bool needs { http.Exchange } {
+    let (status, found) = answered(posted(path, body))
+    status == 422 && found.contains("\"code\":\"$code\"")
+}
+
+priv fn check_stop_and_resume() needs { http.Exchange } fails { std.json.Bad } {
+    let _ = holding_of("executor", "exec-1")?
+    assert recorded_result("/api/factory/stop", CHOSEN)?.state == "stopped"
+    assert refused_as("/api/factory/extend", EXECUTING, "refused")
+    assert recorded_result("/api/factory/resume", CHOSEN)?.state == "ended"
+    let (halting, halted) = answered(posted("/api/factory/stop-all", "{}"))
+    assert halting == 200
+    assert halted == "{\"halted\":true}"
+    let (_, none) = claimed_by("another", "exec-2")
+    assert none == "{\"holding\":null}"
+    let (lifting, lifted) = answered(posted("/api/factory/lift-halt", "{}"))
+    assert lifting == 200
+    assert lifted == "{\"halted\":false}"
+    assert holding_of("another", "exec-2")?.occupancy.id == "exec-2"
+}
+
+priv fn check_need_person() needs { http.Exchange } fails { std.json.Bad } {
+    let _ = holding_of("executor", "exec-1")?
+    assert recorded_result("/api/factory/submit", SUBMITTED)?.state == "awaiting-review"
+    let _ = holding_of("reviewer", "review-1")?
+    assert refused_as(
+        "/api/factory/need-person",
+        "{\"task\":\"choose-days\",\"occupancy\":\"review-1\",\"reason\":\" \"}",
+        "invalid",
+    )
+    let waiting = recorded_result(
+        "/api/factory/need-person",
+        "{\"task\":\"choose-days\",\"occupancy\":\"review-1\",\"reason\":\"ネットワークの利用の許可が必要です\"}",
+    )?
+    assert waiting.state == "human-waiting"
+    assert waiting.cause == "permission-required"
+    assert waiting.occupancy.is_none()
+    assert recorded_result("/api/factory/resume", CHOSEN)?.state == "awaiting-review"
+}
+
+priv fn applied_events() -> u64 needs { Mailbag } {
+    let count: u64 = 0
+    for frame in Mailbag.collect() {
+        if frame.event == "applied" { count += 1 }
+    }
+    count
+}
+
+priv fn check_announcements() needs { http.Exchange, Mailbag } fails { std.json.Bad } {
+    let _ = holding_of("executor", "exec-1")?
+    assert applied_events() == 1
+    assert recorded_result("/api/factory/extend", EXECUTING)?.state == "running"
+    assert applied_events() == 0
+    assert recorded_result("/api/factory/complete-by-user", CHOSEN)?.state == "done"
+    assert applied_events() == 1
+}
+
+test "a person stops and resumes one run, and halts and lifts all runs" {
+    provide { std.sys.Host } {
+        let temp = std.r#test.TempDir.with_prefix("maat-web-factory-stop")?
+        let root = temp.path()
+        defer std.r#test.TempDir.close_quiet(move temp)
+        seed(root, LIBRARY_DECISIONS, LIBRARY_RDRA)?
+        std.sys.write_text("$root/plan.maat", SHELVING)?
+        provide { maat.storage.Directory(root) } {
+            provide { maat.storage.SystemTime, maat.storage.RandomIds, maat.storage.TurnLog(root), maat.storage.ShortPause } {
+                provide {
+                    maat.app.AgentDesk.Live,
+                    maat.app.HostedAgent.None(.Disabled),
+                    maat.app.HostedTurns.Live,
+                    LiveChatDesk,
+                    Outbox,
+                    HubFeed,
+                    MaatExchange(site_of(false))
+                } {
+                    assert status_of(posted("/api/factory/settings", LINK_TASK)) == 200
+                    check_stop_and_resume()?
+                }
+            }
+        }
+    }
+}
+
+test "a run that needs a person keeps the cause and resumes from the review" {
+    provide { std.sys.Host } {
+        let temp = std.r#test.TempDir.with_prefix("maat-web-factory-person")?
+        let root = temp.path()
+        defer std.r#test.TempDir.close_quiet(move temp)
+        seed(root, LIBRARY_DECISIONS, LIBRARY_RDRA)?
+        std.sys.write_text("$root/plan.maat", SHELVING)?
+        provide { maat.storage.Directory(root) } {
+            provide { maat.storage.SystemTime, maat.storage.RandomIds, maat.storage.TurnLog(root), maat.storage.ShortPause } {
+                provide {
+                    maat.app.AgentDesk.Live,
+                    maat.app.HostedAgent.None(.Disabled),
+                    maat.app.HostedTurns.Live,
+                    LiveChatDesk,
+                    Outbox,
+                    HubFeed,
+                    MaatExchange(site_of(false))
+                } {
+                    assert status_of(posted("/api/factory/settings", LINK_TASK)) == 200
+                    check_need_person()?
+                }
+            }
+        }
+    }
+}
+
+test "the screen is told of a factory operation only when the plan changes" {
+    provide { std.sys.Host } {
+        let temp = std.r#test.TempDir.with_prefix("maat-web-factory-applied")?
+        let root = temp.path()
+        defer std.r#test.TempDir.close_quiet(move temp)
+        seed(root, LIBRARY_DECISIONS, LIBRARY_RDRA)?
+        std.sys.write_text("$root/plan.maat", SHELVING)?
+        provide { maat.storage.Directory(root) } {
+            provide { maat.storage.SystemTime, maat.storage.RandomIds, maat.storage.TurnLog(root), maat.storage.ShortPause } {
+                provide {
+                    maat.app.AgentDesk.Live,
+                    maat.app.HostedAgent.None(.Disabled),
+                    maat.app.HostedTurns.Live,
+                    LiveChatDesk,
+                    Outbox,
+                    HubFeed,
+                    MaatExchange(site_of(false))
+                } {
+                    assert status_of(posted("/api/factory/settings", LINK_TASK)) == 200
+                    check_announcements()?
+                }
+            }
+        }
+    }
+}
+
 test "a run goes from claim to completion over HTTP, claimed and recorded by a service" {
     provide { std.sys.Host } {
         let temp = std.r#test.TempDir.with_prefix("maat-web-factory")?
