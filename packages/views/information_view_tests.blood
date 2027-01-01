@@ -1,0 +1,230 @@
+namespace maat.views
+
+priv fn lending_text() -> str {
+    """
+    method rdra
+
+    context circulation "貸出と予約" {
+      information loan
+      information reservation
+      information receipt
+      state-model loan-status
+    }
+
+    context catalog "蔵書と会員" {
+      information material
+      information member-record
+      variation material-kind
+    }
+
+    context notice "館内の掲示"
+
+    information loan "貸出" {
+      attribute "貸出日"
+      attribute "返却期限"
+      attribute "延長した回数"
+      information material
+      state-model loan-status
+    }
+
+    information reservation "予約" {
+      attribute "予約日"
+      attribute "取り置き期限"
+      information material
+      information member-record
+    }
+
+    information receipt "受取票" {
+      information reservation
+    }
+
+    information material "資料" {
+      attribute "書名"
+      variation material-kind
+    }
+
+    information member-record "会員の登録情報" {
+      attribute "利用者番号"
+    }
+
+    information inquiry "問い合わせ" {
+      attribute "受付日"
+      information member-record
+    }
+
+    state-model loan-status "貸出の状態" {
+      state on-loan
+    }
+
+    state on-loan "貸出中" initial
+
+    variation material-kind "資料の区分" {
+      "一般書"
+    }
+    """
+}
+
+priv fn relations_of(rdra: str) -> maat.diagram.Graph fails { maat.workspace.SourceFault, ViewError } {
+    let workspace = workspace_of("", rdra)?
+    data_relations(information_chart(workspace.elements(), .None)?)?
+}
+
+priv fn members(graph: maat.diagram.Graph, group: str) -> Vec<str> {
+    let found: Vec<str> = []
+    for node in graph.nodes {
+        let owner: str = ""
+        if node.group is .Some(id) { owner = id.text().to_owned() }
+        if owner == group { found.push(node.id.text().to_owned()) }
+    }
+    found
+}
+
+priv fn attribute_lines(graph: maat.diagram.Graph, id: str) -> str {
+    for node in graph.nodes {
+        if node.id.text() == id { return std.text.join([a.text().to_owned() for a in node.attributes], "、") }
+    }
+    "（箱がない）"
+}
+
+priv fn height_of(layout: maat.diagram.Layout, id: str) -> i64 {
+    for node in layout.nodes {
+        if node.id.text() == id { return node.frame.height.to_i64() }
+    }
+    0
+}
+
+priv fn strikes(a: maat.diagram.Point, b: maat.diagram.Point, frame: maat.diagram.Frame) -> bool {
+    let left = std.num.min(a.x.to_i64(), b.x.to_i64())
+    let right = std.num.max(a.x.to_i64(), b.x.to_i64())
+    let top = std.num.min(a.y.to_i64(), b.y.to_i64())
+    let bottom = std.num.max(a.y.to_i64(), b.y.to_i64())
+    left < frame.right().to_i64() && frame.x.to_i64() <= right && top < frame.bottom().to_i64() && frame.y.to_i64() <= bottom
+}
+
+// Every box is in its own frame or clear of it, and no frame or box sits on another.
+priv fn framed_cleanly(graph: maat.diagram.Graph, layout: maat.diagram.Layout) -> bool {
+    for part in layout.regions {
+        let .Group(group) = part.id else { return false }
+        let own = members(graph, group.text().to_owned())
+        if !part.frame.encloses(part.header) || !layout.canvas.encloses(part.frame) { return false }
+        for node in layout.nodes {
+            if own.contains(node.id.text().to_owned()) {
+                if !part.frame.encloses(node.frame) || part.header.overlaps(node.frame) { return false }
+            } else if part.frame.overlaps(node.frame) {
+                return false
+            }
+        }
+        for other in layout.regions {
+            if other.id != part.id && part.frame.overlaps(other.frame) { return false }
+        }
+    }
+    for i in 0..layout.nodes.len() {
+        for j in i + 1..layout.nodes.len() {
+            if layout.nodes[i].frame.overlaps(layout.nodes[j].frame) { return false }
+        }
+    }
+    true
+}
+
+test "the data relations are framed by context and list their attributes" {
+    let graph = relations_of(lending_text())?
+    assert std.text.join([g.label.text().to_owned() for g in graph.groups], "、") == "貸出と予約、蔵書と会員"
+    assert members(graph, "circulation") == ["loan", "reservation", "receipt"]
+    assert members(graph, "catalog") == ["material", "member-record"]
+    assert members(graph, "") == ["inquiry"]
+    assert attribute_lines(graph, "loan") == "貸出日、返却期限、延長した回数"
+    assert attribute_lines(graph, "reservation") == "予約日、取り置き期限"
+    assert attribute_lines(graph, "material") == "書名"
+    assert attribute_lines(graph, "receipt").is_empty()
+    assert std.text.join(["${e.from.text()}>${e.to.text()}" for e in graph.edges], " ")
+        == "loan>material reservation>material reservation>member-record receipt>reservation inquiry>member-record"
+}
+
+test "the frames hold their own boxes and the lines still join them" {
+    let graph = relations_of(lending_text())?
+    let layout = graph.outlined_layout()?
+    assert layout.regions.len() == 2
+    assert framed_cleanly(graph, layout)
+    assert layout.edges.len() == 5
+    for edge in layout.edges {
+        assert edge.points.len() >= 2
+        for part in layout.regions {
+            for i in 1..edge.points.len() { assert !strikes(edge.points[i - 1], edge.points[i], part.header) }
+        }
+    }
+    assert height_of(layout, "loan") > height_of(layout, "reservation")
+    assert height_of(layout, "reservation") > height_of(layout, "material")
+    assert height_of(layout, "material") > height_of(layout, "receipt")
+}
+
+test "the drawing shows dashed frames without states or categories" {
+    let workspace = workspace_of("", lending_text())?
+    let history: Vec<Step> = []
+    let drawn = shown(workspace, history, .InformationModel(.None))?
+    assert count_of(drawn, "<g class=\"mt-group\"") == 2
+    assert drawn.contains(".mt-region{fill:none;stroke-dasharray:4 3}")
+    assert drawn.contains(">貸出と予約</text>") && drawn.contains(">蔵書と会員</text>")
+    assert !drawn.contains("館内の掲示")
+    assert count_of(drawn, "class=\"mt-rule\"") == 5
+    assert count_of(drawn, "class=\"mt-edge ") == 5
+    for id in ["loan", "reservation", "receipt", "material", "member-record", "inquiry"] { assert has_id(drawn, id) }
+    assert !has_id(drawn, "loan-status") && !has_id(drawn, "material-kind")
+    let scoped = shown(workspace, history, .InformationModel(.Some(ref("circulation")?)))?
+    assert has_id(scoped, "loan-status")
+    assert !scoped.contains("class=\"mt-group\"") && !scoped.contains(".mt-region{fill:none")
+}
+
+test "only the overview leaves the kind name out of its boxes" {
+    let workspace = workspace_of("", lending_text())?
+    let history: Vec<Step> = []
+    let drawn = shown(workspace, history, .InformationModel(.None))?
+    assert !drawn.contains(">情報</text>")
+    assert drawn.contains("aria-label=\"情報 貸出\"")
+    assert count_of(drawn, "class=\"mt-icon ") == 6
+    let scoped = shown(workspace, history, .InformationModel(.Some(ref("circulation")?)))?
+    assert scoped.contains(">情報</text>")
+    let dangling = workspace_of("", "method rdra\ninformation loan \"貸出\" {\n  information ghost\n}\n")?
+    assert shown(dangling, history, .InformationModel(.None))?.contains(">情報（定義なし）</text>")
+}
+
+test "frames set side by side do not touch even with long names" {
+    let graph = relations_of(
+        """
+        method rdra
+        context lending "開館時間の外に受け取る予約の本の貸出手続" {
+          information loan
+        }
+        context shelf "分館と中央館で所蔵している資料の目録管理" {
+          information material
+        }
+        information loan "貸出" {
+          information material
+        }
+        information material "資料"
+        """,
+    )?
+    let layout = graph.outlined_layout()?
+    assert layout.regions.len() == 2
+    assert layout.regions[0].frame.y == layout.regions[1].frame.y
+    assert framed_cleanly(graph, layout)
+}
+
+test "contexts beyond the frame limit share one frame" {
+    let text = "method rdra\n"
+    for i in 0..32 { text.push("context c$i \"範囲$i\" {\n  information d$i\n}\ninformation d$i \"データ$i\"\n") }
+    let graph = relations_of(text)?
+    assert graph.groups.len() == maat.diagram.MAX_GROUPS
+    assert graph.groups[graph.groups.len() - 1].label.text() == "他のコンテキスト"
+    assert members(graph, "group:other-contexts") == ["d29", "d30", "d31"]
+    assert graph.outlined_layout()?.nodes.len() == 32
+}
+
+test "the note on omitted data stays outside the frames" {
+    let text = "method rdra\ncontext c \"蔵書\" {\n"
+    for i in 0..151 { text.push("  information d$i\n") }
+    text.push("}\n")
+    for i in 0..151 { text.push("information d$i \"データ$i\"\n") }
+    let graph = relations_of(text)?
+    assert graph.nodes.len() == maat.diagram.MAX_NODES
+    assert members(graph, "") == ["omitted:elements"]
+}
