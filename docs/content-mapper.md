@@ -70,6 +70,14 @@ import type { questions } from "./library.maat";
 export const assessed: (typeof questions)["extension-scope"]["options"]["reject"]["assessed"] = ["fairness"];
 ```
 
+論点の型は、前提の論点の識別子を `dependsOn` に持ちます。前提の論点がない論点の `dependsOn` は、空の配列です。
+
+```ts
+import type { questions } from "./library.maat";
+
+export const prerequisites: (typeof questions)["extension-scope"]["dependsOn"] = [];
+```
+
 制約を定義した論点と決定の DSL のファイルは、`constraints` と `ConstraintId` も公開します。各制約は、強さを `level` に、確認の状態を `verification` に、出典を `source` に持ちます。対象者を指定した制約は、`audience` も持ちます。選択肢の型は、適合する制約を `satisfies` に、違反する制約を `violates` に持ちます。論点の型は、指定した制約を `constraints` に、適用外の制約を `exempted` に持ちます。定義のない制約への参照は、制約の定義が1件もないファイルでも型エラーになります。
 
 ```ts
@@ -124,6 +132,7 @@ content mapper は、次の3つを `.maat` の型エラーにします。
 - content mapper は `assess` の基準の識別子を同じ論点の評価基準への参照として出力します。論点にない基準は、型エラーになります。エディターはこの参照を定義ジャンプ・参照の検索・改名の対象にします。
 - content mapper は DSL が拒否する重複を2つ目の記述の位置の型エラー TS2344 にします。対象は識別子・決定・参照・関連・属性・値・操作・評価の重複です。content mapper は重複した2つ目の定義を公開する一覧に含めません。
 - content mapper は、次の参照を同じファイルの定義への参照として出力します。対象は保留事項の `taken` の論点と図の中の項目です。定義がない識別子は、型エラーになります。
+- content mapper は論点の `depends-on` を同じファイルの論点への参照として出力します。定義がない識別子は、型エラーになります。エディターはこの参照も定義ジャンプ・参照の検索・改名の対象にします。
 - content mapper は計画の DSL の `theme`・`epic`・`milestone`・`sprint`・`after` を同じファイルの定義への参照として出力します。定義がない識別子は、型エラーになります。エディターはこの参照も定義ジャンプ・参照の検索・改名の対象にします。
 
 ## 要見直しな決定

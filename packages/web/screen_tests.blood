@@ -8,7 +8,7 @@ const RELOADS = {
   reloaded: "closing", redismissed: "dismissing", redismissedUnset: "unset", chatReloaded: "chatLeaving",
   interruptedRecorded: "interrupted", interruptedLost: "interruptedAgain", interruptedBusy: "interruptedWhileBusy", listReloaded: "listRows",
   otherProject: "otherProjectLeft", unconfirmedElsewhere: "unconfirmedLeft", editingRecorded: "editingLeft", editingLost: "editingLeftLost",
-  unreadableKept: "unreadableLeft", unreadableOffline: "unreadableOfflineLeft", unreadableEditing: "unreadableEditingLeft",
+  unreadableKept: "unreadableLeft", unreadableOffline: "unreadableOfflineLeft", unreadableEditing: "unreadableEditingLeft", tabsReloaded: "tabsLeft",
   typedEarly: "typedEarlyLeft", typedEarlyEditing: "typedEarlyEditingLeft", typedBeforeSwitch: "typedBeforeSwitchLeft",
 };
 const SESSION = `session-${RELOADS[NAME] || NAME}.json`;
@@ -23,7 +23,7 @@ const storage = {
 const persisted = () => fs.writeFileSync(SESSION, JSON.stringify(Object.fromEntries(stored)));
 Object.defineProperty(globalThis, "sessionStorage", {
   configurable: true,
-  get: () => { if (NAME === "unstored") throw new Error("SecurityError"); return storage; },
+  get: () => { if (NAME === "unstored" || NAME === "tabsUnstored") throw new Error("SecurityError"); return storage; },
 });
 
 const HTML = "svg";
@@ -53,7 +53,7 @@ function matchesOne(node, selector) {
 
 class Element {
   constructor(tag, id) {
-    Object.assign(this, { tag, id: id || "", children: [], attributes: {}, listeners: {}, parentElement: null, dataset: {}, style: {}, value: "" });
+    Object.assign(this, { tag, id: id || "", children: [], attributes: {}, listeners: {}, parentElement: null, dataset: {}, style: { setProperty(name, value) { this[name] = value; } }, value: "" });
     Object.assign(this, { hidden: false, open: false, scrollTop: 0, scrollLeft: 0, clientWidth: 800, clientHeight: 600, scrollWidth: 800, scrollHeight: 600, offsetWidth: 0, offsetHeight: 100, offsetTop: 0 });
     const names = () => (this.attributes.class || "").split(" ").filter(Boolean);
     const write = (list) => { this.attributes.class = list.join(" "); };
@@ -70,6 +70,7 @@ class Element {
   set textContent(text) { this.replaceChildren(...(text ? [String(text)] : [])); }
   get elements() { return this.children.filter((child) => typeof child !== "string"); }
   get firstElementChild() { return this.elements[0] || null; }
+  get nextElementSibling() { const all = this.parentElement?.elements || []; return all[all.indexOf(this) + 1] || null; }
   get previousElementSibling() { const all = this.parentElement?.elements || []; return all[all.indexOf(this) - 1] || null; }
   get isConnected() { return this === document.body || Boolean(this.parentElement?.isConnected); }
   setAttribute(name, value) { this.attributes[name] = String(value); }
@@ -86,6 +87,11 @@ class Element {
       if (typeof child !== "string") { child.remove(); child.parentElement = this; }
       this.children.push(child);
     }
+  }
+  insertBefore(node, next) {
+    node.remove();
+    node.parentElement = this;
+    this.children.splice(next ? this.children.indexOf(next) : this.children.length, 0, node);
   }
   replaceChildren(...children) {
     for (const child of this.elements) child.parentElement = null;
@@ -162,6 +168,11 @@ make(composer, "message", "textarea");
 for (const id of ["drafts", "send"]) make(composer, id);
 make(app, "partner");
 make(app, "project");
+make(app, "splitter").hidden = true;
+const figurePane = make(app, "figures", "aside");
+figurePane.hidden = true;
+make(figurePane, "figure-back", "button").setAttribute("data-key", "figure-back");
+for (const id of ["figure-tabs", "figure-view"]) make(figurePane, id);
 
 const documentListeners = new Element("document");
 globalThis.document = {
@@ -181,9 +192,10 @@ globalThis.DOMParser = class {
     return { documentElement: root };
   }
 };
+const narrowed = NAME === "narrow" || NAME === "listNarrow" || NAME === "createRefusedNarrow" || NAME.startsWith("covered");
 const windowListeners = new Element("window");
 globalThis.window = {
-  matchMedia: () => ({ matches: NAME === "narrow" || NAME === "listNarrow" || NAME === "createRefusedNarrow", addEventListener() {} }),
+  matchMedia: (query) => ({ matches: query === "(min-width: 1100px)" ? !narrowed : narrowed, addEventListener() {} }),
   addEventListener: (name, listener) => windowListeners.addEventListener(name, listener),
 };
 globalThis.ResizeObserver = class { observe() {} };
@@ -235,7 +247,7 @@ const workspace = (id) => {
   const chat = chatOnServer(id);
   return {
     project: "図書館", project_id: server.identity, version: server.version, questions: server.questions, question: null, elements: [], inconsistencies: 0,
-    conversation: server.unreadable ? [] : chat.conversation || [], conversation_id: id, unreadable: Boolean(server.unreadable), changes: [], figures: [], constraints: [], rulings: [],
+    conversation: server.unreadable ? [] : chat.conversation || [], conversation_id: id, unreadable: Boolean(server.unreadable), changes: [], figures: server.figures || [], constraints: [], rulings: [],
     agent: { configured: server.configured, hint: "", busy: Boolean(chat.busy), draft: "", failure: chat.failure || "", reply: chat.reply || 0, fragments: 0, unrecorded: [], answering: server.answering, held: server.held_reason },
     focus: { phase: "", phases: [], held: [], asked: chat.asked || null, resume: chat.resume || null, drafts: server.drafts },
     posed: server.posed,
@@ -266,7 +278,7 @@ globalThis.fetch = async (url, options) => {
     server.loads.push(path);
     const id = new URLSearchParams(path.split("?")[1]).get("conversation") || "main";
     if (server.failing === id) return respond(503, { code: "store-busy", error: "読み取れません" });
-    if (!chatOnServer(id)) return respond(404, { code: "conversation-not-found", error: "指定されたチャットが見つかりません" });
+    if (!chatOnServer(id)) return respond(404, { code: "conversation-not-found", error: "指定された会話が見つかりません" });
     const snapshot = workspace(id);
     if (server.holding) await new Promise((release) => server.held.push(release));
     return respond(200, snapshot);
@@ -337,6 +349,7 @@ const exchange = (...replies) => replies.flatMap(([said, id, reply, asked]) => [
   { id, speaker: "agent", text: reply, views: [], asked: asked || "" },
 ]);
 const talk = () => $("talk").textContent;
+const drawnFigure = () => $("figure-view").dataset.query;
 
 async function keptList(origin, how) {
   server.drafts = drafts;
@@ -1476,11 +1489,11 @@ const scenarios = {
     await openRoadmap();
     epicBar("new-system").focus();
     await arrow(epicBar("new-system"), "Right", { altKey: true });
-    server.answers["/api/conversations"] = [refusedWith(422, "refused", "チャットを作成できません")];
+    server.answers["/api/conversations"] = [refusedWith(422, "refused", "会話を作成できません")];
     await press("create");
-    check("the other operation shows its error", alerted() === "チャットを作成できません" && !edits().length);
+    check("the other operation shows its error", alerted() === "会話を作成できません" && !edits().length);
     await rested();
-    check("the save of a period keeps the error of another operation", edits().length === 1 && alerted() === "チャットを作成できません");
+    check("the save of a period keeps the error of another operation", edits().length === 1 && alerted() === "会話を作成できません");
   },
   async roadmapPressRepaint() {
     holdFrames();
@@ -1561,7 +1574,7 @@ const scenarios = {
   },
   async roadmapEmpty() {
     await openRoadmap();
-    check("an empty plan says so", stageText() === "計画はありません。チャットで追加できます。" && !byKey("narrow-text") && !pane());
+    check("an empty plan says so", stageText() === "計画はありません。会話で追加できます。" && !byKey("narrow-text") && !pane());
   },
   async prefixed() {
     await press("toggle");
@@ -1742,7 +1755,7 @@ const scenarios = {
     check("a lost question leaves the screen", !shown().includes("どちらを優先しますか"));
   },
   async reasons() {
-    for (const [code, reason] of [["busy", "別のチャットが応答しています"], ["question-changed", "回答先の論点が変わったため、送信していません"]]) {
+    for (const [code, reason] of [["busy", "別の会話が応答しています"], ["question-changed", "回答先の論点が変わったため、送信していません"]]) {
       server.answers["/api/messages"] = [refusedWith(409, code, reason)];
       await type("発言");
       await submit();
@@ -1833,6 +1846,7 @@ const scenarios = {
   },
   async figure() {
     const choices = [{ label: "案Bを採用", note: "", draft: { option: "b", reason: "理由", accepted: "代償" } }];
+    server.figures = [{ id: "f", title: "延長の流れ", kind: "業務フロー", comparison: "scope" }];
     server.asked = { ...question("", "案を選びますか"), said: undefined, posed: undefined, key: "r1", open: true, topic: "scope", choices, figure: "view=figure&id=f", highlight: [] };
     await emit("applied");
     byKey("choice:0").fire("pointermove", { pointerType: "mouse" });
@@ -1854,7 +1868,7 @@ const scenarios = {
   emptiedReview: () => emptiedList("review"),
   emptiedFooter: () => emptiedList("footer"),
   async typedToChat() {
-    server.asked = chatAsked("r1", "チャットの論点ですか");
+    server.asked = chatAsked("r1", "会話の論点ですか");
     await emit("applied");
     await type("自由な回答");
     await submit();
@@ -1862,7 +1876,7 @@ const scenarios = {
     check("the composer and the choices answer the shown question", sent() === '["r1","r1"]');
   },
   async typedToOutside() {
-    server.asked = chatAsked("r1", "チャットの論点ですか");
+    server.asked = chatAsked("r1", "会話の論点ですか");
     await offer(question("q1", "外部の論点ですか"));
     await type("外部への回答");
     await submit();
@@ -1885,9 +1899,10 @@ const scenarios = {
     check("an utterance on the empty screen answers nothing", sent() === '[""]');
   },
   async typedAway() {
-    server.asked = chatAsked("r1", "チャットの論点ですか");
+    server.asked = chatAsked("r1", "会話の論点ですか");
     await emit("applied");
-    await emit("shown", { query: "view=system-context" });
+    await press("menu");
+    await press("menu:history");
     await type("図を見ながらの発言");
     await submit();
     check("an utterance while the question is not on screen answers nothing", sent() === '[""]');
@@ -1967,20 +1982,20 @@ const scenarios = {
   },
   async figureOfQuestion() {
     await repliedWithFigure("view=decision-tree&id=scope");
-    check("the figure of the question stays beside a later reply", $("figure").dataset.query === "view=decision-tree&id=scope");
+    check("the figure of the question stays beside a later reply", drawnFigure() === "view=decision-tree&id=scope");
     const link = byKey("talk:r2:0");
-    check("the hidden figure of the reply has a button", link?.textContent === "図" && link?.getAttribute("class") === "shown");
+    check("the hidden figure of the reply has a card", link?.textContent === "図" && link?.getAttribute("class") === "figure-chip");
     if (!link) return;
     await press("talk:r2:0");
-    check("the button opens the figure", !$("screen").hidden && server.views.some((path) => path.includes("view=system-context")));
+    check("the card opens the figure in the panel", $("screen").hidden && !$("figures").hidden && drawnFigure() === "view=system-context");
   },
   async figureShownWithQuestion() {
     await repliedAfterShownFigure([]);
-    check("the figure shown with the question stays beside a later reply", $("figure").dataset.query === "view=context");
+    check("the figure shown with the question stays beside a later reply", drawnFigure() === "view=context");
   },
   async figureShownWithQuestionOverLater() {
     await repliedAfterShownFigure([{ title: "図", query: "view=system-context" }]);
-    check("the figure shown with the question stays beside another figure", $("figure").dataset.query === "view=context");
+    check("the figure shown with the question stays beside another figure", drawnFigure() === "view=context");
     check("the figure of the later reply has a button", byKey("talk:r2:0")?.textContent === "図");
   },
   async figuresOfReply() {
@@ -1992,7 +2007,7 @@ const scenarios = {
   },
   async figureOfReply() {
     await repliedWithFigure("");
-    check("the figure of the reply shows when the question has none", $("figure").dataset.query === "view=system-context");
+    check("the figure of the reply shows when the question has none", drawnFigure() === "view=system-context");
     check("a shown figure has no button", !byKey("talk:r2:0"));
   },
   async figureOfSameReply() {
@@ -2000,7 +2015,7 @@ const scenarios = {
     server.conversation = exchange(["延長を見直したい", "r1", "確認します。", "残る論点ですか"]);
     server.conversation[1].views = [{ title: "図", query: "view=system-context" }];
     await emit("done", { conversation: "main" });
-    check("the figure of the asking reply comes first", $("figure").dataset.query === "view=system-context");
+    check("the figure of the asking reply comes first", drawnFigure() === "view=system-context");
     check("a shown figure has no button", !byKey("talk:r1:0"));
   },
   async decidedThenAsked() {
@@ -2078,7 +2093,7 @@ const scenarios = {
     check("the question that arrived behind the list stays", shown().includes("一覧の間に届いた論点ですか"));
   },
   async resentToSame() {
-    server.asked = chatAsked("r1", "チャットの論点ですか");
+    server.asked = chatAsked("r1", "会話の論点ですか");
     await emit("applied");
     server.answers["/api/messages"] = [refusedWith(503, "store-busy", "保存できません")];
     await type("回答");
@@ -2095,7 +2110,7 @@ const scenarios = {
     check("the later question stays", shown().includes("次の論点ですか"));
   },
   async editedToSame() {
-    server.asked = chatAsked("r1", "チャットの論点ですか");
+    server.asked = chatAsked("r1", "会話の論点ですか");
     await emit("applied");
     server.answers["/api/messages"] = [refusedWith(503, "store-busy", "保存できません")];
     await type("回答");
@@ -2139,9 +2154,9 @@ const scenarios = {
   },
   async refusedResend() {
     await sendOffline();
-    server.answers["/api/messages"] = [refusedWith(409, "busy", "別のチャットが応答しています")];
+    server.answers["/api/messages"] = [refusedWith(409, "busy", "別の会話が応答しています")];
     await press("unsent-resend");
-    check("the refusal shows", panel().includes("別のチャットが応答しています"));
+    check("the refusal shows", panel().includes("別の会話が応答しています"));
     server.conversation = [person("p1", "届いたか分からない発言")];
     await emit("applied");
     check("the first send is still checked", panel() === "");
@@ -2213,15 +2228,15 @@ const scenarios = {
   async chatEvents() {
     addChat({ busy: true });
     await choose("b");
-    await emit("text", { conversation: "main", reply: 1, seq: 1, fragment: "別のチャットの断片" });
-    await emit("restated", { conversation: "main", reply: 1, seq: 2, fragment: "別のチャットの書き直し" });
-    await emit("asked", { ...question("", "別のチャットの論点ですか"), said: undefined, posed: undefined, conversation: "main" });
-    check("another chat's reply is ignored", !talk().includes("別のチャットの") && !shown().includes("別のチャットの"));
+    await emit("text", { conversation: "main", reply: 1, seq: 1, fragment: "別の会話の断片" });
+    await emit("restated", { conversation: "main", reply: 1, seq: 2, fragment: "別の会話の書き直し" });
+    await emit("asked", { ...question("", "別の会話の論点ですか"), said: undefined, posed: undefined, conversation: "main" });
+    check("another chat's reply is ignored", !talk().includes("別の会話の") && !shown().includes("別の会話の"));
     server.views.length = 0;
     await emit("shown", { conversation: "main", query: "view=system-context" });
     check("another chat's figure is ignored", $("screen").hidden && !server.views.length);
-    await emit("text", { conversation: "b", reply: 2, seq: 1, fragment: "このチャットの断片" });
-    check("the opened chat's reply shows", talk().includes("このチャットの断片"));
+    await emit("text", { conversation: "b", reply: 2, seq: 1, fragment: "この会話の断片" });
+    check("the opened chat's reply shows", talk().includes("この会話の断片"));
   },
   async chatDelivery() {
     addChat();
@@ -2598,7 +2613,7 @@ const scenarios = {
     await press("choice:0");
     const decided = gate();
     server.answers["/api/decide"] = [{ status: 200, data: {}, wait: decided.wait }];
-    server.answers["/api/messages"] = [refusedWith(409, "busy", "別のチャットで応答を生成中です")];
+    server.answers["/api/messages"] = [refusedWith(409, "busy", "別の会話で応答を生成中です")];
     await press("confirm-decide");
     await choose("b");
     decided.open();
@@ -2670,7 +2685,7 @@ const scenarios = {
   },
   interruptedAgain: leaveInterrupted,
   async interruptedLost() {
-    check("an unrecorded utterance shows as unsent", panel().includes("結果の分からない発言") && panel().includes("チャットの記録で確認できませんでした"));
+    check("an unrecorded utterance shows as unsent", panel().includes("結果の分からない発言") && panel().includes("会話の記録で確認できませんでした"));
     check("it is not sent again by itself", posted().length === 0);
     check("it can be sent again", byKey("unsent-resend")?.disabled === false);
     server.conversation = [person("p1", "結果の分からない発言")];
@@ -2689,7 +2704,7 @@ const scenarios = {
     check("a missing chat falls back to the first chat", server.loads.at(-1) === "/api/workspace?conversation=main" && openedChat() === "main");
     check("the draft of the missing chat is discarded", composed() === "" && !stored.get("maat.chats:p1").includes("gone"));
     await choose("unknown");
-    check("opening a missing chat returns to the first chat", openedChat() === "main" && alerted() === "指定されたチャットが見つかりません");
+    check("opening a missing chat returns to the first chat", openedChat() === "main" && alerted() === "指定された会話が見つかりません");
   },
   async listRows() {
     check("the list starts closed", !opened() && $("toggle").getAttribute("aria-expanded") === "false");
@@ -2707,8 +2722,8 @@ const scenarios = {
     check("a question equal to the title is not repeated", rowText("same").split("同じ文ですか").length === 2);
     check("an answered question is not shown", !rowText("done").includes("回答済みの論点ですか"));
     check("an answering chat says so without its question", rowText("b").includes("応答中") && !rowText("b").includes("応答中の論点ですか"));
-    check("a chat without a title is named", rowText("old").includes("題名のないチャット"));
-    check("an unreadable chat shows the reason", rowText("lost").includes("このチャットの記録を読み取れません。turns.jsonl が壊れています"));
+    check("a chat without a title is named", rowText("old").includes("題名のない会話"));
+    check("an unreadable chat shows the reason", rowText("lost").includes("この会話の記録を読み取れません。turns.jsonl が壊れています"));
     const time = byKey("chat:b").querySelector("time");
     check("the time of today is machine readable", /^\d{4}-\d\d-\d\dT/.test(time.getAttribute("datetime")) && /^\d\d:\d\d$/.test(time.textContent));
     check("an older chat shows its date", byKey("chat:old").querySelector("time").textContent.includes("1970/1/1"));
@@ -2730,7 +2745,8 @@ const scenarios = {
     check("choosing a chat opens it", server.loads.at(-1).includes("conversation=b") && shown().includes("b の論点ですか"));
     check("the mark moves", byKey("chat:b").getAttribute("aria-current") === "true" && !byKey("chat:main").getAttribute("aria-current"));
     check("a wide screen keeps the list open", opened());
-    await emit("shown", { conversation: "b", query: "view=system-context" });
+    await press("menu");
+    await press("menu:history");
     await press("chat:b");
     check("choosing the open chat returns to it", $("screen").hidden);
   },
@@ -2800,12 +2816,12 @@ const scenarios = {
     saving.open();
     await flush();
     check("the reason shows beside the field", $("chat-list").textContent.includes("題名は 60 文字以内で入力してください") && titleField("b").value === "長い題名");
-    server.answers["/api/conversations/title"] = [refusedWith(404, "conversation-not-found", "指定されたチャットが見つかりません")];
+    server.answers["/api/conversations/title"] = [refusedWith(404, "conversation-not-found", "指定された会話が見つかりません")];
     server.listing = [chatRow("main")];
     await keyIn(titleField("b"), "Enter");
     await emit("applied");
     await settled();
-    check("a missing chat keeps the text and the reason", titleField("b")?.value === "長い題名" && $("chat-list").textContent.includes("指定されたチャットが見つかりません"));
+    check("a missing chat keeps the text and the reason", titleField("b")?.value === "長い題名" && $("chat-list").textContent.includes("指定された会話が見つかりません"));
     await keyIn(titleField("b"), "Escape");
     check("Escape cancels", !titleField("b") && renamed().length === 2);
     server.listing = [chatRow("main"), chatRow("b")];
@@ -2855,7 +2871,7 @@ const scenarios = {
   },
   async listHold() {
     addChat({ asked: chatAsked("rb", "b の論点ですか") });
-    server.held_reason = "別のチャットで応答を生成中です。完了してから送信してください";
+    server.held_reason = "別の会話で応答を生成中です。完了してから送信してください";
     server.answering = "b";
     server.listing = [chatRow("main"), chatRow("b", { title: "返却の期限", activity: "answering" })];
     await emit("started", { conversation: "b" });
@@ -2959,7 +2975,7 @@ const scenarios = {
   },
   async missedDone() {
     addChat();
-    server.held_reason = "別のチャットで応答を生成中です";
+    server.held_reason = "別の会話で応答を生成中です";
     server.answering = "b";
     await openList(chatRow("main"), chatRow("b", { activity: "answering" }));
     await emit("started", { conversation: "b" });
@@ -3170,12 +3186,12 @@ const scenarios = {
     check("another question shows after a reload", shown().includes("別の論点ですか"));
   },
   async uncovering() {
-    server.asked = unposed(question("", "チャットの論点ですか"));
+    server.asked = unposed(question("", "会話の論点ですか"));
     await emit("applied");
     check("the chat's question has no closing", !byKey("close-outside"));
     await offer(question("q1", "外部の論点ですか"));
     await press("close-outside");
-    check("the hidden question of the chat shows", shown().includes("チャットの論点ですか") && !shown().includes("外部の論点ですか"));
+    check("the hidden question of the chat shows", shown().includes("会話の論点ですか") && !shown().includes("外部の論点ですか"));
     check("its choices can be chosen", byKey("choice:0")?.disabled === false);
     server.drafts = [draft];
     server.asked = unposed(question("", "決定案を確認しますか", reviewing));
@@ -3929,7 +3945,7 @@ const PRESETS = {
   typedEarly: () => { server.holding = true; },
   typedEarlyEditing: () => { server.holding = true; },
   typedBeforeSwitch: () => { server.holding = true; addChat(); },
-  missingChat: () => stored.set("maat.chat:p1", "gone").set("maat.chats:p1", JSON.stringify({ gone: { draft: "消えたチャットの文" } })),
+  missingChat: () => stored.set("maat.chat:p1", "gone").set("maat.chats:p1", JSON.stringify({ gone: { draft: "消えた会話の文" } })),
   ...Object.fromEntries(["roadmapOutline", "roadmapToggles", "roadmapNarrowing", "roadmapSought", "roadmapReturn", "roadmapScale", "roadmapDragMove", "roadmapDragStretch", "roadmapDragScroll", "roadmapPlace", "roadmapKeys", "roadmapDragCancel", "roadmapDragRefused", "roadmapDragQueued", "roadmapDragRepaint", "roadmapTouch", "roadmapShortBar", "roadmapDragUnreflected", "roadmapDragWithdrawn", "roadmapKeptError", "roadmapPressRepaint", "roadmapDragScrollFromEdge"].map((name) => [name, () => { server.plan = libraryPlan(); }])),
   roadmapDraw: () => { server.plan = undatedPlan(); },
   roadmapLinked: () => {
@@ -4005,6 +4021,8 @@ priv fn write_screen(root: str) needs { std.sys.Fs } fails { std.sys.IoError } {
     std.sys.write_text("$root/drawer.js", DRAWER_JS)?
     std.sys.write_text("$root/estimate.js", ESTIMATE_JS)?
     std.sys.write_text("$root/scenario.js", SCENARIO_JS)?
+    std.sys.write_text("$root/tabs.js", TABS_JS)?
+    std.sys.write_text("$root/panel.js", PANEL_JS)?
     std.sys.write_text("$root/charter.js", CHARTER_JS)?
     std.sys.write_text("$root/run.js", "$SCREEN_STUB$SCREEN_RUN")?
 }
