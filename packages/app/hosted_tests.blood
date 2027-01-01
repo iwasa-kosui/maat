@@ -42,7 +42,7 @@ test "a revoked token cannot run a tool" {
     }
 }
 
-priv fn session_read(query: maat.app.ReadQuery) -> maat.app.ToolInvocation { maat.app.ToolInvocation { request: .ReadPart(query.clone()), version: .None } }
+priv fn session_of(request: maat.app.ToolRequest) -> maat.app.ToolInvocation { maat.app.ToolInvocation { request: request.clone(), version: .None } }
 
 test "a tool caller reads and changes the plan with the attentions and today" {
     provide { Probe.Memory, maat.app.AgentDesk.Live, Stage.Memory, maat.app.HostedTurns.Live } {
@@ -63,13 +63,14 @@ test "a tool caller reads and changes the plan with the attentions and today" {
         assert applied.text.contains("適用した変更: タスクの追加 1件")
         assert applied.text.contains("タスク extend-api は期限 2027-01-10 を超過しています")
 
-        let .Some(read) = maat.app.HostedTurns.call(token, maat.app.ToolInvocation { request: .Read, version: .None }) else { assert false; return }
-        for expected in ["## 計画の DSL", "task extend-api", "## 注意が必要なタスクと決定", "## 今日の日付\n2027-01-20"] {
-            assert read.text.contains(expected)
-        }
-        let .Some(part) = maat.app.HostedTurns.call(token, session_read(maat.app.ReadQuery { ids: ["extend-api"], kind: .None, offset: 0 })) else { assert false; return }
+        let .Some(part) = maat.app.HostedTurns.call(token, session_of(reading("extend-api", 0)?)) else { assert false; return }
+        assert part.text.contains("版: 2")
         assert part.text.contains("task extend-api")
         assert !part.text.contains("question scope")
+        let .Some(counted) = maat.app.HostedTurns.call(token, session_of(overview())) else { assert false; return }
+        for expected in ["版: 2", "今日の日付: 2027-01-20", "- task 1件", "- question 1件"] {
+            assert counted.text.contains(expected)
+        }
 
         for batch in 0..5 {
             let many: Vec<maat.workspace.Operation> = []
@@ -81,16 +82,69 @@ test "a tool caller reads and changes the plan with the attentions and today" {
             }
             let _ = maat.app.apply_change_set(at_version(2 + batch), change(many)?)?
         }
-        let .Some(listed) = maat.app.HostedTurns.call(token, maat.app.ToolInvocation { request: .Read, version: .None }) else { assert false; return }
-        let length: u64 = 0
-        for _ in listed.text.chars() { length += 1 }
-        assert length <= 20_000
-        for expected in ["モデルの一覧です", "今日の日付: 2027-01-20", "## 注意が必要なタスクと決定", "## タスク", "offset に"] {
-            assert listed.text.contains(expected)
+        let tasks: maat.workspace.KindFilter = .Only(.Task)
+        let .Some(last) = maat.app.HostedTurns.call(token, session_of(searching("work", .Some(tasks), 480)?)) else { assert false; return }
+        assert last.text.contains("該当は 500 件です。")
+        assert last.text.contains("- work-4-99 task ")
+        assert !last.text.contains("残り")
+        assert length_of(last.text) <= 20_000
+    }
+}
+
+priv fn pieced(ids: Vec<str>) -> (str, u64)
+    needs { maat.app.AgentDesk, maat.app.ReplyFeed, maat.app.Backoff, maat.app.Timekeeper }
+    fails { maat.core.InvalidSlug, NotFound }
+{
+    let slugs: Vec<maat.core.Slug> = []
+    for id in ids { slugs.push(maat.core.Slug.parse(id)?) }
+    let .Some(selection) = maat.workspace.Selection.of(slugs) else { fail NotFound {} }
+    let whole = ""
+    let offset: u64 = 0
+    let pieces: u64 = 0
+    loop {
+        let request: maat.app.ToolRequest = .Read(maat.app.ReadQuery { selection: selection.clone(), offset })
+        let outcome = maat.app.session_call(session_of(request))
+        assert !outcome.failed
+        assert length_of(outcome.text) <= 20_000
+        let parts = outcome.text.split("\n\n")
+        let body = outcome.text.replace("${parts[0]}\n\n", "")
+        let halves = body.split("\n残り ")
+        whole.push(halves[0])
+        offset += length_of(halves[0])
+        pieces += 1
+        if halves.len() == 1 || pieces > 50 { break }
+        assert halves[1].contains("offset に $offset を指定して read_model")
+    }
+    (whole, pieces)
+}
+
+test "a large item is read to the end by offsets without losing a character" {
+    provide { Probe.Memory, maat.app.AgentDesk.Live, Stage.Memory } {
+        let long = maat.core.Prose.parse(std.text.repeat("長", 45_000))?
+        let many: Vec<maat.workspace.Operation> = [
+            .AddTask(maat.plan.TaskContent { id: task_id("huge")?, name: label("大きいタスク")?, description: .Some(long) }),
+        ]
+        for i in 0..99 {
+            many.push(.AddTask(maat.plan.TaskContent {
+                id: task_id("small-$i")?,
+                name: label(std.text.repeat("作", 400))?,
+            }))
         }
-        assert !listed.text.contains("work-4-99")
-        let .Some(last) = maat.app.HostedTurns.call(token, session_read(maat.app.ReadQuery { ids: [], kind: .Some("task"), offset: 500 })) else { assert false; return }
-        assert last.text.contains("- work-4-99 not-started")
+        let _ = maat.app.apply_change_set(at_version(0), change(many)?)?
+        let ids: Vec<str> = ["huge"]
+        for i in 0..99 { ids.push("small-$i") }
+
+        let (whole, pieces) = pieced(ids)?
+        let expected = "## 指定した部分の DSL\n"
+        let slugs: Vec<maat.core.Slug> = []
+        for id in ids { slugs.push(maat.core.Slug.parse(id)?) }
+        let .Some(selection) = maat.workspace.Selection.of(slugs) else { assert false; return }
+        let snapshot = maat.app.AgentDesk.look()?
+        let selected = snapshot.workspace().select(selection)
+        for record in selected.records { expected.push(record.body.as_str().to_owned()) }
+        assert whole == expected
+        assert pieces >= 5
+        assert whole.contains(std.text.repeat("長", 45_000))
     }
 }
 
