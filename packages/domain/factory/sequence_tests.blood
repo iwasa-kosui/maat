@@ -11,7 +11,6 @@ priv struct Walk {
     accepted: Option<maat.factory.CommitSha>
 }
 
-@derive(Copy)
 priv struct Reached {
     completed: u64
     merges: u64
@@ -20,6 +19,8 @@ priv struct Reached {
     removals: u64
     halts: u64
     reruns: u64
+    kept: u64
+    held_removals: u64
 }
 
 priv struct Fixed {
@@ -158,7 +159,13 @@ priv fn applied(
         let .Some(planned) = plan.task(target) else { return world }
         let to: maat.plan.Progress = match planned.status() {
             .NotStarted => .InProgress,
-            .InProgress => .NotStarted,
+            .InProgress => if choice % 3 == 0 {
+                .NotStarted
+            } else if choice % 3 == 1 {
+                .Done(today()?)
+            } else {
+                .Cancelled(prose("窓口で対応します")?)
+            },
             .Done => .InProgress,
             .Cancelled => .NotStarted,
         }
@@ -223,6 +230,21 @@ priv fn attempted(walk: Walk, fix: Fixed, operation: u64, choice: u64, links: ma
     .Some(next)
 }
 
+priv fn counted(ledger: maat.factory.Ledger) -> u64 fails { maat.plan.InvalidPlanId } {
+    let .Some(found) = ledger.task_runs(task("extend-api")?) else { return 0 }
+    found.attempts().to_u64()
+}
+
+priv fn finished(plan: maat.plan.Plan) -> bool fails { maat.plan.InvalidPlanId } {
+    let .Some(found) = plan.task(task("extend-api")?) else { return false }
+    found.status() == .Done || found.status() == .Cancelled
+}
+
+priv fn parked(found: Option<maat.factory.Run>) -> bool {
+    let .Some(run) = found else { return false }
+    run is .Stopped(_) || run is .HumanWaiting(_)
+}
+
 priv fn open_runs(found: maat.factory.TaskRuns) -> u64 {
     let count: u64 = 0
     for run in found.runs() {
@@ -247,7 +269,7 @@ priv fn executing(found: maat.factory.Run) -> bool {
 
 test "no order of operations breaks the rules of a run" {
     let fix = fixed()?
-    let reached = Reached { completed: 0, merges: 0, head_changes: 0, conflicts: 0, removals: 0, halts: 0, reruns: 0 }
+    let reached = Reached { completed: 0, merges: 0, head_changes: 0, conflicts: 0, removals: 0, halts: 0, reruns: 0, kept: 0, held_removals: 0 }
     for seed in 0..SEEDS {
         let walk = Walk { world: fresh()?, now: 0, issued: 0, accepted: .None }
         for step in 0..STEPS {
@@ -301,6 +323,29 @@ test "no order of operations breaks the rules of a run" {
                 assert after is .Some(.AwaitingRerun(_)) || after is .Some(.HumanWaiting(_))
             }
             if operation == 16 { assert walk.world.plan.task(task("extend-api")?).is_some() }
+            let before = counted(walk.world.ledger)?
+            let remaining = counted(next.ledger)?
+            if before > 0 && remaining == 0 {
+                let by_revision = operation == 19 && choice % 2 == 0 && finished(next.plan)?
+                assert completes || by_revision || operation == 16 || operation == 17 || operation == 18
+            }
+            if parked(found) {
+                let by_user = operation == 16 || operation == 17 || operation == 18 || (operation == 19 && choice % 2 == 0)
+                if !by_user { assert parked(after) }
+                if operation == 20 { reached.held_removals += 1 }
+            }
+            if parked(after) {
+                let chosen = next.ledger.next_assignment(fix.full, fix.decisions, fix.linked, today()?)
+                let target = task("extend-api")?
+                assert chosen != .Some(.Start(target.clone()))
+                assert chosen != .Some(.Review(target.clone()))
+                assert chosen != .Some(.Merge(target.clone()))
+                assert chosen != .Some(.Rerun(target))
+            }
+            if operation == 20 && before > 0 && after is .Some(.Ended(_)) {
+                assert remaining == before
+                reached.kept += 1
+            }
             if by_person { walk.accepted = .None }
             if after is .Some(.AwaitingMerge(.Merging(_))) && operation == 5 {
                 walk.accepted = .Some(head()?)
@@ -323,4 +368,6 @@ test "no order of operations breaks the rules of a run" {
     assert reached.removals > 0
     assert reached.halts > 0
     assert reached.reruns > 0
+    assert reached.kept > 0
+    assert reached.held_removals > 0
 }

@@ -159,7 +159,8 @@ test "rewriting a finished state keeps the sprint of the task" {
 
 test "a task removed from the plan ends its unfinished run and comes back not started" {
     let removed = without_extend()?
-    for world in [running()?, waiting()?, reviewing()?, stopped_run()?] {
+    let rerunning = returned(reviewing()?, "extend-api", "review-1", minutes(3))?
+    for world in [running()?, waiting()?, reviewing()?, rerunning] {
         let gone = reconciled(world, removed, minutes(5))?
         assert latest(gone, "extend-api")? is .Ended(_)
         assert gone.plan == removed
@@ -218,9 +219,7 @@ test "finishing a task that has no unfinished run clears its attempts and reason
 }
 
 test "a run waiting for the merge survives the removal of its task and is completed after it comes back" {
-    let stopped_after = stopped(accepted()?, minutes(4))?
-    let failed = merge_failed(accepted()?, "review-1", minutes(4))?
-    for world in [accepted()?, unattended()?, stopped_after, failed] {
+    for world in [accepted()?, unattended()?] {
         let gone = reconciled(world, without_extend()?, minutes(20))?
         assert latest(gone, "extend-api")? is .Stopped(_)
         let .Merge(kept) = stage(gone)? else { assert false; continue }
@@ -240,6 +239,55 @@ test "a run waiting for the merge survives the removal of its task and is comple
         let done = merged(merger(open, "extend-api", "merge-5", "other", minutes(25))?, "merge-5", minutes(26))?
         assert latest(done, "extend-api")? is .Done(_)
         assert status(done, "extend-api")? == .Done
+    }
+}
+
+priv fn held_runs() -> Vec<World> fails {
+    maat.core.BlankText,
+    maat.dsl.lexer.SyntaxError,
+    maat.dsl.assembler.PlanRejection,
+    maat.dsl.assembler.Rejection,
+    maat.factory.InvalidValue,
+    maat.factory.Refusal,
+    maat.plan.InvalidDate,
+    maat.plan.InvalidPlanId,
+    maat.plan.PlanViolation,
+} {
+    let kept = reviewing()?
+    let ledger = kept.ledger.clone()
+    for at in [11u64, 20, 29, 38, 47, 52] { ledger = ledger.extend(task("extend-api")?, occupancy("review-1")?, minutes(at))? }
+    [
+        stopped_run()?,
+        stopped(waiting()?, minutes(4))?,
+        stopped(accepted()?, minutes(4))?,
+        reclaimed(World { ledger, plan: kept.plan.clone() }, minutes(62))?,
+        judged(reviewing()?, "extend-api", "review-1", .Missing, .Decided, minutes(3))?,
+        merge_failed(accepted()?, "review-1", minutes(4))?,
+    ]
+}
+
+test "a stopped run and a run waiting for a person are kept as they are while their task is not in the plan" {
+    let runs = held_runs()?
+    for index in 0..runs.len() {
+        let world = runs[index].clone()
+        let gone = reconciled(world, without_extend()?, minutes(70))?
+        assert latest(gone, "extend-api")? == latest(world, "extend-api")?
+        assert attempts(gone, "extend-api")? == attempts(world, "extend-api")?
+        let back = reconciled(gone, fresh()?.plan, minutes(71))?
+        assert latest(back, "extend-api")? == latest(world, "extend-api")?
+        assert status(back, "extend-api")? == .InProgress
+        assert back.ledger.next_assignment(back.plan.clone(), decisions()?, settings()?, today()?) == .Some(.Start(task("notify")?))
+        let refused = try {
+            let _ = claimed(back, "extend-api", "exec-2", "second", minutes(72))?
+            false
+        } catch { maat.factory.Refusal.RunOpen => true, _ => ? }
+        assert refused
+        let settled = back.ledger.clone().resume(back.plan.clone(), task("extend-api")?, minutes(72))?
+        assert settled.ledger.latest(task("extend-api")?) != back.ledger.latest(task("extend-api")?)
+        let finished = back.ledger.clone().complete_by_user(back.plan.clone(), task("extend-api")?, today()?, minutes(72))?
+        assert finished.ledger.latest(task("extend-api")?) is .Some(.Done(_))
+        let dropped = back.ledger.clone().cancel_by_user(back.plan.clone(), task("extend-api")?, prose("窓口で対応します")?, minutes(72))?
+        assert dropped.ledger.latest(task("extend-api")?) is .Some(.Ended(_))
     }
 }
 
