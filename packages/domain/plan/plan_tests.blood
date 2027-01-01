@@ -270,6 +270,7 @@ test "a repeat points at its second appearance, not at a later reference" {
         ("plan\ntask b \"B\"\ntask a \"A\" { after b,\n b }\ntask c \"C\" { after b }\n", 4),
         ("plan\ntask a \"A\" { touches x,\n x }\ntask c \"C\" { touches x }\n", 3),
         ("plan\nepic e \"E\"\nepic e \"F\"\nepic e \"G\"\n", 3),
+        ("plan\ntask a \"A\" { based-on q,\n q }\ntask c \"C\" { based-on q }\n", 3),
     ] {
         let found = rejected(source)?
         assert found.violation is .Duplicate(_)
@@ -364,4 +365,46 @@ test "the tally counts each epic with an unsettled basis and each overdue task o
     assert maat.plan.AttentionTally.of(planless.attentions(decisions()?, date("2027-01-01")?)).unsettled_epics.to_u64() == 0
     let overdue: maat.plan.Attention = .Overdue { task: task("a")?, due: date("2027-01-10")? }
     assert maat.plan.AttentionTally.of([overdue.clone(), overdue]).overdue_tasks.to_u64() == 1
+}
+
+priv fn two_questions(second_decision: str) -> maat.core.DecisionModel fails { maat.dsl.lexer.SyntaxError, maat.dsl.assembler.Rejection } {
+    maat.spec.model("${maat.spec.example()}\nquestion reservation-limit \"予約の上限を設けるか\" {\n  requirement extend-online\n  option unlimited \"上限を設けない\"\n  option capped \"上限を設ける\"\n}\n$second_decision")?
+}
+
+test "a task with two bases can be started only when both are decided" {
+    let plan = load("plan\ntask a \"A\" { based-on extension-scope, reservation-limit }\n")?
+    let half = two_questions("")?
+    assert plan.ready(half).is_empty()
+    let settled = two_questions("\ndecision reservation-limit decided {\n  adopt capped\n  reason \"r\"\n  accept \"a\"\n}\n")?
+    assert plan.ready(settled) == [task("a")?]
+    let second = maat.core.QuestionId.parse("reservation-limit")?
+    assert plan.tasks_of_question(second).len() == 1
+    assert !plan.attentions(settled, date("2027-01-20")?).contains(.DecisionWithoutWork(second))
+}
+
+test "a repeated or unknown basis of a task is refused by name" {
+    let twice = rejected("plan\ntask a \"A\" {\n  based-on q,\n    q\n}\n")?
+    assert twice.violation == .Duplicate(.Question(maat.core.QuestionId.parse("q")?))
+    assert twice.span.line.to_u64() == 4
+
+    let tree = maat.dsl.parser.parse_plan(maat.dsl.lexer.Source.from_str("plan\ntask a \"A\" {\n  based-on extension-scope,\n    missing\n}\n"))?
+    let plan = maat.dsl.assembler.assemble_plan(tree)?.model().to_owned()
+    let outcome = try maat.dsl.assembler.require_known_references(tree, plan, decisions()?)
+    let .Some(unknown) = outcome.err() else { assert false; return }
+    assert unknown.violation == .Unknown(.Question(maat.core.QuestionId.parse("missing")?))
+    assert unknown.span.line.to_u64() == 4
+
+    let shared = rejected("plan\nepic e \"E\" { based-on q }\ntask a \"A\" {\n  epic e\n  based-on p,\n    q\n}\n")?
+    assert shared.violation == .RedundantBasis { task: task("a")?, question: maat.core.QuestionId.parse("q")? }
+    assert shared.span.line.to_u64() == 6
+}
+
+test "one and two bases of a task are read and written unchanged" {
+    for source in [
+        "plan\n\ntask a \"A\" {\n  based-on extension-scope\n}\n",
+        "plan\n\ntask a \"A\" {\n  based-on extension-scope, reservation-limit\n}\n",
+        "plan\n\ntask a \"A\"\n",
+    ] {
+        assert normalized(source)? == source
+    }
 }
