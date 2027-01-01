@@ -1,0 +1,455 @@
+namespace maat.web
+
+priv const REQUIREMENT_TABLE_JS: str = r##"import { h, icon, render } from "./dom.js";
+import { Drawer } from "./drawer.js";
+import { arrange, Conditions, countedOptions, countedViews, FIELDS, GROUPS, readRequirements, SORTS, SUBS, terms, VIEWS } from "./requirement-conditions.js";
+
+const TITLE_MIN = 280;
+const TITLE_FLOOR = 200;
+const TITLE_ROOM = 360;
+const RANK_BASIS = "順位の基準: 期限、未完了のタスク、未決の論点、登録順";
+const HIDE_ORDER = Object.freeze(["goal", "plan", "business", "actor", "decided", "id", "from", "due", "rank"]);
+
+const labelOf = (key) => SORTS.find((sort) => sort.key === key).label;
+
+const marked = (text, query) => {
+  const lower = text.toLowerCase();
+  const hit = new Array(text.length).fill(false);
+  for (const term of terms(query)) {
+    for (let at = lower.indexOf(term); at >= 0; at = lower.indexOf(term, at + 1)) hit.fill(true, at, at + term.length);
+  }
+  const parts = [];
+  for (let at = 0, start = 0; at <= text.length; at++) {
+    if (at === text.length || (at > 0 && hit[at] !== hit[at - 1])) {
+      if (at > start) parts.push(hit[start] ? h("mark", {}, text.slice(start, at)) : text.slice(start, at));
+      start = at;
+    }
+  }
+  return parts;
+};
+
+const muted = (text = "未登録") => h("span", { class: "rt-muted" }, text);
+
+const several = (items, preferred, tagged) => {
+  const listed = preferred ? [...items].sort((a, b) => (b.id === preferred) - (a.id === preferred)) : items;
+  const [first, ...rest] = listed;
+  return h("span", { class: "rt-multi", title: listed.map((item) => item.name).join("、") },
+    h("span", { class: tagged ? "rt-tag" : null }, first.name),
+    rest.length ? h("span", { class: "rt-more", "aria-hidden": "true" }, `+${rest.length}`) : null,
+    rest.length ? h("span", { class: "sr" }, "、" + rest.map((item) => item.name).join("、")) : null);
+};
+
+const sourceItems = (row) => row.sources.map((source) => ({ id: source.id || source.name, name: source.name }));
+
+const statusMarks = ({ status, questions, lacksEvidence }) => [
+  h("span", { class: status === "open" ? "rt-tag open" : status === "none" ? "rt-tag empty" : "rt-tag" },
+    status === "open" ? `未決 ${questions.open} / ${questions.total}` : status === "decided" ? `決定済み ${questions.total}` : "論点なし"),
+  lacksEvidence ? h("span", { class: "rt-noev", role: "img", "aria-label": "根拠なし", title: "根拠なし" }, icon("alert", 14)) : null,
+];
+
+const titleBlock = (row, tag, { query, group }) => {
+  const text = h(tag, { class: "rt-clamp" }, ...marked(row.name, query));
+  if (row.purpose.kind !== "topmost" || group === "none") return text;
+  return h(tag, { class: "rt-titled" }, text, h("span", { class: "rt-tag" }, row.values.goal[0].name));
+};
+
+const dueText = (due) => {
+  if (!due) return "";
+  const [, month, day] = due.split("-");
+  return `${Number(month)}/${Number(day)}`;
+};
+
+const column = (key, definition) => Object.freeze({ key, ...definition });
+
+const COLUMNS = Object.freeze([
+  column("rank", { width: 52, on: true, kept: true, cell: (row) => h("td", { class: "rt-rank" }, row.rank === null ? "" : String(row.rank)) }),
+  column("title", { cell: (row, context) => h("th", { class: "rt-title", scope: "row", title: row.name }, titleBlock(row, "div", context)) }),
+  column("actor", { width: 112, on: true, kept: true, cell: (row, { preferred }) => h("td", {}, row.actors.length ? several(row.actors, preferred("actor"), true) : muted()) }),
+  column("open", { width: 116, on: true, kept: true, cell: (row) => h("td", { class: "rt-num" }, ...statusMarks(row)) }),
+  column("decided", { width: 56, cell: ({ questions }) => h("td", { class: "rt-num" }, questions.total ? `${questions.total - questions.open}件` : muted("なし")) }),
+  column("business", { width: 128, grow: 56, on: true, cell: (row, { preferred }) => h("td", {}, row.businesses.length ? several(row.businesses, preferred("business")) : muted()) }),
+  column("plan", { width: 144, on: true, cell: (row, { preferred }) => h("td", {}, row.epics.length ? several(row.epics, preferred("plan")) : muted("なし")) }),
+  column("goal", { width: 168, on: true, cell: (row) => h("td", { title: row.purpose.kind === "unset" ? null : row.values.goal[0].name }, row.purpose.kind === "unset" ? muted() : row.values.goal[0].name) }),
+  column("from", { width: 108, cell: (row, { preferred }) => h("td", {}, row.sources.length ? several(sourceItems(row), preferred("from")) : muted()) }),
+  column("due", { width: 64, cell: (row) => h("td", { class: "rt-num", title: row.due }, dueText(row.due)) }),
+  column("id", { width: 116, cell: (row) => h("td", { class: "rt-num", title: row.id }, row.id) }),
+]);
+
+function visibleColumns({ columns, near, group, sub }, width) {
+  const forced = (key) => columns[key] === true || (key === "due" && near && columns.due !== false);
+  const keys = new Set(COLUMNS.filter((one) => one.key === "title" || forced(one.key) || (one.on && columns[one.key] !== false && ![group, sub].includes(one.key))).map((one) => one.key));
+  const total = () => COLUMNS.reduce((sum, one) => sum + (keys.has(one.key) && one.width ? one.width : 0), 0);
+  for (const key of [...HIDE_ORDER.filter((one) => !forced(one)), ...HIDE_ORDER.filter(forced)]) {
+    const kept = forced(key) || COLUMNS.find((one) => one.key === key).kept;
+    if (total() + (kept ? TITLE_FLOOR : TITLE_MIN) > width) keys.delete(key);
+  }
+  const spare = width - total() - TITLE_ROOM;
+  return COLUMNS.filter((one) => keys.has(one.key)).map((one) => (one.grow ? { ...one, width: one.width + Math.max(0, Math.min(one.grow, spare)) } : one));
+}
+
+const counts = ({ rows, open }) => `要求 ${rows.length}件・未決 ${open}件`;
+
+export function createRequirementTable({ read, write }) {
+  const narrow = window.matchMedia("(max-width: 760px)");
+  const expanded = new Set(["actor"]);
+  const collapsed = new Set();
+  let content = null;
+  let requirements = null;
+  let shown = Drawer.closed;
+  let choose = null;
+  let menu = null;
+  let active = "";
+  let visible = [];
+  let width = 0;
+
+  const apply = (next) => {
+    write(next);
+    draw();
+  };
+  const regroup = (next) => {
+    collapsed.clear();
+    apply(next);
+  };
+
+  const search = h("input", { type: "search", "data-key": "rt-search", placeholder: "検索", autocomplete: "off", "aria-keyshortcuts": "/", oninput: () => apply(Conditions.searched(read(), search.value)) });
+  const views = h("div", { class: "rt-views", role: "group", "aria-label": "一覧の切り替え" });
+  const buttons = h("div", { class: "rt-buttons" });
+  const popup = h("div", {});
+  const tools = h("div", { class: "rt-tools" }, h("label", { class: "rt-search" }, icon("search", 14), h("span", { class: "sr" }, "要求の検索"), search), buttons, popup);
+  const applied = h("div", { class: "rt-applied" });
+  const list = h("div", { class: "rt-list" });
+  const live = h("p", { class: "sr", role: "status" });
+  const sheet = h("dialog", {
+    class: "rt-sheet",
+    "aria-label": "表示条件",
+    oncancel: (event) => {
+      event.preventDefault();
+      if (menu) toggleMenu(menu);
+    },
+  });
+  const element = h("div", { class: "rt", onkeydown: keys }, views, tools, applied, list, live, sheet);
+
+  const button = (attributes, ...children) => h("button", { type: "button", ...attributes }, ...children);
+  const filterCount = (conditions) => FIELDS.reduce((sum, { key }) => sum + conditions.filters[key].length, 0);
+  const groupId = (conditions, group) => `${conditions.group}:${group.key}`;
+
+  function toggleMenu(next) {
+    menu = menu === next ? null : next;
+    draw();
+    if (menu) element.querySelector("[data-nav]")?.focus({ preventScroll: true });
+    else element.querySelector(`[data-key="menu:${next}"]`)?.focus({ preventScroll: true });
+  }
+
+  function keys(event) {
+    if (!menu || event.isComposing || event.keyCode === 229) return;
+    if (event.key === "Escape") {
+      event.preventDefault();
+      toggleMenu(menu);
+      return;
+    }
+    const current = event.target.closest("[data-nav]");
+    if (!current) return;
+    const items = [...element.querySelectorAll("[data-nav]")];
+    const at = items.indexOf(current);
+    if (["ArrowDown", "ArrowUp", "Home", "End"].includes(event.key)) {
+      event.preventDefault();
+      const next = event.key === "Home" ? 0 : event.key === "End" ? items.length - 1 : Math.max(0, Math.min(items.length - 1, at + (event.key === "ArrowDown" ? 1 : -1)));
+      items[next].focus();
+      return;
+    }
+    const name = current.getAttribute("data-field");
+    if (!name || (event.key !== "ArrowRight" && event.key !== "ArrowLeft")) return;
+    event.preventDefault();
+    if (event.key === "ArrowRight") expanded.add(name);
+    else expanded.delete(name);
+    draw();
+    if (event.key === "ArrowLeft") element.querySelector(`[data-key="fm:${name}"]`)?.focus();
+  }
+
+  function open(id, key) {
+    active = key;
+    choose({ kind: "requirement", id }, key);
+  }
+
+  function rowKeys(event) {
+    if (!["ArrowDown", "ArrowUp", "Home", "End", "Enter"].includes(event.key)) return;
+    event.preventDefault();
+    const row = event.currentTarget;
+    if (event.key === "Enter") return open(row.getAttribute("data-id"), row.getAttribute("data-key"));
+    const items = [...list.querySelectorAll("[data-id]")];
+    const at = items.indexOf(row);
+    const next = items[event.key === "Home" ? 0 : event.key === "End" ? items.length - 1 : Math.max(0, Math.min(items.length - 1, at + (event.key === "ArrowDown" ? 1 : -1)))];
+    for (const item of items) item.setAttribute("tabindex", "-1");
+    next.setAttribute("tabindex", "0");
+    active = next.getAttribute("data-key");
+    next.focus({ preventScroll: true });
+    next.scrollIntoView({ block: "nearest" });
+  }
+
+  const rowKey = (group, part, row) => `row:${group?.key || ""}:${part?.key || ""}:${row.id}`;
+
+  const rowAttributes = (row, key, extra) => ({
+    ...extra,
+    "data-key": key,
+    "data-id": row.id,
+    tabindex: "-1",
+    "aria-current": Drawer.shows(shown, "requirement", row.id) && "true",
+    onclick: () => open(row.id, key),
+    onkeydown: rowKeys,
+  });
+
+  const groupToggle = (conditions, group) => {
+    const id = groupId(conditions, group);
+    const opened = !collapsed.has(id);
+    const toggle = () => {
+      if (opened) collapsed.add(id);
+      else collapsed.delete(id);
+      draw();
+    };
+    return button({ class: "rt-group-toggle", "data-key": "toggle:" + id, "aria-expanded": String(opened), onclick: toggle },
+      icon("down", 14), h("span", { class: "rt-name", title: group.name }, group.name), h("span", { class: "rt-count" }, counts(group)));
+  };
+
+  const closed = (conditions, group) => group && collapsed.has(groupId(conditions, group));
+
+  function table(conditions, sections) {
+    const head = h("thead", {}, h("tr", {}, ...visible.map(({ key }) => {
+      const sort = conditions.sort?.column === key ? conditions.sort.direction : "";
+      return h("th", { scope: "col", "data-col": key, "aria-sort": sort && (sort === "asc" ? "ascending" : "descending") },
+        button({ "data-key": "sort:" + key, title: key === "rank" ? RANK_BASIS : null, onclick: () => apply(Conditions.cycled(read(), key)) },
+          h("span", {}, labelOf(key)), sort ? icon(sort, 14) : null));
+    })));
+    const bodies = sections.map(({ group, parts }) => {
+      const preferred = (key) => (group && conditions.group === key ? group.key : null);
+      const context = { query: conditions.query, group: conditions.group, preferred };
+      const heading = group ? h("tr", { class: "rt-group" }, h("th", { colspan: visible.length, scope: "rowgroup" }, groupToggle(conditions, group))) : null;
+      const rows = closed(conditions, group) ? [] : parts.flatMap(({ part, rows: items }) => [
+        part ? h("tr", { class: "rt-subgroup" }, h("th", { colspan: visible.length, scope: "rowgroup", title: part.name }, part.name, h("span", {}, counts(part)))) : null,
+        ...items.map((row) => h("tr", rowAttributes(row, rowKey(group, part, row), { class: "rt-item" }), ...visible.map((one) => one.cell(row, context)))),
+      ]);
+      return h("tbody", {}, heading, ...rows);
+    });
+    return h("table", {}, h("caption", { class: "sr" }, "要求一覧"),
+      h("colgroup", {}, ...visible.map((one) => h("col", { style: one.width ? `width:${one.width}px` : null }))), head, ...bodies);
+  }
+
+  function cards(conditions, sections) {
+    return h("div", { class: "rt-cards" }, ...sections.map(({ group, parts }) => {
+      const body = closed(conditions, group) ? [] : parts.flatMap(({ part, rows }) => [
+        part ? h("h3", {}, part.name, h("span", {}, counts(part))) : null,
+        h("ul", {}, ...rows.map((row) => h("li", {}, button(rowAttributes(row, rowKey(group, part, row), { class: "rt-card" }),
+          titleBlock(row, "span", { query: conditions.query, group: conditions.group }),
+          h("span", { class: "rt-meta" },
+            row.actors.length ? several(row.actors, group && conditions.group === "actor" ? group.key : null, true) : h("span", {}, "アクター未登録"),
+            h("span", {}, ...statusMarks(row))))))),
+      ]);
+      return h("section", {}, group ? h("h2", {}, groupToggle(conditions, group)) : null, ...body);
+    }));
+  }
+
+  const clearAll = () => apply(Conditions.cleared(read()));
+
+  function drawList(conditions, count, sections) {
+    width = list.clientWidth || element.clientWidth;
+    visible = visibleColumns(conditions, width);
+    const signature = [content, conditions, shown.target, narrow.matches, visible.map((one) => [one.key, one.width]), [...collapsed]];
+    render(list, signature, () => {
+      if (!count) {
+        return [h("div", { class: "rt-nothing" }, h("p", {}, "該当する要求はありません"), button({ class: "button", "data-key": "clear-empty", onclick: clearAll }, "条件を解除"))];
+      }
+      return [narrow.matches ? cards(conditions, sections) : table(conditions, sections)];
+    });
+    const items = [...list.querySelectorAll("[data-id]")];
+    const current = items.find((item) => item.getAttribute("data-key") === active) || items.find((item) => Drawer.shows(shown, "requirement", item.getAttribute("data-id"))) || items[0];
+    for (const item of items) item.setAttribute("tabindex", narrow.matches || item === current ? "0" : "-1");
+  }
+
+  function drawViews(conditions) {
+    render(views, [content, conditions], () => countedViews(requirements).map((view, at) => button({
+      "data-key": "view:" + view.key,
+      "aria-pressed": String(Conditions.shows(conditions, view)),
+      onclick: () => regroup(Conditions.viewed(read(), VIEWS[at])),
+    }, view.label, h("b", {}, String(view.count)))));
+  }
+
+  function drawButtons(conditions, sections) {
+    const groups = sections.flatMap(({ group }) => (group ? [groupId(conditions, group)] : []));
+    const anyOpen = groups.some((id) => !collapsed.has(id));
+    const count = filterCount(conditions);
+    const opener = (key, mark, label, badge) => button({ class: "button", "data-key": "menu:" + key, "aria-expanded": String(menu === key), "aria-haspopup": "dialog", onclick: () => toggleMenu(key) },
+      icon(mark, 14), h("span", {}, label), badge ? h("b", {}, String(badge)) : null);
+    const foldAll = () => {
+      for (const id of groups) {
+        if (anyOpen) collapsed.add(id);
+        else collapsed.delete(id);
+      }
+      draw();
+    };
+    render(buttons, [narrow.matches, menu, conditions.group, count, groups, anyOpen], () => {
+      if (narrow.matches) return [opener("panel", "filter", "表示条件", count)];
+      return [
+        opener("filter", "filter", "絞り込み", count),
+        opener("group", "group", `グループ: ${GROUPS.find((one) => one.key === conditions.group).label}`),
+        opener("cols", "columns", "表示列"),
+        groups.length ? button({ class: "button quiet rt-fold-all", "data-key": "all-groups", onclick: foldAll }, anyOpen ? "すべて折りたたむ" : "すべて展開") : null,
+      ];
+    });
+  }
+
+  function drawApplied(conditions, count) {
+    const chip = (key, label, remove) => h("span", { class: "rt-chip" }, h("span", { title: label }, label),
+      button({ "data-key": "chip:" + key, "aria-label": `${label} を解除`, onclick: () => apply(remove(read())) }, icon("close", 12)));
+    const release = (name) => (current) => Conditions.released(current, name);
+    const chips = [
+      conditions.query && chip("query", `検索: ${conditions.query}`, release("query")),
+      ...FIELDS.flatMap(({ key, label }) => conditions.filters[key].map((value) => {
+        const name = requirements.options[key].find((option) => option.key === value)?.name ?? value;
+        return chip(`${key}:${value}`, `${label}: ${name}`, (current) => Conditions.toggled(current, key, value));
+      })),
+      conditions.lacksEvidence && chip("noev", "根拠: なし", release("lacksEvidence")),
+      conditions.near && chip("near", "期限: 30日以内", release("near")),
+      conditions.sort && chip("sort", `並び順: ${labelOf(conditions.sort.column)} ${conditions.sort.direction === "asc" ? "昇順" : "降順"}`, release("sort")),
+    ].filter(Boolean);
+    applied.hidden = !chips.length;
+    render(applied, [content, conditions, count], () => (chips.length ? [
+      h("div", { class: "rt-chips" }, ...chips, button({ class: "rt-clear", "data-key": "clear-all", onclick: clearAll }, "すべて解除")),
+      h("span", { class: "rt-shown" }, `${count}件 / ${requirements.rows.length}件`),
+    ] : []));
+  }
+
+  const choice = (role, checked, label, attributes, count) => button({ class: count === 0 && !checked ? "rt-option zero" : "rt-option", role, "aria-checked": String(checked), "data-nav": true, ...attributes },
+    h("span", { class: "rt-box", "aria-hidden": "true" }, icon("check", 12)),
+    h("span", { class: "rt-name", title: label }, label),
+    count === undefined ? null : h("span", { class: "rt-count" }, String(count)));
+
+  const filterGroups = (conditions) => h("div", { class: "rt-fm" }, ...FIELDS.map(({ key, label }) => {
+    const opened = expanded.has(key);
+    const chosen = conditions.filters[key];
+    const toggle = () => {
+      if (opened) expanded.delete(key);
+      else expanded.add(key);
+      draw();
+    };
+    return h("section", {},
+      button({ class: "rt-fm-head", "data-key": "fm:" + key, "data-nav": true, "data-field": key, "aria-expanded": String(opened), onclick: toggle },
+        icon("down", 14), h("span", {}, label), h("small", {}, String(requirements.options[key].length)), chosen.length ? h("em", {}, `${chosen.length}件選択`) : null),
+      opened ? h("div", { role: "group", "aria-label": label }, ...countedOptions(requirements, conditions, key).map((option) =>
+        choice("checkbox", chosen.includes(option.key), option.name,
+          { "data-key": `opt:${key}:${option.key}`, "data-field": key, onclick: () => apply(Conditions.toggled(read(), key, option.key)) }, option.count))) : null);
+  }));
+
+  const groupChoices = (conditions) => {
+    const set = (title, items, current, name, next) => h("div", { class: "rt-choices", role: "radiogroup", "aria-label": title }, h("h3", {}, title),
+      ...items.map(({ key, label }) => choice("radio", current === key, label, { "data-key": `${name}:${key}`, onclick: () => regroup(next(read(), key)) })));
+    return [
+      set("第1グループ", GROUPS, conditions.group, "group-by", Conditions.grouped),
+      conditions.group === "none" ? null : set("第2グループ", SUBS.filter(({ key }) => key === "none" || key !== conditions.group), conditions.sub, "sub-by", Conditions.subgrouped),
+    ];
+  };
+
+  const columnChoices = (conditions) => h("div", { class: "rt-choices", role: "group", "aria-label": "表示列" },
+    ...COLUMNS.filter((one) => one.key !== "title").map(({ key }) => {
+      const on = visible.some((one) => one.key === key);
+      return choice("checkbox", on, labelOf(key), { "data-key": "col:" + key, onclick: () => apply(Conditions.displayed(read(), key, !on)) });
+    }));
+
+  const sortChoices = ({ sort }) => [
+    h("div", { class: "rt-choices", role: "radiogroup", "aria-label": "並び順" }, h("h3", {}, "並び順"),
+      choice("radio", !sort, "既定（順位順）", { "data-key": "sortby:default", onclick: () => apply(Conditions.sorted(read(), null)) }),
+      ...SORTS.map(({ key, label }) => choice("radio", sort?.column === key, label,
+        { "data-key": "sortby:" + key, onclick: () => apply(Conditions.sorted(read(), { column: key, direction: sort?.direction || "asc" })) }))),
+    sort ? h("div", { class: "rt-choices", role: "radiogroup", "aria-label": "順序" }, h("h3", {}, "順序"),
+      ...[["asc", "昇順"], ["desc", "降順"]].map(([direction, label]) => choice("radio", sort.direction === direction, label,
+        { "data-key": "dir:" + direction, onclick: () => apply(Conditions.sorted(read(), { column: sort.column, direction })) }))) : null,
+  ];
+
+  const clearFilters = (conditions) => button({ class: "rt-clear", "data-key": "filter-clear", disabled: filterCount(conditions) === 0, onclick: () => apply(Conditions.unfiltered(read())) }, "すべて解除");
+
+  function drawPopup(conditions, signature) {
+    const scrolled = popup.firstElementChild?.scrollTop || 0;
+    const wide = menu && menu !== "panel" ? menu : null;
+    const redrawn = render(popup, wide ? signature : "closed", () => {
+      if (!wide) return [];
+      const label = { filter: "絞り込み", group: "グループ", cols: "表示列" }[wide];
+      const body = wide === "filter" ? [h("div", { class: "rt-popup-head" }, h("h2", {}, "絞り込み"), clearFilters(conditions)), filterGroups(conditions)]
+        : wide === "group" ? groupChoices(conditions) : [columnChoices(conditions)];
+      return [h("div", { class: wide === "filter" ? "rt-popup" : "rt-popup small", role: "dialog", "aria-label": label }, ...body)];
+    });
+    if (!wide || !redrawn) return;
+    const box = popup.firstElementChild;
+    const anchor = buttons.querySelector(`[data-key="menu:${wide}"]`);
+    box.style.left = Math.max(0, Math.min(anchor.offsetLeft, tools.clientWidth - box.offsetWidth)) + "px";
+    box.style.top = anchor.offsetTop + anchor.offsetHeight + 6 + "px";
+    box.scrollTop = scrolled;
+  }
+
+  function drawSheet(conditions, count, signature) {
+    const scrolled = sheet.querySelector(".rt-sheet-body")?.scrollTop || 0;
+    const panel = menu === "panel";
+    const redrawn = render(sheet, panel ? signature : "closed", () => (panel ? [
+      h("div", { class: "rt-popup-head" }, h("h2", {}, "表示条件"), clearFilters(conditions),
+        button({ class: "rt-close", "data-key": "panel-close", "aria-label": "閉じる", title: "閉じる", onclick: () => toggleMenu("panel") }, icon("close"))),
+      h("div", { class: "rt-sheet-body" }, h("h3", { class: "rt-sheet-title" }, "絞り込み"), filterGroups(conditions), ...groupChoices(conditions), ...sortChoices(conditions)),
+      h("div", { class: "rt-sheet-foot" }, button({ class: "button primary", "data-key": "panel-done", onclick: () => toggleMenu("panel") }, `結果を表示（${count}件）`)),
+    ] : []));
+    if (!panel) {
+      if (sheet.open) sheet.close();
+      return;
+    }
+    if (!sheet.open || !sheet.matches(":modal")) {
+      if (sheet.open) sheet.close();
+      sheet.showModal();
+    }
+    if (redrawn) sheet.querySelector(".rt-sheet-body").scrollTop = scrolled;
+  }
+
+  function draw() {
+    const conditions = read();
+    if (menu && narrow.matches !== (menu === "panel")) menu = null;
+    if (search.value !== conditions.query) search.value = conditions.query;
+    const { count, sections } = arrange(requirements, conditions);
+    drawViews(conditions);
+    drawButtons(conditions, sections);
+    drawApplied(conditions, count);
+    drawList(conditions, count, sections);
+    const signature = [content, conditions, menu, [...expanded], visible.map((one) => one.key), count];
+    drawPopup(conditions, signature);
+    drawSheet(conditions, count, signature);
+    if (live.textContent !== `${count}件`) live.textContent = `${count}件`;
+  }
+
+  document.addEventListener("keydown", (event) => {
+    if (event.key !== "/" || !element.isConnected || event.ctrlKey || event.metaKey || event.altKey || event.isComposing) return;
+    if (event.target.closest?.("input, textarea, select, [contenteditable]")) return;
+    event.preventDefault();
+    search.focus();
+  });
+  document.addEventListener("pointerdown", (event) => {
+    if (!menu || menu === "panel" || !element.isConnected || event.target.closest?.('.rt-popup, [data-key^="menu:"]')) return;
+    menu = null;
+    draw();
+  });
+  narrow.addEventListener("change", () => {
+    menu = null;
+    if (element.isConnected) draw();
+  });
+  // 詳細パネルの開閉では main の大きさが変わらないので、一覧の幅を監視する
+  new ResizeObserver(() => {
+    if (element.isConnected && list.clientWidth !== width) requestAnimationFrame(draw);
+  }).observe(list);
+
+  return Object.freeze({
+    element,
+    dismiss() {
+      menu = null;
+    },
+    draw(next, drawer, chooser) {
+      if (next !== content) requirements = readRequirements(next);
+      content = next;
+      shown = drawer;
+      choose = chooser;
+      draw();
+    },
+  });
+}
+"##

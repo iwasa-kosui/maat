@@ -1,0 +1,248 @@
+namespace maat.web
+
+priv const REQUIREMENT_CONDITIONS_JS: str = r##"const NONE = "-";
+
+const collator = new Intl.Collator("ja", { numeric: true });
+
+const TOPMOST = Object.freeze({ key: "self", name: "最上位の目的" });
+
+const STATUSES = Object.freeze([
+  Object.freeze({ key: "open", name: "未決" }),
+  Object.freeze({ key: "none", name: "論点なし" }),
+  Object.freeze({ key: "decided", name: "決定済み" }),
+]);
+
+const statusOf = (row) => (row.questions.state === "settled" ? "decided" : row.questions.state);
+
+const named = ({ id, name }) => ({ key: id, name });
+
+const field = (key, label, definition) => Object.freeze({ key, label, missing: "未登録", ...definition });
+
+export const FIELDS = Object.freeze([
+  field("actor", "アクター", { values: (row) => row.actors.map(named), byCount: true }),
+  field("goal", "目的", {
+    values: ({ id, name, purpose }, purposes) => {
+      if (purpose.kind === "topmost") return [TOPMOST, { key: id, name }];
+      return purpose.kind === "serves" ? [{ key: purpose.id, name: purposes.get(purpose.id) || purpose.id }] : [];
+    },
+    grouping: (row) => (row.purpose.kind === "topmost" ? row.values.goal.filter((value) => value.key === row.id) : row.values.goal),
+    leading: (purposes) => [...purposes.keys(), TOPMOST.key],
+    unset: "上位の目的なし",
+  }),
+  field("status", "状態", { values: (row) => STATUSES.filter((status) => status.key === statusOf(row)), fixed: STATUSES }),
+  field("business", "業務", { values: (row) => row.businesses.map(named) }),
+  field("plan", "計画", { values: (row) => row.epics.map(named), missing: "なし" }),
+  field("from", "要求元", { values: (row) => row.sources.map((source) => ({ key: source.id || source.name, name: source.name })), byCount: true }),
+]);
+
+const fieldOf = (key) => FIELDS.find((one) => one.key === key);
+
+const grouping = (key) => Object.freeze({ key, label: fieldOf(key)?.label || "なし" });
+
+export const GROUPS = Object.freeze(["goal", "actor", "business", "from", "status", "plan", "none"].map(grouping));
+export const SUBS = Object.freeze(["none", "business", "goal", "status"].map(grouping));
+
+const order = (key, label, value) => Object.freeze({ key, label, value });
+
+export const SORTS = Object.freeze([
+  order("rank", "順位", (row) => row.rank),
+  order("title", "要求", (row) => row.name),
+  order("actor", "アクター", (row) => row.actors[0]?.name),
+  order("open", "論点", ({ questions }) => (questions.total ? questions.open * 1000 + questions.total : null)),
+  order("decided", "決定", ({ questions }) => (questions.total ? questions.total - questions.open : null)),
+  order("business", "業務", (row) => row.businesses[0]?.name),
+  order("plan", "計画", (row) => row.epics[0]?.name),
+  order("goal", "目的", (row) => (row.purpose.kind === "unset" ? null : row.values.goal[0].name)),
+  order("from", "要求元", (row) => row.sources[0]?.name),
+  order("due", "期限", (row) => row.due),
+  order("id", "ID", (row) => row.id),
+]);
+
+const DIRECTIONS = Object.freeze(["asc", "desc"]);
+
+const emptyFilters = () => Object.fromEntries(FIELDS.map(({ key }) => [key, Object.freeze([])]));
+
+const conditionsOf = ({ filters, columns, sort, ...rest }) => Object.freeze({
+  query: "",
+  lacksEvidence: false,
+  near: false,
+  group: "goal",
+  sub: "none",
+  ...rest,
+  sort: sort ? Object.freeze({ column: sort.column, direction: sort.direction }) : null,
+  filters: Object.freeze({ ...emptyFilters(), ...filters }),
+  columns: Object.freeze({ ...columns }),
+});
+
+const listing = (key, label, preset) => Object.freeze({ key, label, preset: conditionsOf(preset) });
+const ranked = { column: "rank", direction: "asc" };
+
+export const VIEWS = Object.freeze([
+  listing("all", "すべて", {}),
+  listing("next", "決定待ち", { filters: { status: Object.freeze(["open"]) }, sort: ranked, group: "none" }),
+  listing("noev", "根拠なし", { lacksEvidence: true, sort: ranked, group: "none" }),
+  listing("near", "期限間近", { near: true, sort: { column: "due", direction: "asc" }, group: "none" }),
+  listing("noq", "論点なし", { filters: { status: Object.freeze(["none"]) } }),
+  listing("noactor", "アクター未登録", { filters: { actor: Object.freeze([NONE]) }, group: "none" }),
+]);
+
+const changed = (conditions, patch) => conditionsOf({ ...conditions, ...patch });
+
+const signature = ({ filters, lacksEvidence, near, sort, group, sub }) =>
+  JSON.stringify([FIELDS.map(({ key }) => [...filters[key]].sort()), lacksEvidence, near, sort, group, sub]);
+
+const initial = VIEWS[0].preset;
+
+export const Conditions = Object.freeze({
+  initial,
+  searched: (conditions, query) => changed(conditions, { query }),
+  toggled: (conditions, key, value) => {
+    const chosen = conditions.filters[key];
+    const next = chosen.includes(value) ? chosen.filter((one) => one !== value) : [...chosen, value];
+    return changed(conditions, { filters: { ...conditions.filters, [key]: Object.freeze(next) } });
+  },
+  unfiltered: (conditions) => changed(conditions, { filters: emptyFilters() }),
+  released: (conditions, name) => changed(conditions, { [name]: initial[name] }),
+  sorted: (conditions, sort) => changed(conditions, { sort }),
+  cycled: (conditions, column) => {
+    const { sort } = conditions;
+    if (sort?.column !== column) return changed(conditions, { sort: { column, direction: "asc" } });
+    return changed(conditions, { sort: sort.direction === "asc" ? { column, direction: "desc" } : null });
+  },
+  grouped: (conditions, group) => changed(conditions, { group, sub: group === "none" || group === conditions.sub ? "none" : conditions.sub }),
+  subgrouped: (conditions, sub) => changed(conditions, { sub }),
+  displayed: (conditions, column, on) => changed(conditions, { columns: { ...conditions.columns, [column]: on } }),
+  viewed: (conditions, view) => changed(view.preset, { columns: conditions.columns }),
+  cleared: (conditions) => changed(initial, { columns: conditions.columns }),
+  shows: (conditions, view) => signature(conditions) === signature(view.preset),
+  encode: (conditions) => {
+    const params = new URLSearchParams();
+    if (conditions.query) params.set("q", conditions.query);
+    for (const { key } of FIELDS) for (const value of conditions.filters[key]) params.append(key, value);
+    if (conditions.lacksEvidence) params.set("noev", "1");
+    if (conditions.near) params.set("near", "1");
+    if (conditions.sort) params.set("s", `${conditions.sort.column}.${conditions.sort.direction}`);
+    if (conditions.group !== initial.group) params.set("g", conditions.group);
+    if (conditions.sub !== initial.sub) params.set("sub", conditions.sub);
+    for (const [column, on] of Object.entries(conditions.columns)) params.append("col", on ? column : "-" + column);
+    return params.toString();
+  },
+  decode: (text) => {
+    const params = new URLSearchParams(text);
+    const [column, direction] = (params.get("s") || "").split(".");
+    const known = (table, name, fallback) => (table.some((one) => one.key === params.get(name)) ? params.get(name) : fallback);
+    return conditionsOf({
+      query: params.get("q") || "",
+      filters: Object.fromEntries(FIELDS.map(({ key }) => [key, Object.freeze([...new Set(params.getAll(key))])])),
+      lacksEvidence: params.get("noev") === "1",
+      near: params.get("near") === "1",
+      sort: SORTS.some((one) => one.key === column) && DIRECTIONS.includes(direction) ? { column, direction } : null,
+      group: known(GROUPS, "g", initial.group),
+      sub: known(SUBS, "sub", initial.sub),
+      columns: Object.fromEntries(params.getAll("col").map((name) => (name.startsWith("-") ? [name.slice(1), false] : [name, true]))),
+    });
+  },
+});
+
+export const fold = (text) => text.normalize("NFKC").toLowerCase();
+
+export const terms = (query) => fold(query).split(/\s+/).filter(Boolean);
+
+function optionsOf({ key, fixed, byCount, leading }, rows, purposes) {
+  if (fixed) return fixed;
+  const names = new Map();
+  const counts = new Map();
+  for (const row of rows) {
+    for (const value of row.values[key]) {
+      names.set(value.key, value.name);
+      counts.set(value.key, (counts.get(value.key) || 0) + 1);
+    }
+  }
+  const found = [...names.keys()].filter((one) => one !== NONE);
+  if (byCount) found.sort((a, b) => counts.get(b) - counts.get(a));
+  const ordered = [...new Set([...(leading?.(purposes) || []).filter((one) => names.has(one)), ...found])];
+  if (names.has(NONE)) ordered.push(NONE);
+  return Object.freeze(ordered.map((one) => Object.freeze({ key: one, name: names.get(one) })));
+}
+
+export function readRequirements(table) {
+  const purposes = new Map(table.purposes.map((purpose) => [purpose.id, purpose.name]));
+  const rows = Object.freeze(table.rows.map((row, position) => Object.freeze({
+    ...row,
+    position,
+    status: statusOf(row),
+    values: Object.freeze(Object.fromEntries(FIELDS.map(({ key, values, missing }) => {
+      const found = values(row, purposes);
+      return [key, found.length ? found : [{ key: NONE, name: missing }]];
+    }))),
+    text: fold([row.name, ...row.actors.map((actor) => actor.name), ...row.businesses.map((business) => business.name), ...row.questionTitles, row.id].join("\n")),
+  })));
+  return Object.freeze({ rows, options: Object.freeze(Object.fromEntries(FIELDS.map((one) => [one.key, optionsOf(one, rows, purposes)]))) });
+}
+
+export function matching(requirements, conditions, except) {
+  const sought = terms(conditions.query);
+  return requirements.rows.filter((row) =>
+    sought.every((term) => row.text.includes(term)) &&
+    FIELDS.every(({ key }) => key === except || !conditions.filters[key].length || row.values[key].some((value) => conditions.filters[key].includes(value.key))) &&
+    (!conditions.lacksEvidence || row.lacksEvidence) &&
+    (!conditions.near || row.near));
+}
+
+export function countedOptions(requirements, conditions, key) {
+  const pool = matching(requirements, conditions, key);
+  return requirements.options[key].map((option) =>
+    Object.freeze({ ...option, count: pool.filter((row) => row.values[key].some((value) => value.key === option.key)).length }));
+}
+
+export const countedViews = (requirements) =>
+  VIEWS.map((view) => Object.freeze({ ...view, count: matching(requirements, view.preset).length }));
+
+const standard = (a, b) => (a.rank ?? Infinity) - (b.rank ?? Infinity) || a.position - b.position;
+
+export function sortRows(rows, sort) {
+  if (!sort) return [...rows].sort(standard);
+  const { value } = SORTS.find((one) => one.key === sort.column);
+  return [...rows].sort((a, b) => {
+    const x = value(a);
+    const y = value(b);
+    const noX = x === null || x === undefined;
+    const noY = y === null || y === undefined;
+    if (noX || noY) return noX - noY || standard(a, b);
+    const result = typeof x === "number" ? x - y : collator.compare(x, y);
+    return (sort.direction === "asc" ? result : -result) || standard(a, b);
+  });
+}
+
+export function groupRows(rows, by, requirements) {
+  const { grouping: keyed, missing, unset } = fieldOf(by);
+  const position = requirements.options[by].map((option) => option.key);
+  const found = new Map();
+  for (const row of rows) {
+    for (const { key, name } of keyed ? keyed(row) : row.values[by]) {
+      if (!found.has(key)) found.set(key, { key, name: key === NONE ? unset || missing : name, rows: [] });
+      found.get(key).rows.push(row);
+    }
+  }
+  const groups = [...found.values()].map((group) => Object.freeze({
+    ...group,
+    rows: by === "goal" ? [...group.rows].sort((a, b) => (b.id === group.key) - (a.id === group.key)) : group.rows,
+    open: group.rows.filter((row) => row.status === "open").length,
+  }));
+  return groups.sort((a, b) =>
+    (a.key === NONE) - (b.key === NONE) || b.open - a.open || b.rows.length - a.rows.length || position.indexOf(a.key) - position.indexOf(b.key));
+}
+
+export function arrange(requirements, conditions) {
+  const rows = sortRows(matching(requirements, conditions), conditions.sort);
+  const { group: by, sub } = conditions;
+  if (by === "none") return { count: rows.length, sections: [{ group: null, parts: [{ part: null, rows }] }] };
+  const sections = groupRows(rows, by, requirements).map((group) => {
+    if (sub === "none" || sub === by) return { group, parts: [{ part: null, rows: group.rows }] };
+    const head = by === "goal" ? group.rows.filter((row) => row.id === group.key) : [];
+    const parts = groupRows(group.rows.filter((row) => !head.includes(row)), sub, requirements).map((part) => ({ part, rows: part.rows }));
+    return { group, parts: head.length ? [{ part: null, rows: head }, ...parts] : parts };
+  });
+  return { count: rows.length, sections };
+}
+"##
