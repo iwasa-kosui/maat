@@ -1,0 +1,80 @@
+namespace maat.spec.dsl
+
+priv fn dependent_library() -> str {
+    let text = """
+        requirement r "延長の扱い" {
+        }
+
+        question fee "延滞料を取るか" {
+          requirement r
+          # 料金は予約の扱いの後に決める
+          depends-on scope
+          depends-on period by person at 100
+          depends-on notice by agent at 200
+          depends-on channel by agent "session-1" at 300
+        }
+
+        question scope "予約がある本の延長を認めるか" {
+          requirement r
+        }
+
+        question period "延長の期間をどうするか" {
+          requirement r
+        }
+
+        question notice "延滞をどう通知するか" {
+          requirement r
+        }
+
+        question channel "通知の手段をどうするか" {
+          requirement r
+        }
+        """
+    text.push("\n")
+    text
+}
+
+priv fn asked(raw: str) -> maat.core.QuestionId fails { maat.core.InvalidId } { maat.core.QuestionId.parse(raw)? }
+
+priv fn linked(lines: str) -> str {
+    "requirement r \"要求\" {}\nquestion a \"一\" {\n  requirement r\n$lines\n}\nquestion b \"二\" {\n  requirement r\n  depends-on c\n}\nquestion c \"三\" {\n  requirement r\n}\n"
+}
+
+test "dependencies on later questions are read with each kind of confirmer" {
+    assert stable(dependent_library())? == dependent_library()
+    let model = maat.spec.model(dependent_library())?
+    let found = model.entries()[0].question().dependencies()
+    let session = maat.core.AgentSession.parse("session-1")?
+    assert found.len() == 4
+    assert found[0] == maat.core.Dependency.new(asked("scope")?, .None)
+    assert found[1] == maat.core.Dependency.new(asked("period")?, .Some(maat.core.Attribution.new(.Person, maat.core.Timestamp.from_millis(100))))
+    assert found[2] == maat.core.Dependency.new(asked("notice")?, .Some(maat.core.Attribution.new(.Agent(.None), maat.core.Timestamp.from_millis(200))))
+    assert found[3] == maat.core.Dependency.new(asked("channel")?, .Some(maat.core.Attribution.new(.Agent(.Some(session)), maat.core.Timestamp.from_millis(300))))
+}
+
+test "a dependency that is self, repeated, unknown or circular is refused at its line" {
+    let own = linked("  depends-on a")
+    assert rejection(own)?.violation == .SelfDependency(asked("a")?)
+    assert rejection(own)?.span.line.to_u64() == 4
+    let twice = linked("  depends-on c\n  depends-on c by person at 1")
+    assert rejection(twice)?.violation == .Duplicate(.Dependency(asked("c")?))
+    assert rejection(twice)?.span.line.to_u64() == 5
+    assert maat.dsl.assembler.repeats(maat.dsl.parser.parse(maat.dsl.lexer.Source.from_str(twice))?).len() == 1
+    let missing = linked("  depends-on ghost")
+    assert rejection(missing)?.violation == .Unknown(.Question(asked("ghost")?))
+    assert points_at(rejection(missing)?, missing, "ghost") == 4
+    let circular = "requirement r \"要求\" {}\nquestion a \"一\" {\n  requirement r\n  depends-on b\n}\nquestion b \"二\" {\n  requirement r\n  depends-on c\n}\nquestion c \"三\" {\n  requirement r\n  depends-on a\n}\n"
+    assert rejection(circular)?.violation == .DependencyCycle([asked("c")?, asked("a")?, asked("b")?, asked("c")?])
+    assert rejection(circular)?.span.line.to_u64() == 12
+}
+
+test "a confirmer with an unknown actor, session or time is a syntax error" {
+    for lines in [
+        "  depends-on c by robot at 1",
+        "  depends-on c by agent \"Bad Id\" at 1",
+        "  depends-on c by person at yesterday",
+        "  depends-on c by person",
+    ] {
+        assert (try maat.dsl.parser.parse(maat.dsl.lexer.Source.from_str(linked(lines)))).is_err()
+    }
+}
