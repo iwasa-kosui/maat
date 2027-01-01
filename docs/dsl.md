@@ -100,7 +100,7 @@ requirement reduce-overdue "返却期限の超過を減らしたい" {
 
 `source` の行の `section` と `url` は任意です。利用者は、`section` と `url` を `source` と同じ行にこの順で書きます。`url` は `http://` か `https://` で始めます。
 
-システムは、`from` `description` `goal` `source` の順に行を出力します。`source` の行は、書いた順を保ちます。
+システムは、`from` `description` `goal` `source` の順に行を出力します。`source` の行は、書いた順を保ちます。システムは、文書名と節と URL がすべて同じ `source` の行を2つ書いた要求を拒否します。
 
 利用者は、後で定義する要求も `goal` に指定できます。
 
