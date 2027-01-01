@@ -550,6 +550,93 @@ describe("questions と tasks", () => {
   });
 });
 
+describe("着手できるタスク", () => {
+  const task = (id: string, status: string, priority: string) => ({
+    id,
+    name: `作業 ${id}`,
+    status,
+    assignee: "",
+    start: "",
+    due: "",
+    priority,
+    sprint: "",
+    epic: null,
+  });
+  const listed = [task("t3", "not-started", "low"), task("t1", "in-progress", "highest"), task("t2", "not-started", "")];
+
+  const answer = (tasks: readonly unknown[]) => reply(200, JSON.stringify({ version: 3, tasks }), { "Content-Type": "application/json" });
+  const run = (...args: readonly string[]) => box.run([...args, "--url", server.url]);
+
+  it("応答の順序のまま表示する", async () => {
+    answer(listed);
+    const result = await run("tasks", "demo", "--ready");
+    assert.equal(result.code, 0, result.stderr);
+    assert.equal(
+      result.stdout,
+      [
+        "ID\t状態\t担当者\t開始日\t期限\t優先度\tスプリント\tエピック\t名称",
+        "t3\t未着手\t-\t-\t-\t低\t-\t-\t作業 t3",
+        "t1\t進行中\t-\t-\t-\t最優先\t-\t-\t作業 t1",
+        "t2\t未着手\t-\t-\t-\t-\t-\t-\t作業 t2",
+        "",
+      ].join("\n"),
+    );
+    assert.deepEqual(server.requests.map((seen) => seen.path), ["/p/demo/api/tasks/ready"]);
+  });
+
+  it("JSON は応答の順序と内容を保つ", async () => {
+    answer(listed);
+    const result = await run("tasks", "demo", "--ready", "--json");
+    assert.equal(result.code, 0, result.stderr);
+    assert.deepEqual(JSON.parse(result.stdout), { tasks: listed });
+  });
+
+  it("空の一覧を表示する", async () => {
+    answer([]);
+    assert.equal((await run("tasks", "demo", "--ready")).stdout, "着手できるタスクはありません\n");
+    assert.deepEqual(JSON.parse((await run("tasks", "demo", "--ready", "--json")).stdout), { tasks: [] });
+  });
+
+  it("--ready がなければ計画の API を呼ぶ", async () => {
+    answer([]);
+    assert.equal((await run("tasks", "demo")).stdout, "タスクはありません\n");
+    assert.deepEqual(server.requests.map((seen) => seen.path), ["/p/demo/api/plan"]);
+  });
+
+  for (const [label, type, body, detail] of [
+    ["経路がないサーバー", "application/json", JSON.stringify({ error: "該当する内容がありません", code: "not-found" }), /該当する内容がありません/],
+    ["プロジェクトがない場合", "text/plain; charset=utf-8", "指定されたプロジェクトが見つかりません", /指定されたプロジェクトが見つかりません/],
+  ] as const) {
+    it(`404 は両方の可能性を示す: ${label}`, async () => {
+      reply(404, body, { "Content-Type": type });
+      const result = await run("tasks", "demo", "--ready");
+      assert.equal(result.code, 1);
+      assert.equal(result.stdout, "");
+      assert.match(result.stderr, /HTTP 404/);
+      assert.match(result.stderr, detail);
+      assert.match(result.stderr, /プロジェクトがないか、サーバーが着手できるタスクの表示に対応していない可能性があります/);
+    });
+  }
+
+  it("ほかのコマンドの --ready と値の指定は終了コード 2", async () => {
+    for (const args of [
+      ["login", "--ready"],
+      ["projects", "--ready"],
+      ["projects", "create", "next", "次の企画", "--ready"],
+      ["pull", "demo", "--ready"],
+      ["diff", "--ready"],
+      ["push", "--ready"],
+      ["questions", "demo", "--ready"],
+      ["tasks", "demo", "--ready=yes"],
+    ]) {
+      const result = await run(...args);
+      assert.equal(result.code, 2, args.join(" "));
+      assert.equal(result.stdout, "");
+    }
+    assert.equal(server.requests.length, 0);
+  });
+});
+
 describe("認証", () => {
   const https = "https://maat.invalid";
 

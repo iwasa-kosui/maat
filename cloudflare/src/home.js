@@ -13,7 +13,7 @@ const PAGE = `<!doctype html>
 <meta charset="utf-8">
 <meta name="viewport" content="width=device-width, initial-scale=1">
 <meta name="color-scheme" content="light dark">
-<title>プロジェクトの一覧 - maat</title>
+<title>プロジェクト一覧 - maat</title>
 <link rel="icon" href="data:,">
 <link rel="stylesheet" href="/assets/home.css">
 <script type="module" src="/assets/home.js"></script>
@@ -21,7 +21,7 @@ const PAGE = `<!doctype html>
 <body>
 <header class="top">maat</header>
 <main>
-  <h1>プロジェクトの一覧</h1>
+  <h1>プロジェクト一覧</h1>
   <p class="alert" id="alert" role="alert" hidden></p>
   <section class="tray" aria-label="プロジェクト">
     <p class="sheet empty" id="empty" hidden>プロジェクトはありません</p>
