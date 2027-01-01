@@ -176,3 +176,49 @@ test "only the conversation that is answering can be claimed or cancelled" {
     assert (try busy.require_cancellable(other)).is_err()
     assert busy.finished() == .Idle
 }
+
+priv fn talked(id: maat.core.ConversationId, message: str, at: u64, speaker: maat.app.Speaker, move addressee: maat.workspace.Addressee)
+    needs { maat.app.ConversationStore }
+    fails { maat.app.StoreError, maat.core.BlankText }
+{
+    let said = maat.app.Message.new(maat.app.MessageId.from_str(message), maat.core.Timestamp.from_millis(at), speaker, prose("貸出の相談")?)
+    maat.app.ConversationStore.record(id, said.addressed(move addressee))?
+}
+
+priv fn posed_in(id: maat.core.ConversationId, message: str, move prompt: maat.workspace.Prompt)
+    needs { maat.app.TurnStore }
+    fails { maat.app.StoreError }
+{
+    let reply = maat.app.MessageId.from_str(message)
+    let asked = maat.workspace.Asked { prompt, version: maat.history.Sequence.origin() }
+    maat.app.TurnStore.keep(id, maat.app.TurnRecord.new(reply.clone(), reply.clone(), [], [], .None).with_asked(.Some(asked)))?
+}
+
+priv fn consulted_in(talks: Vec<maat.core.ConversationId>, question: maat.core.QuestionId) -> Option<maat.core.ConversationId>
+    needs { maat.app.ConversationStore, maat.app.TurnStore }
+    fails { maat.app.AppError }
+{
+    let found = maat.workspace.Consultations.none()
+    for id in talks { found = found.noting(id, maat.app.read_talk(id)?.digest.consulted) }
+    found.conversation_of(question)
+}
+
+test "a conversation takes the questions it listed for confirmation and the ones it is answered about later" {
+    provide { Probe.Memory, maat.app.AgentDesk.Live, Stage.Memory } {
+        let listing = main_talk()
+        let other = maat.core.ConversationId.of(maat.core.Slug.parse("second")?)
+        let talks: Vec<maat.core.ConversationId> = [listing.clone(), other.clone()]
+        let review = maat.workspace.Prompt.confirmation(.Definition, prose("確認してください。")?, [question_id()?, fee_id()?], .Design)?
+        talked(listing, "listed", 10, .Agent, maat.workspace.Addressee.unrecorded())?
+        posed_in(listing, "listed", review)?
+        talked(other, "asked", 20, .Agent, maat.workspace.Addressee.unrecorded())?
+        posed_in(other, "asked", maat.workspace.Prompt.new(.Analysis, prose("認めますか")?, [], .None, .Some(question_id()?), .None)?)?
+        assert consulted_in(talks, question_id()?)? == .Some(other.clone())
+        assert consulted_in(talks, fee_id()?)? == .Some(listing.clone())
+
+        let listed = maat.workspace.AskedId.of(maat.core.Slug.parse("listed")?)
+        talked(listing, "answer", 30, .Person, maat.workspace.Addressee.question(listed))?
+        talked(other, "plain", 40, .Person, maat.workspace.Addressee.unrecorded())?
+        assert consulted_in(talks, question_id()?)? == .Some(listing.clone())
+    }
+}
