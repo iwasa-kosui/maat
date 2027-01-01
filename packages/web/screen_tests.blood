@@ -30,6 +30,7 @@ const HTML = "svg";
 const realTimeout = globalThis.setTimeout;
 if (NAME === "missedDone") globalThis.setTimeout = (run, delay) => realTimeout(run, delay === 5000 ? 300 : delay);
 let focused = null;
+let revealed = null;
 
 const textOf = (node) => (typeof node === "string" ? node : node.children.map(textOf).join(""));
 
@@ -133,7 +134,7 @@ class Element {
   querySelector(selector) { return this.querySelectorAll(selector)[0] || null; }
   getBoundingClientRect() { return { top: 0, bottom: 0, left: 0, right: 0, width: 0, height: 0 }; }
   focus() { focused = this; }
-  scrollIntoView() {}
+  scrollIntoView() { revealed = this; }
   scrollBy() {}
   setSelectionRange() {}
   show() { this.open = true; this.modal = false; }
@@ -220,6 +221,7 @@ const server = {
   views: [],
   answers: {},
   decisions: {},
+  details: {},
   held: [],
   holding: false,
   posed: null,
@@ -336,6 +338,12 @@ globalThis.fetch = async (url, options) => {
   if (route === "/api/charter") return respond(200, structuredClone(server.charter));
   if (route === "/api/info/outline") return respond(200, OUTLINE);
   if (route === "/api/info/detail") return respond(200, DETAILS[new URLSearchParams(path.split("?")[1]).get("id")]);
+  if (route === "/api/question/detail") {
+    const found = server.details[new URLSearchParams(path.split("?")[1]).get("id")];
+    const answer = server.answers[route]?.shift();
+    if (answer?.wait) await answer.wait;
+    return found ? respond(200, found) : respond(404, { code: "not-found", error: "該当する内容がありません" });
+  }
   if (route === "/api/decisions") {
     const asked = new URLSearchParams(path.split("?")[1]);
     const view = asked.get("view");
@@ -3151,8 +3159,10 @@ const scenarios = {
     server.decisions = { questions: [decisionGroup("undecided", "未決の論点", listedQuestion("scope", "延長の範囲", "considering"))] };
     await emit("applied");
     await goTo("plan", "questions");
+    server.details = { scope: detailedQuestion("scope", "延長の範囲") };
+    await press("question:scope");
     server.broken = { code: "question-not-found", error: "指定された論点が見つかりません" };
-    $("stage").querySelector('[data-key="question:scope"]').fire("click");
+    byKey("question-screen").fire("click");
     server.broken = null;
     server.holding = true;
     await flush();
@@ -3478,15 +3488,152 @@ const scenarios = {
   },
   async decisionReturn() {
     server.decisions = libraryDecisions();
+    server.details = { "reservation-limit": detailedQuestion("reservation-limit", "予約できる冊数の上限を何冊にするか") };
     await goTo("plan", "decided");
     await filterBy("definition");
     await press("question:reservation-limit");
-    check("a row opens its question", server.loads.at(-1).includes("question=reservation-limit") && !byKey("phase-filter"));
+    await press("question-screen");
+    check("the panel opens the screen of its question", server.loads.at(-1).includes("question=reservation-limit") && !byKey("phase-filter"));
     check("the list stays current on its question", byKey("side:decided").getAttribute("aria-current") === "page" && !byKey("side:questions").getAttribute("aria-current"));
     check("the way back names the list", byKey("back")?.textContent === "決定事項に戻る");
     await press("back");
     check("going back returns to the list", $("title").textContent === "決定事項" && Boolean(byKey("question:reservation-limit")));
     check("going back keeps the phase", byKey("phase-filter").value === "definition" && decisionsAsked().at(-1) === "/api/decisions?view=decided&phase=definition");
+  },
+  async questionPanel() {
+    addChat();
+    server.questions = [{ id: "renewal", title: "予約が入っている本の延長を認めるか", status: "considering", phase: "definition", conversation: "b" }];
+    server.decisions = { questions: [decisionGroup("waiting", "前提待ち", listedQuestion("renewal", "予約が入っている本の延長を認めるか", "considering"))] };
+    server.plan = libraryPlan();
+    server.details = {
+      renewal: {
+        ...detailedQuestion("renewal", "予約が入っている本の延長を認めるか", { premises: [{ id: "hold-wait", title: "次の予約者を待たせる日数に上限を設けるか", status: "considering" }] }),
+        options: [{ id: "allow", label: "1回だけ認める", assessments: ["次の人の受け取りが遅くなる"], adopted: false }],
+        tasks: [{ id: "summarize-first-quarter", title: "公開から3か月の利用状況をまとめる", status: "not-started" }],
+      },
+      "hold-wait": detailedQuestion("hold-wait", "次の予約者を待たせる日数に上限を設けるか"),
+    };
+    await emit("applied");
+    await goTo("plan", "questions");
+    const current = () => byKey("question:renewal").getAttribute("aria-current");
+    const loads = server.loads.length;
+    await press("question:renewal");
+    check("a row opens the detail of its question beside the list", questionDialog().open && panelTitle() === "予約が入っている本の延長を認めるか" && server.loads.length === loads);
+    check("the detail names the status", questionDialog().querySelector(".plan-detail-path").textContent === "論点（検討中）");
+    check("the row of the opened question is marked", current() === "true");
+    check("a question without a decision says so", questionDialog().textContent.includes("未決です"));
+    check("an option shows its assessments", questionDialog().textContent.includes("1回だけ認める次の人の受け取りが遅くなる"));
+    await press("question-link:hold-wait");
+    check("a premise opens in the same panel", panelTitle() === "次の予約者を待たせる日数に上限を設けるか");
+    await press("question-detail-back");
+    check("back returns to the previous question", panelTitle() === "予約が入っている本の延長を認めるか" && !byKey("question-detail-back"));
+    documentListeners.fire("keydown", { key: "Escape" });
+    await flush();
+    check("escape closes the panel and returns to the row", !questionDialog() && current() === null && document.activeElement === byKey("question:renewal"));
+    await press("question:renewal");
+    await press("question-task:summarize-first-quarter");
+    check("the way back from a task names the list of the questions", byKey("back")?.textContent === "論点一覧に戻る");
+    await press("back");
+    await press("question:renewal");
+    await press("question-talk");
+    check("the conversation of the question opens", server.loads.at(-1).includes("conversation=b"));
+  },
+  async questionRevision() {
+    server.decisions = { questions: [decisionGroup("drafted", "決定案", listedQuestion("renewal", "延長の回数を増やすか", "drafted"))] };
+    server.details = {
+      renewal: {
+        ...detailedQuestion("renewal", "延長の回数を増やすか"),
+        status: "drafted",
+        decision: { adopted: "2回にする", reason: "希望に応えるため", accepts: null, deviations: [] },
+        cause: "前提条件「予約の列は短い」が誤りと判明しました",
+        change: "前提条件「延長の希望は少ない」が変更されました",
+        previous: { adopted: "1回にする", reason: "待つ人を優先するため", accepts: "読み終わらない会員がいる", deviations: [{ id: "advised", name: "延長の回数を記録する", reason: "記録の仕組みがまだない" }] },
+        constraints: [{ id: "waived", name: "督促の記録を残す", exempted: "督促は扱わない" }],
+      },
+    };
+    await goTo("plan", "questions");
+    await press("question:renewal");
+    const text = questionDialog().textContent;
+    check("a draft made from a review shows the change, the cause, the draft and then the previous decision", text.includes("決定の内容前提条件「延長の希望は少ない」が変更されました見直しの理由: 前提条件「予約の列は短い」が誤りと判明しました2回にする理由: 希望に応えるため前の決定1回にする理由: 待つ人を優先するため受け入れるデメリット: 読み終わらない会員がいる制約からの逸脱延長の回数を記録する記録の仕組みがまだない"));
+    check("the change is shown as a warning", questionDialog().querySelector(".premise").textContent === "前提条件「延長の希望は少ない」が変更されました");
+    check("an exempted constraint shows the reason", text.includes("督促の記録を残す適用外の理由: 督促は扱わない"));
+  },
+  async questionOrder() {
+    const renewal = "予約が入っている本の延長を認めるか";
+    const wait = { id: "hold-wait", title: "次の予約者を待たせる日数に上限を設けるか", status: "considering" };
+    const candidates = [{ id: "hold-wait", title: wait.title, blocked: false }, { id: "notice", title: "延長の期限を通知するか", blocked: true }];
+    const detail = (order) => detailedQuestion("renewal", renewal, { candidates, ...order });
+    const posted = () => JSON.stringify(server.posts.at(-1));
+    const sent = (route, body) => JSON.stringify({ route, body: { version: 1, question: "renewal", ...body } });
+    server.decisions = { questions: [decisionGroup("undecided", "未決の論点", listedQuestion("renewal", renewal, "considering"))] };
+    server.details = { renewal: detail() };
+    await goTo("plan", "questions");
+    await press("question:renewal");
+    await press("question-pin");
+    const reason = byKey("question-pin-reason");
+    check("the reason is asked for and an empty one cannot be sent", document.activeElement === reason && byKey("question-pin-submit").disabled);
+    reason.value = "窓口の相談が多い";
+    reason.fire("input");
+    server.details = { renewal: detail({ pin: { reason: "窓口の相談が多い" } }) };
+    await press("question-pin-submit");
+    check("the pin is sent with the version and the reason", posted() === sent("/api/question/pin", { reason: "窓口の相談が多い" }));
+    check("the pinned detail shows the reason", questionDialog().textContent.includes("固定の理由窓口の相談が多い") && byKey("question-pin").textContent === "固定を解除" && !byKey("question-pin-reason"));
+    check("the focus returns to the pin button", document.activeElement === byKey("question-pin"));
+    server.details = { renewal: detail() };
+    await press("question-pin");
+    check("the pin is removed", posted() === sent("/api/question/unpin", {}) && byKey("question-pin").textContent === "上位に固定" && !questionDialog().textContent.includes("固定の理由"));
+    await press("premise-add");
+    check("a candidate that closes a cycle cannot be chosen", byKey("premise-pick:notice").disabled && byKey("premise-pick:notice").querySelector(".badge").textContent === "後続の論点");
+    server.details = { renewal: detail({ premises: [wait], candidates: [] }) };
+    await press("premise-pick:hold-wait");
+    check("the premise is added", posted() === sent("/api/question/dependency/add", { on: "hold-wait" }) && Boolean(byKey("question-link:hold-wait")) && !byKey("premise-pick:notice"));
+    check("the remove button names the premise", byKey("premise-remove:hold-wait").getAttribute("aria-label") === `「${wait.title}」を前提の論点から削除`);
+    await press("premise-add");
+    check("no candidate is reported", questionDialog().textContent.includes("追加できる論点はありません"));
+    server.details = { renewal: detail() };
+    await press("premise-remove:hold-wait");
+    check("the premise is removed", posted() === sent("/api/question/dependency/remove", { on: "hold-wait" }) && !byKey("question-link:hold-wait"));
+    check("the focus returns to the add button", document.activeElement === byKey("premise-add"));
+    await press("question-pin");
+    const typed = byKey("question-pin-reason");
+    typed.value = "窓口の相談が多い";
+    typed.fire("input");
+    server.details = { renewal: detail({ premises: [wait], candidates: [] }) };
+    await press("premise-pick:hold-wait");
+    const added = byKey("question-pin-reason")?.value;
+    server.details = { renewal: detail() };
+    await press("premise-remove:hold-wait");
+    check("changing the premises keeps the reason being typed", added === "窓口の相談が多い" && byKey("question-pin-reason")?.value === "窓口の相談が多い");
+    check("the focus stays in the reason being typed", document.activeElement === byKey("question-pin-reason"));
+    const reread = gate();
+    const newer = gate();
+    server.answers["/api/question/detail"] = [{ wait: reread.wait }, { wait: reread.wait }, { wait: newer.wait }];
+    server.details = { renewal: detail({ pin: { reason: "窓口の相談が多い" } }) };
+    await press("question-pin-submit");
+    const locked = () => ["question-pin", "question-pin-submit", "premise-add"].every((key) => byKey(key)?.disabled);
+    check("the buttons stay disabled until the detail is read again", locked());
+    notify("applied");
+    await flush();
+    reread.open();
+    await flush();
+    check("a newer reading is waited for too", locked());
+    newer.open();
+    await flush();
+    check("the buttons are enabled with the new detail", byKey("question-pin").textContent === "固定を解除" && !byKey("question-pin").disabled && !byKey("premise-add").disabled);
+    const notice = () => questionDialog().querySelector('[role="alert"]');
+    $("stage").clientWidth = 600;
+    server.answers["/api/question/unpin"] = [refusedWith(422, "refused", "固定を解除できません")];
+    await press("question-pin");
+    check("a refusal is shown in the panel that covers the screen", notice()?.textContent === "固定を解除できません" && !byKey("question-pin").disabled);
+    check("the refusal is scrolled into view", revealed === notice());
+    $("stage").clientWidth = 1400;
+    await emit("applied");
+    check("beside the list the refusal is shown at the foot only", !notice() && alerted() === "固定を解除できません");
+    $("stage").clientWidth = 600;
+    await emit("applied");
+    server.details = { renewal: detail() };
+    await press("question-pin");
+    check("the next operation removes the refusal", !notice() && byKey("question-pin").textContent === "上位に固定");
   },
   async decisionReload() {
     server.decisions = libraryDecisions();
@@ -4800,6 +4947,12 @@ const libraryDecisions = () => {
     "decided:definition": [decided(null)],
   };
 };
+const detailedQuestion = (id, title, order = {}) => ({
+  id, title, status: "considering", phase: null, decision: null, cause: null, withdrawn: null, change: null, previous: null, requirements: [], constraints: [], evidence: [], assumptions: [], options: [], related: [], tasks: [],
+  order: { premises: [], successors: [], pin: null, pinnable: true, due: null, holding: [], candidates: [], ...order },
+});
+const questionDialog = () => $("stage").querySelector("dialog");
+const panelTitle = () => byKey("question-title")?.textContent;
 const decisionsAsked = () => server.requested.filter((url) => url.startsWith("/api/decisions"));
 const filterBy = async (phase) => {
   byKey("phase-filter").value = phase;
@@ -4942,6 +5095,7 @@ priv fn write_screen(root: str) needs { std.sys.Fs } fails { std.sys.IoError } {
     std.sys.write_text("$root/info-list.js", INFO_LIST_JS)?
     std.sys.write_text("$root/decision-list.js", DECISION_LIST_JS)?
     std.sys.write_text("$root/info-detail.js", INFO_DETAIL_JS)?
+    std.sys.write_text("$root/question-detail.js", QUESTION_DETAIL_JS)?
     std.sys.write_text("$root/trail.js", TRAIL_JS)?
     std.sys.write_text("$root/attention.js", ATTENTION_JS)?
     std.sys.write_text("$root/info-problems.js", INFO_PROBLEMS_JS)?
@@ -5092,7 +5246,7 @@ test "the screen lists the questions and decisions from the sidebar and narrows 
         let root = temp.path()
         defer std.r#test.TempDir.close_quiet(move temp)
         write_screen(root)?
-        for scenario in ["decisionLists", "decisionRanking", "decisionPhase", "decisionEmpty", "decisionReturn", "decisionReload", "decisionFailure"] {
+        for scenario in ["decisionLists", "decisionRanking", "decisionPhase", "decisionEmpty", "decisionReturn", "decisionReload", "decisionFailure", "questionPanel", "questionRevision", "questionOrder"] {
             assert screen_output(root, scenario)? == "$scenario: passed\n"
         }
     }
