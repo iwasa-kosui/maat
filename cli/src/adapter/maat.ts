@@ -11,8 +11,30 @@ const troubleOf = (failure: Failure): Trouble => ({
   detail: failure.message,
 });
 
-const unconnected = (kind: Outcome["kind"]) =>
-  Result.err<Trouble>({ cause: "refused", detail: `maat の ${kind} の操作は未接続です` });
+function fieldsOf(outcome: Outcome): readonly (readonly [string, string])[] {
+  switch (outcome.kind) {
+    case "submit": {
+      const { branch, pullRequest, verification } = outcome;
+      return [["branch", branch], ["pull_request", pullRequest], ["verification", verification]];
+    }
+    case "branch":
+      return [["branch", outcome.branch], ["pull_request", outcome.pullRequest]];
+    case "accept":
+      return [["head", outcome.head], ["checks", outcome.checks]];
+    case "complete":
+      return [["merged", outcome.merged]];
+    case "head-change":
+      return [["head", outcome.head]];
+    case "time-out":
+      return [];
+    case "send-back":
+    case "fail":
+    case "need-person":
+    case "merge-failed":
+    case "conflict":
+      return [["reason", outcome.reason]];
+  }
+}
 
 export function createMaat(api: Api, project: ProjectId): Maat {
   async function settled<T>(call: Promise<Result<Readonly<{ value: T }>, Failure>>): Promise<Result<T, Trouble>> {
@@ -23,32 +45,8 @@ export function createMaat(api: Api, project: ProjectId): Maat {
   const send = (action: Parameters<Api["record"]>[1], body: Readonly<Record<string, string>>) =>
     settled(api.record(project, action, body));
 
-  async function record(task: TaskId, occupancy: OccupancyId, outcome: Outcome) {
-    const held = (fields: readonly (readonly [string, string])[]) =>
-      Object.fromEntries([["task", task], ["occupancy", occupancy], ...fields]);
-    switch (outcome.kind) {
-      case "submit": {
-        const { branch, pullRequest, verification } = outcome;
-        return send("submit", held([["branch", branch], ["pull_request", pullRequest], ["verification", verification]]));
-      }
-      case "accept":
-        return send("accept", held([["head", outcome.head], ["checks", outcome.checks]]));
-      case "complete":
-        return send("complete", held([["merged", outcome.merged]]));
-      case "send-back":
-      case "fail":
-        return send(outcome.kind, held([["reason", outcome.reason]]));
-      // submit がブランチと PR を記録するので、branch を接続するまでは省く
-      case "branch":
-        return Result.ok(undefined);
-      case "time-out":
-      case "merge-failed":
-      case "conflict":
-      case "head-change":
-      case "need-person":
-        return unconnected(outcome.kind);
-    }
-  }
+  const record = (task: TaskId, occupancy: OccupancyId, outcome: Outcome) =>
+    send(outcome.kind, Object.fromEntries([["task", task], ["occupancy", occupancy], ...fieldsOf(outcome)]));
 
   return {
     claim: (session) => settled(api.claim(project, session)),

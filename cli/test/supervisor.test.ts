@@ -147,6 +147,16 @@ describe("監督の一連", () => {
     assert.deepEqual(names(factory.admit("exec-2")), ["claim"]);
   });
 
+  it("ブランチか結果の記録のやり直しは、結果の記録だけを送る", () => {
+    const factory = working();
+    factory.send(done);
+    const change = must(Change.parse({ path: "docs/delivery.md", added: "火曜と金曜" }));
+    factory.send({ kind: "changes-inspected", changes: [change] });
+    factory.send({ kind: "published", pullRequest: text(PULL) });
+    assert.deepEqual(names(factory.send({ kind: "unreachable", command: "record" })), ["record:submit"]);
+    assert.deepEqual(names(factory.send({ kind: "restarted", observation: undefined }, 1)), ["record:submit"]);
+  });
+
   it("検収者は CI を待ち、合格を記録してから merge して完了する", () => {
     const factory = supervising();
     factory.admit("review-1");

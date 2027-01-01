@@ -1,4 +1,4 @@
-import type { Holding, Run, RunList } from "./domain/factory.ts";
+import type { Holding, Intake, Run, RunList } from "./domain/factory.ts";
 import type { ProjectId } from "./domain/project-id.ts";
 import type { Origin } from "./domain/target.ts";
 import { cell, DECISION_STATUS, table, time, word } from "./view.ts";
@@ -23,6 +23,7 @@ const CAUSE: Readonly<Record<string, string>> = {
   "basis-undecided": "根拠の論点が未決",
   "merge-failed": "merge の失敗",
   "checks-missing": "CI の検査がない",
+  "permission-required": "許可されていない操作が必要",
 };
 const NEXT_ACTIONS: Readonly<Record<string, readonly string[]>> = {
   execute: ["submit --branch <ブランチ> --pull-request <URL> --verification <検証の内容>"],
@@ -86,6 +87,10 @@ export function runsText(found: RunList) {
     run.occupancy === undefined ? "-" : time(run.occupancy.expires_at),
   ]);
   return `${halted}${table([["タスク", "名称", "状態", "理由", "回数", "役割", "セッション", "期限"], ...rows])}`;
+}
+
+export function switchedText(intake: Intake) {
+  return intake.halted ? "全体の停止中です。新しい割り当てはありません\n" : "全体の停止を解除しました\n";
 }
 
 export function configuredText() {

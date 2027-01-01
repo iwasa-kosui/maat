@@ -166,6 +166,7 @@ const run = (state: string, expiresAt: number) =>
   ).value;
 
 const STATES = {
+  branch: "running",
   submit: "awaiting-review",
   accept: "merging",
   complete: "done",
@@ -194,7 +195,6 @@ const maat: Maat = {
     return Result.ok(run("running", now() + Span.minutes(10)));
   },
   async record(_task, _occupancy, outcome) {
-    if (outcome.kind === "branch") return Result.ok(undefined);
     note(`record:${outcome.kind}`);
     return Result.ok(run(STATES[outcome.kind], now() + Span.minutes(10)));
   },
@@ -327,7 +327,7 @@ async function working(journal = createJournal(base)) {
 describe("実行の一連", () => {
   it("claim、claude の起動、commit、push、PR の作成、記録を順に実行する", async () => {
     await submitted();
-    assert.deepEqual(without(["extend"]), ["claim", "claude", "gh list", "gh create", "record:submit"]);
+    assert.deepEqual(without(["extend"]), ["claim", "claude", "gh list", "gh create", "record:branch", "record:submit"]);
     assert.equal(git(root, "--git-dir", origin, "show", `${BRANCH}:docs/delivery.md`), "火曜と金曜\n");
     assert.equal(remoteBranches().trim().split("\n").sort().join(","), `${BRANCH},main`);
     const create = ghCalls().find((args) => args[1] === "create");

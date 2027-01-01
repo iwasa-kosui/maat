@@ -103,6 +103,18 @@ async function factory(command: FactoryCommand): Promise<Result<void, Failure>> 
       print(recorded.value, factoryView.writtenText);
       return done;
     }
+    case "control": {
+      const controlled = await api.control(project, operation.action, operation.body);
+      if (!controlled.ok) return controlled;
+      print(controlled.value, factoryView.writtenText);
+      return done;
+    }
+    case "halt": {
+      const switched = await api.halt(project, operation.action);
+      if (!switched.ok) return switched;
+      print(switched.value, factoryView.switchedText);
+      return done;
+    }
     case "configure": {
       const configured = await api.configure(project, operation.change);
       if (!configured.ok) return configured;

@@ -171,6 +171,12 @@ function pending(current: Slot): readonly Command[] {
   }
 }
 
+function redo(current: Slot): readonly Command[] {
+  // branch は submit の後の再送を拒否されるので、やり直しではブランチと PR も含む submit だけを送る
+  if (current.kind === "reporting" && current.outcome.kind === "submit") return [record(current.base, current.outcome)];
+  return pending(current);
+}
+
 const stay = (current: Slot, commands: readonly Command[] = []): Decision => ({ next: current, commands });
 const enter = (next: Slot, before: readonly Command[] = []): Decision => ({
   next,
@@ -369,7 +375,7 @@ function recorded(current: Slot, state: Text): Decision {
 
 function unreachable(current: Slot, command: Command["kind"]): Decision {
   if (command === "extend") return stay(current);
-  if (current.kind !== "publishing") return stay(current, pending(current));
+  if (current.kind !== "publishing") return stay(current, redo(current));
   const failures = (current.failures + 1) as PublishFailures;
   return failures >= PUBLISH_LIMIT
     ? fail(current.base, "push か PR の作成が続けて失敗しました")
@@ -424,7 +430,7 @@ export const Slot = {
       case "restarted": {
         const late = overdue(current, now);
         if (late !== undefined) return late;
-        if (current.kind !== "working") return stay(current, pending(current));
+        if (current.kind !== "working") return stay(current, redo(current));
         const { observation } = event;
         if (observation?.kind === "alive") return stay(current);
         const exit = observation === undefined ? undefined : exitOf(current.base, observation.stream);

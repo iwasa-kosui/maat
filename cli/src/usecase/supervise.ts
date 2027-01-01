@@ -39,8 +39,7 @@ export type Maat = Readonly<{
   claim: (session: SessionId) => Attempt<Holding | undefined>;
   runs: () => Attempt<RunList>;
   extend: (task: TaskId, occupancy: OccupancyId) => Attempt<Run>;
-  // 後に続く記録に含まれる操作は、何もせずに undefined を返す
-  record: (task: TaskId, occupancy: OccupancyId, outcome: Outcome) => Attempt<Run | undefined>;
+  record: (task: TaskId, occupancy: OccupancyId, outcome: Outcome) => Attempt<Run>;
 }>;
 
 export type Git = Readonly<{
@@ -238,8 +237,7 @@ export function createSupervisor(config: FactoryConfig, ports: Ports, signal: Ab
         return merge(command);
       case "record": {
         const recorded = await ports.maat.record(command.task, command.occupancy, command.outcome);
-        if (!recorded.ok) return troubled(command.kind, recorded.error);
-        return recorded.value === undefined ? undefined : { kind: "recorded", state: recorded.value.state };
+        return recorded.ok ? { kind: "recorded", state: recorded.value.state } : troubled(command.kind, recorded.error);
       }
       case "close":
         await ports.claude.sweep(command.slot);
