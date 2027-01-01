@@ -166,7 +166,7 @@ test("解析できなかった版は控えず、解析できるようになっ�
   assert.deepEqual([first, second], ["内容の変更なし", "内容の変更なし"]);
   assert.notEqual(third, "内容の変更なし");
   const noted = () => storage.db.prepare("SELECT name FROM files WHERE name LIKE 'notes/%' ORDER BY name").all().map(({ name }) => name);
-  assert.deepEqual(noted().filter((name) => name.startsWith("notes/change/")), ["notes/change/2/4"]);
+  assert.deepEqual(noted().filter((name) => name.startsWith("notes/change/")), ["notes/change/3/4"]);
   assert.match(noted().join("\n"), /^notes\/[0-9a-f]{16}\/unreadable\/2$/m);
 
   storage.db.prepare("UPDATE lines SET body = ? WHERE id = ?").run(original[1].body, original[1].id);
