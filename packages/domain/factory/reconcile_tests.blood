@@ -163,6 +163,7 @@ test "a task removed from the plan ends its unfinished run and comes back not st
     for world in [running()?, waiting()?, reviewing()?, rerunning] {
         let gone = reconciled(world, removed, minutes(5))?
         assert latest(gone, "extend-api")? is .Ended(_)
+        assert attempts(gone, "extend-api")? == 1
         assert gone.plan == removed
         let returned_plan = reconciled(gone, world.plan, minutes(6))?
         assert progress(returned_plan.plan)? == .NotStarted
@@ -322,5 +323,121 @@ test "a run whose head changed after the acceptance is ended with its task" {
         let gone = reconciled(world, without_extend()?, minutes(6))?
         assert latest(gone, "extend-api")? is .Ended(_)
         assert progress(reconciled(gone, fresh()?.plan, minutes(7))?.plan)? == .NotStarted
+    }
+}
+
+priv fn removed_and_restored(world: World, at: maat.core.Timestamp) -> World fails {
+    maat.dsl.lexer.SyntaxError,
+    maat.dsl.assembler.PlanRejection,
+    maat.plan.PlanViolation,
+} {
+    let gone = reconciled(world, without_extend()?, at)?
+    reconciled(gone, fresh()?.plan, at)?
+}
+
+priv fn submitted_and_removed(world: World, round: u64, under_review: bool) -> World fails {
+    maat.core.BlankText,
+    maat.dsl.lexer.SyntaxError,
+    maat.dsl.assembler.PlanRejection,
+    maat.dsl.assembler.Rejection,
+    maat.factory.InvalidValue,
+    maat.factory.Refusal,
+    maat.plan.InvalidDate,
+    maat.plan.InvalidPlanId,
+    maat.plan.PlanViolation,
+} {
+    let start = round * 10
+    let working = claimed(world, "extend-api", "exec-$round", "executor-$round", minutes(start))?
+    let held = submitted(working, "extend-api", "exec-$round", minutes(start + 1))?
+    if under_review { held = reviewed(held, "extend-api", "review-$round", "reviewer", minutes(start + 2))? }
+    removed_and_restored(held, minutes(start + 3))?
+}
+
+test "a running task removed from the plan is assigned twice again and then waits for a person" {
+    let first = removed_and_restored(running()?, minutes(1))?
+    assert attempts(first, "extend-api")? == 1
+    assert status(first, "extend-api")? == .NotStarted
+    let second = removed_and_restored(claimed(first, "extend-api", "exec-2", "second", minutes(2))?, minutes(3))?
+    assert attempts(second, "extend-api")? == 2
+    assert status(second, "extend-api")? == .NotStarted
+    let third = removed_and_restored(claimed(second, "extend-api", "exec-3", "third", minutes(4))?, minutes(5))?
+    assert cause(third, "extend-api")? == .AttemptLimit
+    assert stage(third)? == .Start
+    assert attempts(third, "extend-api")? == 3
+    assert latest(third, "extend-api")?.history()[0].outcome() == .Removed
+    assert status(third, "extend-api")? == .InProgress
+    assert third.ledger.next_assignment(third.plan.clone(), decisions()?, settings()?, today()?) == .Some(.Start(task("notify")?))
+    let refused = try {
+        let _ = claimed(third, "extend-api", "exec-4", "fourth", minutes(6))?
+        false
+    } catch { maat.factory.Refusal.RunOpen => true, _ => ? }
+    assert refused
+}
+
+test "removing submitted work or work under review is counted up to the same limit" {
+    for under_review in [false, true] {
+        let first = submitted_and_removed(fresh()?, 1, under_review)?
+        assert attempts(first, "extend-api")? == 1
+        assert status(first, "extend-api")? == .NotStarted
+        let second = submitted_and_removed(first, 2, under_review)?
+        assert attempts(second, "extend-api")? == 2
+        assert status(second, "extend-api")? == .NotStarted
+        let third = submitted_and_removed(second, 3, under_review)?
+        assert cause(third, "extend-api")? == .AttemptLimit
+        assert stage(third)? == .Review(submission()?)
+        assert attempts(third, "extend-api")? == 3
+        assert status(third, "extend-api")? == .InProgress
+        let history = latest(third, "extend-api")?.history().to_owned()
+        if under_review {
+            assert history.len() == 2
+            assert history[1].outcome() == .Removed
+        } else {
+            assert history.len() == 1
+        }
+        let refused = try {
+            let _ = claimed(third, "extend-api", "exec-4", "fourth", minutes(40))?
+            false
+        } catch { maat.factory.Refusal.RunOpen => true, _ => ? }
+        assert refused
+    }
+}
+
+test "a run waiting for a rerun is not counted again when its task is removed" {
+    let sent = returned(reviewing()?, "extend-api", "review-1", minutes(3))?
+    let gone = reconciled(sent, without_extend()?, minutes(5))?
+    assert latest(gone, "extend-api")? is .Ended(_)
+    assert attempts(gone, "extend-api")? == 1
+}
+
+test "a removed run that has reached the time limit waits for a person without being counted" {
+    let working = running()?
+    let execution = working.ledger.clone()
+    for at in [9u64, 18, 27, 36, 45, 50] { execution = execution.extend(task("extend-api")?, occupancy("exec-1")?, minutes(at))? }
+    let long_running = World { ledger: execution, plan: working.plan.clone() }
+    let held = reconciled(long_running, without_extend()?, minutes(60))?
+    assert cause(held, "extend-api")? == .TimeLimit
+    assert stage(held)? == .Start
+    assert attempts(held, "extend-api")? == 0
+    assert latest(held, "extend-api")?.history()[0].outcome() == .TimedOut
+    let earlier = reconciled(long_running, without_extend()?, just_before(60))?
+    assert latest(earlier, "extend-api")? is .Ended(_)
+    assert attempts(earlier, "extend-api")? == 1
+
+    let checking = reviewing()?
+    let review = checking.ledger.clone()
+    for at in [11u64, 20, 29, 38, 47, 52] { review = review.extend(task("extend-api")?, occupancy("review-1")?, minutes(at))? }
+    let checked = reconciled(World { ledger: review, plan: checking.plan.clone() }, without_extend()?, minutes(62))?
+    assert cause(checked, "extend-api")? == .TimeLimit
+    assert stage(checked)? == .Review(submission()?)
+    assert attempts(checked, "extend-api")? == 0
+    assert latest(checked, "extend-api")?.history()[1].outcome() == .TimedOut
+}
+
+test "reconciling twice over a plan without the task counts the removal once" {
+    for world in [running()?, waiting()?, reviewing()?] {
+        let gone = reconciled(world, without_extend()?, minutes(5))?
+        let again = reconciled(gone, without_extend()?, minutes(6))?
+        assert attempts(again, "extend-api")? == 1
+        assert again.ledger == gone.ledger
     }
 }
