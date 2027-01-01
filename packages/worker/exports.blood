@@ -23,6 +23,12 @@ priv struct WireRequest {
     claims: str
 }
 
+@derive(std.Json)
+priv struct WireFailure {
+    error: str
+    code: str
+}
+
 priv struct Setting {
     site: maat.web.Site
     agent: Option<maat.litellm.Settings>
@@ -30,6 +36,12 @@ priv struct Setting {
 }
 
 priv const NO_MODEL: str = "対話を利用するには、Worker の変数 MAAT_LITELLM_MODEL と MAAT_LITELLM_URL を指定して、デプロイし直してください"
+
+priv const MALFORMED_VERSION: str = "Maat-Expected-Version には、0 以上の整数を数字だけで指定してください"
+
+priv const STALE_VERSION: str = "他の変更が先に適用されました。最新の内容を確認して、もう一度操作してください"
+
+priv const UNVERIFIED_VERSION: str = "変更履歴の版を確認できないため、取り込んでいません"
 
 priv fn setting_of(bytes: [u8]) -> Setting {
     let wire = WireSetting { project: "maat", identity: .None, model: "", url: "", key: "" }
@@ -81,6 +93,29 @@ priv fn answer_without_body(status: u32) needs { Host } {
     Host.respond(status, std.bytes.of_str("[]"), std.bytes.of_str(""))
 }
 
+priv fn answer_version(version: maat.history.Sequence) needs { Host } {
+    let found: Vec<WireHeader> = [WireHeader { name: "maat-version", value: "${version.to_u64()}" }]
+    let headers = std.json.encode(found)
+    Host.respond(204, std.bytes.of_str(headers), std.bytes.of_str(""))
+}
+
+priv fn answer_failure(status: u32, code: str, message: str) needs { Host } {
+    let found: Vec<WireHeader> = [WireHeader { name: "content-type", value: "application/json; charset=utf-8" }]
+    let headers = std.json.encode(found)
+    let body = std.json.encode(WireFailure { error: message.clone(), code: code.clone() })
+    Host.respond(status, std.bytes.of_str(headers), std.bytes.of_str(body))
+}
+
+priv fn sequence_of(given: [u8]) -> Option<maat.history.Sequence> {
+    if given.is_empty() { return .None }
+    for byte in given {
+        if byte < '0' || byte > '9' { return .None }
+    }
+    let parsed: Option<u64> = try std.num.parse_u64(std.bytes.to_str(given) ?? "")
+    let .Some(number) = parsed else { return .None }
+    .Some(maat.history.Sequence.from_u64(number))
+}
+
 priv fn edge_operation(method: str, target: str) -> maat.core.OperationKind {
     if method == "GET" && target == "/api/events" { return .View }
     if method == "GET" && target == "/api/sources" { return .ExportFiles }
@@ -99,6 +134,36 @@ priv fn admitted(head: [u8]) -> bool {
 @export("maat_admit")
 pub fn maat_admit(head: [u8]) {
     provide { Host } { answer_without_body(if admitted(head) { 204 } else { 403 }) }
+}
+
+@export("maat_version")
+pub fn maat_version() {
+    provide { Host, HostShelf, maat.storage.Cabinet } {
+        let found = try maat.app.recorded_version()
+        match move found {
+            .Ok(version) => answer_version(version),
+            .Err(_) => answer_failure(422, "unverified", UNVERIFIED_VERSION),
+        }
+    }
+}
+
+@export("maat_expect")
+pub fn maat_expect(given: [u8]) {
+    let .Some(expected) = sequence_of(given) else {
+        provide { Host } { answer_failure(400, "malformed", MALFORMED_VERSION) }
+        return
+    }
+    provide { Host, HostShelf, maat.storage.Cabinet } {
+        let checked = try maat.app.expect_version(expected)
+        match move checked {
+            .Ok(_) => answer_without_body(204),
+            .Err(error) => if error is .Conflict { .. } {
+                answer_failure(409, "conflict", STALE_VERSION)
+            } else {
+                answer_failure(422, "unverified", UNVERIFIED_VERSION)
+            },
+        }
+    }
 }
 
 @export("maat_exchange")

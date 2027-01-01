@@ -1,0 +1,165 @@
+import { AccessToken } from "../domain/auth.ts";
+import { Catalog } from "../domain/catalog.ts";
+import { Failure, Message, type FailureCategory } from "../domain/failure.ts";
+import { Json, type Malformed } from "../domain/json.ts";
+import { ServerVersion, type Version } from "../domain/manifest.ts";
+import type { ProjectId } from "../domain/project-id.ts";
+import { HttpStatus, Verdict } from "../domain/response.ts";
+import { Result } from "../domain/result.ts";
+import { NamedText, SourceSet, type SourceFile } from "../domain/sources.ts";
+import type { Origin, Target } from "../domain/target.ts";
+import { DisplayText } from "../domain/text.ts";
+import { sourceFile } from "./digest.ts";
+
+export type Snapshot = Readonly<{ sources: SourceSet; version: ServerVersion }>;
+export type ApiOptions = Readonly<{
+  target: Target;
+  fetch: typeof fetch;
+  token: (origin: Origin) => Promise<Result<AccessToken, Failure>>;
+  timeoutMs: number;
+}>;
+
+type Call = Readonly<{
+  method: "GET" | "POST" | "PUT";
+  path: string;
+  expected: number;
+  headers?: Readonly<Record<string, string>>;
+  body?: string;
+}>;
+
+const UNKNOWN_OUTCOME = {
+  GET: "",
+  POST: "作成されたかどうかは不明です。maatctl projects で確認してください",
+  PUT: "取り込まれたかどうかは不明です。maatctl diff で確認してください",
+};
+
+const failure = (category: FailureCategory, text: string) => Failure.of(category, Message.of(text));
+
+function transportFailure(error: unknown, method: Call["method"], origin: Origin) {
+  const timedOut = error instanceof Error && error.name === "TimeoutError";
+  const cause = error instanceof Error && error.cause instanceof Error ? error.cause : undefined;
+  const code = cause && "code" in cause && /^[A-Z0-9_]+$/.test(String(cause.code)) ? `（${cause.code}）` : "";
+  const what = timedOut ? `${origin} から時間内に応答がありません` : `${origin} との通信に失敗しました${code}`;
+  return failure("failed", method === "GET" ? what : `${what}。${UNKNOWN_OUTCOME[method]}`);
+}
+
+function refused(verdict: Exclude<Verdict, { kind: "accepted" }>, method: Call["method"], origin: Origin) {
+  switch (verdict.kind) {
+    case "login-required":
+      return failure("login-required", `ログインが必要です。maatctl login --url ${origin} を実行してください`);
+    case "forbidden":
+      return failure("failed", `この操作を実行する権限がありません（HTTP 403）。${verdict.detail}`);
+    case "redirected":
+      return failure("failed", `想定外のリダイレクトを受け取りました（HTTP ${verdict.status}）。接続先の URL を確認してください`);
+    case "conflict":
+      return failure("conflict", verdict.detail);
+    case "unreadable":
+      return failure("failed", `サーバーが内容を読み取れませんでした。\n${verdict.detail}`);
+    case "rejected": {
+      const note = verdict.outcome === "unknown" && method !== "GET" ? `\n${UNKNOWN_OUTCOME[method]}` : "";
+      return failure("failed", `サーバーが要求を受け付けませんでした（HTTP ${verdict.status}）。${verdict.detail}${note}`);
+    }
+  }
+}
+
+export function createApi(options: ApiOptions) {
+  const { target, timeoutMs } = options;
+  let issued: Promise<Result<AccessToken, Failure>> | undefined;
+
+  async function call(spec: Call): Promise<Result<Readonly<{ body: string; version: string | null }>, Failure>> {
+    const headers = new Headers(spec.headers);
+    let token: AccessToken | undefined;
+    if (target.kind === "access") {
+      issued ??= options.token(target.origin);
+      const found = await issued;
+      if (!found.ok) return found;
+      token = found.value;
+      headers.set("cf-access-token", token);
+    }
+    if (spec.method !== "GET") {
+      headers.set("Origin", target.origin);
+      headers.set("Content-Type", "application/json");
+    }
+    let response: Response;
+    let body = "";
+    try {
+      response = await options.fetch(`${target.origin}${spec.path}`, {
+        method: spec.method,
+        headers,
+        body: spec.body ?? null,
+        redirect: "manual",
+        signal: AbortSignal.timeout(timeoutMs),
+      });
+      // PUT の成功応答の本文は使わないので、読み取りの失敗を送信の失敗にしない
+      if (spec.method === "PUT" && response.status === spec.expected) await response.body?.cancel().catch(() => {});
+      else body = await response.text();
+    } catch (error) {
+      return Result.err(transportFailure(error, spec.method, target.origin));
+    }
+    const verdict = Verdict.of({
+      target,
+      expected: HttpStatus.of(spec.expected),
+      status: HttpStatus.of(response.status),
+      location: response.headers.get("Location"),
+      contentType: response.headers.get("Content-Type"),
+      body: AccessToken.redact(token, body),
+    });
+    if (verdict.kind !== "accepted") return Result.err(refused(verdict, spec.method, target.origin));
+    return Result.ok({ body, version: response.headers.get("Maat-Version") });
+  }
+
+  const unexpected = (path: string) => Result.err(failure("failed", `サーバーの応答が想定外の形式です（${path}）`));
+
+  async function read<T>(spec: Call, parse: (body: unknown) => Result<T, Malformed>): Promise<Result<T, Failure>> {
+    const reply = await call(spec);
+    if (!reply.ok) return reply;
+    const parsed = parse(reply.value.body);
+    return parsed.ok ? parsed : unexpected(spec.path);
+  }
+
+  return {
+    projects: () => read({ method: "GET", path: "/api/projects", expected: 200 }, Catalog.projects),
+
+    createProject: (id: ProjectId, name: string) =>
+      read({ method: "POST", path: "/api/projects", expected: 201, body: JSON.stringify({ id, name }) }, Catalog.created),
+
+    questions: (project: ProjectId) =>
+      read({ method: "GET", path: `/p/${project}/api/workspace`, expected: 200 }, Catalog.questions),
+
+    question: (project: ProjectId, question: string) =>
+      read(
+        { method: "GET", path: `/p/${project}/api/workspace?question=${encodeURIComponent(question)}`, expected: 200 },
+        Catalog.question,
+      ),
+
+    tasks: (project: ProjectId) => read({ method: "GET", path: `/p/${project}/api/plan`, expected: 200 }, Catalog.tasks),
+
+    async sources(project: ProjectId): Promise<Result<Snapshot, Failure>> {
+      const path = `/p/${project}/api/sources`;
+      const reply = await call({ method: "GET", path, expected: 200 });
+      if (!reply.ok) return reply;
+      const json = Json.parse(reply.value.body);
+      const named = json.ok ? NamedText.parseAll(json.value) : undefined;
+      if (named && !named.ok && named.error.kind === "unknown-name") {
+        return Result.err(failure("failed", `サーバーが未知のファイル名を返しました: ${DisplayText.line(named.error.name)}`));
+      }
+      const version = ServerVersion.fromHeader(reply.value.version);
+      if (!named?.ok || !version.ok) return unexpected(path);
+      const sources = SourceSet.of(named.value.map(({ name, text }) => sourceFile(name, text)));
+      return Result.ok({ sources, version: version.value });
+    },
+
+    async putSources(project: ProjectId, files: readonly SourceFile[], expected: Version): Promise<Result<void, Failure>> {
+      const reply = await call({
+        method: "PUT",
+        path: `/p/${project}/api/sources`,
+        expected: 200,
+        headers: { "Maat-Expected-Version": String(expected) },
+        body: JSON.stringify(Object.fromEntries(files.map((file) => [file.name, file.text]))),
+      });
+      return reply.ok ? Result.ok(undefined) : reply;
+    },
+  };
+}
+
+export type Api = ReturnType<typeof createApi>;
