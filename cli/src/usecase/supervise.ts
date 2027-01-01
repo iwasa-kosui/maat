@@ -183,7 +183,7 @@ export function createSupervisor(config: FactoryConfig, ports: Ports, signal: Ab
       : troubled(command.kind, pull.error);
   }
 
-  async function extend(command: Extract<Command, { kind: "extend" }>): Promise<SlotEvent> {
+  async function extend(command: Extract<Command, { kind: "extend" | "confirm-lease" }>): Promise<SlotEvent> {
     const extended = await ports.maat.extend(command.task, command.occupancy);
     if (!extended.ok) {
       if (extended.error.cause !== "refused") return troubled(command.kind, extended.error);
@@ -220,6 +220,7 @@ export function createSupervisor(config: FactoryConfig, ports: Ports, signal: Ab
         await ports.claude.stop(command.agent);
         return undefined;
       case "extend":
+      case "confirm-lease":
         return extend(command);
       case "inspect-changes": {
         const changes = await ports.git.changes(command.slot);
@@ -269,12 +270,13 @@ export function createSupervisor(config: FactoryConfig, ports: Ports, signal: Ab
       // 続けて送る記録は、最後の応答だけで状態を決める
       if (event.kind === "recorded" && command.kind === "record" && rest[0]?.kind === "record") continue;
       const decided = step(id, event);
-      if (decided.length === 0) continue;
       if (event.kind === "unreachable") {
-        retries.set(id, decided);
-        return;
+        if (decided.length > 0) retries.set(id, decided);
+        // 延長を確認できなければ、後に続く push と merge を実行しない
+        if (decided.length > 0 || command.kind === "confirm-lease") return;
+      } else if (decided.length > 0) {
+        queue = decided;
       }
-      queue = decided;
     }
   }
 
@@ -285,14 +287,16 @@ export function createSupervisor(config: FactoryConfig, ports: Ports, signal: Ab
     busy.set(id, running);
   }
 
-  function turn(id: SlotId) {
+  function turn(id: SlotId, runs: RunList | undefined) {
     const retried = retries.get(id) ?? [];
     retries.delete(id);
     const before = find(id)?.kind;
     const ticked = step(id, { kind: "tick" });
     const moved = find(id)?.kind !== before;
-    const waiting = retried.filter((command) => !ticked.some((found) => found.kind === command.kind));
-    const commands = moved ? ticked : [...ticked, ...waiting];
+    const doubted = moved || runs === undefined ? [] : step(id, { kind: "runs-observed", runs });
+    const fresh = [...doubted, ...ticked.filter((command) => !doubted.some((found) => found.kind === command.kind))];
+    const waiting = retried.filter((command) => !fresh.some((found) => found.kind === command.kind));
+    const commands = moved ? ticked : [...fresh, ...waiting];
     if (commands.length > 0) launch(id, () => drain(id, commands));
   }
 
@@ -329,7 +333,7 @@ export function createSupervisor(config: FactoryConfig, ports: Ports, signal: Ab
       if (signal.aborted) return;
       for (const slot of fleet.slots) {
         const id = Slot.id(slot);
-        if (!busy.has(id)) turn(id);
+        if (!busy.has(id)) turn(id, runs.ok ? runs.value : undefined);
       }
       if (!runs.ok) return;
       fleet = Fleet.halt(fleet, runs.value.halted);
