@@ -1,0 +1,119 @@
+namespace maat.workspace
+
+@derive(Copy, std.Eq, std.Show)
+pub enum Pinning {
+    Offered,
+    Closed,
+}
+
+@derive(std.Eq, std.Show)
+pub struct OrderedQuestion {
+    pub id: maat.core.QuestionId
+    pub title: maat.core.DisplayName
+    pub status: maat.core.DecisionStatus
+}
+
+@derive(std.Eq, std.Show)
+pub struct PremiseCandidate {
+    pub question: OrderedQuestion
+    pub fit: maat.core.DependencyFit
+}
+
+@derive(std.Eq, std.Show)
+pub struct NamedDeadline {
+    pub deadline: Deadline
+    pub name: maat.core.DisplayName
+}
+
+@derive(std.Eq, std.Show)
+pub struct QuestionOrder {
+    pub premises: Vec<OrderedQuestion>
+    pub successors: Vec<OrderedQuestion>
+    pub pin: Option<maat.core.Prose>
+    pub pinning: Pinning
+    pub due: Option<NamedDeadline>
+    pub holding: Vec<DetailTask>
+    pub candidates: Vec<PremiseCandidate>
+}
+
+pub fn Workspace.question_order(workspace: Workspace, id: maat.core.QuestionId) -> QuestionOrder fails { DetailFailure } {
+    let entries = workspace.decisions.entries().to_owned()
+    let .Some(at) = entries.find_index { e => e.question().id() == id } else {
+        fail .Missing(.Question(id.clone()))
+    }
+    let question = entries[at].question().to_owned()
+    let openness = openness_of_entry(entries[at])
+    let premised = [d.on().to_owned() for d in question.dependencies()]
+    let premises: Vec<OrderedQuestion> = []
+    for on in premised {
+        for entry in entries {
+            if entry.question().id() == on { premises.push(ordered_question(entry)) }
+        }
+    }
+    let successors: Vec<OrderedQuestion> = []
+    let candidates: Vec<PremiseCandidate> = []
+    for entry in entries {
+        if openness_of_entry(entry) == .Closed { continue }
+        let other = entry.question().id().to_owned()
+        if entry.question().dependencies().any({ d => d.on() == id }) { successors.push(ordered_question(entry)) }
+        if openness == .Closed || other == id || premised.contains(other) { continue }
+        candidates.push(PremiseCandidate {
+            question: ordered_question(entry),
+            fit: workspace.decisions.dependency_fit(id, other),
+        })
+    }
+    let pin: Option<maat.core.Prose> = .None
+    let due: Option<NamedDeadline> = .None
+    let held: Vec<maat.plan.TaskId> = []
+    for ranked in workspace.ranking().entries() {
+        if ranked.question != id { continue }
+        if ranked.emphasis() == .Pinned && question.pin() is .Some(found) { pin = .Some(found.reason().to_owned()) }
+        if ranked.due is .Some(deadline) { due = named_deadline(workspace.plan, deadline.clone()) }
+        held = ranked.holding.clone()
+    }
+    let holding: Vec<DetailTask> = []
+    for task in held {
+        if workspace.plan.task(task) is .Some(found) {
+            holding.push(DetailTask {
+                id: task.clone(),
+                name: found.content().name.clone(),
+                status: found.status(),
+            })
+        }
+    }
+    let pinning: Pinning = if openness == .Open { .Offered } else { .Closed }
+    QuestionOrder { premises, successors, pin, pinning, due, holding, candidates }
+}
+
+priv fn openness_of_entry(entry: maat.core.Entry) -> Openness {
+    let status = entry.decision().status()
+    if status == .Decided || status == .Withdrawn { .Closed } else { .Open }
+}
+
+priv fn ordered_question(entry: maat.core.Entry) -> OrderedQuestion {
+    OrderedQuestion {
+        id: entry.question().id().to_owned(),
+        title: entry.question().title().to_owned(),
+        status: entry.decision().status(),
+    }
+}
+
+priv fn named_deadline(plan: maat.plan.Plan, move deadline: Deadline) -> Option<NamedDeadline> {
+    let name: Option<maat.core.DisplayName> = .None
+    match deadline.source {
+        .Task(id) => {
+            if plan.task(id) is .Some(found) { name = .Some(found.content().name.clone()) }
+        },
+        .Epic(id) => {
+            if plan.epic(id) is .Some(found) { name = .Some(found.name.clone()) }
+        },
+        .Milestone(id) => {
+            if plan.milestone(id) is .Some(found) { name = .Some(found.name.clone()) }
+        },
+        .Sprint(id) => {
+            if plan.sprint(id) is .Some(found) { name = .Some(found.content().name.clone()) }
+        },
+    }
+    let .Some(found) = name else { return .None }
+    .Some(NamedDeadline { deadline, name: found })
+}

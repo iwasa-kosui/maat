@@ -13,6 +13,7 @@ import { Result } from "./domain/result.ts";
 import type { Target } from "./domain/target.ts";
 import { DisplayText } from "./domain/text.ts";
 import type { FactoryCommand } from "./factory-args.ts";
+import { superviseFactory } from "./factory-supervise.ts";
 import * as factoryView from "./factory-view.ts";
 import { connectionTo, type Locator } from "./usecase/connection.ts";
 import { keep } from "./usecase/keep.ts";
@@ -57,6 +58,7 @@ const jsonText = (value: unknown) => `${DisplayText.json(value)}\n`;
 
 async function factory(command: FactoryCommand): Promise<Result<void, Failure>> {
   const { url, json, project, operation } = command;
+  if (operation.kind === "supervise") return superviseFactory(project, operation.config);
   const connection = connected(url);
   if (!connection.ok) return connection;
   const { target, api } = connection.value;
