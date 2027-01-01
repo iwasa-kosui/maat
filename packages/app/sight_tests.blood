@@ -701,9 +701,75 @@ test "a refusal that ends the turn asks for no more tool calls" {
         let _ = maat.app.apply_change_set(at_version(0), setup()?)?
         let token = maat.app.TurnToken.from_str("t")
         maat.app.HostedTurns.open(token, prose("整理して")?)
-        for _ in 0..3 { assert hosted_call(token, proposed_at(1, rename("利用者")?))?.text.contains("read_model の ids") }
+        for _ in 0..3 {
+            assert hosted_call(token, proposed_at(1, rename("利用者")?))?.text.contains("read_model の ids")
+            assert !hosted_call(token, session_of(reading("scope", 0)?))?.failed
+        }
         let last = hosted_call(token, proposed_at(1, rename("利用者")?))?
         assert last.text.contains("再試行の上限に達したため、ツールを呼ばずに応答を終えてください。")
         assert !last.text.contains("read_model の ids")
+    }
+}
+
+priv fn lending_task(id: str, name: str, description: str) -> maat.plan.TaskContent fails {
+    maat.core.BlankText,
+    maat.plan.InvalidPlanId,
+} {
+    maat.plan.TaskContent { id: task_id(id)?, name: label(name)?, description: .Some(prose(description)?) }
+}
+
+test "the rest of the second item is read with the same ids after the first one reached the reading limit" {
+    provide { Probe.Memory, maat.app.AgentDesk.Live, Stage.Memory, maat.app.HostedTurns.Live } {
+        let added = change([
+            .AddTask(described_task("大きいタスク", std.text.repeat("長", 45_000))?),
+            .AddTask(lending_task("overdue", "延滞の督促", std.text.repeat("督", 15_000))?),
+            .AddTask(lending_task("stocktake", "蔵書の点検", std.text.repeat("点", 10_000))?),
+        ])?
+        let _ = maat.app.apply_change_set(at_version(0), added)?
+        let token = maat.app.TurnToken.from_str("t")
+        maat.app.HostedTurns.open(token, prose("整理して")?)
+        assert read_through(token, "huge")?.len() >= 3
+        let shortened_both = change([
+            .ReplaceTask(lending_task("overdue", "延滞の督促", "短い説明")?),
+            .ReplaceTask(lending_task("stocktake", "蔵書の点検", "短い説明")?),
+        ])?
+        assert hosted_call(token, proposed_at(1, shortened_both))?.failed
+        let .Some(selection) = maat.workspace.Selection.of([maat.core.Slug.parse("overdue")?, maat.core.Slug.parse("stocktake")?])
+            else { assert false; return }
+        let first = hosted_call(token, session_of(.Read(maat.app.ReadQuery { selection: selection.clone(), offset: 0 })))?
+        let parts = first.text.split("\n\n")
+        let next = length_of(first.text.replace("${parts[0]}\n\n", "").split("\n残り ")[0])
+        assert first.text.contains("offset に $next を指定して read_model を呼んでください。ids は同じ指定にします。")
+        let rest = hosted_call(token, session_of(.Read(maat.app.ReadQuery { selection, offset: next })))?
+        assert !rest.failed
+        assert rest.text.contains("点点点")
+        assert !rest.text.contains("督督督")
+        assert !hosted_call(token, proposed_at(1, shortened_both))?.failed
+    }
+}
+
+test "changes refused for reading in one response count as one retry" {
+    provide { Probe.Memory, maat.app.AgentDesk.Live, Stage.Memory } {
+        let _ = maat.app.apply_change_set(at_version(0), setup()?)?
+        let renaming = proposing(rename("利用者")?)
+        Stage.script([
+            [renaming.clone(), renaming.clone(), renaming.clone(), renaming.clone(), .Finished],
+            calling(called("read_model", reading("member", 0)?)),
+            calling(renaming),
+            answering("直しました。"),
+        ])
+        let turn = maat.app.converse(main_talk(), prose("呼び方を直して")?)?
+        assert turn.applied() == [at_version(2)]
+    }
+}
+
+test "claude code counts refusals for reading once until it reads" {
+    provide { Probe.Memory, maat.app.AgentDesk.Live, Stage.Memory, maat.app.HostedTurns.Live } {
+        let _ = maat.app.apply_change_set(at_version(0), setup()?)?
+        let token = maat.app.TurnToken.from_str("t")
+        maat.app.HostedTurns.open(token, prose("整理して")?)
+        for _ in 0..4 { assert hosted_call(token, proposed_at(1, rename("利用者")?))?.text.contains("read_model の ids") }
+        assert !hosted_call(token, session_of(reading("member", 0)?))?.failed
+        assert !hosted_call(token, proposed_at(1, rename("利用者")?))?.failed
     }
 }

@@ -71,10 +71,22 @@ priv struct Sighting {
     trace: Trace
 }
 
+@derive(Copy, std.Eq, std.Show)
+priv enum Progress {
+    Awaited,
+    Completed,
+}
+
+@derive(std.Eq, std.Show)
+priv struct Demand {
+    reference: RecordRef
+    progress: Progress
+}
+
 @derive(std.Eq, std.Show)
 priv enum Scope {
     Unchecked,
-    Tracked { seen: Vec<Sighting>, held: Vec<Sighting>, demanded: Vec<RecordRef> },
+    Tracked { seen: Vec<Sighting>, held: Vec<Sighting>, demanded: Vec<Demand> },
 }
 
 @derive(std.Eq, std.Show)
@@ -148,8 +160,8 @@ pub fn Sight.receive(sight: Sight, excerpt: Excerpt) -> Sight {
     let .Tracked { seen, held, demanded } = sight.scope.clone() else { return sight.clone() }
     let added = glimpses(excerpt)
     let next = combined(seen, added)
-    let left = unfinished(demanded, next, added)
-    Sight { scope: .Tracked { seen: next, held, demanded: left } }
+    let progressed = settled(demanded, next, added)
+    Sight { scope: .Tracked { seen: next, held, demanded: progressed } }
 }
 
 pub fn Sight.hold(sight: Sight, excerpt: Excerpt) -> Sight {
@@ -160,8 +172,8 @@ pub fn Sight.hold(sight: Sight, excerpt: Excerpt) -> Sight {
 pub fn Sight.reveal(sight: Sight) -> Sight {
     let .Tracked { seen, held, demanded } = sight.scope.clone() else { return sight.clone() }
     let next = combined(seen, held)
-    let left = unfinished(demanded, next, held)
-    Sight { scope: .Tracked { seen: next, held: [], demanded: left } }
+    let progressed = settled(demanded, next, held)
+    Sight { scope: .Tracked { seen: next, held: [], demanded: progressed } }
 }
 
 pub fn Sight.permit(
@@ -197,7 +209,8 @@ pub fn Sight.demand(sight: Sight, blind: BlindChange) -> Sight {
     let .Tracked { seen, held, demanded } = sight.scope.clone() else { return sight.clone() }
     let next = demanded.clone()
     for target in blind.targets {
-        if !next.contains(target.record.reference) { next.push(target.record.reference.clone()) }
+        next.retain { d => d.reference != target.record.reference }
+        next.push(Demand { reference: target.record.reference.clone(), progress: .Awaited })
     }
     Sight { scope: .Tracked { seen, held, demanded: next } }
 }
@@ -209,7 +222,7 @@ pub fn Sight.admit(sight: Sight, allowance: ReadAllowance, found: Workspace, sel
     let asked: Vec<Record> = [
         record.clone()
         for record in found.select(selection).records
-        if demanded.contains(record.reference) && reading_of(returned, record) != .Through
+        if demanded.any({ d => d.reference == record.reference && (d.progress == .Awaited || reading_of(returned, record) == .Through) })
     ]
     if !selection.ids.all({ id => asked.any({ r => identified(r.reference, id) }) }) { return .Refused }
     let passages: Vec<Passage> = []
@@ -231,12 +244,13 @@ pub fn Sight.follow(sight: Sight, before: Workspace, after: Workspace) -> Sight 
         next_seen.push(whole(record))
     }
     let next_held = carried(held, old, new, .Pending)
-    let left: Vec<RecordRef> = []
-    for reference in demanded {
-        let .Some(record) = recorded(new, reference) else { continue }
-        if reading_of(next_seen, record) != .Through { left.push(reference.clone()) }
+    let progressed: Vec<Demand> = []
+    for demand in demanded {
+        let .Some(record) = recorded(new, demand.reference) else { continue }
+        let progress: Progress = if reading_of(next_seen, record) == .Through { .Completed } else { demand.progress }
+        progressed.push(Demand { reference: demand.reference.clone(), progress })
     }
-    Sight { scope: .Tracked { seen: next_seen, held: next_held, demanded: left } }
+    Sight { scope: .Tracked { seen: next_seen, held: next_held, demanded: progressed } }
 }
 
 priv fn reading_of(sightings: Vec<Sighting>, record: Record) -> Reading {
@@ -326,7 +340,12 @@ priv fn dependencies(operation: Operation, state: Workspace, next: Workspace) ->
         },
         .AddDependency { question, on } => [unchanged(.Question(question.clone())), unchanged(.Question(on.clone()))],
         .RemoveDependency { question, on } => [through(.Question(question.clone())), unchanged(.Question(on.clone()))],
-        .PinQuestion { question, .. } | .UnpinQuestion { question } => [unchanged(.Question(question.clone()))],
+        .PinQuestion { question, .. } | .UnpinQuestion { question } => {
+            if state.decisions.entries().any({ e => e.question().id() == question && e.question().pin().is_some() }) {
+                return [through(.Question(question.clone()))]
+            }
+            [unchanged(.Question(question.clone()))]
+        },
         .AddGoalTarget { sprint, subject } => [unchanged(.Sprint(sprint.clone())), unchanged(target_reference(subject))],
         .RemoveGoalTarget { sprint, subject } => [through(.Sprint(sprint.clone())), unchanged(target_reference(subject))],
         .VerifyAssumption(assumption) | .FalsifyAssumption(assumption) => [
@@ -371,7 +390,12 @@ priv fn dependencies(operation: Operation, state: Workspace, next: Workspace) ->
             for reference in untargeted_sprints(state, next) { found.push(through(reference.clone())) }
             found
         },
-        .TransitionTask { task, .. } => [unchanged(.Task(task.clone()))],
+        .TransitionTask { task, .. } => {
+            if state.plan.task(task) is .Some(found) && found.status() == .Cancelled {
+                return [through(.Task(task.clone()))]
+            }
+            [unchanged(.Task(task.clone()))]
+        },
         .ReplaceSprint(content) => [through(.Sprint(content.id.clone()))],
         .RemoveSprint(id) => [through(.Sprint(id.clone()))],
         .StartSprint(sprint) => [unchanged(.Sprint(sprint.clone()))],
@@ -476,13 +500,16 @@ priv fn flagged(mut targets: Vec<Unseen>, move found: Unseen) {
     targets.push(found)
 }
 
-priv fn unfinished(demanded: Vec<RecordRef>, seen: Vec<Sighting>, added: Vec<Sighting>) -> Vec<RecordRef> {
-    let left: Vec<RecordRef> = []
-    for reference in demanded {
-        if sighting_of(added, reference) is .Some(sighting) && reading_of(seen, sighting.record) == .Through { continue }
-        left.push(reference.clone())
+priv fn settled(demanded: Vec<Demand>, seen: Vec<Sighting>, added: Vec<Sighting>) -> Vec<Demand> {
+    let next: Vec<Demand> = []
+    for demand in demanded {
+        let progress = demand.progress
+        if sighting_of(added, demand.reference) is .Some(sighting) && reading_of(seen, sighting.record) == .Through {
+            progress = .Completed
+        }
+        next.push(Demand { reference: demand.reference.clone(), progress })
     }
-    left
+    next
 }
 
 priv fn carried(sightings: Vec<Sighting>, old: Vec<Record>, new: Vec<Record>, delivery: Delivery) -> Vec<Sighting> {
