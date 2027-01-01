@@ -11,9 +11,43 @@ pub enum Attention {
     StartsBeforePredecessorDue { task: TaskId, predecessor: TaskId },
     OutsideEpicPeriod { task: TaskId, epic: EpicId },
     EpicNeedsReview { epic: EpicId, question: maat.core.QuestionId },
+    EpicBasisConsidering { epic: EpicId, question: maat.core.QuestionId },
+    EpicBasisWithdrawn { epic: EpicId, question: maat.core.QuestionId },
     EpicWithoutTasks(EpicId),
     DecisionWithoutWork(maat.core.QuestionId),
     ConstraintUnconfirmed { constraint: maat.core.ConstraintId, questions: Vec<maat.core.QuestionId> },
+}
+
+@derive(Copy, std.Eq, std.Show)
+pub struct AttentionTally {
+    pub unsettled_epics: Count
+    pub overdue_tasks: Count
+}
+
+pub fn AttentionTally.of(attentions: Vec<Attention>) -> AttentionTally {
+    let epics: Vec<EpicId> = []
+    let tasks: Vec<TaskId> = []
+    for attention in attentions {
+        match attention {
+            .EpicNeedsReview { epic, .. } | .EpicBasisConsidering { epic, .. } | .EpicBasisWithdrawn { epic, .. } => {
+                if !epics.contains(epic) { epics.push(epic.clone()) }
+            },
+            .Overdue { task, .. } => {
+                if !tasks.contains(task) { tasks.push(task.clone()) }
+            },
+            .BasisNeedsReview { .. }
+            | .BasisConsidering { .. }
+            | .BasisWithdrawn { .. }
+            | .WaitingOnPredecessor { .. }
+            | .DueAfterMilestone { .. }
+            | .StartsBeforePredecessorDue { .. }
+            | .OutsideEpicPeriod { .. }
+            | .EpicWithoutTasks(_)
+            | .DecisionWithoutWork(_)
+            | .ConstraintUnconfirmed { .. } => {},
+        }
+    }
+    AttentionTally { unsettled_epics: Count { value: epics.len() }, overdue_tasks: Count { value: tasks.len() } }
 }
 
 @derive(Copy, std.Eq, std.Show)
@@ -308,9 +342,19 @@ pub fn Plan.attentions(plan: Plan, decisions: maat.core.DecisionModel, today: Da
     let found: Vec<Attention> = []
     for task in plan.tasks() { task_attentions(plan, decisions, task, today, mut found) }
     for epic in plan.epics() {
+        let standing = standing_of(plan.tasks_of_epic(epic.id))
+        let open = standing != .Done && standing != .AllCancelled
         for question in epic.based_on {
-            if status_of(decisions, question) == .Some(.NeedsReview) {
-                found.push(.EpicNeedsReview { epic: epic.id.clone(), question: question.clone() })
+            let .Some(decision) = status_of(decisions, question) else { continue }
+            match decision {
+                .NeedsReview => found.push(.EpicNeedsReview { epic: epic.id.clone(), question: question.clone() }),
+                .Considering | .Drafted => {
+                    if open { found.push(.EpicBasisConsidering { epic: epic.id.clone(), question: question.clone() }) }
+                },
+                .Withdrawn => {
+                    if open { found.push(.EpicBasisWithdrawn { epic: epic.id.clone(), question: question.clone() }) }
+                },
+                .Decided => {},
             }
         }
         let settled = !epic.based_on.is_empty() && epic.based_on.all({ q => status_of(decisions, q) == .Some(.Decided) })
