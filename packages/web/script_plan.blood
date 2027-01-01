@@ -6,7 +6,7 @@ import { Backlog, backlog, backlogPosition, restoreBacklog } from "./backlog.js"
 import { Drafts } from "./detail.js";
 import { createDrawer, Drawer } from "./drawer.js";
 import { HEADINGS } from "./menu.js";
-import { attentionView, Browsing } from "./attention.js";
+import { attentionView, Browsing, concerns, Lookup } from "./attention.js";
 
 const DECISION = { considering: "検討中", drafted: "決定案", decided: "決定済み", "needs-review": "要見直し", withdrawn: "取り下げ" };
 const MOVES = { "not-started": "未着手に戻す", "in-progress": "進行中にする", done: "完了にする", cancelled: "中止する" };
@@ -195,8 +195,9 @@ function epicDetail(epic, plan, ui, actions) {
 }
 
 const ITEMS = Object.freeze({ task: (plan) => plan.tasks, epic: (plan) => plan.epics });
+const RECORD_KINDS = Object.freeze(["element", "requirement", "constraint"]);
 const itemOf = (plan, { kind, id }) => ITEMS[kind]?.(plan).find((found) => found.id === id);
-const presentIn = (plan, ui) => (target) => Boolean(itemOf(plan, target) || attentionView(plan, ui, target));
+const presentIn = (plan, ui) => (target) => Boolean(RECORD_KINDS.includes(target.kind) || itemOf(plan, target) || attentionView(plan, ui, target));
 const screenOf = (view) => (view.kind === "plan" ? view.screen : view.kind);
 const lasting = (drawer) => (ITEMS[drawer.target?.kind] ? drawer : Drawer.closed);
 
@@ -432,6 +433,25 @@ function itemPanel(state, plan, ui, actions, target) {
   };
 }
 
+function recordPanel(ui, actions, target) {
+  const found = RECORD_KINDS.includes(target.kind) && Lookup.of(ui.record, target);
+  if (!found) return null;
+  const { detail, failure } = found;
+  const links = {
+    choose: (next) => actions.followRecord(next, `info-link:${next.kind}:${next.id}`),
+    openQuestion: (id) => actions.selectQuestion(id),
+    openTask: (id) => actions.followTask(id, "info-task:" + id),
+    showImpact: (id) => actions.showImpact(id),
+  };
+  return {
+    label: detail ? detail.typeLabel + "の詳細" : "詳細",
+    signature: [target, detail, failure],
+    content: () => (detail
+      ? { path: h("span", {}, detail.typeLabel), body: [actions.recordBody(detail, links)] }
+      : { path: h("span", {}, "詳細"), body: [h("p", { class: "empty" }, failure)] }),
+  };
+}
+
 function attentionPanel(plan, ui, actions, target) {
   const view = attentionView(plan, ui, target);
   return view && {
@@ -443,7 +463,7 @@ function attentionPanel(plan, ui, actions, target) {
 
 function detailView(state, plan, ui, actions) {
   const { target } = ui.detail;
-  const panel = target && (itemPanel(state, plan, ui, actions, target) || attentionPanel(plan, ui, actions, target));
+  const panel = target && (itemPanel(state, plan, ui, actions, target) || recordPanel(ui, actions, target) || attentionPanel(plan, ui, actions, target));
   if (!panel) return null;
   const { landing } = ui.browsing;
   return {
@@ -481,6 +501,7 @@ function renderBeside(container, state, plan, ui, actions, pane) {
     ui.detail = Drawer.closed;
     ui.browsing = Browsing.initial;
   }
+  actions.refreshRecord();
   ui.view = Spotlight.loaded(ui.view, plan.milestones);
   if (ui.delivery.halted) ui.items = Drafts.halted(ui.items, HALTED);
   const held = pane.position(container);
@@ -534,7 +555,7 @@ function heading(plan, view) {
   return items.find((item) => item.id === view.id)?.name || "";
 }
 
-const backLabel = (from) => (from?.screen === "roadmap" ? "ロードマップに戻る" : from?.screen === "backlog" ? "バックログに戻る" : from?.screen === "epic" ? "エピックに戻る" : from?.screen === "task" ? "タスクの詳細に戻る" : from?.kind === "question" ? "論点に戻る" : from?.kind === "questions" ? HEADINGS[from.list || "questions"] + "に戻る" : "タスク一覧に戻る");
+const backLabel = (from) => (from?.screen === "roadmap" ? "ロードマップに戻る" : from?.screen === "backlog" ? "バックログに戻る" : from?.screen === "epic" ? "エピックに戻る" : from?.screen === "task" ? "タスクの詳細に戻る" : from?.kind === "question" ? "論点に戻る" : from?.kind === "questions" ? HEADINGS[from.list || "questions"] + "に戻る" : from?.kind === "records" ? "変更履歴に戻る" : "タスク一覧に戻る");
 
 const peopleOf = (plan) => [...new Set(plan.tasks.filter((task) => task.disclosure !== "excluded").map((task) => task.assignee).filter(Boolean))];
 
@@ -601,7 +622,7 @@ export function renderPlanHead(title, tabs, plan, ui, actions) {
 
 export function renderPlanNotices(container, toggle, plan, ui, actions) {
   const shown = ui.view.screen === "tasks" ? plan.notices : [];
-  const count = ui.view.screen === "roadmap" ? plan.notices.length : 0;
+  const count = ui.view.screen === "roadmap" ? concerns(plan.notices).length : 0;
   const expanded = Drawer.shows(ui.detail, "notices", "");
   render(toggle, ["notice-list", count, expanded], () => count
     ? [h("button", { type: "button", class: "button", "data-key": "notice-list", "aria-expanded": String(expanded), "aria-controls": actions.drawer.element.id, onclick: actions.toggleNoticeList },
@@ -1158,7 +1179,7 @@ function itemActions({ ui, paint, operate, planned, dismiss, reload, hold }) {
   };
 }
 
-export function planActions({ ui, show, paint, operate, content, latest, planned, announce, dismiss, reload, report }) {
+export function planActions({ ui, show, paint, operate, content, latest, planned, announce, dismiss, reload, report, readRecord, recordBody }) {
   const close = () => {
     ui.menu = ui.cancelling = ui.editing = null;
   };
@@ -1224,6 +1245,26 @@ export function planActions({ ui, show, paint, operate, content, latest, planned
     ui.browsing = Browsing.followed(ui.browsing, ui.detail.target, { focus: pressed, top: drawer.element.scrollTop });
     reveal(target);
   };
+  const followRecord = async (target, pressed) => {
+    const request = Object.freeze({ drawer: ui.detail });
+    const { version } = planned();
+    ui.record = Lookup.asked(ui.record, request);
+    const answer = await readRecord(target);
+    if (ui.record.asked !== request || ui.detail !== request.drawer) return;
+    ui.record = Lookup.kept(ui.record, answer, version);
+    follow(target, pressed);
+  };
+  const refreshRecord = async () => {
+    const { target } = ui.detail;
+    const found = target && Lookup.of(ui.record, target);
+    const { version } = planned();
+    if (!found || found.version === version) return;
+    ui.record = Lookup.kept(ui.record, found, version);
+    const answer = await readRecord(target);
+    if (Lookup.of(ui.record, target).version !== version) return;
+    ui.record = Lookup.kept(ui.record, answer, version);
+    paint();
+  };
   const inspectTask = (id, from) => inspect({ kind: "task", id }, from);
   const inspectEpic = (id, from) => inspect({ kind: "epic", id }, from);
   const periods = periodActions({ ui, paint, operate, planned, announce, dismiss, inspect: inspectEpic, reload, report });
@@ -1239,6 +1280,9 @@ export function planActions({ ui, show, paint, operate, content, latest, planned
     inspectEpicConcerns: (id, from) => inspect({ kind: "epic-concerns", id }, from),
     followTask: (id, pressed) => follow({ kind: "task", id }, pressed),
     followEpic: (id, pressed) => follow({ kind: "epic", id }, pressed),
+    followRecord,
+    refreshRecord,
+    recordBody,
     leaveScreen(next) {
       if (screenOf(next) === screenOf(ui.view)) return;
       ui.detail = lasting(ui.detail);
