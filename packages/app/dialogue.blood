@@ -10,6 +10,11 @@ priv struct Answer {
     failure: Option<str>
 }
 
+priv enum ProposeResult {
+    Told(str),
+    Conflicted(str),
+}
+
 // 受け付けた発言を応答より先に保存し、応答を待つ間も対話に表示する
 pub fn hear(
     id: maat.core.ConversationId,
@@ -262,26 +267,20 @@ priv fn handle(
     utterance: maat.core.Prose,
 ) -> (Turn, str) needs { AgentDesk, ReplyFeed, Backoff, Timekeeper } {
     match request {
-        .Propose { reason, operations } => propose(move turn, reason, operations, utterance),
+        .Propose { reason, operations } => {
+            let (next, result) = propose(move turn, reason, operations, utterance)
+            match result {
+                .Told(text) => (next, text.clone()),
+                .Conflicted(cause) => {
+                    let text = "モデルが更新されたため、この変更は適用していません。最新の内容は冒頭のモデルに反映しています。同じ変更を送り直さず、内容を確認して作り直してください。"
+                    (outdated(move next, cause), text)
+                },
+            }
+        },
         .Show(view) => show(move turn, view),
         .Ask { prompt, reply } => put_question(move turn, prompt, reply),
-        .Read => {
-            let found = try read_model()
-            match move found {
-                .Ok(text) => (turn, text.clone()),
-                .Err(error) => (broken(move turn, error_text(error)), ""),
-            }
-        },
-        .ReadPart(query) => {
-            let found = try patient_sight()
-            match move found {
-                .Ok(sight) => {
-                    let text = model_body(sight.0, query, sight.1, tool_room())
-                    (turn, text)
-                },
-                .Err(error) => (broken(move turn, error_text(error)), ""),
-            }
-        },
+        .Read => read_part(move turn, ReadQuery.all()),
+        .ReadPart(query) => read_part(move turn, query),
         .Unreadable { kind, detail } => {
             let result = "引数を読み取れませんでした。理由: $detail"
             if kind == .ProposeChanges { (rejected(move turn), result) } else { (turn, result) }
@@ -293,40 +292,51 @@ priv fn handle(
     }
 }
 
+priv fn read_part(move turn: Turn, query: ReadQuery) -> (Turn, str) needs { AgentDesk, ReplyFeed, Backoff, Timekeeper } {
+    let found = try patient_sight()
+    match move found {
+        .Ok(sight) => {
+            let text = model_body(sight.0, query, sight.1, tool_room())
+            (turn, text)
+        },
+        .Err(error) => (broken(move turn, error_text(error)), ""),
+    }
+}
+
 priv fn propose(
     move turn: Turn,
     reason: maat.core.Prose,
     operations: Vec<maat.workspace.Operation>,
     utterance: maat.core.Prose,
-) -> (Turn, str) needs { AgentDesk, ReplyFeed, Backoff, Timekeeper } {
+) -> (Turn, ProposeResult) needs { AgentDesk, ReplyFeed, Backoff } {
     let built = try maat.workspace.ChangeSet.new(operations.clone(), reason.clone(), utterance.clone())
     let change = match move built {
         .Ok(change) => change,
-        .Err(refusal) => return (rejected(move turn), change_set_text(refusal)),
+        .Err(refusal) => return (rejected(move turn), .Told(change_set_text(refusal))),
     }
-    if turn.outdated { return (turn, "この変更は適用していません。直前の結果にある最新のモデルをもとに作り直してください。") }
+    if turn.outdated { return (turn, .Told("この変更は適用していません。冒頭のモデルにある最新の内容をもとに作り直してください。")) }
     let applied = try patient_apply(turn.seen, change)
     match move applied {
         .Ok(snapshot) => {
             // 版が進まないのは、内容が変わらず記録しなかった場合だけである
             if snapshot.version() == turn.seen {
                 let text = "モデルの内容は変わらないため、変更を記録していません。版は ${snapshot.version().to_u64()} のままです。"
-                return (keeping(move turn), text)
+                return (keeping(move turn), .Told(text))
             }
             ReplyFeed.publish(.Applied(snapshot.version()))
-            (applying(move turn, snapshot.version()), "変更を適用しました。版は ${snapshot.version().to_u64()} です。")
+            (applying(move turn, snapshot.version()), .Told("変更を適用しました。版は ${snapshot.version().to_u64()} です。"))
         },
         .Err(error) => match error {
             .Rejected(refusal) => {
                 let text = "${refusal_text(refusal)}。変更セット全体を適用していません。直して全ての操作を送り直してください。"
-                (rejected(move turn), text)
+                (rejected(move turn), .Told(text))
             },
             .CommittedButNotWritten { version, .. } => {
                 ReplyFeed.publish(.Applied(version))
-                (broken(applying(move turn, version), error_text(error)), "")
+                (broken(applying(move turn, version), error_text(error)), .Told(""))
             },
-            .Conflict { .. } => refreshed(move turn, error_text(error)),
-            _ => (broken(move turn, error_text(error)), ""),
+            .Conflict { .. } => (turn, .Conflicted(error_text(error))),
+            _ => (broken(move turn, error_text(error)), .Told("")),
         },
     }
 }
