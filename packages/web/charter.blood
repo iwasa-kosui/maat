@@ -1,0 +1,93 @@
+namespace maat.web
+
+@derive(std.Json)
+priv struct WireCharter {
+    version: u64
+    background: str
+    purpose: str
+    in_scope: Vec<str>
+    out_of_scope: Vec<str>
+}
+
+@derive(std.Json)
+priv struct WireCharterEdit {
+    version: u64
+    background: Option<WireRevision>
+    purpose: Option<WireRevision>
+    in_scope: Option<WireListRevision>
+    out_of_scope: Option<WireListRevision>
+    reason: Option<str>
+}
+
+priv fn charter_reply() -> http.Response
+    needs { maat.app.ModelStore, maat.app.HistoryStore, maat.app.Timekeeper, std.sys.Clock }
+    fails { Refusal }
+{
+    let loaded = try current()
+    let snapshot = match move loaded {
+        .Ok(found) => found,
+        .Err(error) => fail app_refusal(error),
+    }
+    let charter = snapshot.workspace().decisions().charter().to_owned()
+    let background = ""
+    if charter.background() is .Some(found) { background = found.text().as_str().to_owned() }
+    let purpose = ""
+    if charter.purpose() is .Some(found) { purpose = found.text().as_str().to_owned() }
+    json_reply(200, std.json.encode(WireCharter {
+        version: snapshot.version().to_u64(),
+        background,
+        purpose,
+        in_scope: [item.text().as_str().to_owned() for item in charter.in_scope()],
+        out_of_scope: [item.text().as_str().to_owned() for item in charter.out_of_scope()],
+    }))
+}
+
+priv fn charter_prose(raw: str) -> Option<maat.core.Prose> {
+    let parsed = try maat.core.Prose.parse(raw)
+    (move parsed).ok()
+}
+
+priv fn background_of(raw: str) -> Option<maat.core.CharterBackground> fails { Refusal } {
+    let .Some(text) = charter_prose(raw) else { return .None }
+    .Some(maat.core.CharterBackground.new(text) catch {
+        violation => fail bad_input(charter_violation_message(violation)),
+    })
+}
+
+priv fn purpose_of(raw: str) -> Option<maat.core.CharterPurpose> fails { Refusal } {
+    let .Some(text) = charter_prose(raw) else { return .None }
+    .Some(maat.core.CharterPurpose.new(text) catch {
+        violation => fail bad_input(charter_violation_message(violation)),
+    })
+}
+
+priv fn scope_of(raw: Vec<str>) -> Vec<maat.core.ScopeItem> fails { Refusal } {
+    let items: Vec<maat.core.ScopeItem> = []
+    for text in raw {
+        let given = prose(text, "スコープと非スコープの項目")?
+        items.push(maat.core.ScopeItem.new(given) catch {
+            violation => fail bad_input(charter_violation_message(violation)),
+        })
+    }
+    items
+}
+
+priv fn charter_command(body: str) -> Command fails { Refusal } {
+    let wire = decode<WireCharterEdit>(body)?
+    let revision = maat.core.CharterRevision {}
+    if wire.background is .Some(found) {
+        revision.background = .Some(maat.core.Revision { seen: background_of(found.seen)?, next: background_of(found.next)? })
+    }
+    if wire.purpose is .Some(found) {
+        revision.purpose = .Some(maat.core.Revision { seen: purpose_of(found.seen)?, next: purpose_of(found.next)? })
+    }
+    if wire.in_scope is .Some(found) {
+        revision.in_scope = .Some(maat.core.Revision { seen: scope_of(found.seen)?, next: scope_of(found.next)? })
+    }
+    if wire.out_of_scope is .Some(found) {
+        revision.out_of_scope = .Some(maat.core.Revision { seen: scope_of(found.seen)?, next: scope_of(found.next)? })
+    }
+    let reason: Option<maat.core.Prose> = .None
+    if wire.reason is .Some(given) { reason = entered_text(given, "変更の理由")? }
+    Command { expected: maat.history.Sequence.from_u64(wire.version), op: .Charter { revision, reason } }
+}

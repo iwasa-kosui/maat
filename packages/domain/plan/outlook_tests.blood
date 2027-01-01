@@ -1,0 +1,95 @@
+namespace maat.spec.plan
+
+priv const SCHEDULED: str = "plan\n\ntheme a \"A\"\n\ntheme b \"B\"\n\nepic e \"E\" {\n  theme a\n}\n\nepic f \"F\" {\n  theme b\n  milestone m\n}\n\nepic g \"G\"\n\nmilestone m \"M\" due 2027-03-31\n\nmilestone n \"N\"\n\nsprint one \"1\" {\n  start 2027-01-04\n  end 2027-01-15\n}\n\ntask both \"both\" {\n  epic e\n  sprint one\n  start 2027-01-06\n  due 2027-01-08\n}\n\ntask start \"start\" {\n  start 2027-02-01\n}\n\ntask due \"due\" {\n  due 2027-02-05\n}\n\ntask filled \"filled\" {\n  epic g\n  sprint one\n}\n\ntask head \"head\" {\n  sprint one\n  start 2027-01-07\n}\n\ntask tail \"tail\" {\n  sprint one\n  due 2027-01-07\n}\n\ntask late \"late\" {\n  sprint one\n  start 2027-02-01\n}\n\ntask early \"early\" {\n  sprint one\n  due 2027-01-01\n}\n\ntask none \"none\" {\n  epic f\n}\n\ntask own \"own\" {\n  milestone m\n}\n"
+
+priv fn span_of(plan: maat.plan.Plan, raw: str) -> maat.plan.Timespan fails { maat.plan.InvalidPlanId, NotFound } {
+    let .Some(found) = plan.task(task(raw)?) else { fail NotFound {} }
+    plan.task_period(found.content().to_owned()).timespan()
+}
+
+test "a task keeps its own dates and takes the missing ends from its sprint" {
+    let plan = load(SCHEDULED)?
+    assert span_of(plan, "both")? == .Firm { from: date("2027-01-06")?, to: date("2027-01-08")? }
+    assert span_of(plan, "start")? == .StartOnly(date("2027-02-01")?)
+    assert span_of(plan, "due")? == .DueOnly(date("2027-02-05")?)
+    assert span_of(plan, "filled")? == .Firm { from: date("2027-01-04")?, to: date("2027-01-15")? }
+    assert span_of(plan, "head")? == .Firm { from: date("2027-01-07")?, to: date("2027-01-15")? }
+    assert span_of(plan, "tail")? == .Firm { from: date("2027-01-04")?, to: date("2027-01-07")? }
+    assert span_of(plan, "late")? == .StartOnly(date("2027-02-01")?)
+    assert span_of(plan, "early")? == .DueOnly(date("2027-01-01")?)
+    assert span_of(plan, "none")? == .Unscheduled
+}
+
+test "the period of an epic is derived from the periods of its tasks" {
+    let plan = load(SCHEDULED)?
+    assert plan.epic_period(epic_named("g")?) ==
+        maat.plan.Period { start: .Firm(date("2027-01-04")?), due: .Firm(date("2027-01-15")?) }
+    assert plan.epic_period(epic_named("f")?).timespan() == .Unscheduled
+    let crossed = load("plan\nepic e \"E\"\ntask a \"A\" {\n  epic e\n  start 2027-05-01\n}\ntask b \"B\" {\n  epic e\n  due 2027-03-01\n}\n")?
+    assert crossed.epic_period(epic_named("e")?).timespan() ==
+        .Tentative { from: date("2027-03-01")?, to: date("2027-05-01")? }
+}
+
+test "done tasks are settled and cancelled tasks are excluded" {
+    let not_started: maat.plan.TaskStatus = .NotStarted
+    let in_progress: maat.plan.TaskStatus = .InProgress
+    let done: maat.plan.TaskStatus = .Done
+    let cancelled: maat.plan.TaskStatus = .Cancelled
+    assert not_started.disclosure() == .Listed
+    assert in_progress.disclosure() == .Listed
+    assert done.disclosure() == .Settled
+    assert cancelled.disclosure() == .Excluded
+}
+
+test "a theme and a milestone each narrow the plan to their own items" {
+    let plan = load(SCHEDULED)?
+    let themed = plan.theme_portion(theme_named("b")?)
+    assert themed.themes == [theme_named("b")?]
+    assert themed.epics == [epic_named("f")?]
+    assert themed.tasks == [task("none")?]
+    assert themed.milestones == [maat.plan.MilestoneId.parse("m")?]
+    let reached = plan.milestone_portion(maat.plan.MilestoneId.parse("m")?)
+    assert reached.themes == [theme_named("b")?]
+    assert reached.epics == [epic_named("f")?]
+    assert reached.tasks == [task("none")?, task("own")?]
+    assert reached.milestones == [maat.plan.MilestoneId.parse("m")?]
+    let empty = plan.milestone_portion(maat.plan.MilestoneId.parse("n")?)
+    assert empty.epics.is_empty() && empty.tasks.is_empty() && empty.themes.is_empty()
+}
+
+test "a period is planned only when both of its own ends are set" {
+    let plan = load(SCHEDULED)?
+    assert provenance_of_task(plan, "both")? == .Planned
+    assert provenance_of_task(plan, "head")? == .Derived
+    assert provenance_of_task(plan, "filled")? == .Derived
+    assert provenance_of_task(plan, "start")? == .Derived
+    let dated = load("plan\nepic e \"E\" {\n  start 2027-02-01\n  due 2027-02-26\n}\nepic f \"F\" {\n  due 2027-02-26\n}\n")?
+    assert provenance_of_epic(dated, "e")? == .Planned
+    assert provenance_of_epic(dated, "f")? == .Derived
+}
+
+test "an epic is exceeded when an open task has a date outside its planned period" {
+    let plan = load(OVERRUN)?
+    assert plan.epic_containment(epic_named("late")?) == .Exceeded
+    assert plan.epic_containment(epic_named("closed")?) == .Within
+    assert plan.epic_containment(epic_named("open")?) == .Within
+}
+
+test "a plan without any date has no period" {
+    let plan = load("plan\nepic e \"E\"\ntask a \"A\" {\n  epic e\n}\ntask b \"B\"\n")?
+    assert plan.epic_period(epic_named("e")?).timespan() == .Unscheduled
+    assert span_of(plan, "a")? == .Unscheduled
+    assert span_of(plan, "b")? == .Unscheduled
+}
+
+priv const OVERRUN: str = "plan\nepic late \"L\" {\n  due 2027-02-26\n}\nepic closed \"C\" {\n  due 2027-02-26\n}\nepic open \"O\"\ntask a \"A\" {\n  epic late\n  due 2027-03-05\n}\ntask b \"B\" done 2027-03-05 {\n  epic closed\n  due 2027-03-05\n}\ntask c \"C\" {\n  epic open\n  due 2027-03-05\n}\n"
+
+priv fn provenance_of_task(plan: maat.plan.Plan, raw: str) -> maat.plan.Provenance fails { maat.plan.InvalidPlanId, NotFound } {
+    let .Some(found) = plan.task(task(raw)?) else { fail NotFound {} }
+    found.content().to_owned().provenance()
+}
+
+priv fn provenance_of_epic(plan: maat.plan.Plan, raw: str) -> maat.plan.Provenance fails { maat.plan.InvalidPlanId, NotFound } {
+    let .Some(found) = plan.epic(epic_named(raw)?) else { fail NotFound {} }
+    found.provenance()
+}
