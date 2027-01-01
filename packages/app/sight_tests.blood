@@ -267,7 +267,7 @@ test "an item first read in the response that adds to it has to be read again" {
         let turn = maat.app.converse(main_talk(), prose("案を直して")?)?
         let exchanges = Stage.requests()[1].rounds[0].exchanges.clone()
         assert exchanges[2].result.contains("読んでいない項目: 論点 scope「延長を認めるか」")
-        assert result_of(Stage.requests()[2], 1).contains("読んだ後に変更された項目: 論点 scope「延長を認めるか」")
+        assert result_of(Stage.requests()[2], 1).contains("読んでいない項目: 論点 scope「延長を認めるか」")
         assert turn.applied() == [at_version(2), at_version(3)]
     }
 }
@@ -483,5 +483,227 @@ test "a change set that cannot be applied returns the error of the application" 
         let turn = maat.app.converse(main_talk(), prose("整理して")?)?
         assert turn.applied().is_empty()
         assert result_of(Stage.requests()[2], 1).contains("直して全ての操作を送り直してください")
+    }
+}
+
+priv fn spend_reading(token: maat.app.TurnToken) needs { maat.app.HostedTurns } fails { NotFound } {
+    for _ in 0..30 { assert !hosted_call(token, session_of(overview()))?.failed }
+}
+
+test "an item asked for by an earlier refusal can still be read after a later refusal" {
+    provide { Probe.Memory, maat.app.AgentDesk.Live, Stage.Memory, maat.app.HostedTurns.Live } {
+        let _ = maat.app.apply_change_set(at_version(0), setup()?)?
+        let token = maat.app.TurnToken.from_str("t")
+        maat.app.HostedTurns.open(token, prose("整理して")?)
+        spend_reading(token)?
+        assert hosted_call(token, proposed_at(1, rename("利用者")?))?.failed
+        assert hosted_call(token, proposed_at(1, replacing_option()?))?.failed
+        assert !hosted_call(token, session_of(reading("member", 0)?))?.failed
+        assert !hosted_call(token, session_of(reading("scope", 0)?))?.failed
+        assert !hosted_call(token, proposed_at(1, rename("利用者")?))?.failed
+        assert !hosted_call(token, proposed_at(2, replacing_option()?))?.failed
+    }
+}
+
+test "an item read to the end after the reading limit is not returned again" {
+    provide { Probe.Memory, maat.app.AgentDesk.Live, Stage.Memory, maat.app.HostedTurns.Live } {
+        let _ = maat.app.apply_change_set(at_version(0), setup()?)?
+        let token = maat.app.TurnToken.from_str("t")
+        maat.app.HostedTurns.open(token, prose("整理して")?)
+        spend_reading(token)?
+        assert hosted_call(token, proposed_at(1, rename("利用者")?))?.failed
+        assert !hosted_call(token, session_of(reading("member", 0)?))?.failed
+        assert hosted_call(token, session_of(reading("member", 0)?))?.text == READ_REFUSED
+        assert hosted_call(token, session_of(reading("member", 0)?))?.text == READ_REFUSED
+    }
+}
+
+test "claude code can give up a change refused for reading and ask" {
+    provide { Probe.Memory, maat.app.AgentDesk.Live, Stage.Memory, maat.app.HostedTurns.Live } {
+        let _ = maat.app.apply_change_set(at_version(0), setup()?)?
+        let token = maat.app.TurnToken.from_str("t")
+        maat.app.HostedTurns.open(token, prose("整理して")?)
+        assert hosted_call(token, proposed_at(1, rename("利用者")?))?.text.contains(UNREAD_MEMBER)
+        assert !hosted_call(token, valid_ask())?.failed
+        assert maat.app.HostedTurns.answered()
+    }
+}
+
+test "the dialogue can ask in the response whose change was refused for reading" {
+    provide { Probe.Memory, maat.app.AgentDesk.Live, Stage.Memory } {
+        let _ = maat.app.apply_change_set(at_version(0), setup()?)?
+        Stage.script([[proposing(rename("利用者")?), asking(accepted_prompt()?)?, .Finished]])
+        let turn = maat.app.converse(main_talk(), prose("呼び方を直して")?)?
+        assert turn.applied().is_empty()
+        assert turn.asked().is_some()
+        assert Stage.requests().len() == 1
+    }
+}
+
+test "an item changed after it was read stays refused while only its first page is read again" {
+    provide { Probe.Memory, maat.app.AgentDesk.Live, Stage.Memory, maat.app.HostedTurns.Live } {
+        add_huge()?
+        let token = maat.app.TurnToken.from_str("t")
+        maat.app.HostedTurns.open(token, prose("整理して")?)
+        assert read_through(token, "huge")?.len() >= 2
+        let rewritten: maat.workspace.Operation = .ReplaceTask(described_task("大きいタスク", std.text.repeat("新", 30_000))?)
+        let _ = maat.app.apply_change_set(at_version(1), change([rewritten])?)?
+        assert !hosted_call(token, session_of(reading("huge", 0)?))?.failed
+        let started: maat.workspace.Operation = .TransitionTask { task: task_id("huge")?, to: .InProgress }
+        let refused = hosted_call(token, proposed_at(2, change([started])?))?
+        assert refused.failed
+        assert refused.text.contains("読んだ後に変更された項目: タスク huge")
+    }
+}
+
+priv const RESEND_WITHOUT_READING: str = "member の内容は、この応答の読み取りの結果に含まれます。読み直さずに、結果を確認してから次の応答で全ての操作を送り直してください。"
+
+priv fn add_huge_to_setup() needs { maat.app.ModelStore, maat.app.HistoryStore, maat.app.Timekeeper } fails {
+    maat.app.AppError,
+    maat.core.InvalidId,
+    maat.core.BlankText,
+    maat.core.Violation,
+    maat.plan.InvalidPlanId,
+    maat.workspace.ChangeSetRefusal,
+} {
+    let _ = maat.app.apply_change_set(at_version(0), setup()?)?
+    let added: maat.workspace.Operation = .AddTask(described_task("大きいタスク", std.text.repeat("頁", 45_000))?)
+    let _ = maat.app.apply_change_set(at_version(1), change([added])?)?
+}
+
+priv fn shortened() -> maat.workspace.Operation fails { maat.core.BlankText, maat.plan.InvalidPlanId } {
+    .ReplaceTask(described_task("大きいタスク", "短い説明")?)
+}
+
+priv fn long_characters(text: str) -> u64 { text.split("頁").len() - 1 }
+
+test "claude code reads what a refusal asks for, resends the change and asks" {
+    provide { Probe.Memory, maat.app.AgentDesk.Live, Stage.Memory, maat.app.HostedTurns.Live } {
+        let _ = maat.app.apply_change_set(at_version(0), setup()?)?
+        let token = maat.app.TurnToken.from_str("t")
+        maat.app.HostedTurns.open(token, prose("整理して")?)
+        let refused = hosted_call(token, proposed_at(1, rename("利用者")?))?
+        assert refused.failed
+        assert refused.text.contains(UNREAD_MEMBER)
+        assert !hosted_call(token, session_of(reading("member", 0)?))?.failed
+        assert !hosted_call(token, proposed_at(1, rename("利用者")?))?.failed
+        assert !hosted_call(token, valid_ask())?.failed
+        assert Probe.records().len() == 2
+    }
+}
+
+test "the dialogue reads what a refusal asks for, resends the change and asks" {
+    provide { Probe.Memory, maat.app.AgentDesk.Live, Stage.Memory } {
+        let _ = maat.app.apply_change_set(at_version(0), setup()?)?
+        Stage.script([
+            calling(proposing(rename("利用者")?)),
+            calling(called("read_model", reading("member", 0)?)),
+            calling(proposing(rename("利用者")?)),
+            calling(asking(accepted_prompt()?)?),
+        ])
+        let turn = maat.app.converse(main_talk(), prose("呼び方を直して")?)?
+        assert result_of(Stage.requests()[1], 0).contains(UNREAD_MEMBER)
+        assert turn.applied() == [at_version(2)]
+        assert turn.asked().is_some()
+        assert Stage.requests().len() == 4
+    }
+}
+
+test "a failure other than reading still stops the question after a refusal for reading" {
+    provide { Probe.Memory, maat.app.AgentDesk.Live, Stage.Memory, maat.app.HostedTurns.Live } {
+        let _ = maat.app.apply_change_set(at_version(0), setup()?)?
+        let token = maat.app.TurnToken.from_str("t")
+        maat.app.HostedTurns.open(token, prose("整理して")?)
+        let absent: maat.workspace.Operation = .RemoveElement(maat.core.ElementRef.parse("nobody")?)
+        assert hosted_call(token, proposed_at(1, change([absent])?))?.failed
+        assert hosted_call(token, proposed_at(1, rename("利用者")?))?.failed
+        let held = hosted_call(token, valid_ask())?
+        assert held.failed
+        assert held.text.contains("変更を直してから ask を呼び直してください")
+    }
+}
+
+test "a refusal of two items is followed to the end after the reading limit" {
+    provide { Probe.Memory, maat.app.AgentDesk.Live, Stage.Memory, maat.app.HostedTurns.Live } {
+        add_huge_to_setup()?
+        let token = maat.app.TurnToken.from_str("t")
+        maat.app.HostedTurns.open(token, prose("整理して")?)
+        spend_reading(token)?
+        let retitled: maat.workspace.Operation =
+            .ReviseQuestion { question: question_id()?, title: label("延長をどうするか")?, requirement: requirement_id()? }
+        let both = change([retitled, shortened()?])?
+        assert hosted_call(token, proposed_at(2, both))?.failed
+        let .Some(selection) = maat.workspace.Selection.of([maat.core.Slug.parse("scope")?, maat.core.Slug.parse("huge")?])
+            else { assert false; return }
+        let first = hosted_call(token, session_of(.Read(maat.app.ReadQuery { selection, offset: 0 })))?
+        assert !first.failed
+        assert first.text.contains("question scope")
+        assert first.text.contains("続きを読むには、ids に huge だけを指定して read_model を呼んでください。")
+        let received = long_characters(first.text)
+        let last = first.text
+        for _ in 0..4 {
+            if !last.contains("続きを読むには") { break }
+            let next = hosted_call(token, session_of(reading("huge", 0)?))?
+            assert !next.failed
+            assert !next.text.contains("question scope")
+            received += long_characters(next.text)
+            last = next.text
+        }
+        assert received == 45_000
+        assert hosted_call(token, session_of(reading("huge", 0)?))?.text == READ_REFUSED
+        assert !hosted_call(token, proposed_at(2, both))?.failed
+    }
+}
+
+test "the dialogue reads the following pages of an asked item in one response" {
+    provide { Probe.Memory, maat.app.AgentDesk.Live, Stage.Memory } {
+        add_huge_to_setup()?
+        let script: Vec<Vec<maat.app.AgentEvent>> = []
+        for _ in 0..8 { script.push(calling(called("find_model", overview()))) }
+        script.push(calling(proposing(change([shortened()?])?)))
+        let reads: Vec<maat.app.AgentEvent> = []
+        for _ in 0..5 { reads.push(called("read_model", reading("huge", 0)?)) }
+        reads.push(.Finished)
+        script.push(reads)
+        script.push(calling(proposing(change([shortened()?])?)))
+        script.push(answering("直しました。"))
+        Stage.script(script)
+        let turn = maat.app.converse(main_talk(), prose("短くして")?)?
+        let exchanges = Stage.requests()[10].rounds[9].exchanges.clone()
+        let received = 0
+        for i in 0..4 { received += long_characters(exchanges[i].result) }
+        assert received == 45_000
+        assert exchanges[4].result == READ_REFUSED
+        assert turn.applied() == [at_version(3)]
+    }
+}
+
+test "the dialogue is not told to read again what this response already returned" {
+    provide { Probe.Memory, maat.app.AgentDesk.Live, Stage.Memory } {
+        let _ = maat.app.apply_change_set(at_version(0), setup()?)?
+        let script: Vec<Vec<maat.app.AgentEvent>> = []
+        for _ in 0..8 { script.push(calling(called("find_model", overview()))) }
+        script.push(calling(proposing(rename("利用者")?)))
+        script.push([called("read_model", reading("member", 0)?), proposing(rename("利用者")?), .Finished])
+        script.push(calling(proposing(rename("利用者")?)))
+        script.push(answering("直しました。"))
+        Stage.script(script)
+        let turn = maat.app.converse(main_talk(), prose("呼び方を直して")?)?
+        let told = Stage.requests()[10].rounds[9].exchanges[1].result.clone()
+        assert told.contains(RESEND_WITHOUT_READING)
+        assert !told.contains("read_model の ids")
+        assert turn.applied() == [at_version(2)]
+    }
+}
+
+test "a refusal that ends the turn asks for no more tool calls" {
+    provide { Probe.Memory, maat.app.AgentDesk.Live, Stage.Memory, maat.app.HostedTurns.Live } {
+        let _ = maat.app.apply_change_set(at_version(0), setup()?)?
+        let token = maat.app.TurnToken.from_str("t")
+        maat.app.HostedTurns.open(token, prose("整理して")?)
+        for _ in 0..3 { assert hosted_call(token, proposed_at(1, rename("利用者")?))?.text.contains("read_model の ids") }
+        let last = hosted_call(token, proposed_at(1, rename("利用者")?))?
+        assert last.text.contains("再試行の上限に達したため、ツールを呼ばずに応答を終えてください。")
+        assert !last.text.contains("read_model の ids")
     }
 }

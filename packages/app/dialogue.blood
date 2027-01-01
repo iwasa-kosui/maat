@@ -148,7 +148,7 @@ priv fn advance(
     }
     let exchanges: Vec<ToolExchange> = []
     let question: Option<ToolCall> = .None
-    let declined = next.declined
+    next = responding(move next)
     for call in answer.calls {
         if next.closed { break }
         // 同じ応答の変更をすべて適用してから論点を示す
@@ -172,7 +172,7 @@ priv fn advance(
         exchanges.push(ToolExchange { call: call.clone(), result })
     }
     if question is .Some(call) && !next.closed {
-        if next.declined != declined {
+        if next.repair.within_response() == .Blocked {
             exchanges.push(ToolExchange { call: call.clone(), result: UNREPAIRED.clone() })
         } else {
             let (after, result) = handle(move next, call.request, utterance)
@@ -266,6 +266,13 @@ priv fn rejected(move turn: Turn) -> Turn needs { ReplyFeed } {
     next
 }
 
+priv fn withheld(move turn: Turn) -> Turn needs { ReplyFeed } {
+    let before = turn.text.len()
+    let next = withholding(move turn)
+    publish_since(next, before)
+    next
+}
+
 priv fn publish_since(turn: Turn, before: u64) needs { ReplyFeed } {
     if turn.text.len() <= before { return }
     let added: view str = turn.text[before..]
@@ -320,7 +327,10 @@ priv fn allowance_for(turn: Turn, request: ToolRequest) -> maat.workspace.ReadAl
     let .Read(query) = request else { return budgeted }
     let found = try patient_look()
     match move found {
-        .Ok(snapshot) => turn.sight.allowance(budgeted, snapshot.workspace().to_owned(), query.selection),
+        .Ok(snapshot) => {
+            let admission = turn.sight.admit(budgeted, snapshot.workspace().to_owned(), query.selection)
+            if admission is .Refused { budgeted } else { .Open }
+        },
         .Err(_) => budgeted,
     }
 }
@@ -329,8 +339,11 @@ priv fn read_part(move turn: Turn, query: ReadQuery) -> (Turn, str) needs { Agen
     let found = try patient_sight()
     match move found {
         .Ok(sight) => {
-            let reading = read_body(sight.0, query, tool_room())
-            (holding(move turn, reading.excerpt), reading.text.clone())
+            let admission = turn.sight.admit(turn.budget.read_allowance(), sight.0.workspace().to_owned(), query.selection)
+            match read_body(sight.0, query, admission, tool_room()) {
+                .Some(reading) => (holding(move turn, reading.excerpt), reading.text.clone()),
+                .None => (turn, READ_EXHAUSTED.clone()),
+            }
         },
         .Err(error) => (broken(move turn, error_text(error)), ""),
     }
@@ -354,10 +367,11 @@ priv fn propose(
         .Err(error) => return (broken(move turn, error_text(error)), .Told("")),
     }
     if before.version() == turn.seen {
-        let permitted = try turn.sight.permit(before.workspace().to_owned(), operations)
+        let permitted = try turn.sight.permit(before.workspace().to_owned(), change)
         if permitted.err() is .Some(blind) {
-            let text = blind_change_text(blind)
-            return (rejected(demanding(move turn, blind)), .Told(text))
+            let next = withheld(demanding(move turn, blind))
+            let text = blind_change_text(blind, next.closed)
+            return (next, .Told(text))
         }
     }
     let applied = try patient_apply(turn.seen, change)

@@ -280,12 +280,9 @@ priv fn run_tool(
         .Read(query) => read_tool(move turn, query),
         .Propose { reason, operations } => {
             let .Some(version) = invocation.version else {
-                return (proposal_refused(move turn), refused("version に、読み込んだモデルの版を指定してください。版は、最初の入力と read_model の結果と、何も指定しない find_model の結果にあります。"))
+                return (attempted(move turn, .Failed), refused("version に、読み込んだモデルの版を指定してください。版は、最初の入力と read_model の結果と、何も指定しない find_model の結果にあります。"))
             }
-            let applied = turn.applied.len()
-            let unchanged = turn.unchanged
-            let (next, outcome) = propose_tool(move turn, version, reason, operations, utterance ?? reason.clone())
-            (proposal_settled(move next, applied, unchanged), outcome.clone())
+            propose_tool(move turn, version, reason, operations, utterance ?? reason.clone())
         },
         .Show(_) => {
             let before = turn.views.len()
@@ -294,7 +291,7 @@ priv fn run_tool(
             finished(move next, text, failed)
         },
         .Ask { .. } => {
-            if turn.unrepaired { return (turn, refused(UNREPAIRED)) }
+            if turn.repair.since_latest() == .Blocked { return (turn, refused(UNREPAIRED)) }
             let (next, text) = handle(move turn, invocation.request, utterance ?? placeholder())
             let failed = next.asked.is_none()
             // 外部のセッションには回答が届かないことを伝える
@@ -307,7 +304,6 @@ priv fn run_tool(
         },
         .Unreadable { .. } | .Unoffered => {
             let (next, text) = handle(move turn, invocation.request, utterance ?? placeholder())
-            if invocation.request is .Unreadable { kind: .ProposeChanges, .. } { next = proposal_refused(move next) }
             finished(move next, text, true)
         },
     }
@@ -353,7 +349,8 @@ priv fn read_tool(move turn: Turn, query: ReadQuery) -> (Turn, ToolOutcome) need
     match move found {
         .Ok(sight) => {
             let version = sight.0.version()
-            let reading = read_report(sight.0, query)
+            let admission = turn.sight.admit(turn.budget.read_allowance(), sight.0.workspace().to_owned(), query.selection)
+            let .Some(reading) = read_report(sight.0, query, admission) else { return (turn, refused(READ_EXHAUSTED)) }
             let text = reading.text.clone()
             if overtaken(turn, version) { text = "$OVERTAKEN\n\n$text" }
             let next = sighting(delivering(observing(move turn, version), version), reading.excerpt)
@@ -388,6 +385,7 @@ priv fn propose_tool(
             next = outdated(observing(move next, before.version()), "モデルが同時に更新され続けたため、変更を適用できません")
             next = noting_stale(move next, version)
         }
+        next = attempted(move next, .Failed)
         return (next, refused("版が一致しないため、この変更は適用していません。同じ変更を送り直さないでください。\n${reread_guidance(before.version())}"))
     }
     let applied = turn.applied.len()

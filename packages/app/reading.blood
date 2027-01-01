@@ -20,9 +20,9 @@ priv struct ReadPart {
 }
 
 // 版は、提案で版を指定するクライアントにだけ付ける
-priv fn read_report(snapshot: Snapshot, query: ReadQuery) -> ReadPart {
-    let reading = read_body(snapshot, query, tool_room())
-    ReadPart { text: versioned(snapshot, reading.text), excerpt: reading.excerpt.clone() }
+priv fn read_report(snapshot: Snapshot, query: ReadQuery, admission: maat.workspace.Admission) -> Option<ReadPart> {
+    let .Some(reading) = read_body(snapshot, query, admission, tool_room()) else { return .None }
+    .Some(ReadPart { text: versioned(snapshot, reading.text), excerpt: reading.excerpt.clone() })
 }
 
 pub fn briefing_report(snapshot: Snapshot, today: maat.plan.Date) -> str {
@@ -241,7 +241,51 @@ priv fn bond_word(bond: maat.workspace.Bond) -> str {
     }.clone()
 }
 
-priv fn read_body(snapshot: Snapshot, query: ReadQuery, room: Room) -> ReadPart {
+priv fn read_body(
+    snapshot: Snapshot,
+    query: ReadQuery,
+    admission: maat.workspace.Admission,
+    room: Room,
+) -> Option<ReadPart> {
+    match admission {
+        .Whole => .Some(read_selected(snapshot, query, room)),
+        .Remainder(passages) => .Some(read_remainder(passages, room)),
+        .Refused => .None,
+    }
+}
+
+priv fn read_remainder(passages: Vec<maat.workspace.Passage>, room: Room) -> ReadPart {
+    let out = "## まだ読んでいない部分の DSL\n"
+    let returned: Vec<maat.workspace.Passage> = []
+    let pending: Vec<str> = []
+    let used: u64 = 0
+    let left: u64 = 0
+    for passage in passages {
+        let body = passage.text().as_str().to_owned()
+        let size = length_of_text(body)
+        let taken: u64 = 0
+        if used < room.page {
+            let (part, count) = cut_at(body, 0, room.page - used)
+            if !out.ends_with("\n") { out.push("\n") }
+            out.push(part)
+            returned.push(passage.cut(maat.workspace.TextPosition.from_u64(count)))
+            taken = count
+            used += count
+        }
+        if taken < size {
+            used = room.page
+            left += size - taken
+            let word = reference_word(passage.reference())
+            if !pending.contains(word) { pending.push(word) }
+        }
+    }
+    if left > 0 {
+        out.push("\n残り $left 文字です。続きを読むには、ids に ${std.text.join(pending, "、")} だけを指定して read_model を呼んでください。\n")
+    }
+    ReadPart { text: out, excerpt: maat.workspace.Excerpt.of_passages(returned) }
+}
+
+priv fn read_selected(snapshot: Snapshot, query: ReadQuery, room: Room) -> ReadPart {
     let selected = snapshot.workspace().select(query.selection)
     let full = ""
     if !selected.missing.is_empty() {
@@ -263,6 +307,15 @@ priv fn read_body(snapshot: Snapshot, query: ReadQuery, room: Room) -> ReadPart 
 priv fn sliced(text: str, offset: u64, limit: u64) -> (str, u64) {
     let total = length_of_text(text)
     if offset >= total { return ("指定した位置に内容はありません。全体は $total 文字です。\n", 0) }
+    let (out, taken) = cut_at(text, offset, limit)
+    let next = offset + taken
+    if next < total {
+        out.push("\n残り ${total - next} 文字です。続きを読むには、offset に $next を指定して read_model を呼んでください。ids は同じ指定にします。\n")
+    }
+    (out, taken)
+}
+
+priv fn cut_at(text: str, offset: u64, limit: u64) -> (str, u64) {
     let out = ""
     let at: u64 = 0
     let taken: u64 = 0
@@ -280,15 +333,9 @@ priv fn sliced(text: str, offset: u64, limit: u64) -> (str, u64) {
         }
         at += 1
     }
-    if offset + taken >= total { return (out, taken) }
-    if line_taken > 0 {
-        let lines: view str = out[0..line_bytes]
-        out = lines.to_owned()
-        taken = line_taken
-    }
-    let next = offset + taken
-    out.push("\n残り ${total - next} 文字です。続きを読むには、offset に $next を指定して read_model を呼んでください。ids は同じ指定にします。\n")
-    (out, taken)
+    if offset + taken >= length_of_text(text) || line_taken == 0 { return (out, taken) }
+    let lines: view str = out[0..line_bytes]
+    (lines.to_owned(), line_taken)
 }
 
 priv fn charter_lines(charter: maat.core.Charter) -> str {
