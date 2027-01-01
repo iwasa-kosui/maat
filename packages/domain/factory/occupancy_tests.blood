@@ -1,0 +1,141 @@
+namespace maat.spec.factory
+
+priv fn extended(ledger: maat.factory.Ledger, at: maat.core.Timestamp) -> maat.factory.Ledger fails {
+    maat.factory.InvalidValue,
+    maat.factory.Refusal,
+    maat.plan.InvalidPlanId,
+} {
+    ledger.clone().extend(task("extend-api")?, occupancy("exec-1")?, at)?
+}
+
+priv fn kept_until_fifty() -> World fails {
+    maat.dsl.lexer.SyntaxError,
+    maat.dsl.assembler.PlanRejection,
+    maat.dsl.assembler.Rejection,
+    maat.factory.InvalidValue,
+    maat.factory.Refusal,
+    maat.plan.InvalidDate,
+    maat.plan.InvalidPlanId,
+    maat.plan.PlanViolation,
+} {
+    let world = running()?
+    let ledger = world.ledger.clone()
+    for at in [9u64, 18, 27, 36, 45, 50] { ledger = extended(ledger, minutes(at))? }
+    World { ledger, plan: world.plan.clone() }
+}
+
+priv fn deadline(ledger: maat.factory.Ledger) -> maat.core.Timestamp fails { maat.plan.InvalidPlanId, NotFound } {
+    let .Some(run) = ledger.latest(task("extend-api")?) else { fail NotFound {} }
+    let .Some(held) = run.occupancy() else { fail NotFound {} }
+    held.expires_at()
+}
+
+test "an occupancy lasts ten minutes from its acquisition or extension" {
+    let world = running()?
+    let inside = extended(world.ledger, just_before(10))?
+    assert deadline(inside)? == just_before(20)
+    let late = try world.ledger.clone().extend(task("extend-api")?, occupancy("exec-1")?, minutes(10))
+    assert late.err() == .Some(.OccupancyExpired)
+    assert (try world.ledger.clone().submit(task("extend-api")?, occupancy("exec-1")?, submission()?, just_before(10))).is_ok()
+    let stale = try world.ledger.clone().submit(task("extend-api")?, occupancy("exec-1")?, submission()?, just_after(10))
+    assert stale.err() == .Some(.OccupancyExpired)
+}
+
+test "an extension never reaches past sixty minutes from the acquisition" {
+    let kept = kept_until_fifty()?
+    assert deadline(kept.ledger)? == minutes(60)
+    assert deadline(extended(kept.ledger, just_after(50))?)? == minutes(60)
+    assert deadline(extended(kept.ledger, just_before(60))?)? == minutes(60)
+    let over = try kept.ledger.clone().extend(task("extend-api")?, occupancy("exec-1")?, minutes(60))
+    assert over.err() == .Some(.TimeLimitReached)
+    let after = try kept.ledger.clone().extend(task("extend-api")?, occupancy("exec-1")?, just_after(60))
+    assert after.err() == .Some(.TimeLimitReached)
+    let result = try kept.ledger.clone().submit(task("extend-api")?, occupancy("exec-1")?, submission()?, minutes(60))
+    assert result.err() == .Some(.TimeLimitReached)
+}
+
+test "a run is stopped for the time limit only once sixty minutes have passed" {
+    let kept = kept_until_fifty()?
+    let early = try kept.ledger.clone().time_out(task("extend-api")?, occupancy("exec-1")?, just_before(60))
+    assert early.err() == .Some(.TimeLimitNotReached)
+    let stopped = World { ledger: kept.ledger.clone().time_out(task("extend-api")?, occupancy("exec-1")?, minutes(60))?, plan: kept.plan.clone() }
+    assert cause(stopped, "extend-api")? == .TimeLimit
+    assert status(stopped, "extend-api")? == .InProgress
+    let abandoned = try running()?.ledger.clone().time_out(task("extend-api")?, occupancy("exec-1")?, minutes(60))
+    assert abandoned.err() == .Some(.OccupancyExpired)
+}
+
+test "reclaiming a run that reached sixty minutes waits for a person without counting an attempt" {
+    let world = reclaimed(kept_until_fifty()?, minutes(61))?
+    assert cause(world, "extend-api")? == .TimeLimit
+    assert status(world, "extend-api")? == .InProgress
+    assert attempts(world, "extend-api")? == 0
+}
+
+test "a request with another occupancy id is refused" {
+    let world = running()?
+    let other = try world.ledger.clone().submit(task("extend-api")?, occupancy("exec-9")?, submission()?, minutes(1))
+    assert other.err() == .Some(.OccupancyMismatch)
+    let renewed = claimed(reclaimed(world, minutes(10))?, "extend-api", "exec-2", "second", minutes(11))?
+    let old = try renewed.ledger.clone().submit(task("extend-api")?, occupancy("exec-1")?, submission()?, minutes(12))
+    assert old.err() == .Some(.OccupancyMismatch)
+    let extension = try renewed.ledger.clone().extend(task("extend-api")?, occupancy("exec-1")?, minutes(12))
+    assert extension.err() == .Some(.OccupancyMismatch)
+    let record = try renewed.ledger.clone().record_work(task("extend-api")?, occupancy("exec-1")?, work("feat/old")?, minutes(12))
+    assert record.err() == .Some(.OccupancyMismatch)
+}
+
+test "a reviewer is held to the same deadlines as an executor" {
+    let world = reviewing()?
+    let ledger = world.ledger.clone()
+    for at in [11u64, 20, 29, 38, 47, 52] { ledger = ledger.extend(task("extend-api")?, occupancy("review-1")?, minutes(at))? }
+    assert deadline(ledger)? == minutes(62)
+    let early = try ledger.clone().time_out(task("extend-api")?, occupancy("review-1")?, just_before(62))
+    assert early.err() == .Some(.TimeLimitNotReached)
+    let over = try ledger.clone().extend(task("extend-api")?, occupancy("review-1")?, minutes(62))
+    assert over.err() == .Some(.TimeLimitReached)
+    let stopped = World { ledger: ledger.clone().time_out(task("extend-api")?, occupancy("review-1")?, minutes(62))?, plan: world.plan.clone() }
+    assert cause(stopped, "extend-api")? == .TimeLimit
+    let lapsed = reclaimed(World { ledger, plan: world.plan.clone() }, minutes(62))?
+    assert cause(lapsed, "extend-api")? == .TimeLimit
+    assert attempts(lapsed, "extend-api")? == 0
+}
+
+test "a run without an occupancy can be neither extended nor stopped for the time limit" {
+    let world = waiting()?
+    let extension = try world.ledger.clone().extend(task("extend-api")?, occupancy("exec-1")?, minutes(2))
+    assert extension.err() == .Some(.NotOccupied)
+    let limit = try world.ledger.clone().time_out(task("extend-api")?, occupancy("exec-1")?, minutes(60))
+    assert limit.err() == .Some(.NotOccupied)
+}
+
+test "a merge occupancy keeps the deadlines of the review it came from" {
+    let world = accepted()?
+    let ledger = world.ledger.clone()
+    for at in [11u64, 20, 29, 38, 47, 52] { ledger = ledger.extend(task("extend-api")?, occupancy("review-1")?, minutes(at))? }
+    assert deadline(ledger)? == minutes(62)
+    let early = try ledger.clone().time_out(task("extend-api")?, occupancy("review-1")?, just_before(62))
+    assert early.err() == .Some(.TimeLimitNotReached)
+    let over = try ledger.clone().extend(task("extend-api")?, occupancy("review-1")?, minutes(62))
+    assert over.err() == .Some(.TimeLimitReached)
+    let stopped = World { ledger: ledger.clone().time_out(task("extend-api")?, occupancy("review-1")?, minutes(62))?, plan: world.plan.clone() }
+    assert cause(stopped, "extend-api")? == .TimeLimit
+    let lapsed = reclaimed(World { ledger, plan: world.plan.clone() }, minutes(62))?
+    assert cause(lapsed, "extend-api")? == .TimeLimit
+    assert attempts(lapsed, "extend-api")? == 0
+    for halted in [stopped, lapsed] {
+        let .Merge(acceptance) = stage(halted)? else { assert false; continue }
+        assert acceptance.head() == head()?
+        let settled = halted.ledger.clone().resume(halted.plan.clone(), task("extend-api")?, minutes(70))?
+        assert settled.ledger.latest(task("extend-api")?) is .Some(.AwaitingMerge(.Unattended(_)))
+    }
+}
+
+test "the time limit of an executor starts the task over, and that of a reviewer returns to review" {
+    let kept = kept_until_fifty()?
+    assert stage(reclaimed(kept, minutes(61))?)? == .Start
+    let world = reviewing()?
+    let ledger = world.ledger.clone()
+    for at in [11u64, 20, 29, 38, 47, 52] { ledger = ledger.extend(task("extend-api")?, occupancy("review-1")?, minutes(at))? }
+    assert stage(reclaimed(World { ledger, plan: world.plan.clone() }, minutes(62))?)? == .Review(submission()?)
+}

@@ -1,0 +1,223 @@
+namespace maat.factory
+
+@derive(Copy, std.Eq, std.Show)
+pub enum ValueKind {
+    Run,
+    Occupancy,
+    Session,
+    Repository,
+    Branch,
+    PullRequest,
+    Commit,
+    ParallelLimit,
+}
+
+@derive(Copy, std.Eq, std.Show)
+pub struct InvalidValue { pub kind: ValueKind }
+
+@derive(std.Eq, std.Ord, std.Show)
+pub struct RunId { priv slug: maat.core.Slug }
+
+pub fn RunId.parse(raw: str) -> RunId fails { InvalidValue } {
+    let slug = maat.core.Slug.parse(raw) catch { _bad => fail InvalidValue { kind: .Run } }
+    RunId { slug }
+}
+
+pub fn RunId.as_str(id: RunId) -> view str { id.slug.as_str() }
+
+@derive(std.Eq, std.Ord, std.Show)
+pub struct OccupancyId { priv slug: maat.core.Slug }
+
+pub fn OccupancyId.parse(raw: str) -> OccupancyId fails { InvalidValue } {
+    let slug = maat.core.Slug.parse(raw) catch { _bad => fail InvalidValue { kind: .Occupancy } }
+    OccupancyId { slug }
+}
+
+pub fn OccupancyId.as_str(id: OccupancyId) -> view str { id.slug.as_str() }
+
+@derive(std.Eq, std.Ord, std.Show)
+pub struct SessionId { priv slug: maat.core.Slug }
+
+pub fn SessionId.parse(raw: str) -> SessionId fails { InvalidValue } {
+    let slug = maat.core.Slug.parse(raw) catch { _bad => fail InvalidValue { kind: .Session } }
+    SessionId { slug }
+}
+
+pub fn SessionId.as_str(id: SessionId) -> view str { id.slug.as_str() }
+
+@derive(std.Eq, std.Show)
+pub struct RepositoryUrl { priv address: maat.core.WebAddress }
+
+pub fn RepositoryUrl.parse(raw: str) -> RepositoryUrl fails { InvalidValue } {
+    if !has_https_host(raw) || raw.contains("?") || raw.contains("#") || raw.contains("\\") {
+        fail InvalidValue { kind: .Repository }
+    }
+    let normalized = canonical(raw)
+    if !names_repository(normalized) { fail InvalidValue { kind: .Repository } }
+    let address = maat.core.WebAddress.parse(normalized) catch { _bad => fail InvalidValue { kind: .Repository } }
+    RepositoryUrl { address }
+}
+
+pub fn RepositoryUrl.as_str(url: RepositoryUrl) -> view str { url.address.as_str() }
+
+pub fn RepositoryUrl.require_contains(url: RepositoryUrl, pull_request: PullRequestUrl) fails { Refusal } {
+    let recorded = pull_request.as_str().to_owned()
+    let address = std.text.ascii_lower_str(recorded)
+    let prefix = std.text.ascii_lower_str("${url.as_str()}/")
+    if !address.starts_with(prefix) || !stays_below(address[prefix.len()..address.len()]) {
+        fail Refusal.ForeignPullRequest
+    }
+}
+
+@derive(std.Eq, std.Show)
+pub struct PullRequestUrl { priv address: maat.core.WebAddress }
+
+pub fn PullRequestUrl.parse(raw: str) -> PullRequestUrl fails { InvalidValue } {
+    if !has_https_host(raw) { fail InvalidValue { kind: .PullRequest } }
+    let normalized = without_default_port(raw)
+    let address = maat.core.WebAddress.parse(normalized) catch { _bad => fail InvalidValue { kind: .PullRequest } }
+    PullRequestUrl { address }
+}
+
+pub fn PullRequestUrl.as_str(url: PullRequestUrl) -> view str { url.address.as_str() }
+
+@derive(std.Eq, std.Show)
+pub struct BranchName { priv value: str }
+
+pub fn BranchName.parse(raw: str) -> BranchName fails { InvalidValue } {
+    if !is_branch_name(raw) { fail InvalidValue { kind: .Branch } }
+    BranchName { value: raw.clone() }
+}
+
+pub fn BranchName.as_str(name: BranchName) -> view str { name.value }
+
+@derive(std.Eq, std.Show)
+pub struct CommitSha { priv value: str }
+
+pub fn CommitSha.parse(raw: str) -> CommitSha fails { InvalidValue } {
+    if !is_object_name(raw) { fail InvalidValue { kind: .Commit } }
+    CommitSha { value: raw.clone() }
+}
+
+pub fn CommitSha.as_str(sha: CommitSha) -> view str { sha.value }
+
+priv const REDO_LIMIT: u64 = 2
+
+@derive(Copy, std.Eq, std.Show)
+pub struct Attempts { priv value: u64 }
+
+@derive(Copy, std.Eq, std.Show)
+pub enum Allowance {
+    Left,
+    Spent,
+}
+
+pub fn Attempts.none() -> Attempts { Attempts { value: 0 } }
+
+pub fn Attempts.counted(attempts: Attempts) -> Attempts { Attempts { value: attempts.value + 1 } }
+
+pub fn Attempts.allowance(attempts: Attempts) -> Allowance {
+    if attempts.value >= REDO_LIMIT { .Spent } else { .Left }
+}
+
+pub fn Attempts.to_u64(attempts: Attempts) -> u64 { attempts.value }
+
+priv fn has_https_host(raw: str) -> bool {
+    if !raw.starts_with("https://") { return false }
+    let rest: view str = raw[8..raw.len()]
+    let named = false
+    for c in rest.chars() {
+        if c == '/' || c == '?' || c == '#' { break }
+        if c == '@' || (!named && c == ':') { return false }
+        named = true
+    }
+    named
+}
+
+priv fn same_repository(left: RepositoryUrl, right: RepositoryUrl) -> bool {
+    std.text.eq_ignore_ascii_case(left.as_str(), right.as_str())
+}
+
+priv fn authority_end(raw: str) -> u64 {
+    std.text.find_byte_from(raw, 8, { byte => byte == '/' || byte == '?' || byte == '#' }) ?? raw.len()
+}
+
+priv fn path_end(raw: str) -> u64 {
+    std.text.find_byte_from(raw, 0, { byte => byte == '?' || byte == '#' }) ?? raw.len()
+}
+
+priv fn without_default_port(raw: str) -> str {
+    let host = authority_end(raw)
+    let authority = raw[0..host].clone()
+    if !authority.ends_with(":443") { return raw.clone() }
+    let kept = raw[0..host - 4].clone()
+    kept.push(raw[host..raw.len()])
+    kept
+}
+
+priv fn with_lowered_host(raw: str) -> str {
+    let host = authority_end(raw)
+    let head = raw[0..host].clone()
+    let lowered = std.text.ascii_lower_str(head)
+    lowered.push(raw[host..raw.len()])
+    lowered
+}
+
+priv fn canonical(raw: str) -> str {
+    let address = with_lowered_host(without_default_port(raw))
+    let host = authority_end(address)
+    let end = address.len()
+    while true {
+        let path: view str = address[host..end]
+        if path.ends_with("/") {
+            end -= 1
+        } else if path.ends_with(".git") {
+            end -= 4
+        } else {
+            break
+        }
+    }
+    address[0..end].clone()
+}
+
+priv fn names_repository(address: str) -> bool {
+    let path = address[authority_end(address)..address.len()].clone()
+    if !path.starts_with("/") { return false }
+    let below = path[1..path.len()].clone()
+    below.contains("/") && has_plain_segments(below)
+}
+
+priv fn stays_below(rest: str) -> bool {
+    let path = rest[0..path_end(rest)].clone()
+    let end = if path.ends_with("/") { path.len() - 1 } else { path.len() }
+    has_plain_segments(path[0..end].clone())
+}
+
+priv fn has_plain_segments(path: str) -> bool {
+    if path.contains("\\") || std.text.ascii_lower_str(path).contains("%2e") { return false }
+    for part in path.split("/") {
+        if part.is_empty() || part == "." || part == ".." { return false }
+    }
+    true
+}
+
+priv fn is_branch_name(raw: str) -> bool {
+    if raw.is_empty() || raw.starts_with("-") || raw.ends_with(".") { return false }
+    if raw.contains("..") || raw.contains("@{") { return false }
+    for c in raw.chars() {
+        if c <= 0x20 || c == 0x7F { return false }
+        if c == '~' || c == '^' || c == ':' || c == '?' || c == '*' || c == '[' || c == '\\' { return false }
+    }
+    for part in raw.split("/") {
+        if part.is_empty() || part.starts_with(".") || part.ends_with(".lock") || part == "@" { return false }
+    }
+    true
+}
+
+priv fn is_object_name(raw: str) -> bool {
+    if raw.len() != 40 && raw.len() != 64 { return false }
+    for c in raw.chars() {
+        if !((c >= '0' && c <= '9') || (c >= 'a' && c <= 'f')) { return false }
+    }
+    true
+}

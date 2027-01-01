@@ -1,0 +1,228 @@
+namespace maat.factory
+
+@derive(std.Eq, std.Show)
+pub struct Handover {
+    pub repository: RepositoryUrl
+    pub work: Option<Work>
+    pub feedback: Reasons
+}
+
+@derive(std.Eq, std.Show)
+pub struct ReviewHandover {
+    pub repository: RepositoryUrl
+    pub submission: Submission
+    pub setback: Option<maat.core.Prose>
+}
+
+@derive(std.Eq, std.Show)
+pub struct MergeHandover {
+    pub repository: RepositoryUrl
+    pub acceptance: Acceptance
+    pub setback: Option<maat.core.Prose>
+}
+
+@derive(std.Eq, std.Show)
+pub struct Started {
+    pub ledger: Ledger
+    pub plan: maat.plan.Plan
+    pub handover: Handover
+}
+
+@derive(std.Eq, std.Show)
+pub struct Assigned {
+    pub ledger: Ledger
+    pub handover: Handover
+}
+
+@derive(std.Eq, std.Show)
+pub struct ReviewAssigned {
+    pub ledger: Ledger
+    pub handover: ReviewHandover
+}
+
+@derive(std.Eq, std.Show)
+pub struct MergeAssigned {
+    pub ledger: Ledger
+    pub handover: MergeHandover
+}
+
+@derive(std.Eq, std.Show)
+pub enum Assignment {
+    Merge(maat.plan.TaskId),
+    Review(maat.plan.TaskId),
+    Rerun(maat.plan.TaskId),
+    Start(maat.plan.TaskId),
+}
+
+pub fn Ledger.claim_new(
+    move ledger: Ledger,
+    move plan: maat.plan.Plan,
+    decisions: maat.core.DecisionModel,
+    settings: Settings,
+    task: maat.plan.TaskId,
+    move run: RunId,
+    move claimant: Claimant,
+    today: maat.plan.Date,
+    at: maat.core.Timestamp,
+) -> Started fails { Refusal, maat.plan.PlanViolation } {
+    require_accepting(ledger)?
+    let repository = startable(ledger, plan, decisions, settings, task, today)?
+    require_capacity(ledger, settings)?
+    let handover = Handover {
+        repository: repository.clone(),
+        work: work_of(ledger, task, repository),
+        feedback: ledger.reasons(task),
+    }
+    let running = Running.claim(move run, task.clone(), move repository, move claimant, at)
+    let started = settled(with_started_run(move ledger, task.clone(), .Running(running)), move plan, task)?
+    Started { ledger: started.ledger.clone(), plan: started.plan.clone(), handover }
+}
+
+pub fn Ledger.claim_rerun(
+    move ledger: Ledger,
+    plan: maat.plan.Plan,
+    settings: Settings,
+    task: maat.plan.TaskId,
+    move claimant: Claimant,
+    at: maat.core.Timestamp,
+) -> Assigned fails { Refusal } {
+    require_accepting(ledger)?
+    let .Some(run) = ledger.latest(task) else { fail Refusal.NotAwaitingRerun }
+    let .AwaitingRerun(state) = run else { fail Refusal.NotAwaitingRerun }
+    require_planned(plan, task)?
+    require_capacity(ledger, settings)?
+    let repository = run.repository().to_owned()
+    let handover = Handover {
+        repository: repository.clone(),
+        work: work_of(ledger, task, repository),
+        feedback: ledger.reasons(task),
+    }
+    let running = state.clone().rerun(move claimant, at)
+    Assigned { ledger: with_run(move ledger, task, .Running(running)), handover }
+}
+
+pub fn Ledger.claim_review(
+    move ledger: Ledger,
+    plan: maat.plan.Plan,
+    settings: Settings,
+    task: maat.plan.TaskId,
+    move claimant: Claimant,
+    at: maat.core.Timestamp,
+) -> ReviewAssigned fails { Refusal } {
+    require_accepting(ledger)?
+    let .Some(run) = ledger.latest(task) else { fail Refusal.NotAwaitingReview }
+    let .AwaitingReview(state) = run else { fail Refusal.NotAwaitingReview }
+    let .Some(found) = ledger.task_runs(task) else { fail Refusal.NotAwaitingReview }
+    let reviewing = state.clone().review(move claimant, found.runs().to_owned(), at)?
+    require_planned(plan, task)?
+    require_capacity(ledger, settings)?
+    let handover = ReviewHandover {
+        repository: run.repository().to_owned(),
+        submission: state.submission().to_owned(),
+        setback: ledger.review_setback(task),
+    }
+    ReviewAssigned { ledger: with_run(move ledger, task, .Reviewing(reviewing)), handover }
+}
+
+pub fn Ledger.claim_merge(
+    move ledger: Ledger,
+    plan: maat.plan.Plan,
+    settings: Settings,
+    task: maat.plan.TaskId,
+    move claimant: Claimant,
+    at: maat.core.Timestamp,
+) -> MergeAssigned fails { Refusal } {
+    require_accepting(ledger)?
+    let .Some(run) = ledger.latest(task) else { fail Refusal.NotAwaitingMerge }
+    let .AwaitingMerge(waiting) = run else { fail Refusal.NotAwaitingMerge }
+    let .Unattended(state) = waiting else { fail Refusal.NotAwaitingMerge }
+    let .Some(found) = ledger.task_runs(task) else { fail Refusal.NotAwaitingMerge }
+    let merging = state.clone().claim(move claimant, found.runs().to_owned(), at)?
+    require_planned(plan, task)?
+    require_capacity(ledger, settings)?
+    let handover = MergeHandover {
+        repository: run.repository().to_owned(),
+        acceptance: state.acceptance().to_owned(),
+        setback: ledger.review_setback(task),
+    }
+    MergeAssigned { ledger: with_run(move ledger, task, .AwaitingMerge(.Merging(merging))), handover }
+}
+
+pub fn Ledger.next_assignment(
+    ledger: Ledger,
+    plan: maat.plan.Plan,
+    decisions: maat.core.DecisionModel,
+    settings: Settings,
+    today: maat.plan.Date,
+) -> Option<Assignment> {
+    if ledger.intake() == .Halted || (try require_capacity(ledger, settings)).is_err() { return .None }
+    for found in ledger.tasks() {
+        if latest_of(found) is .Some(run) && run is .AwaitingMerge(.Unattended(_)) {
+            if (try require_planned(plan, found.task().to_owned())).is_ok() {
+                return .Some(.Merge(found.task().to_owned()))
+            }
+        }
+    }
+    for found in ledger.tasks() {
+        if latest_of(found) is .Some(run) && run is .AwaitingReview(_) {
+            if (try require_planned(plan, found.task().to_owned())).is_ok() {
+                return .Some(.Review(found.task().to_owned()))
+            }
+        }
+    }
+    for found in ledger.tasks() {
+        if latest_of(found) is .Some(run) && run is .AwaitingRerun(_) {
+            if (try require_planned(plan, found.task().to_owned())).is_ok() {
+                return .Some(.Rerun(found.task().to_owned()))
+            }
+        }
+    }
+    for task in plan.ready_by_urgency(decisions) {
+        if (try startable(ledger, plan, decisions, settings, task, today)).is_ok() { return .Some(.Start(task.clone())) }
+    }
+    .None
+}
+
+priv fn startable(
+    ledger: Ledger,
+    plan: maat.plan.Plan,
+    decisions: maat.core.DecisionModel,
+    settings: Settings,
+    task: maat.plan.TaskId,
+    today: maat.plan.Date,
+) -> RepositoryUrl fails { Refusal } {
+    if open_of(ledger, task).is_some() { fail Refusal.RunOpen }
+    if ledger.task_runs(task) is .Some(found) && found.progress().status() != .NotStarted {
+        fail Refusal.NotReady
+    }
+    if !plan.ready_by_urgency(decisions).contains(task) { fail Refusal.NotReady }
+    if plan.task(task) is .Some(found) && found.content().start is .Some(start) && start > today {
+        fail Refusal.BeforeStartDate
+    }
+    repository_of(plan, settings, task)?
+}
+
+priv fn repository_of(plan: maat.plan.Plan, settings: Settings, task: maat.plan.TaskId) -> RepositoryUrl fails { Refusal } {
+    let .Some(found) = plan.task(task) else { fail Refusal.NoRepository }
+    let .Some(repository) = settings.repository(found.content().to_owned()) else { fail Refusal.NoRepository }
+    repository.clone()
+}
+
+priv fn require_planned(plan: maat.plan.Plan, task: maat.plan.TaskId) fails { Refusal } {
+    if plan.task(task) is .None { fail Refusal.NotInPlan }
+}
+
+priv fn require_accepting(ledger: Ledger) fails { Refusal } {
+    if ledger.intake() == .Halted { fail Refusal.Halted }
+}
+
+priv fn require_capacity(ledger: Ledger, settings: Settings) fails { Refusal } {
+    if occupied_count(ledger) >= settings.limit().to_u64() { fail Refusal.ParallelLimitReached }
+}
+
+priv fn work_of(ledger: Ledger, task: maat.plan.TaskId, repository: RepositoryUrl) -> Option<Work> {
+    let .Some(found) = ledger.task_runs(task) else { return .None }
+    let .Some(kept) = found.work() else { return .None }
+    if !same_repository(kept.repository, repository) { return .None }
+    .Some(kept.work.clone())
+}

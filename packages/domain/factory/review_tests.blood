@@ -1,0 +1,335 @@
+namespace maat.spec.factory
+
+test "a submitted result waits for review and the past occupancy keeps it" {
+    let world = waiting()?
+    let run = latest(world, "extend-api")?
+    assert run is .AwaitingReview(_)
+    assert run.history().len() == 1
+    assert run.history()[0].outcome() == .Submitted(submission()?)
+    assert run.history()[0].occupancy().session() == maat.factory.SessionId.parse("executor")?
+    assert run.history()[0].occupancy().environment() == .Local
+    assert run.history()[0].ended_at() == minutes(1)
+    assert status(world, "extend-api")? == .InProgress
+}
+
+test "a session that executed a run cannot review it" {
+    let world = waiting()?
+    let own = try world.ledger.clone().claim_review(world.plan.clone(), settings()?, task("extend-api")?, claimant("review-1", "executor")?, minutes(2))
+    assert own.err() == .Some(.SameSession)
+    let retried = rerun(returned(reviewing()?, "extend-api", "review-1", minutes(3))?, "extend-api", "exec-2", "second", minutes(4))?
+    let again = submitted(retried, "extend-api", "exec-2", minutes(5))?
+    let plan = again.plan.clone()
+    for session in ["executor", "second"] {
+        let refused = try again.ledger.clone().claim_review(
+            plan, settings()?, task("extend-api")?, claimant("review-2", session)?, minutes(6),
+        )
+        assert refused.err() == .Some(.SameSession)
+    }
+}
+
+test "a session that executed an earlier run of the task cannot review a later one" {
+    let lost = reclaimed(running()?, minutes(10))?
+    let again = submitted(claimed(lost, "extend-api", "exec-2", "second", minutes(11))?, "extend-api", "exec-2", minutes(12))?
+    let plan = again.plan.clone()
+    for session in ["executor", "second"] {
+        let refused = try again.ledger.clone().claim_review(
+            plan, settings()?, task("extend-api")?, claimant("review-1", session)?, minutes(13),
+        )
+        assert refused.err() == .Some(.SameSession)
+    }
+    assert latest(reviewed(again, "extend-api", "review-1", "reviewer", minutes(13))?, "extend-api")? is .Reviewing(_)
+}
+
+test "only a waiting run can be claimed for review" {
+    let world = running()?
+    let outcome = try world.ledger.clone().claim_review(world.plan.clone(), settings()?, task("extend-api")?, claimant("review-1", "reviewer")?, minutes(1))
+    assert outcome.err() == .Some(.NotAwaitingReview)
+    let checking = reviewing()?
+    let twice = try checking.ledger.clone().claim_review(checking.plan.clone(), settings()?, task("extend-api")?, claimant("review-2", "other")?, minutes(3))
+    assert twice.err() == .Some(.NotAwaitingReview)
+}
+
+test "the third return waits for a person" {
+    let first = returned(reviewing()?, "extend-api", "review-1", minutes(3))?
+    assert latest(first, "extend-api")? is .AwaitingRerun(_)
+    assert attempts(first, "extend-api")? == 1
+    let second = returned(reviewed(submitted(rerun(first, "extend-api", "exec-2", "second", minutes(4))?, "extend-api", "exec-2", minutes(5))?, "extend-api", "review-2", "reviewer", minutes(6))?, "extend-api", "review-2", minutes(7))?
+    assert latest(second, "extend-api")? is .AwaitingRerun(_)
+    assert attempts(second, "extend-api")? == 2
+    let third = returned(reviewed(submitted(rerun(second, "extend-api", "exec-3", "third", minutes(8))?, "extend-api", "exec-3", minutes(9))?, "extend-api", "review-3", "reviewer", minutes(10))?, "extend-api", "review-3", minutes(11))?
+    assert cause(third, "extend-api")? == .AttemptLimit
+    assert status(third, "extend-api")? == .InProgress
+}
+
+test "an acceptance records the head and waits for the merge with the same occupancy" {
+    let state = merging(accepted()?)?
+    assert state.occupancy().id() == occupancy("review-1")?
+    assert state.occupancy().expires_at() == minutes(12)
+    assert state.acceptance().submission() == submission()?
+    assert state.acceptance().head() == head()?
+    assert state.acceptance().reviewer() == maat.factory.SessionId.parse("reviewer")?
+    assert state.acceptance().at() == minutes(3)
+    assert status(accepted()?, "extend-api")? == .InProgress
+}
+
+test "a pass without successful checks or on an undecided basis waits for a person before the merge" {
+    for (checks, basis) in [(maat.factory.Checks.Missing, maat.factory.Basis.Decided), (.Passed, .Undecided)] {
+        let refused = judged(reviewing()?, "extend-api", "review-1", checks, basis, minutes(3))?
+        assert stage(refused)? == .Review(submission()?)
+        let settled = refused.ledger.clone().resume(refused.plan.clone(), task("extend-api")?, minutes(4))?
+        let again = World { ledger: settled.ledger.clone(), plan: settled.plan.clone() }
+        let .AwaitingReview(waiting) = latest(again, "extend-api")? else { assert false; continue }
+        assert waiting.submission() == submission()?
+        assert status(again, "extend-api")? == .InProgress
+        assert attempts(again, "extend-api")? == 0
+    }
+    let unchecked = judged(reviewing()?, "extend-api", "review-1", .Missing, .Decided, minutes(3))?
+    assert cause(unchecked, "extend-api")? == .ChecksMissing
+    let outdated = judged(reviewing()?, "extend-api", "review-1", .Passed, .Undecided, minutes(3))?
+    assert cause(outdated, "extend-api")? == .BasisUndecided
+    assert latest(outdated, "extend-api")?.history()[1].outcome() == .BasisUndecided
+}
+
+test "a basis is decided only when every decision behind the task is decided" {
+    let plan = fresh()?.plan.clone()
+    let considering = maat.spec.model(maat.spec.undecided())?
+    let drafted = maat.spec.model("${maat.spec.undecided()}\ndecision extension-scope drafted {\n  adopt reject\n  reason \"r\"\n  said \"s\"\n}\n")?
+    let withdrawn = maat.spec.model("${maat.spec.undecided()}\ndecision extension-scope withdrawn {\n  reason \"中止\"\n}\n")?
+    let reviewed_again = maat.spec.stale(decisions()?)?
+    assert maat.factory.Basis.of(plan, decisions()?, task("extend-api")?) == .Decided
+    for model in [considering, drafted, withdrawn, reviewed_again] {
+        assert maat.factory.Basis.of(plan, model, task("extend-api")?) == .Undecided
+        assert maat.factory.Basis.of(plan, model, task("notify")?) == .Decided
+    }
+    assert maat.factory.Basis.of(plan, decisions()?, task("unknown")?) == .Undecided
+}
+
+test "completion is recorded only after an acceptance" {
+    let world = reviewing()?
+    let early = try {
+        let _ = merged(world, "review-1", minutes(3))?
+        false
+    } catch { maat.factory.Refusal.NotAccepted => true, _ => ? }
+    assert early
+    let done = merged(accepted()?, "review-1", minutes(4))?
+    assert latest(done, "extend-api")? is .Done(_)
+    assert status(done, "extend-api")? == .Done
+    assert latest(done, "extend-api")?.history()[1].outcome() == .Completed
+}
+
+test "a failed merge waits for a person before the merge and needs an acceptance" {
+    let world = reviewing()?
+    let early = try world.ledger.clone().fail_merge(task("extend-api")?, occupancy("review-1")?, prose("競合しています")?, minutes(3))
+    assert early.err() == .Some(.NotAccepted)
+    let failed = merge_failed(accepted()?, "review-1", minutes(4))?
+    assert cause(failed, "extend-api")? == .MergeFailed
+    let .Merge(acceptance) = stage(failed)? else { assert false; return }
+    assert acceptance.head() == head()?
+}
+
+test "only the holder of a review can send back or pass a run" {
+    let world = reviewing()?
+    let sent = try world.ledger.clone().send_back(task("extend-api")?, occupancy("exec-1")?, prose("理由")?, minutes(3))
+    assert sent.err() == .Some(.OccupancyMismatch)
+    let late = try world.ledger.clone().accept(task("extend-api")?, occupancy("review-1")?, head()?, .Passed, .Decided, minutes(12))
+    assert late.err() == .Some(.OccupancyExpired)
+    let working = running()?
+    let unchecked = try working.ledger.clone().send_back(task("extend-api")?, occupancy("exec-1")?, prose("理由")?, minutes(1))
+    assert unchecked.err() == .Some(.NotReviewing)
+    let unsubmitted = try working.ledger.clone().accept(task("extend-api")?, occupancy("exec-1")?, head()?, .Passed, .Decided, minutes(1))
+    assert unsubmitted.err() == .Some(.NotReviewing)
+    let resubmitted = try world.ledger.clone().submit(task("extend-api")?, occupancy("review-1")?, submission()?, minutes(3))
+    assert resubmitted.err() == .Some(.NotRunning)
+    let branched = try world.ledger.clone().record_work(task("extend-api")?, occupancy("review-1")?, work("feat/review")?, minutes(3))
+    assert branched.err() == .Some(.NotRunning)
+    let retried = try world.ledger.clone().claim_rerun(world.plan.clone(), settings()?, task("extend-api")?, claimant("exec-2", "second")?, minutes(3))
+    assert retried.err() == .Some(.NotAwaitingRerun)
+}
+
+test "a run waiting for the merge can be neither sent back nor passed again" {
+    for world in [accepted()?, unattended()?] {
+        let sent = try world.ledger.clone().send_back(task("extend-api")?, occupancy("review-1")?, prose("理由")?, minutes(4))
+        assert sent.err() == .Some(.NotReviewing)
+        let passed = try world.ledger.clone().accept(task("extend-api")?, occupancy("review-1")?, other_head()?, .Passed, .Decided, minutes(4))
+        assert passed.err() == .Some(.NotReviewing)
+        let branched = try world.ledger.clone().record_work(task("extend-api")?, occupancy("review-1")?, work("feat/review")?, minutes(4))
+        assert branched.err() == .Some(.NotRunning)
+    }
+}
+
+test "a vacant merge wait accepts no operation of a holder" {
+    let world = unattended()?
+    let completion = try {
+        let _ = merged(world, "review-1", minutes(13))?
+        false
+    } catch { maat.factory.Refusal.NotOccupied => true, _ => ? }
+    assert completion
+    let failed = try world.ledger.clone().fail_merge(task("extend-api")?, occupancy("review-1")?, prose("競合しています")?, minutes(13))
+    assert failed.err() == .Some(.NotOccupied)
+    let changed = try world.ledger.clone().report_head_change(task("extend-api")?, occupancy("review-1")?, other_head()?, minutes(13))
+    assert changed.err() == .Some(.NotOccupied)
+    let extension = try world.ledger.clone().extend(task("extend-api")?, occupancy("review-1")?, minutes(13))
+    assert extension.err() == .Some(.NotOccupied)
+    let limit = try world.ledger.clone().time_out(task("extend-api")?, occupancy("review-1")?, minutes(62))
+    assert limit.err() == .Some(.NotOccupied)
+}
+
+test "only the holder of a live merge occupancy can finish the merge" {
+    let world = accepted()?
+    let other = try world.ledger.clone().fail_merge(task("extend-api")?, occupancy("exec-1")?, prose("競合しています")?, minutes(4))
+    assert other.err() == .Some(.OccupancyMismatch)
+    let changed = try world.ledger.clone().report_head_change(task("extend-api")?, occupancy("review-1")?, other_head()?, minutes(12))
+    assert changed.err() == .Some(.OccupancyExpired)
+    let late = try {
+        let _ = merged(world, "review-1", minutes(12))?
+        false
+    } catch { maat.factory.Refusal.OccupancyExpired => true, _ => ? }
+    assert late
+}
+
+test "completion is refused unless the merged head is the accepted one" {
+    let passed = accepted()?
+    let moved_on = try {
+        let _ = passed.ledger.clone().complete(passed.plan.clone(), task("extend-api")?, occupancy("review-1")?, other_head()?, today()?, minutes(4))?
+        false
+    } catch { maat.factory.Refusal.HeadMismatch => true, _ => ? }
+    assert moved_on
+}
+
+test "a changed head returns the run to the same reviewer and discards the acceptance" {
+    let passed = accepted()?
+    let same = try passed.ledger.clone().report_head_change(task("extend-api")?, occupancy("review-1")?, head()?, minutes(4))
+    assert same.err() == .Some(.HeadUnchanged)
+    let again = moved_head(passed, "review-1", minutes(4))?
+    let .Reviewing(state) = latest(again, "extend-api")? else { assert false; return }
+    assert state.occupancy().id() == occupancy("review-1")?
+    assert state.occupancy().expires_at() == minutes(12)
+    assert state.submission() == submission()?
+    let early = try {
+        let _ = merged(again, "review-1", minutes(5))?
+        false
+    } catch { maat.factory.Refusal.NotAccepted => true, _ => ? }
+    assert early
+    let renewed = again.ledger.clone().accept(task("extend-api")?, occupancy("review-1")?, other_head()?, .Passed, .Decided, minutes(5))?
+    let world = World { ledger: renewed, plan: again.plan.clone() }
+    assert merging(world)?.acceptance().head() == other_head()?
+    let stale = try {
+        let _ = merged(world, "review-1", minutes(6))?
+        false
+    } catch { maat.factory.Refusal.HeadMismatch => true, _ => ? }
+    assert stale
+    let settled = world.ledger.clone().complete(world.plan.clone(), task("extend-api")?, occupancy("review-1")?, other_head()?, today()?, minutes(6))?
+    assert settled.ledger.latest(task("extend-api")?) is .Some(.Done(_))
+    assert latest(returned(again, "extend-api", "review-1", minutes(5))?, "extend-api")? is .AwaitingRerun(_)
+}
+
+test "the next reviewer can record the completion after a reviewer that passed and merged stopped working" {
+    let lost = unattended()?
+    assert latest(lost, "extend-api")? is .AwaitingMerge(.Unattended(_))
+    assert attempts(lost, "extend-api")? == 1
+    assert status(lost, "extend-api")? == .InProgress
+    let done = merged(merger(lost, "extend-api", "merge-2", "other", minutes(13))?, "merge-2", minutes(14))?
+    assert latest(done, "extend-api")? is .Done(_)
+    assert status(done, "extend-api")? == .Done
+}
+
+test "a basis that stops being decided after the pass does not hold back the merge" {
+    let lost = unattended()?
+    let stale = maat.spec.stale(decisions()?)?
+    assert maat.factory.Basis.of(lost.plan, stale.clone(), task("extend-api")?) == .Undecided
+    assert lost.ledger.next_assignment(lost.plan.clone(), stale, settings()?, today()?) == .Some(.Merge(task("extend-api")?))
+    let done = merged(merger(lost, "extend-api", "merge-2", "other", minutes(13))?, "merge-2", minutes(14))?
+    assert latest(done, "extend-api")? is .Done(_)
+}
+
+test "a session that executed the task cannot take over the merge" {
+    let world = unattended()?
+    let refused = try world.ledger.clone().claim_merge(world.plan.clone(), settings()?, task("extend-api")?, claimant("merge-2", "executor")?, minutes(13))
+    assert refused.err() == .Some(.SameSession)
+    assert merger(world, "extend-api", "merge-2", "reviewer", minutes(13))?.ledger.latest(task("extend-api")?) is .Some(.AwaitingMerge(.Merging(_)))
+}
+
+test "a review and a merge are claimed only from their own waiting state" {
+    let lost = unattended()?
+    let review = try lost.ledger.clone().claim_review(lost.plan.clone(), settings()?, task("extend-api")?, claimant("review-2", "other")?, minutes(13))
+    assert review.err() == .Some(.NotAwaitingReview)
+    let early = waiting()?
+    let merge = try early.ledger.clone().claim_merge(early.plan.clone(), settings()?, task("extend-api")?, claimant("merge-1", "reviewer")?, minutes(2))
+    assert merge.err() == .Some(.NotAwaitingMerge)
+    let held = accepted()?
+    let twice = try held.ledger.clone().claim_merge(held.plan.clone(), settings()?, task("extend-api")?, claimant("merge-2", "other")?, minutes(4))
+    assert twice.err() == .Some(.NotAwaitingMerge)
+}
+
+test "a reviewer is handed the submitted result, and a merger the accepted head" {
+    let world = waiting()?
+    let first = world.ledger.clone().claim_review(world.plan.clone(), settings()?, task("extend-api")?, claimant("review-1", "reviewer")?, minutes(2))?
+    assert first.handover.submission == submission()?
+    let lost = unattended()?
+    let next = lost.ledger.clone().claim_merge(lost.plan.clone(), settings()?, task("extend-api")?, claimant("merge-2", "other")?, minutes(13))?
+    assert next.handover.repository == repository("https://github.com/example/library")?
+    assert next.handover.acceptance.submission() == submission()?
+    assert next.handover.acceptance.head() == head()?
+}
+
+test "a merge occupancy that keeps failing waits for a person before the merge" {
+    let first = unattended()?
+    let second = reclaimed(merger(first, "extend-api", "merge-2", "other", minutes(13))?, minutes(23))?
+    assert latest(second, "extend-api")? is .AwaitingMerge(.Unattended(_))
+    let third = reclaimed(merger(second, "extend-api", "merge-3", "other", minutes(24))?, minutes(34))?
+    assert cause(third, "extend-api")? == .AttemptLimit
+    let .Merge(acceptance) = stage(third)? else { assert false; return }
+    assert acceptance.head() == head()?
+}
+
+priv fn conflicted(world: World, id: str, at: maat.core.Timestamp) -> World fails {
+    maat.core.BlankText,
+    maat.factory.InvalidValue,
+    maat.factory.Refusal,
+    maat.plan.InvalidPlanId,
+} {
+    let ledger = world.ledger.clone().report_conflict(task("extend-api")?, occupancy(id)?, prose("競合の解消が必要です")?, at)?
+    World { ledger, plan: world.plan.clone() }
+}
+
+test "a conflict sends the run back to an executor, counts an attempt and hands over the reason" {
+    let sent = conflicted(accepted()?, "review-1", minutes(4))?
+    assert latest(sent, "extend-api")? is .AwaitingRerun(_)
+    assert latest(sent, "extend-api")?.history()[1].outcome() == .Conflicted(prose("競合の解消が必要です")?)
+    assert latest(sent, "extend-api")?.occupancy().is_none()
+    assert attempts(sent, "extend-api")? == 1
+    assert status(sent, "extend-api")? == .InProgress
+    let assigned = sent.ledger.clone().claim_rerun(
+        sent.plan.clone(), settings()?, task("extend-api")?, claimant("exec-2", "second")?, minutes(5),
+    )?
+    assert assigned.handover.feedback.returned == .Some(prose("競合の解消が必要です")?)
+    assert assigned.handover.work == .Some(opened("feat/extend-loan", "https://github.com/example/library/pull/1")?)
+}
+
+test "a conflict after the attempts are spent waits for a person and starts over" {
+    let first = conflicted(accepted()?, "review-1", minutes(4))?
+    let again = submitted(rerun(first, "extend-api", "exec-2", "second", minutes(5))?, "extend-api", "exec-2", minutes(6))?
+    let passed = judged(reviewed(again, "extend-api", "review-2", "reviewer", minutes(7))?, "extend-api", "review-2", .Passed, .Decided, minutes(8))?
+    let second = conflicted(passed, "review-2", minutes(9))?
+    assert latest(second, "extend-api")? is .AwaitingRerun(_)
+    let last = submitted(rerun(second, "extend-api", "exec-3", "third", minutes(10))?, "extend-api", "exec-3", minutes(11))?
+    let checked = judged(reviewed(last, "extend-api", "review-3", "reviewer", minutes(12))?, "extend-api", "review-3", .Passed, .Decided, minutes(13))?
+    let third = conflicted(checked, "review-3", minutes(14))?
+    assert cause(third, "extend-api")? == .AttemptLimit
+    assert stage(third)? == .Start
+    assert attempts(third, "extend-api")? == 3
+}
+
+test "only the holder of a merge wait can report a conflict" {
+    let world = accepted()?
+    let other = try world.ledger.clone().report_conflict(task("extend-api")?, occupancy("exec-1")?, prose("理由")?, minutes(4))
+    assert other.err() == .Some(.OccupancyMismatch)
+    let late = try world.ledger.clone().report_conflict(task("extend-api")?, occupancy("review-1")?, prose("理由")?, minutes(12))
+    assert late.err() == .Some(.OccupancyExpired)
+    let vacant = unattended()?
+    let nobody = try vacant.ledger.clone().report_conflict(task("extend-api")?, occupancy("review-1")?, prose("理由")?, minutes(13))
+    assert nobody.err() == .Some(.NotOccupied)
+    let early = reviewing()?
+    let unpassed = try early.ledger.clone().report_conflict(task("extend-api")?, occupancy("review-1")?, prose("理由")?, minutes(3))
+    assert unpassed.err() == .Some(.NotAccepted)
+}
