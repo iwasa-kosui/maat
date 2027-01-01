@@ -117,6 +117,10 @@ test("再起動した後の画面の取得も、変わっていない会話の�
     insert(`conversation-${conversation}.jsonl`, message(`p${index}`));
     insert(`turns-${conversation}.jsonl`, turn(`p${index}`));
   }
+  for (const [index, conversation] of chats.entries()) {
+    insert(`conversation-${conversation}.jsonl`, message(`q${index}`));
+    insert(`turns-${conversation}.jsonl`, turn(`q${index}`));
+  }
   read = [];
   assert.equal((await first.request("GET", "/api/workspace")).status, 200);
   assert.equal(read.length, 102);
