@@ -1,0 +1,100 @@
+namespace maat.web
+
+priv fn usecase_screen_svg(query: str) -> str needs { std.sys.Fs } fails {
+    std.sys.IoError,
+    std.Malformed,
+    maat.workspace.SourceFault,
+    maat.views.ViewError,
+    maat.plan.InvalidDate,
+    maat.diagram.DiagramError,
+    Refusal,
+} {
+    let history: Vec<maat.views.Step> = []
+    let drawn = maat.views.render(
+        library()?,
+        history,
+        view_of_query(query)?.request,
+        maat.plan.Date.parse("2026-12-30")?,
+        maat.diagram.IdPrefix.new("v1")?,
+    )?
+    match drawn {
+        .Drawing(svg) => svg.text().to_owned(),
+        .Listing(_) => "",
+    }
+}
+
+priv fn has_box(svg: str, id: str) -> bool { svg.contains("data-id=\"$id\"") }
+
+test "the library example draws how its usecases and screens relate" {
+    provide { std.sys.Host } {
+        let svg = usecase_screen_svg("view=usecase-screens")?
+        for id in [
+            "member", "counter-staff",
+            "my-page", "counter-screen", "self-loan-screen", "overdue-list",
+            "extend-loan", "reserve-book", "lend-book", "return-book", "notify-hold", "expire-holds", "remind-overdue",
+            "hold-ready-mail", "overdue-reminder", "nightly", "mail-service",
+        ] {
+            assert has_box(svg, id)
+        }
+        assert !has_box(svg, "system-staff") && !has_box(svg, "yearly-inventory")
+        for joined in [
+            "会員 から 会員のマイページ",
+            "窓口担当 から 窓口の業務画面",
+            "会員のマイページ から 貸出を延長する",
+            "自動貸出機の画面 から 本を貸し出す",
+            "予約の本の到着を知らせる から 予約の本が届いた通知",
+            "期限切れの取り置きを取り消す から 毎晩の締め処理",
+            "返却の督促 から メール配信サービス",
+        ] {
+            assert svg.contains(joined)
+        }
+    }
+}
+
+test "the figure of a business draws only what its steps use" {
+    provide { std.sys.Host } {
+        let svg = usecase_screen_svg("view=usecase-screens&id=reservation-service")?
+        for id in ["reserve-book", "notify-hold", "lend-book", "expire-holds"] { assert has_box(svg, id) }
+        for id in ["extend-loan", "return-book", "remind-overdue", "overdue-list"] { assert !has_box(svg, id) }
+        for query in ["view=usecase-screens", "view=usecase-screens&id=reservation-service"] {
+            assert view_query(view_of_query(query)?.request) == query
+        }
+    }
+}
+
+priv fn check_usecase_screens() needs { http.Exchange } {
+    for (path, title) in [
+        ("/api/view?view=usecase-screens", "\"title\":\"ユースケースと画面\""),
+        ("/api/view?view=usecase-screens&id=reservation-service", "\"title\":\"ユースケースと画面: 予約と受け取り\""),
+    ] {
+        let found = http.call_exchange(fetched(path))
+        assert found.status.to_u32() == 200
+        assert (std.bytes.to_str(found.body.view_of()) ?? "").contains(title)
+    }
+}
+
+test "a service serves the figure of usecases and screens" {
+    provide { std.sys.Host } {
+        let temp = std.r#test.TempDir.with_prefix("maat-web-usecase-screens")?
+        let root = temp.path()
+        defer std.r#test.TempDir.close_quiet(move temp)
+        for name in ["decisions.maat", "rdra.maat", "plan.maat", "figures.maat"] {
+            std.sys.write_text("$root/$name", std.sys.Fs.read_text("examples/library/$name")?)?
+        }
+        provide { maat.storage.Directory(root) } {
+            provide { maat.storage.SystemTime, maat.storage.RandomIds, maat.storage.TurnLog(root), maat.storage.ShortPause } {
+                provide {
+                    maat.app.AgentDesk.Live,
+                    maat.app.HostedAgent.None(.Disabled),
+                    maat.app.HostedTurns.Live,
+                    LiveChatDesk,
+                    Outbox,
+                    HubFeed,
+                    MaatExchange(site_of(false).serving(.Service))
+                } {
+                    check_usecase_screens()
+                }
+            }
+        }
+    }
+}
