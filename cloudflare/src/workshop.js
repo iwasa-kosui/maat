@@ -52,7 +52,7 @@ export class Workshop extends DurableObject {
     }
     if (url.pathname === "/api/sources") return this.#sources(request, claims);
     const body = new Uint8Array(await request.arrayBuffer());
-    if (body.length > MAX_BODY_BYTES) return plain("入力が文字数の上限を超えています", 413);
+    if (body.length > MAX_BODY_BYTES) return plain("入力の長さが上限を超えています。内容を減らして、再度実行してください", 413);
     return this.#exchange(request.method, url.pathname + url.search, this.#headers(request, origin), claims, body);
   }
 
@@ -237,7 +237,7 @@ export class Workshop extends DurableObject {
     }
     if (request.method !== "PUT") return plain("この方法では要求できません", 405);
     const bytes = await request.arrayBuffer();
-    if (bytes.byteLength > MAX_SOURCES_BYTES) return plain("入力が文字数の上限を超えています", 413);
+    if (bytes.byteLength > MAX_SOURCES_BYTES) return plain("入力の長さが上限を超えています。内容を減らして、再度実行してください", 413);
     const text = new TextDecoder().decode(bytes);
     let given;
     try {

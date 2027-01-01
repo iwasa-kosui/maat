@@ -20,7 +20,7 @@ export async function projectsApi(request, route, registry, claims) {
     return failed(415, "content-type", "Content-Type は application/json にしてください");
   }
   const body = await request.arrayBuffer();
-  if (body.byteLength > MAX_BODY_BYTES) return failed(413, "too-large", "入力が文字数の上限を超えています");
+  if (body.byteLength > MAX_BODY_BYTES) return failed(413, "too-large", "入力の長さが上限を超えています。内容を減らして、再度実行してください");
   let input;
   try {
     input = JSON.parse(new TextDecoder().decode(body));

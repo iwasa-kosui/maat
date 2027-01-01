@@ -170,7 +170,7 @@ maat は、`cause changed` の対象や以前の採用案を削除したファ�
 - content mapper は計画の DSL から別のファイルの論点・要求・要素への参照を検査しません。改名もこの参照に反映されません
 - content mapper は先行関係の循環・開始日と期限の前後・エピックとタスクの論点の重複を検出しません
 - content mapper は、要求自身を指す `goal` と `goal` の循環を検出しません
-- content mapper は、RDRA の DSL の定義のない参照をエラーにしません
+- content mapper は、RDRA の DSL の未定義の参照をエラーにしません
 - content mapper は、種類の合わない要素への参照のような DSL の意味の誤りを検出しません。重複だけは型エラーになります
 - content mapper は、`cause removed` の対象と `cause changed element` の対象を検査しません。改名もこの対象に反映されません
 - content mapper は TypeScript が `@` をタグと解釈しないように、表示名や説明の `@` の前に `\` を追加します。閉じたコードスパンの中の `@` には追加しません。hover を Markdown として表示しないエディターは、この `\` を表示します
