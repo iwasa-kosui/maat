@@ -152,9 +152,11 @@ priv fn question_of(id: str) -> maat.workspace.QuestionDetail fails {
     staged()?.question_detail(maat.core.QuestionId.parse(id)?)?
 }
 
-priv fn name_text(name: Option<maat.core.DisplayName>) -> str {
-    let .Some(found) = name else { return "-" }
-    found.as_str().to_owned()
+priv fn name_text(name: maat.workspace.OptionName) -> str {
+    match name {
+        .Named(label) => label.as_str().to_owned(),
+        .Unlisted(id) => "id:${id.as_str()}",
+    }
 }
 
 priv fn cost_text(cost: maat.core.Cost) -> str {
@@ -175,6 +177,29 @@ priv fn content_lines(detail: maat.workspace.QuestionDetail) -> Vec<str> {
             ["needs-review", name_text(previous.adopted), previous.reason.as_str().to_owned(), previous.accepts.as_str().to_owned()],
         .Withdrawn(reason) => ["withdrawn", reason.as_str().to_owned()],
     }
+}
+
+priv fn constraint_lines(detail: maat.workspace.QuestionDetail) -> Vec<str> {
+    let lines: Vec<str> = []
+    for found in detail.constraints {
+        let id = found.constraint.id.as_str().to_owned()
+        match found.applicability {
+            .Applied => lines.push("$id|-"),
+            .Exempted(reason) => lines.push("$id|${reason.as_str()}"),
+        }
+    }
+    lines
+}
+
+priv fn settled_lines(content: maat.workspace.SettledContent) -> Vec<str> {
+    let lines: Vec<str> = [name_text(content.adopted), content.reason.as_str().to_owned(), content.accepts.as_str().to_owned()]
+    for deviation in content.deviations {
+        match deviation.constraint {
+            .Known(found) => lines.push("${found.id.as_str()}|${found.statement.as_str()}|${deviation.reason.as_str()}"),
+            .Unlisted(id) => lines.push("id:${id.as_str()}|${deviation.reason.as_str()}"),
+        }
+    }
+    lines
 }
 
 priv fn adopted_of(detail: maat.workspace.QuestionDetail) -> Vec<str> {
@@ -226,7 +251,7 @@ test "a withdrawn question shows the reason and no adopted option" {
 test "the grounds of a question are its requirement, constraints, every evidence and assumptions" {
     let detail = question_of("waiting")?
     assert [r.id.as_str().to_owned() for r in detail.requirements] == ["renew"]
-    assert [c.id.as_str().to_owned() for c in detail.constraints] == ["desk-rule", "renew-rule", "waived-rule"]
+    assert constraint_lines(detail) == ["desk-rule|-", "renew-rule|-", "waived-rule|督促は扱わない"]
     assert [e.id().as_str().to_owned() for e in detail.evidence] == ["voices", "season"]
     assert detail.evidence[1].supports().is_empty()
     assert [a.id().as_str().to_owned() for a in detail.assumptions] == ["few-requests"]
@@ -269,4 +294,95 @@ test "a missing question fails" {
     let missing = maat.core.QuestionId.parse("renew")?
     let found = try workspace.question_detail(missing)
     assert found is .Err(.Missing(.Question(_)))
+}
+
+priv const REVISED_DECISIONS: str = """
+requirement renew "会員は延長したい" {
+  from member
+}
+
+constraint advised "延長の回数を記録する" {
+  kind law
+  source "架空の図書館条例" section "第2条"
+  level should
+  unverified
+  applies-requirement renew
+}
+
+question deviating "延長の日数を30日にするか" {
+  requirement renew
+  option week "7日にする" { satisfies advised "記録する" }
+  option month "30日にする" { violates advised "記録しない" }
+}
+
+decision deviating decided {
+  adopt month
+  reason "返却の来館を減らすため"
+  accept "記録が残らない"
+  deviate advised "記録の仕組みがまだない"
+}
+
+question redrafted "延長の回数を増やすか" {
+  requirement renew
+  option twice "2回にする" { satisfies advised "記録する" }
+  assumption short-queue "予約の列は短い" falsified
+  assumption few-requests "延長の希望は少ない" verified
+}
+
+decision redrafted drafted {
+  adopt twice
+  reason "希望に応えるため"
+  said "2回まで認めたい"
+  cause changed assumption few-requests
+  needs-review {
+    adopt once
+    reason "待つ人を優先するため"
+    accept "読み終わらない会員がいる"
+    deviate retired "当時は記録していなかった"
+    cause changed assumption short-queue
+  }
+}
+"""
+
+priv fn revised_question(id: str) -> maat.workspace.QuestionDetail fails {
+    maat.core.InvalidId,
+    maat.workspace.SourceFault,
+    maat.workspace.DetailFailure,
+} {
+    let workspace = detail_workspace(REVISED_DECISIONS, DETAIL_ELEMENTS, "plan\n")?
+    workspace.question_detail(maat.core.QuestionId.parse(id)?)?
+}
+
+test "a decision shows the constraints it departs from and why" {
+    let detail = revised_question("deviating")?
+    let .Decided(content) = detail.decision else { assert false; return }
+    assert settled_lines(content) == [
+        "30日にする",
+        "返却の来館を減らすため",
+        "記録が残らない",
+        "advised|延長の回数を記録する|記録の仕組みがまだない",
+    ]
+}
+
+test "a draft made under review shows what changed since, and the previous decision with its cause" {
+    let detail = revised_question("redrafted")?
+    let .Drafted(content) = detail.decision else { assert false; return }
+    let changed: maat.core.Change = .Changed(.Assumption(maat.core.AssumptionId.parse("few-requests")?))
+    assert content.change == .Some(changed)
+    let .UnderReview { previous, cause } = content.origin else { assert false; return }
+    let trigger: maat.core.Change = .Changed(.Assumption(maat.core.AssumptionId.parse("short-queue")?))
+    assert cause == trigger
+    assert settled_lines(previous) == [
+        "id:once",
+        "待つ人を優先するため",
+        "読み終わらない会員がいる",
+        "id:retired|当時は記録していなかった",
+    ]
+}
+
+test "a draft made without a review has neither a change nor a previous decision" {
+    let .Drafted(content) = question_of("heard")?.decision else { assert false; return }
+    assert content.change == .None
+    let open: maat.workspace.ProposedOrigin = .Open
+    assert content.origin == open
 }

@@ -9,8 +9,10 @@ priv struct WireQuestionDetail {
     decision: Option<WireDetailDecision>
     cause: Option<str>
     withdrawn: Option<str>
+    change: Option<str>
+    previous: Option<WireDetailDecision>
     requirements: Vec<WireDetailNamed>
-    constraints: Vec<WireDetailNamed>
+    constraints: Vec<WireDetailConstraint>
     evidence: Vec<WireDetailEvidence>
     assumptions: Vec<WireAssumption>
     options: Vec<WireDetailOption>
@@ -21,9 +23,24 @@ priv struct WireQuestionDetail {
 
 @derive(std.Json)
 priv struct WireDetailDecision {
-    adopted: Option<str>
+    adopted: str
     reason: str
     accepts: Option<str>
+    deviations: Vec<WireDetailDeviation>
+}
+
+@derive(std.Json)
+priv struct WireDetailConstraint {
+    id: str
+    name: str
+    exempted: Option<str>
+}
+
+@derive(std.Json)
+priv struct WireDetailDeviation {
+    id: str
+    name: str
+    reason: str
 }
 
 @derive(std.Json)
@@ -52,17 +69,9 @@ priv fn question_detail_reply(query: str) -> http.Response
         .Err(error) => fail app_refusal(error),
     }
     let workspace = snapshot.workspace().to_owned()
-    let trail = try read_trail()
-    let history = match move trail {
-        .Ok(found) => found,
-        .Err(error) => fail app_refusal(error),
-    }
-    let traced = try past_names(workspace, history, entry_of(workspace, id))
-    let past = match move traced {
-        .Ok(found) => found,
-        .Err(error) => fail app_refusal(error),
-    }
-    json_reply(200, std.json.encode(wire_question_detail(workspace, past, id)?))
+    let found = question_found(workspace, id)?
+    let past = question_past(workspace, found)?
+    json_reply(200, std.json.encode(wire_question_detail(workspace, past, found)?))
 }
 
 priv fn question_detail_target(query: str) -> maat.core.QuestionId fails { Refusal } {
@@ -82,28 +91,106 @@ priv fn entry_of(workspace: maat.workspace.Workspace, id: maat.core.QuestionId) 
     .None
 }
 
-priv fn wire_question_detail(
+priv fn question_found(
     workspace: maat.workspace.Workspace,
-    past: Map<str, str>,
     id: maat.core.QuestionId,
-) -> WireQuestionDetail fails { Refusal } {
+) -> maat.workspace.QuestionDetail fails { Refusal } {
     let sought = try workspace.question_detail(id)
     let found = match move sought {
         .Ok(detail) => detail,
         .Err(failure) => fail detail_refusal(failure),
     }
+    found
+}
+
+priv fn shown_changes(content: maat.workspace.DecisionContent) -> Vec<maat.core.Change> {
+    let found: Vec<maat.core.Change> = []
+    match content {
+        .Considering => {},
+        .Drafted(proposed) => {
+            if proposed.change is .Some(change) { found.push(change.clone()) }
+            match proposed.origin {
+                .Open => {},
+                .UnderReview { cause, .. } => found.push(cause.clone()),
+            }
+        },
+        .Decided(_) => {},
+        .NeedsReview { cause, .. } => found.push(cause.clone()),
+        .Withdrawn(_) => {},
+    }
+    found
+}
+
+priv fn unnamed_targets(
+    workspace: maat.workspace.Workspace,
+    found: maat.workspace.QuestionDetail,
+) -> Vec<(maat.core.Question, maat.core.Target)> {
+    let wanted: Vec<(maat.core.Question, maat.core.Target)> = []
+    let .Some(entry) = entry_of(workspace, found.id) else { return wanted }
+    for change in shown_changes(found.decision) {
+        if target_text(workspace, entry.question(), change.target()).is_none() {
+            wanted.push((entry.question().to_owned(), change.target()))
+        }
+    }
+    wanted
+}
+
+priv fn question_past(
+    workspace: maat.workspace.Workspace,
+    found: maat.workspace.QuestionDetail,
+) -> Map<str, str> needs { maat.app.HistoryStore } fails { Refusal } {
+    let wanted = unnamed_targets(workspace, found)
+    if wanted.is_empty() { return Map.new() }
+    let trail = try read_trail()
+    let history = match move trail {
+        .Ok(read) => read,
+        .Err(error) => fail app_refusal(error),
+    }
+    let traced = try names_of(workspace, history, wanted)
+    let past = match move traced {
+        .Ok(names) => names,
+        .Err(error) => fail app_refusal(error),
+    }
+    past
+}
+
+priv fn changed_text(
+    workspace: maat.workspace.Workspace,
+    past: Map<str, str>,
+    id: maat.core.QuestionId,
+    change: maat.core.Change,
+) -> Option<str> {
+    let .Some(entry) = entry_of(workspace, id) else { return .None }
+    .Some(cause_text(workspace, past, entry.question(), change))
+}
+
+priv fn wire_question_detail(
+    workspace: maat.workspace.Workspace,
+    past: Map<str, str>,
+    found: maat.workspace.QuestionDetail,
+) -> WireQuestionDetail fails { Refusal } {
     let decision: Option<WireDetailDecision> = .None
     let cause: Option<str> = .None
     let withdrawn: Option<str> = .None
+    let change: Option<str> = .None
+    let previous: Option<WireDetailDecision> = .None
     match found.decision {
         .Considering => {},
-        .Drafted(content) => decision = .Some(wire_proposed(content)),
-        .Decided(content) => decision = .Some(wire_settled(content)),
-        .NeedsReview { cause: change, previous } => {
-            decision = .Some(wire_settled(previous))
-            if entry_of(workspace, id) is .Some(entry) {
-                cause = .Some(cause_text(workspace, past, entry.question(), change))
+        .Drafted(content) => {
+            decision = .Some(wire_proposed(content))
+            if content.change is .Some(target) { change = changed_text(workspace, past, found.id, target) }
+            match content.origin {
+                .Open => {},
+                .UnderReview { previous: before, cause: trigger } => {
+                    previous = .Some(wire_settled(before))
+                    cause = changed_text(workspace, past, found.id, trigger)
+                },
             }
+        },
+        .Decided(content) => decision = .Some(wire_settled(content)),
+        .NeedsReview { cause: trigger, previous: content } => {
+            decision = .Some(wire_settled(content))
+            cause = changed_text(workspace, past, found.id, trigger)
         },
         .Withdrawn(reason) => withdrawn = .Some(reason.as_str().to_owned()),
     }
@@ -115,14 +202,13 @@ priv fn wire_question_detail(
         decision,
         cause,
         withdrawn,
+        change,
+        previous,
         requirements: [
             WireDetailNamed { id: r.id.as_str().to_owned(), name: r.statement.as_str().to_owned() }
             for r in found.requirements
         ],
-        constraints: [
-            WireDetailNamed { id: c.id.as_str().to_owned(), name: c.statement.as_str().to_owned() }
-            for c in found.constraints
-        ],
+        constraints: [wire_question_constraint(c) for c in found.constraints],
         evidence: [
             WireDetailEvidence {
                 id: e.id().as_str().to_owned(),
@@ -145,7 +231,19 @@ priv fn wire_question_detail(
             WireDetailProgress { id: t.id.as_str().to_owned(), title: t.name.as_str().to_owned(), status: task_status_code(t.status) }
             for t in found.tasks
         ],
-        order: wire_question_order(workspace, id)?,
+        order: wire_question_order(workspace, found.id)?,
+    }
+}
+
+priv fn wire_question_constraint(found: maat.workspace.QuestionConstraint) -> WireDetailConstraint {
+    let exempted: Option<str> = match found.applicability {
+        .Applied => .None,
+        .Exempted(reason) => .Some(reason.as_str().to_owned()),
+    }
+    WireDetailConstraint {
+        id: found.constraint.id.as_str().to_owned(),
+        name: found.constraint.statement.as_str().to_owned(),
+        exempted,
     }
 }
 
@@ -154,20 +252,36 @@ priv fn wire_proposed(content: maat.workspace.ProposedContent) -> WireDetailDeci
         .Unheard => .None,
         .Stated(text) => .Some(text.as_str().to_owned()),
     }
-    WireDetailDecision { adopted: wire_adopted(content.adopted), reason: content.reason.as_str().to_owned(), accepts }
+    WireDetailDecision {
+        adopted: wire_option_name(content.adopted),
+        reason: content.reason.as_str().to_owned(),
+        accepts,
+        deviations: [],
+    }
 }
 
 priv fn wire_settled(content: maat.workspace.SettledContent) -> WireDetailDecision {
     WireDetailDecision {
-        adopted: wire_adopted(content.adopted),
+        adopted: wire_option_name(content.adopted),
         reason: content.reason.as_str().to_owned(),
         accepts: .Some(content.accepts.as_str().to_owned()),
+        deviations: [wire_deviation(d) for d in content.deviations],
     }
 }
 
-priv fn wire_adopted(name: Option<maat.core.DisplayName>) -> Option<str> {
-    let .Some(found) = name else { return .None }
-    .Some(found.as_str().to_owned())
+priv fn wire_option_name(name: maat.workspace.OptionName) -> str {
+    match name {
+        .Named(label) => label.as_str().to_owned(),
+        .Unlisted(id) => id.as_str().to_owned(),
+    }
+}
+
+priv fn wire_deviation(deviation: maat.workspace.QuestionDeviation) -> WireDetailDeviation {
+    let (id, name) = match deviation.constraint {
+        .Known(found) => (found.id.as_str().to_owned(), found.statement.as_str().to_owned()),
+        .Unlisted(missing) => (missing.as_str().to_owned(), missing.as_str().to_owned()),
+    }
+    WireDetailDeviation { id: id.clone(), name: name.clone(), reason: deviation.reason.as_str().to_owned() }
 }
 
 priv fn wire_detail_option(option: maat.workspace.DetailOption) -> WireDetailOption {
