@@ -211,6 +211,125 @@ const scenarios = {
     await openScreen();
     check("the unsaved input is still there", byKey("charter-text:purpose")?.value === "書きかけの目的" && edits().length === 0);
   },
+  async reloadFailed() {
+    await openScreen(themed({ empty: true, purpose: "", in_scope: [] }));
+    const saveThenDisconnect = async (field) => {
+      const held = gate();
+      server.answers["/api/charter/edit"] = [{ status: 200, data: {}, wait: held.wait }];
+      await press("charter-save:" + field);
+      server.down = true;
+      held.open();
+      await flush();
+    };
+    await press("charter-edit:purpose");
+    await enter(byKey("charter-text:purpose"), " 新しい目的 ");
+    await saveThenDisconnect("purpose");
+    check("the sent value stays on the screen", card("purpose").querySelector(".charter-prose")?.textContent === "新しい目的" && !byKey("charter-text:purpose"));
+    check("the failure is told apart from the save", $("stage").querySelector(".charter-stale .charter-fault").textContent === "保存しました。最新の内容を取得できませんでした。");
+    await press("project");
+    check("the menu no longer calls the theme unset", byKey("charter").textContent === "プロジェクトのテーマ");
+    server.down = false;
+    await press("charter-edit:out_of_scope");
+    await enter(row("out_of_scope", 0), " 宅配 ");
+    await press("charter-add:out_of_scope");
+    await saveThenDisconnect("out_of_scope");
+    check("the sent items stay on the screen", card("out_of_scope").querySelectorAll("li").map((node) => node.textContent).join() === "宅配");
+    server.down = false;
+    const refusal = refusedWith(422, "invalid", "保存できません");
+    server.answers["/api/charter/edit"] = [refusal, refusal];
+    await press("charter-edit:purpose");
+    await enter(byKey("charter-text:purpose"), "次の目的");
+    await press("charter-save:purpose");
+    check("the next save sends the saved value as seen", edits()[2]?.purpose.seen === "新しい目的");
+    await press("charter-edit:out_of_scope");
+    await enter(row("out_of_scope", 0), "郵送");
+    await press("charter-save:out_of_scope");
+    check("the next save sends the saved items as seen", JSON.stringify(edits()[3]?.out_of_scope.seen) === JSON.stringify(["宅配"]));
+  },
+  async staleReload() {
+    await openScreen(themed());
+    const passed = globalThis.fetch;
+    const old = gate();
+    globalThis.fetch = async (url, options) => {
+      const answer = await passed(url, options);
+      if (url === "/api/charter") await old.wait;
+      return answer;
+    };
+    server.version = 2;
+    await emit("applied");
+    globalThis.fetch = passed;
+    await press("charter-edit:purpose");
+    await enter(byKey("charter-text:purpose"), "新しい目的");
+    const held = gate();
+    server.answers["/api/charter/edit"] = [{ status: 200, data: {}, wait: held.wait }];
+    await press("charter-save:purpose");
+    server.down = true;
+    held.open();
+    await flush();
+    old.open();
+    await flush();
+    check("a reading from before the save does not bring the old value back", card("purpose").querySelector(".charter-prose")?.textContent === "新しい目的");
+  },
+  async restartOnSave() {
+    await openScreen(themed());
+    await press("charter-edit:out_of_scope");
+    await enter(row("out_of_scope", 0), "宅配");
+    await press("charter-edit:purpose");
+    await enter(byKey("charter-text:purpose"), "新しい目的");
+    server.answers["/api/charter/edit"] = [refusedWith(500, "restart", "maat を再起動してください")];
+    await press("charter-save:purpose");
+    check("the stop notice is shown", alerted() === "maat を再起動してください");
+    check("the input is kept", byKey("charter-text:purpose")?.value === "新しい目的");
+    check("no field can be saved", byKey("charter-save:purpose").disabled && byKey("charter-save:out_of_scope").disabled);
+    card("out_of_scope").querySelector("form").fire("submit");
+    await flush();
+    check("nothing more is sent", edits().length === 1);
+    check("sending an utterance is stopped", $("send").disabled);
+    await press("charter-cancel:purpose");
+    check("the input can still be closed", !byKey("charter-text:purpose"));
+  },
+  async restartOnReload() {
+    await openScreen(themed());
+    await press("charter-edit:purpose");
+    await enter(byKey("charter-text:purpose"), "新しい目的");
+    const passed = globalThis.fetch;
+    globalThis.fetch = async (url, options) => (url === "/api/charter"
+      ? respond(500, { code: "restart", error: "maat を再起動してください" })
+      : passed(url, options));
+    await press("charter-save:purpose");
+    check("the sent value stays on the screen", card("purpose").querySelector(".charter-prose")?.textContent === "新しい目的");
+    check("the stop notice is shown", alerted() === "maat を再起動してください" && $("send").disabled);
+  },
+  async restartElsewhere() {
+    await openScreen(themed());
+    await press("charter-edit:purpose");
+    await enter(byKey("charter-text:purpose"), "新しい目的");
+    server.broken = { code: "restart", error: "maat を再起動してください" };
+    await emit("applied");
+    check("a stop asked by another request locks the save", byKey("charter-save:purpose").disabled);
+  },
+  async composing() {
+    await openScreen(themed());
+    await press("charter-edit:purpose");
+    const composed = card("purpose").querySelector("form");
+    byKey("charter-text:purpose").focus();
+    composed.fire("compositionstart");
+    server.charter = themed({ version: 3, background: "背景の文" });
+    server.version = 2;
+    await emit("applied");
+    check("a conversion is not interrupted by a redraw", card("purpose").querySelector("form") === composed && !stage().includes("背景の文"));
+    composed.fire("compositionend");
+    await flush();
+    check("the screen updates after the conversion", stage().includes("背景の文"));
+    const left = card("purpose").querySelector("form");
+    left.fire("compositionstart");
+    $("return").fire("click");
+    await flush();
+    await openScreen();
+    byKey("charter-edit:in_scope").focus();
+    await press("charter-edit:in_scope");
+    check("a conversion left behind does not keep the input closed", rows("in_scope").length === 1);
+  },
   async viewer() {
     await openScreen(themed({ editable: false }));
     check("the values show", stage().includes("目的の文"));
@@ -257,7 +376,7 @@ test "the screen shows the theme of the project and edits it one field at a time
         defer std.r#test.TempDir.close_quiet(move temp)
         write_screen(root)?
         std.sys.write_text("$root/run.js", "$SCREEN_STUB$CHARTER_RUN")?
-        for scenario in ["unset", "shown", "editing", "reason", "rows", "limits", "clash", "clashNeedsReason", "refused", "saving", "kept", "viewer", "created"] {
+        for scenario in ["unset", "shown", "editing", "reason", "rows", "limits", "clash", "clashNeedsReason", "refused", "saving", "kept", "reloadFailed", "staleReload", "restartOnSave", "restartOnReload", "restartElsewhere", "composing", "viewer", "created"] {
             assert charter_screen_output(root, scenario)? == "$scenario: passed\n"
         }
     }

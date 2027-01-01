@@ -36,9 +36,12 @@ export const Draft = Object.freeze({
   clashed: (draft, fault) => Object.freeze({ ...draft, phase: "clashed", fault, target: "" }),
   rebased: (draft, current) => Object.freeze({ ...draft, ...editing, seen: current }),
   next: (draft) => (FIELDS[draft.field].listed ? draft.value.map((found) => found.text.trim()).filter(Boolean) : draft.value),
-  changes: (draft, current) => (FIELDS[draft.field].listed
-    ? JSON.stringify(Draft.next(draft)) !== JSON.stringify(current)
-    : draft.value.trim() !== current),
+  saved: (draft) => (FIELDS[draft.field].listed ? Draft.next(draft) : draft.value.trim()),
+  changes: (draft, current) => JSON.stringify(Draft.saved(draft)) !== JSON.stringify(current),
+});
+
+export const Charter = Object.freeze({
+  saved: (charter, field, value) => Object.freeze({ ...charter, [field]: value, empty: charter.empty && !value.length }),
 });
 
 let charter = null;
@@ -47,7 +50,7 @@ let fault = "";
 let requested = -1;
 let tickets = 0;
 let applied = 0;
-let composing = false;
+let composing = null;
 let hooks = null;
 
 export const startCharter = (given) => {
@@ -55,6 +58,10 @@ export const startCharter = (given) => {
 };
 
 export const charterUnset = () => charter?.empty === true;
+
+const stopOnRestart = (error) => {
+  if (error.code === "restart") hooks.fail(error);
+};
 
 export async function loadCharter() {
   const ticket = ++tickets;
@@ -65,6 +72,7 @@ export async function loadCharter() {
     charter = Object.freeze(found);
     fault = "";
   } catch (error) {
+    stopOnRestart(error);
     if (ticket < applied) return false;
     fault = error.message;
     hooks.paint();
@@ -137,7 +145,7 @@ const explains = (draft, current) => charter.reason_required.includes(draft.fiel
 
 async function save(field) {
   const held = drafts[field];
-  if (!held || held.phase === "saving") return;
+  if (!held || held.phase === "saving" || hooks.halted()) return;
   const draft = held.phase === "clashed" ? Draft.rebased(held, charter[field]) : held;
   const explained = explains(draft, draft.seen);
   if (explained && !draft.reason.trim()) return refuse(Draft.refused(draft, "変更の理由を入力してください", "reason"), "charter-reason:" + field);
@@ -150,12 +158,21 @@ async function save(field) {
       ...(explained ? { reason: draft.reason } : {}),
     });
   } catch (error) {
+    stopOnRestart(error);
     if (error.status === 409) return clash(field, error.message);
     return refuse(Draft.refused(drafts[field], error.message, "value"), entry(field));
   }
+  const posted = tickets;
   await loadCharter();
+  if (applied <= posted) keepSaved(field, Draft.saved(draft), posted);
   close(field);
   await hooks.reload();
+}
+
+function keepSaved(field, value, posted) {
+  charter = Charter.saved(charter, field, value);
+  applied = posted + 1;
+  fault = "保存しました。最新の内容を取得できませんでした。";
 }
 
 async function clash(field, message) {
@@ -258,18 +275,18 @@ function form(field, draft) {
   };
   reveal();
   const button = (key, label, type, primary, onclick) =>
-    h("button", { type, class: primary ? "button primary" : "button", "data-key": `charter-${key}:${field}`, disabled: saving, onclick }, label);
+    h("button", { type, class: primary ? "button primary" : "button", "data-key": `charter-${key}:${field}`, disabled: saving || (type === "submit" && hooks.halted()), onclick }, label);
   return h("form", {
     class: "charter-form", novalidate: true, "aria-busy": String(saving),
     onsubmit: (event) => {
       event.preventDefault();
       save(field);
     },
-    oncompositionstart: () => {
-      composing = true;
+    oncompositionstart: (event) => {
+      composing = event.currentTarget;
     },
     oncompositionend: () => {
-      composing = false;
+      composing = null;
       hooks.paint();
     },
   },
@@ -328,7 +345,7 @@ export function renderCharter(container, version) {
     requested = version;
     loadCharter();
   }
-  if (composing && container.contains(document.activeElement)) return;
-  render(container, ["charter", charter, fault, Object.values(drafts).map(outline)], () => [screen()]);
+  if (composing?.isConnected && container.contains(document.activeElement)) return;
+  render(container, ["charter", charter, fault, hooks.halted(), Object.values(drafts).map(outline)], () => [screen()]);
 }
 "##
