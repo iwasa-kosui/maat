@@ -25,6 +25,7 @@ type Call = Readonly<{
   expected: number;
   headers?: Readonly<Record<string, string>>;
   body?: string;
+  notFound?: string;
 }>;
 
 const UNKNOWN_OUTCOME = {
@@ -43,7 +44,8 @@ function transportFailure(error: unknown, method: Call["method"], origin: Origin
   return failure("failed", method === "GET" ? what : `${what}。${UNKNOWN_OUTCOME[method]}`);
 }
 
-function refused(verdict: Exclude<Verdict, { kind: "accepted" }>, method: Call["method"], origin: Origin) {
+function refused(verdict: Exclude<Verdict, { kind: "accepted" }>, spec: Call, origin: Origin) {
+  const { method, notFound } = spec;
   switch (verdict.kind) {
     case "login-required":
       return failure("login-required", `ログインが必要です。maatctl login --url ${origin} を実行してください`);
@@ -57,7 +59,8 @@ function refused(verdict: Exclude<Verdict, { kind: "accepted" }>, method: Call["
       return failure("failed", `サーバーが内容を読み取れませんでした。\n${verdict.detail}`);
     case "rejected": {
       const note = verdict.outcome === "unknown" && method !== "GET" ? `\n${UNKNOWN_OUTCOME[method]}` : "";
-      return failure("failed", `サーバーが要求を受け付けませんでした（HTTP ${verdict.status}）。${verdict.detail}${note}`);
+      const cause = verdict.status === 404 && notFound !== undefined ? `\n${notFound}` : "";
+      return failure("failed", `サーバーが要求を受け付けませんでした（HTTP ${verdict.status}）。${verdict.detail}${cause}${note}`);
     }
   }
 }
@@ -104,7 +107,7 @@ export function createApi(options: ApiOptions) {
       contentType: response.headers.get("Content-Type"),
       body: AccessToken.redact(token, body),
     });
-    if (verdict.kind !== "accepted") return Result.err(refused(verdict, spec.method, target.origin));
+    if (verdict.kind !== "accepted") return Result.err(refused(verdict, spec, target.origin));
     return Result.ok({ body, version: response.headers.get("Maat-Version") });
   }
 
@@ -133,6 +136,17 @@ export function createApi(options: ApiOptions) {
       ),
 
     tasks: (project: ProjectId) => read({ method: "GET", path: `/p/${project}/api/plan`, expected: 200 }, Catalog.tasks),
+
+    readyTasks: (project: ProjectId) =>
+      read(
+        {
+          method: "GET",
+          path: `/p/${project}/api/tasks/ready`,
+          expected: 200,
+          notFound: "プロジェクトがないか、サーバーが着手できるタスクの表示に対応していない可能性があります",
+        },
+        Catalog.tasks,
+      ),
 
     async sources(project: ProjectId): Promise<Result<Snapshot, Failure>> {
       const path = `/p/${project}/api/sources`;

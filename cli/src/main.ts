@@ -94,9 +94,11 @@ async function execute(command: Command): Promise<Result<void, Failure>> {
     case "tasks": {
       const session = connected(command.url);
       if (!session.ok) return session;
-      const found = await session.value.api.tasks(command.project);
+      const { api } = session.value;
+      const found = command.ready ? await api.readyTasks(command.project) : await api.tasks(command.project);
       if (!found.ok) return found;
-      out(command.json ? jsonText({ tasks: found.value.raw }) : view.tasksText(found.value.value));
+      const text = command.ready ? view.readyTasksText : view.tasksText;
+      out(command.json ? jsonText({ tasks: found.value.raw }) : text(found.value.value));
       return done;
     }
     case "pull": {
