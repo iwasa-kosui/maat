@@ -1,0 +1,121 @@
+namespace maat.spec.workspace
+
+priv fn charter_start() -> str {
+    "charter {\n  purpose \"手作業の連絡を減らす\"\n  in-scope \"延長\"\n}\n\n"
+}
+
+priv fn charter_chartered() -> maat.workspace.Workspace fails { maat.workspace.SourceFault } {
+    workspace_of("${charter_start()}${maat.spec.example()}")?
+}
+
+priv fn charter_text(raw: str) -> maat.core.Prose fails { maat.core.BlankText } { maat.core.Prose.parse(raw)? }
+
+priv fn charter_items(raw: [str]) -> Vec<maat.core.ScopeItem> fails { maat.core.BlankText, maat.core.CharterViolation } {
+    let items: Vec<maat.core.ScopeItem> = []
+    for word in raw { items.push(maat.core.ScopeItem.new(charter_text(word)?)?) }
+    items
+}
+
+priv fn charter_goal(raw: str) -> Option<maat.core.CharterPurpose> fails { maat.core.BlankText, maat.core.CharterViolation } {
+    .Some(maat.core.CharterPurpose.new(charter_text(raw)?)?)
+}
+
+priv fn charter_goal_edit(seen: str, next: str) -> maat.core.CharterRevision fails { maat.core.BlankText, maat.core.CharterViolation } {
+    maat.core.CharterRevision { purpose: .Some(maat.core.Revision { seen: charter_goal(seen)?, next: charter_goal(next)? }) }
+}
+
+priv fn charter_refused(
+    before: maat.workspace.Workspace,
+    revision: maat.core.CharterRevision,
+) -> maat.core.CharterRefusal fails { NotFound } {
+    let outcome = try before.revise_charter(revision, .None)
+    let .Some(refusal) = outcome.err() else { fail NotFound {} }
+    refusal.clone()
+}
+
+test "each field of the charter is settled against the value the person saw" {
+    let before = charter_chartered()?
+    let next = before.revise_charter(charter_goal_edit("手作業の連絡を減らす", "待ち時間を減らす")?, .None)?
+    assert next.decisions().charter().purpose() == charter_goal("待ち時間を減らす")?
+    assert next.decisions().charter().in_scope() == before.decisions().charter().in_scope()
+    assert next.decisions().entries() == before.decisions().entries()
+    assert charter_refused(next, charter_goal_edit("手作業の連絡を減らす", "別の目的")?)? == .Clash([.Purpose])
+    assert next.revise_charter(charter_goal_edit("手作業の連絡を減らす", "待ち時間を減らす")?, .None)? == next
+    assert next.revise_charter(charter_goal_edit("古い値", "古い値")?, .None)? == next
+    let stale = maat.core.CharterRevision {
+        purpose: .Some(maat.core.Revision { seen: .None, next: charter_goal("別の目的")? }),
+        in_scope: .Some(maat.core.Revision { seen: charter_items([])?, next: charter_items(["予約"])? }),
+        out_of_scope: .Some(maat.core.Revision { seen: charter_items([])?, next: charter_items(["宅配"])? }),
+    }
+    assert charter_refused(before, stale)? == .Clash([.Purpose, .InScope])
+}
+
+test "a reason is required only when a scope that was already set changes" {
+    let before = charter_chartered()?
+    let first = maat.core.CharterRevision {
+        out_of_scope: .Some(maat.core.Revision { seen: charter_items([])?, next: charter_items(["宅配"])? }),
+    }
+    let added = before.revise_charter(first, .None)?
+    assert added.decisions().charter().out_of_scope() == charter_items(["宅配"])?
+    for revision in [
+        maat.core.CharterRevision { in_scope: .Some(maat.core.Revision { seen: charter_items(["延長"])?, next: charter_items([])? }) },
+        maat.core.CharterRevision { out_of_scope: .Some(maat.core.Revision { seen: charter_items(["宅配"])?, next: charter_items(["宅配", "督促"])? }) },
+    ] {
+        assert charter_refused(added, revision)? == .Unexplained
+        let explained = added.revise_charter(revision, .Some(charter_text("対象を見直した")?))?
+        assert explained != added
+    }
+}
+
+test "a revision that breaks a rule across the lists is refused" {
+    let revision = maat.core.CharterRevision {
+        out_of_scope: .Some(maat.core.Revision { seen: charter_items([])?, next: charter_items(["延長"])? }),
+    }
+    assert charter_refused(charter_chartered()?, revision)? is .Broken(.Contradicted(_))
+    let repeated = maat.core.CharterRevision {
+        out_of_scope: .Some(maat.core.Revision { seen: charter_items([])?, next: charter_items(["宅配", "宅配"])? }),
+    }
+    assert charter_refused(charter_chartered()?, repeated)? is .Broken(.Repeated { field: .OutOfScope, .. })
+}
+
+test "changes of the decisions keep the charter" {
+    let before = charter_chartered()?
+    let charter = before.decisions().charter().to_owned()
+    let question = maat.spec.question_id()?
+    let renamed: maat.workspace.Operation = .ReviseQuestion {
+        question: question.clone(),
+        title: maat.core.DisplayName.parse("延長の扱い")?,
+        requirement: maat.core.RequirementId.parse("extend-online")?,
+    }
+    let change = maat.workspace.ChangeSet.new([renamed], charter_text("理由")?, charter_text("発言")?)?
+    let (applied, _) = before.apply(change, maat.core.Timestamp.from_millis(1))?
+    assert applied.decisions().charter() == charter
+    let (reopened, _) = applied.reopen(question, maat.core.Timestamp.from_millis(2))?
+    assert reopened.decisions().charter() == charter
+    let (withdrawn, _) = reopened.withdraw(question, charter_text("対象外")?, maat.core.Timestamp.from_millis(3))?
+    assert withdrawn.decisions().charter() == charter
+    let (absorbed, _) = maat.workspace.Workspace.absorb(before, withdrawn, maat.core.Timestamp.from_millis(4))
+    assert absorbed.decisions().charter() == charter
+    let citation = maat.core.Citation.new(
+        maat.core.DisplayName.parse("架空の条例")?,
+        maat.core.DisplayName.parse("第1条")?,
+        .None,
+    )
+    let content = maat.core.ConstraintContent.new(
+        maat.core.ConstraintId.parse("keep")?,
+        charter_text("保存する")?,
+        .Law,
+        citation,
+        .Must,
+        [],
+        [],
+    )?
+    let (constrained, _) = before.add_constraint(content.clone(), maat.core.Timestamp.from_millis(5))?
+    assert constrained.decisions().charter() == charter
+    let (verified, _) = constrained.verify_constraint(content.id().clone(), maat.core.Timestamp.from_millis(6))?
+    assert verified.decisions().charter() == charter
+    let (removed, _) = verified.remove_constraint(content.id().clone(), maat.core.Timestamp.from_millis(7))?
+    assert removed.decisions().charter() == charter
+    let (imported, _) = before.import_constraints([maat.core.Constraint.register(content)], [], maat.core.Timestamp.from_millis(8))?
+    assert imported.decisions().charter() == charter
+}

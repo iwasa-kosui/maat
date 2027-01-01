@@ -127,7 +127,7 @@ test "a tool caller reads and changes the plan with the attentions and today" {
         assert part.text.contains("task extend-api")
         assert !part.text.contains("question scope")
         let .Some(counted) = maat.app.HostedTurns.call(token, session_of(overview())) else { assert false; return }
-        for expected in ["版: 2", "今日の日付: 2027-01-20", "- task 1件", "- question 1件"] {
+        for expected in ["今日の日付: 2027-01-20", "- task 1件", "- question 1件"] {
             assert counted.text.contains(expected)
         }
 
@@ -147,6 +147,91 @@ test "a tool caller reads and changes the plan with the attentions and today" {
         assert last.text.contains("- work-4-99 task ")
         assert !last.text.contains("残り")
         assert length_of(last.text) <= 20_000
+    }
+}
+
+test "find_model gives the version only without conditions and tells to read again after the given content moved" {
+    provide { Probe.Memory, maat.app.AgentDesk.Live, Stage.Memory, maat.app.HostedTurns.Live } {
+        let _ = maat.app.apply_change_set(at_version(0), setup()?)?
+        let token = maat.app.TurnToken.from_str("t")
+        maat.app.HostedTurns.open(token, prose("整理して")?)
+        let .Some(read) = maat.app.HostedTurns.call(token, session_of(reading("scope", 0)?)) else { assert false; return }
+        assert read.text.contains("版: 1") && !read.text.contains("読み直してください")
+        let .Some(unmoved) = maat.app.HostedTurns.call(token, session_of(overview())) else { assert false; return }
+        assert unmoved.text.starts_with("版: 1\n") && !unmoved.text.contains("読み直してください")
+        let .Some(narrowed) = maat.app.HostedTurns.call(token, session_of(searching("延長", .None, 0)?)) else { assert false; return }
+        assert !narrowed.text.contains("版: ")
+
+        let _ = maat.app.apply_change_set(at_version(1), rename("利用者")?)?
+        for _ in 0..2 {
+            let .Some(moved) = maat.app.HostedTurns.call(token, session_of(overview())) else { assert false; return }
+            assert moved.text.contains("版: 2\n") && moved.text.contains("read_model で読み直してください")
+        }
+        let .Some(again) = maat.app.HostedTurns.call(token, session_of(reading("scope", 0)?)) else { assert false; return }
+        assert again.text.contains("版: 2") && again.text.contains("read_model で読み直してください")
+        let .Some(settled) = maat.app.HostedTurns.call(token, session_of(overview())) else { assert false; return }
+        assert !settled.text.contains("読み直してください")
+
+        let outside = maat.app.session_call(session_of(overview()))
+        assert outside.text.starts_with("版: 2\n") && !outside.text.contains("読み直してください")
+    }
+}
+
+test "the version to add the first item to an empty model is given by find_model" {
+    provide { Probe.Memory, maat.app.AgentDesk.Live, Stage.Memory, maat.app.HostedTurns.Live } {
+        let counted = maat.app.session_call(session_of(overview()))
+        assert counted.text.starts_with("版: 0\nこの版は、項目を追加するだけの変更に使えます。既存の項目を変更する場合は、read_model で読んだときの版を指定してください。\n\n今日の日付: ")
+        assert !maat.app.session_call(proposal(0, "first")?).failed
+    }
+}
+
+test "the change a claude turn applies itself does not ask to read again" {
+    provide { Probe.Memory, maat.app.AgentDesk.Live, Stage.Memory, maat.app.HostedTurns.Live } {
+        let token = maat.app.TurnToken.from_str("t")
+        maat.app.HostedTurns.open(token, prose("整理して")?)
+        maat.app.HostedTurns.briefed(at_version(0))
+        let .Some(_) = maat.app.HostedTurns.call(token, session_of(overview())) else { assert false; return }
+        let .Some(applied) = maat.app.HostedTurns.call(token, proposal(0, "first")?) else { assert false; return }
+        assert !applied.failed
+        let .Some(after) = maat.app.HostedTurns.call(token, session_of(overview())) else { assert false; return }
+        assert !after.text.contains("読み直してください")
+    }
+}
+
+priv service Overheard {
+    fn told() -> str;
+}
+
+priv layer Overtaken(meanwhile: maat.workspace.ChangeSet): maat.app.HostedAgent, Overheard
+    needs { maat.app.AgentDesk, maat.app.HostedTurns }
+{
+    let got: std.sync.Shared<std.sync.Mutex<str>> = std.sync.Shared.new_mutex<str>("")
+
+    fn partner() -> maat.app.Partner { .Disabled }
+    fn respond(request: maat.app.HostedRequest, emit: maat.app.HostedEvent -> (), cancelled: () -> bool) {
+        let _ = try maat.app.AgentDesk.propose(at_version(1), meanwhile)
+        let found: maat.app.ToolRequest = .Find(
+            maat.app.FindQuery { search: maat.workspace.Search { query: .None, kind: .None, linked_to: .None }, offset: 0 },
+        )
+        if maat.app.HostedTurns.call(request.token, session_of(found)) is .Some(outcome) {
+            std.sync.Shared.with_mutex(got, { mut text => text = outcome.text.clone() })
+        }
+        emit(.Text("はい。"))
+        emit(.Finished)
+    }
+    fn told() -> str {
+        std.sync.Shared.with_mutex(got, { mut text => text.clone() })
+    }
+}
+
+test "a change made after claude was given the model is told by find_model" {
+    provide { Probe.Memory, maat.app.AgentDesk.Live, Stage.Memory, maat.app.HostedTurns.Live } {
+        let _ = maat.app.apply_change_set(at_version(0), setup()?)?
+        provide { Overtaken(rename("利用者")?) } {
+            let _ = maat.app.converse_hosted(main_talk(), prose("状況は")?)?
+            let told = Overheard.told()
+            assert told.contains("版: 2\n") && told.contains("read_model で読み直してください")
+        }
     }
 }
 

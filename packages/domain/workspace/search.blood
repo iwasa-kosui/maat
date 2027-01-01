@@ -78,6 +78,46 @@ pub enum Standing {
     Unstaged,
     Question { status: maat.core.DecisionStatus, phase: Option<maat.core.Phase> },
     Parked { state: ParkedState, phase: maat.core.Phase },
+    Task(maat.plan.TaskStatus),
+    Sprint(maat.plan.SprintStatus),
+    Epic(maat.plan.Standing),
+}
+
+pub fn Standing.term(standing: Standing) -> Option<maat.core.DisplayName> {
+    let term = match standing {
+        .Unstaged => "",
+        .Question { status, .. } => match status {
+            .Considering => "検討中",
+            .Drafted => "決定案",
+            .Decided => "決定済み",
+            .NeedsReview => "要見直し",
+            .Withdrawn => "取り下げ",
+        },
+        .Parked { state, .. } => match state {
+            .Held => "保留中",
+            .Taken => "検討開始",
+            .Dropped => "取り消し",
+        },
+        .Task(status) => match status {
+            .NotStarted => "未着手",
+            .InProgress => "進行中",
+            .Done => "完了",
+            .Cancelled => "中止",
+        },
+        .Sprint(status) => match status {
+            .Planned => "計画中",
+            .Active => "進行中",
+            .Completed => "完了",
+        },
+        .Epic(progress) => match progress {
+            .NoTasks => "タスクなし",
+            .NotStarted => "未着手",
+            .InProgress => "進行中",
+            .Done => "完了",
+            .AllCancelled => "中止",
+        },
+    }
+    (try maat.core.DisplayName.parse(term)).ok()
 }
 
 @derive(std.Eq, std.Show)
@@ -119,6 +159,12 @@ pub struct Hit {
 pub struct Notice {
     pub subjects: Vec<RecordRef>,
     pub text: maat.core.Prose,
+}
+
+@derive(std.Eq, std.Show)
+pub struct Noted {
+    pub notice: Notice
+    pub subjects: Vec<Record>
 }
 
 @derive(std.Eq, std.Show)
@@ -172,18 +218,21 @@ pub fn Workspace.records(workspace: Workspace) -> Vec<Record> {
         found.push(record(bodies, .Theme(theme.id.clone()), .Theme, .Name(theme.name.clone()), .Unstaged))
     }
     for epic in plan.epics() {
-        found.push(record(bodies, .Epic(epic.id.clone()), .Epic, .Name(epic.name.clone()), .Unstaged))
+        let standing: Standing = .Epic(plan.epic_outlook(epic.id).standing)
+        found.push(record(bodies, .Epic(epic.id.clone()), .Epic, .Name(epic.name.clone()), standing))
     }
     for milestone in plan.milestones() {
         found.push(record(bodies, .Milestone(milestone.id.clone()), .Milestone, .Name(milestone.name.clone()), .Unstaged))
     }
     for sprint in plan.sprints() {
         let content = sprint.content().to_owned()
-        found.push(record(bodies, .Sprint(content.id.clone()), .Sprint, .Name(content.name.clone()), .Unstaged))
+        let standing: Standing = .Sprint(sprint.status())
+        found.push(record(bodies, .Sprint(content.id.clone()), .Sprint, .Name(content.name.clone()), standing))
     }
     for task in plan.tasks() {
         let content = task.content().to_owned()
-        found.push(record(bodies, .Task(content.id.clone()), .Task, .Name(content.name.clone()), .Unstaged))
+        let standing: Standing = .Task(task.status())
+        found.push(record(bodies, .Task(content.id.clone()), .Task, .Name(content.name.clone()), standing))
     }
     for node in workspace.elements.nodes() {
         let element = node.element()
@@ -206,11 +255,13 @@ pub fn Workspace.select(workspace: Workspace, selection: Selection) -> Selected 
     Selected { records, missing }
 }
 
-pub fn Workspace.find(workspace: Workspace, search: Search) -> Vec<Hit> fails { UnknownOrigin } {
+pub fn Workspace.find(workspace: Workspace, search: Search, notices: Vec<Notice>) -> Vec<Hit> fails { UnknownOrigin } {
     let records = workspace.records()
     let ties: Vec<Tie> = []
     if search.linked_to is .Some(origin) {
-        if !records.any({ r => identified(r.reference, origin) }) { fail UnknownOrigin { id: origin.clone() } }
+        if !records.any({ r => identified(r.reference, origin) }) && !noticed(search, notices, origin) {
+            fail UnknownOrigin { id: origin.clone() }
+        }
         ties = workspace.ties(origin)
     }
     let words: Vec<str> = []
@@ -248,19 +299,42 @@ pub fn Workspace.find(workspace: Workspace, search: Search) -> Vec<Hit> fails { 
     found
 }
 
-pub fn Search.select(search: Search, notices: Vec<Notice>) -> Vec<Notice> {
-    let found: Vec<Notice> = []
+pub fn Workspace.noted(workspace: Workspace, search: Search, notices: Vec<Notice>) -> Vec<Noted> {
+    let records = workspace.records()
+    let found: Vec<Noted> = []
     for notice in notices {
-        if concerns(search, notice) { found.push(notice.clone()) }
+        let subjects: Vec<Record> = []
+        for subject in notice.subjects {
+            for record in records {
+                if record.reference == subject { subjects.push(record.clone()) }
+            }
+        }
+        let noted = Noted { notice: notice.clone(), subjects }
+        if concerns(search, noted) { found.push(noted) }
     }
     found
 }
 
-priv fn concerns(search: Search, notice: Notice) -> bool {
-    if search.linked_to is .Some(origin) && !notice.subjects.any({ s => identified(s, origin) }) { return false }
+priv fn noticed(search: Search, notices: Vec<Notice>, origin: maat.core.Slug) -> bool {
+    search.kind is .Some(.Notice(_)) && notices.any({ n => n.subjects.any({ s => identified(s, origin) }) })
+}
+
+priv fn concerns(search: Search, noted: Noted) -> bool {
+    if search.linked_to is .Some(origin) && !noted.notice.subjects.any({ s => identified(s, origin) }) { return false }
     let .Some(query) = search.query else { return true }
-    let text = normalized(notice.text.as_str())
+    let text = normalized(noted.notice.text.as_str())
+    for subject in noted.subjects {
+        text.push("\n")
+        text.push(normalized(titled(subject.title)))
+    }
     words_of(query.as_str()).all({ w => text.contains(w) })
+}
+
+priv fn titled(title: Title) -> str {
+    match title {
+        .Name(name) => name.as_str().to_owned(),
+        .Statement(statement) => statement.as_str().to_owned(),
+    }
 }
 
 priv fn identified(reference: RecordRef, id: maat.core.Slug) -> bool { key_of(reference) == id.as_str().to_owned() }
@@ -350,17 +424,31 @@ priv fn keep(mut found: Map<str, str>, key: str, block: str) {
 
 priv fn matched(record: Record, words: Vec<str>) -> Option<MatchedField> {
     let id = normalized(key_of(record.reference))
-    let title = normalized(
-        match record.title {
-            .Name(name) => name.as_str().to_owned(),
-            .Statement(statement) => statement.as_str().to_owned(),
-        },
-    )
-    let everything = "$id\n$title\n${normalized(record.body.as_str())}"
+    let title = normalized(titled(record.title))
+    let state = ""
+    if record.standing.term() is .Some(term) { state = term.as_str().to_owned() }
+    let everything = "$id\n$title\n$state\n${normalized(unescaped(record.body.as_str()))}"
     if !words.all({ w => everything.contains(w) }) { return .None }
     if words.all({ w => id.contains(w) }) { return .Some(.Id) }
     if words.all({ w => id.contains(w) || title.contains(w) }) { return .Some(.Title) }
     .Some(.Body)
+}
+
+priv fn unescaped(text: str) -> str {
+    let out = ""
+    let escaping = false
+    for c in text.chars() {
+        if escaping {
+            let written: u32 = if c == 'n' { '\n' } else if c == 't' { '\t' } else if c == 'r' { '\r' } else { c }
+            std.text.push_scalar(mut out, written)
+            escaping = false
+        } else if c == '\\' {
+            escaping = true
+        } else {
+            std.text.push_scalar(mut out, c)
+        }
+    }
+    out
 }
 
 priv fn folded(c: u32) -> u32 {

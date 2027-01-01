@@ -129,6 +129,7 @@ pub struct HostedSummary { priv turn: Turn }
 pub service HostedTurns {
     fn open(token: TurnToken, utterance: maat.core.Prose);
     fn standing(phase: Option<maat.core.Phase>);
+    fn briefed(version: maat.history.Sequence);
     fn accepts(token: TurnToken) -> bool;
     fn call(token: TurnToken, invocation: ToolInvocation) -> Option<ToolOutcome>;
     fn close(token: TurnToken) -> HostedSummary;
@@ -156,6 +157,9 @@ pub layer HostedTurns.Live: HostedTurns needs { AgentDesk, ReplyFeed, Backoff, T
     }
     fn standing(phase: Option<maat.core.Phase>) {
         std.sync.Shared.with_mutex(state, { mut s => placed(mut s, phase) })
+    }
+    fn briefed(version: maat.history.Sequence) {
+        std.sync.Shared.with_mutex(state, { mut s => handed(mut s, version) })
     }
     fn accepts(token: TurnToken) -> bool {
         if std.sync.Shared.with_mutex(revoked, { mut flag => flag }) { return false }
@@ -194,6 +198,14 @@ priv fn placed(mut hosted: Hosted, phase: Option<maat.core.Phase>) {
     let .Some(found) = move taken else { return }
     let hosting = move found
     hosting.turn = standing_at(hosting.turn.clone(), phase)
+    hosted.active = .Some(hosting)
+}
+
+priv fn handed(mut hosted: Hosted, version: maat.history.Sequence) {
+    let taken = std.mem.take(mut hosted.active)
+    let .Some(found) = move taken else { return }
+    let hosting = move found
+    hosting.turn = delivering(hosting.turn.clone(), version)
     hosted.active = .Some(hosting)
 }
 
@@ -268,7 +280,7 @@ priv fn run_tool(
         .Read(query) => read_tool(move turn, query),
         .Propose { reason, operations } => {
             let .Some(version) = invocation.version else {
-                return (proposal_refused(move turn), refused("version に、読み込んだモデルの版を指定してください。版は find_model と read_model の結果にあります。"))
+                return (proposal_refused(move turn), refused("version に、読み込んだモデルの版を指定してください。版は、冒頭の内容と read_model の結果と、何も指定しない find_model の結果にあります。"))
             }
             let applied = turn.applied.len()
             let unchanged = turn.unchanged
@@ -319,12 +331,15 @@ priv fn finished(move turn: Turn, text: str, failed: bool) -> (Turn, ToolOutcome
     (turn, ToolOutcome { text: bounded(shown), failed })
 }
 
+priv const OVERTAKEN: str = "内容を渡した後に、モデルが変更されています。以前に内容を読んだ項目は、変更する前に read_model で読み直してください。"
+
 priv fn find_tool(move turn: Turn, query: FindQuery) -> (Turn, ToolOutcome) needs { AgentDesk, ReplyFeed, Backoff, Timekeeper } {
     let found = try patient_sight()
     match move found {
         .Ok(sight) => {
-            let next = observing(move turn, sight.0.version())
-            (next, ToolOutcome { text: find_report(sight.0, query, sight.1), failed: false })
+            let text = find_report(sight.0, query, sight.1)
+            if overtaken(turn, sight.0.version()) { text = "$OVERTAKEN\n\n$text" }
+            (turn, ToolOutcome { text, failed: false })
         },
         .Err(error) => {
             let reason = error_text(error)
@@ -337,8 +352,11 @@ priv fn read_tool(move turn: Turn, query: ReadQuery) -> (Turn, ToolOutcome) need
     let found = try patient_sight()
     match move found {
         .Ok(sight) => {
-            let next = observing(move turn, sight.0.version())
-            (next, ToolOutcome { text: read_report(sight.0, query), failed: false })
+            let version = sight.0.version()
+            let text = read_report(sight.0, query)
+            if overtaken(turn, version) { text = "$OVERTAKEN\n\n$text" }
+            let next = delivering(observing(move turn, version), version)
+            (next, ToolOutcome { text, failed: false })
         },
         .Err(error) => {
             let reason = error_text(error)
@@ -388,6 +406,8 @@ priv fn propose_tool(
         .Ok(snapshot) => applied_report(before, snapshot, operations, today),
         .Err(error) => "適用した内容を読み直せません。${error_text(error)}",
     }
+    let seen = next.seen
+    next = carrying(move next, version, seen)
     let lead = text.clone()
     // 適用の後で保存に失敗した場合は、結果の文章の代わりに理由を返す
     if lead.is_empty() && next.failure is .Some(cause) { lead = cause.clone() }
@@ -430,6 +450,7 @@ pub fn respond_hosted(
     let failure: Option<HostedFailure> = .None
     HostedTurns.open(token, utterance)
     HostedTurns.standing(standing_phase(turns))
+    HostedTurns.briefed(snapshot.version())
     HostedAgent.respond(
         request,
         { event =>

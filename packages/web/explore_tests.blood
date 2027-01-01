@@ -33,7 +33,7 @@ priv fn neighbours(workspace: maat.workspace.Workspace, origin: str) -> Vec<(str
 } {
     let search = maat.workspace.Search { query: .None, kind: .None, linked_to: .Some(maat.core.Slug.parse(origin)?) }
     let found: Vec<(str, maat.workspace.Bond)> = []
-    for hit in workspace.find(search)? {
+    for hit in workspace.find(search, [])? {
         for reason in hit.reasons {
             if reason is .Linked(bond) { found.push((explored_name(hit.record.reference), bond)) }
         }
@@ -134,7 +134,7 @@ test "the exploring tools search and read the library model" {
                 assert found.contains("- reservation-extension question 予約が入っている本の延長を認めるか（状態: 検討中、工程: 要件定義） / 題名に一致")
                 assert !found.contains("影響を受ける会員")
                 let linked = explored_text("find_model", "{\"linked_to\":\"reservation-extension\",\"kind\":\"epic\"}")
-                assert linked.contains("該当は 1 件です。\n- online-extension epic 貸出の延長をオンラインで受け付ける / based_on\n")
+                assert linked.contains("該当は 1 件です。\n- online-extension epic 貸出の延長をオンラインで受け付ける（状態: 進行中） / based_on\n")
                 let read = explored_text("read_model", "{\"ids\":[\"reservation-extension\",\"nobody\"]}")
                 assert read.contains("次の識別子はモデルにありません: nobody。")
                 assert read.contains("question reservation-extension \"予約が入っている本の延長を認めるか\" {")
@@ -149,5 +149,152 @@ test "the exploring tools search and read the library model" {
                 assert broken.failed && broken.text.contains("ids に読み込む項目の識別子を1件以上指定してください")
             }
         }
+    }
+}
+
+priv const REVIEWED_DECISIONS: str = r##"requirement extend "会員は延長したい" {
+  from member
+}
+
+constraint night-rule "夜間は職員を置く" {
+  kind internal-rule
+  source "架空の規程" section "第2条"
+  level must
+  verified
+}
+
+question hold "取り置き棚の扱いを決めるか" {
+  requirement extend
+  exempt night-rule "夜間は開館しない"
+  option keep "\"仮\"の棚を続ける" {
+    affects loan
+  }
+  evidence count "置き場 C:\\shelf の記録" { supports keep }
+}
+"##
+
+priv const REVIEWED_RDRA: str = r##"method rdra
+
+actor member "会員"
+
+actor stranger "通りすがりの人"
+
+information loan "貸出"
+"##
+
+priv const REVIEWED_PLAN: str = r##"plan
+
+epic renew "棚を入れ替える" {
+  aim "一行目\n二行目"
+}
+
+sprint first "最初の期間" active {
+  start 2027-01-04
+  end 2027-01-15
+}
+
+task measure "棚を測る" in-progress {
+  epic renew
+  due 2020-01-01
+  sprint first
+}
+
+task order-shelf "棚を発注する" {
+  epic renew
+}
+"##
+
+priv const REVIEWED_FIGURES: str = r##"figures
+
+voices opinions "延長の意見" {
+  voice borrower "借りる人" "延長したい" {
+    evidence count
+  }
+}
+
+table terms "延長の条件表" {
+  condition held "予約" values "あり", "なし"
+}
+"##
+
+priv fn reviewed(calls: Vec<(str, str)>) -> Vec<str> needs { std.sys.Host } fails { std.sys.IoError, maat.app.StoreError } {
+    let temp = std.r#test.TempDir.with_prefix("maat-explore-review")?
+    let root = temp.path()
+    defer std.r#test.TempDir.close_quiet(move temp)
+    std.sys.write_text("$root/decisions.maat", REVIEWED_DECISIONS)?
+    std.sys.write_text("$root/rdra.maat", REVIEWED_RDRA)?
+    std.sys.write_text("$root/plan.maat", REVIEWED_PLAN)?
+    std.sys.write_text("$root/figures.maat", REVIEWED_FIGURES)?
+    let found: Vec<str> = []
+    provide { maat.storage.Directory(root) } {
+        provide { maat.storage.SystemTime, maat.storage.ShortPause, maat.app.AgentDesk.Live, LiveChatDesk, HubFeed, http.SseHub.Memory(hub_config()) } {
+            for call in calls { found.push(explored_text(call.0, call.1)) }
+        }
+    }
+    found
+}
+
+test "a query matches the written values of text the DSL escapes" {
+    provide { std.sys.Host, std.tasks.PoolTasks } {
+        let found = reviewed([
+            ("find_model", r#"{"query":"\"仮\"の棚"}"#),
+            ("find_model", r#"{"query":"C:\\shelf"}"#),
+            ("find_model", r#"{"query":"n二行目"}"#),
+        ])?
+        assert found[0].contains("- hold question ")
+        assert found[1].contains("- hold question ")
+        assert found[2].contains("該当する項目はありません")
+    }
+}
+
+test "plan items show their state and are found by the word of the state" {
+    provide { std.sys.Host, std.tasks.PoolTasks } {
+        let found = reviewed([
+            ("find_model", r#"{"kind":"task"}"#),
+            ("find_model", r#"{"kind":"sprint"}"#),
+            ("find_model", r#"{"kind":"epic"}"#),
+            ("find_model", r#"{"query":"進行中"}"#),
+        ])?
+        assert found[0].contains("- measure task 棚を測る（状態: 進行中）")
+        assert found[0].contains("- order-shelf task 棚を発注する（状態: 未着手）")
+        assert found[1].contains("- first sprint 最初の期間（状態: 進行中）")
+        assert found[2].contains("- renew epic 棚を入れ替える（状態: 進行中）")
+        assert found[3].contains("該当は 3 件です。")
+        assert found[3].contains("- renew epic ") && found[3].contains("- first sprint ") && found[3].contains("- measure task ")
+    }
+}
+
+test "a constraint a question exempts is linked in both directions" {
+    provide { std.sys.Host, std.tasks.PoolTasks } {
+        let found = reviewed([
+            ("find_model", r#"{"linked_to":"hold","kind":"constraint"}"#),
+            ("find_model", r#"{"linked_to":"night-rule"}"#),
+        ])?
+        assert found[0].contains("- night-rule constraint 夜間は職員を置く / 適用外とした制約")
+        assert found[1].contains("- hold question ") && found[1].contains(" / 適用外とした制約")
+    }
+}
+
+test "a notice is found by the title of an item it names, and shows the title" {
+    provide { std.sys.Host, std.tasks.PoolTasks } {
+        let found = reviewed([
+            ("find_model", r#"{"kind":"attention","query":"棚を測る"}"#),
+            ("find_model", r#"{"kind":"inconsistency","query":"通りすがり"}"#),
+            ("find_model", r#"{"kind":"finding","query":"延長の条件表"}"#),
+        ])?
+        assert found[0].contains("超過しています（対象: measure「棚を測る」）")
+        assert found[1].contains("stranger「通りすがりの人」")
+        assert found[2].contains("terms「延長の条件表」")
+    }
+}
+
+test "a figure that cites the evidence of a question is linked to it in both directions" {
+    provide { std.sys.Host, std.tasks.PoolTasks } {
+        let found = reviewed([
+            ("find_model", r#"{"linked_to":"hold","kind":"figure"}"#),
+            ("find_model", r#"{"linked_to":"opinions"}"#),
+        ])?
+        assert found[0].contains("- opinions figure 延長の意見 / 図が引用する根拠")
+        assert found[1].contains("- hold question ") && found[1].contains(" / 図が引用する根拠")
     }
 }

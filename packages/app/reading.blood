@@ -18,10 +18,6 @@ priv struct Room {
 priv fn tool_room() -> Room { Room { report: REPORT_LIMIT, page: PAGE_LIMIT } }
 
 // 版は、提案で版を指定するクライアントにだけ付ける
-pub fn find_report(snapshot: Snapshot, query: FindQuery, today: maat.plan.Date) -> str {
-    versioned(snapshot, find_body(snapshot, query, today))
-}
-
 pub fn read_report(snapshot: Snapshot, query: ReadQuery) -> str {
     versioned(snapshot, read_body(snapshot, query, tool_room()))
 }
@@ -36,7 +32,7 @@ pub fn briefing_report(snapshot: Snapshot, today: maat.plan.Date) -> str {
 }
 
 priv fn versioned(snapshot: Snapshot, body: str) -> str {
-    "版: ${snapshot.version().to_u64()}\npropose_changes の version には、この版を指定してください。\n\n$body"
+    "版: ${snapshot.version().to_u64()}\nこの結果の内容をもとに変更する場合は、propose_changes の version にこの版を指定してください。\n\n$body"
 }
 
 priv fn model_body(snapshot: Snapshot, today: maat.plan.Date, room: Room) -> str {
@@ -49,10 +45,22 @@ priv fn model_body(snapshot: Snapshot, today: maat.plan.Date, room: Room) -> str
     out
 }
 
+priv fn find_report(snapshot: Snapshot, query: FindQuery, today: maat.plan.Date) -> str {
+    let body = find_body(snapshot, query, today)
+    if !unnarrowed(query.search) { return body }
+    "版: ${snapshot.version().to_u64()}\nこの版は、項目を追加するだけの変更に使えます。既存の項目を変更する場合は、read_model で読んだときの版を指定してください。\n\n$body"
+}
+
+priv fn unnarrowed(search: maat.workspace.Search) -> bool {
+    search.query.is_none() && search.kind.is_none() && search.linked_to.is_none()
+}
+
 priv fn find_body(snapshot: Snapshot, query: FindQuery, today: maat.plan.Date) -> str {
     let search = query.search.clone()
-    if search.query.is_none() && search.kind.is_none() && search.linked_to.is_none() { return tallies(snapshot, today) }
-    let looked = try snapshot.workspace().find(search)
+    if unnarrowed(search) { return tallies(snapshot, today) }
+    let noticed: Vec<maat.workspace.Notice> = []
+    if search.kind is .Some(.Notice(kind)) { noticed = notices(snapshot, kind, today) }
+    let looked = try snapshot.workspace().find(search, noticed)
     let hits = match move looked {
         .Ok(hits) => hits,
         .Err(unknown) => return "次の識別子はモデルにありません: ${unknown.id.as_str()}。find_model の query で探してください。\n",
@@ -60,8 +68,8 @@ priv fn find_body(snapshot: Snapshot, query: FindQuery, today: maat.plan.Date) -
     let lines: Vec<Listed> = []
     for hit in hits { lines.push(listed_entry("", hit_line(hit))) }
     if search.kind is .Some(.Notice(kind)) {
-        for notice in search.select(notices(snapshot, kind, today)) {
-            lines.push(listed_entry("", "- ${search_kind_word(.Notice(kind))} ${notice.text.as_str()}\n"))
+        for noted in snapshot.workspace().noted(search, noticed) {
+            lines.push(listed_entry("", notice_line(kind, noted)))
         }
     }
     if lines.is_empty() {
@@ -91,7 +99,10 @@ priv fn tallies(snapshot: Snapshot, today: maat.plan.Date) -> str {
             kinds.push("- $word ${count}件\n")
         }
     }
-    let out = "今日の日付: ${today.as_str()}\n\n種類ごとの件数です。query、kind、linked_to を指定して探してください。\n"
+    let out = "今日の日付: ${today.as_str()}\n\n"
+    let charter = charter_lines(snapshot.workspace().decisions().charter().to_owned())
+    out.push(if charter.is_empty() { "プロジェクトのテーマ: 未設定\n" } else { "## プロジェクトのテーマ\n$charter" })
+    out.push("\n種類ごとの件数です。query、kind、linked_to を指定して探してください。\n")
     for line in kinds { out.push(line) }
     if !elements.is_empty() { out.push("要素の内訳: ${std.text.join(elements, "、")}\n") }
     out
@@ -144,16 +155,30 @@ priv fn conditions(search: maat.workspace.Search) -> str {
 
 priv fn hit_line(hit: maat.workspace.Hit) -> str {
     let record = hit.record.clone()
-    let title = match record.title {
-        .Name(name) => name.as_str().to_owned(),
-        .Statement(statement) => statement.as_str().to_owned(),
-    }
     let reasons: Vec<str> = []
     for reason in hit.reasons { reasons.push(reason_word(reason)) }
-    let out = "- ${reference_word(record.reference)} ${search_kind_word(.Only(record.kind))} ${abbreviated(title)}${standing_word(record.standing)}"
+    let out = "- ${reference_word(record.reference)} ${search_kind_word(.Only(record.kind))} ${abbreviated(title_word(record.title))}${standing_word(record.standing)}"
     if !reasons.is_empty() { out.push(" / ${std.text.join(reasons, "、")}") }
     out.push("\n")
     out
+}
+
+priv fn notice_line(kind: maat.workspace.NoticeKind, noted: maat.workspace.Noted) -> str {
+    let subjects: Vec<str> = []
+    for record in noted.subjects {
+        subjects.push("${reference_word(record.reference)}「${abbreviated(title_word(record.title))}」")
+    }
+    let out = "- ${search_kind_word(.Notice(kind))} ${noted.notice.text.as_str()}"
+    if !subjects.is_empty() { out.push("（対象: ${std.text.join(subjects, "、")}）") }
+    out.push("\n")
+    out
+}
+
+priv fn title_word(title: maat.workspace.Title) -> str {
+    match title {
+        .Name(name) => name.as_str().to_owned(),
+        .Statement(statement) => statement.as_str().to_owned(),
+    }
 }
 
 priv fn reference_word(reference: maat.workspace.RecordRef) -> str {
@@ -173,24 +198,16 @@ priv fn reference_word(reference: maat.workspace.RecordRef) -> str {
 }
 
 priv fn standing_word(standing: maat.workspace.Standing) -> str {
-    match standing {
-        .Unstaged => "",
-        .Question { status, phase } => {
-            let out = "（状態: ${decision_word(status)}"
-            if phase is .Some(given) { out.push("、工程: ${phase_label(given)}") }
-            out.push("）")
-            out
-        },
-        .Parked { state, phase } => "（状態: ${parked_word(state)}、工程: ${phase_label(phase)}）",
+    let .Some(term) = standing.term() else { return "" }
+    let phase: Option<maat.core.Phase> = match standing {
+        .Question { phase, .. } => phase,
+        .Parked { phase, .. } => .Some(phase),
+        .Unstaged | .Task(_) | .Sprint(_) | .Epic(_) => .None,
     }
-}
-
-priv fn parked_word(state: maat.workspace.ParkedState) -> str {
-    match state {
-        .Held => "保留中",
-        .Taken => "検討開始",
-        .Dropped => "取り消し",
-    }.clone()
+    let out = "（状態: ${term.as_str()}"
+    if phase is .Some(given) { out.push("、工程: ${phase_label(given)}") }
+    out.push("）")
+    out
 }
 
 priv fn reason_word(reason: maat.workspace.Reason) -> str {
@@ -208,6 +225,8 @@ priv fn bond_word(bond: maat.workspace.Bond) -> str {
     match bond {
         .QuestionRequirement => "論点と要求",
         .AppliedConstraint => "論点と適用される制約",
+        .ExemptedConstraint => "適用外とした制約",
+        .CitedEvidence => "図が引用する根拠",
         .Affects => "選択肢の affects",
         .ComparisonFigure => "論点の比較の図",
         .SharedFigure => "要求か要素を共有する図と論点",
@@ -281,9 +300,20 @@ priv struct Listed {
 
 priv fn listed_entry(heading: str, text: str) -> Listed { Listed { heading: heading.clone(), text: text.clone() } }
 
+priv fn charter_lines(charter: maat.core.Charter) -> str {
+    let out = ""
+    if charter.background() is .Some(background) { out.push("- 背景: ${background.text().as_str()}\n") }
+    if charter.purpose() is .Some(purpose) { out.push("- 目的: ${purpose.text().as_str()}\n") }
+    for item in charter.in_scope() { out.push("- スコープ: ${item.text().as_str()}\n") }
+    for item in charter.out_of_scope() { out.push("- 非スコープ: ${item.text().as_str()}\n") }
+    out
+}
+
 priv fn listed_entries(snapshot: Snapshot, today: maat.plan.Date) -> Vec<Listed> {
     let workspace = snapshot.workspace().to_owned()
     let found: Vec<Listed> = []
+    let charter = charter_lines(workspace.decisions().charter().to_owned())
+    if !charter.is_empty() { found.push(listed_entry("## プロジェクトのテーマ", charter)) }
     // 後の頁に回ると読まれないので、注意は先頭に置く
     for attention in attentions_of(snapshot, today) {
         found.push(listed_entry("## 注意が必要なタスクと決定", "- ${attention_text(attention)}\n"))
