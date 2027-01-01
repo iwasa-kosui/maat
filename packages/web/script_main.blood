@@ -5,7 +5,7 @@ import { icon, render } from "./dom.js";
 import { fit, highlight, renderHead, renderReview, renderStage } from "./center.js";
 import { renderCard, renderHistory, renderRecords } from "./chat.js";
 import { renderUnsent } from "./unsent.js";
-import { confirms, focusModel, holding, identityOf, INLINE, outsideOf, place, priorOf, renderDrafts, renderFocus, renderHeld, subjectOf, superseded, tracked, unplace } from "./focus.js";
+import { anchorOf, confirms, focusModel, holding, identityOf, INLINE, outsideOf, place, priorOf, renderDrafts, renderFocus, renderHeld, subjectOf, superseded, tracked, unplace } from "./focus.js";
 import { accept, addresseeOf, addresseeOfList, addresseeShown, addresseeTyped, baselineOf, canCancel, canDecide, canSend, canType, discard, dispatch, factsOf, finish, followOn, halt, idle, reconcile, reject, resend, startEdit, stillLatest, stopEdit, unsettled } from "./delivery.js";
 import { chatOf, cleared, dropChat, enterChat, FIRST_CHAT, joined, keepChat, kept, packBook, recall, recallOf, recovered, refusal, resumedConfirm, SENT, silent, stillDrafted, unpackBook, unreadIn, withTyped } from "./chats.js";
 import { holdOf, listOf, markOf, noChats, refusedTitle, retitle, rowsOf, savingTitle, startRename, titleIn, unchangedTitle, unlisted, withTitle } from "./chatlist.js";
@@ -16,12 +16,14 @@ import { deviationsOf, forgetReasons, importRequest, renderConstraints } from ".
 import { planActions, renderPlanHead, renderPlanNotices, renderPlanStage, startPlan } from "./plan.js";
 import { Narrowing, NoticeList, Outline, Scale } from "./roadmap.js";
 import { untouched } from "./estimate.js";
+import { createFigures } from "./panel.js";
 
 const $ = (id) => document.getElementById(id);
 const PAGES = ["questions", "constraints", "models", "phase", "records", "history"];
 const CLOSED_QUESTIONS = "maat.closedQuestions" + BASE;
 const CHATS = "maat.chats";
 const OPENED_CHAT = "maat.chat";
+const FIGURE_TABS = "maat.figureTabs";
 const SIDEBAR = "maat.sidebar" + BASE;
 const LIST_DELAY = 100;
 const NARROW = window.matchMedia("(max-width: 760px)");
@@ -244,6 +246,7 @@ function paintList() {
   const scrolled = $("chats").scrollTop;
   renderChats($("chat-list"), rowsOf(ui.chats, { current: ui.conversation, marks: marks(), refused: unreadIn(memory), now: Date.now() }), ui.renaming, actions);
   $("chats").scrollTop = scrolled;
+  figurePanel.layout();
 }
 
 const paintHold = () => ready() && renderHold($("hold"), holdOf(ui.chats, state.agent), actions);
@@ -365,6 +368,7 @@ function paint() {
   if (!ready()) return;
   const model = focused();
   const away = ui.view.kind !== "focus";
+  const anchor = away || $("focus").hidden ? null : anchorOf($("main"), $("now"));
   ui.addressee = away ? "" : addresseeShown(model, state.focus.asked, ui.closedList);
   const asking = model.mode === "asked" || model.mode === "waiting";
   const current = asking && model.asked ? model.asked.phase : model.mode === "fresh" ? "" : state.focus.phase;
@@ -375,6 +379,7 @@ function paint() {
   renderHeld($("held"), state);
   renderDrafts($("drafts"), state, model, actions);
   $("app").toggleAttribute("data-away", away);
+  const resized = figurePanel.paint(model, away);
   $("focus").hidden = away;
   $("screen").hidden = !away;
   if (away) {
@@ -387,7 +392,10 @@ function paint() {
     const past = prior ? [...model.before.slice(0, -1), { ...prior, asked: "" }] : model.before;
     renderHistory($("past"), past, actions, "past");
     renderFocus({ now: $("now"), talk: $("talk"), figure: $("figure"), question: $("question"), dock: $("dock") }, state, model, ui, actions);
-    place($("main"), $("now"), model, ui);
+    figurePanel.draw(model);
+    const moved = place($("main"), $("now"), model);
+    const wanted = anchor === null ? 0 : $("now").offsetTop + anchor;
+    if (!moved && anchor !== null && (resized || $("main").scrollTop < wanted)) $("main").scrollTop = wanted;
     speak(model);
     refocus(model);
   }
@@ -512,7 +520,7 @@ async function cancel(event) {
   await load();
 }
 
-const figureRoom = () => Math.max(320, Math.min(1070, Math.floor(($("main").clientWidth - 42) / 2) * 2));
+const figureRoom = () => Math.max(320, Math.min(1070, Math.floor((($("figure-view").offsetWidth || $("main").clientWidth) - 28) / 2) * 2));
 
 const fetched = new Map();
 let fetchedVersion = -1;
@@ -557,7 +565,7 @@ const retained = (settled) => settled.status === "switch-failed" || settled.stat
 // 論点と図を同時に置き換えるため、図は描画の前に読み込む
 async function prepare() {
   if (!ready() || ui.view.kind !== "focus") return;
-  const figure = focused().figure;
+  const figure = figurePanel.target(focused());
   const room = figureRoom();
   const key = figure ? `${figure.query}|${room}|${state.version}` : "";
   const option = figure && ui.compare.query === figure.query ? ui.compare.option : "";
@@ -751,8 +759,8 @@ function vacate() {
   $("app").toggleAttribute("data-away", false);
   $("question").classList.remove("ask");
   $("now").classList.remove("waiting");
-  delete $("figure").dataset.query;
   $("figure").style.minHeight = "";
+  figurePanel.vacate();
   $("zoom").close();
   $("announce").textContent = "";
   dressSend(false);
@@ -834,6 +842,7 @@ async function back() {
   unplace();
   await refresh();
   ($("asked") || $("message")).focus({ preventScroll: true });
+  figurePanel.refocus();
 }
 
 async function operate(path, body, settles = true, refused = () => {}, proceed) {
@@ -921,7 +930,27 @@ async function transmit(chat, before, next) {
   return accepted;
 }
 
+const figurePanel = createFigures({
+  ui,
+  state: () => state,
+  actions: () => actions,
+  ready,
+  focused,
+  paint,
+  refresh,
+  keyed,
+  fail: () => fail(null),
+  stored: () => stored(`${projectKey(FIGURE_TABS)}:${ui.conversation}`),
+  save: (value) => save(`${projectKey(FIGURE_TABS)}:${ui.conversation}`, value),
+  async goChat() {
+    show({ kind: "focus" });
+    unplace();
+    await refresh();
+  },
+});
+
 const actions = {
+  ...figurePanel.actions,
   openListed(id) {
     if (NARROW.matches) showSidebar(false);
     const same = id === ui.conversation;
@@ -1050,6 +1079,7 @@ const actions = {
     const shown = custom ? content : ui.figure.content;
     if (!shown?.options?.some((found) => found.id === option)) return;
     const query = custom ? ui.view.query : ui.figure.query;
+    if (!custom && figurePanel.compared(query, option)) paint();
     if (shown.kind === "scenario") {
       if (!shown.stale && ui.compare.query === query && ui.compare.option === option) return;
       ui.compare = { query, option };
@@ -1086,16 +1116,13 @@ const actions = {
       open({ kind: "plan", screen: "tasks", epic: params.get("epic") || "", question: params.get("question") || "" });
       return;
     }
-    if (params.get("view") !== "decision-history") {
-      open({ kind: "custom", query, title: "" });
-      return;
-    }
+    if (params.get("view") !== "decision-history") return actions.openFigure(query);
     fail(null);
     if (!(await visit(params.get("id"), { kind: "question", tab: "history" }))) return;
     ui.view.tab = "history";
     await loadView();
   },
-  showImpact: (id) => show({ kind: "custom", query: "view=impact&origin=" + id, title: "", from: ui.view.kind === "custom" ? ui.view.from : ui.view }),
+  showImpact: (id) => show({ kind: "custom", query: "view=impact&origin=" + id, title: "", from: ui.view.kind === "focus" ? undefined : ui.view.kind === "custom" ? ui.view.from : ui.view }),
   async expandImpact(limit) {
     if (ui.view.kind === "custom") {
       const params = new URLSearchParams(ui.view.query);
@@ -1212,7 +1239,8 @@ const actions = {
     document.querySelector(`[data-key="confirm-${field}"]`)?.focus({ preventScroll: true });
     if (!$("question").contains(document.activeElement)) $("asked")?.focus({ preventScroll: true });
     document.querySelector(".confirm").scrollIntoView({ block: "nearest" });
-    holding($("question"), () => actions.compare(choice.draft.option));
+    const { option } = choice.draft;
+    if (!figurePanel.turn(asked.topic, option)) holding($("question"), () => actions.lean(asked.topic, option));
   },
   withholding() {
     ui.confirm = null;
@@ -1419,7 +1447,7 @@ function listen() {
   // 利用者が求めた図は応答の中に出すので、応答中は画面を移さない
   source.addEventListener("shown", (event) => {
     const data = JSON.parse(event.data);
-    if (!elsewhere(data) && ready() && ui.delivery.kind !== "sending" && !state.agent.busy) actions.showView(data.query);
+    if (!elsewhere(data) && ready() && ui.delivery.kind !== "sending" && !state.agent.busy) actions.surface(data.query);
   });
   source.addEventListener("done", async (event) => {
     const data = JSON.parse(event.data);
@@ -1452,6 +1480,7 @@ $("question").addEventListener("input", signalBeyond);
 $("more").addEventListener("click", () => {
   $("question").scrollBy({ top: $("question").clientHeight * 0.6, behavior: "smooth" });
 });
+figurePanel.start();
 INLINE.addEventListener("change", () => {
   unplace();
   paint();
@@ -1476,6 +1505,7 @@ document.addEventListener("click", (event) => {
 });
 document.addEventListener("keydown", (event) => {
   if (!/^[1-4]$/.test(event.key) || event.repeat || event.isComposing || event.keyCode === 229) return;
+  if (figurePanel.covering()) return;
   if (event.ctrlKey || event.metaKey || event.altKey || ui.navOpen || ui.projectsOpen || ui.view.kind !== "focus" || $("zoom").open) return;
   if (ui.sidebar && NARROW.matches) return;
   if (event.target.closest?.("input, textarea, select, [contenteditable]")) return;
@@ -1485,7 +1515,7 @@ document.addEventListener("keydown", (event) => {
   choice.click();
 });
 document.addEventListener("keydown", (event) => {
-  if (event.key !== "Escape") return;
+  if (event.key !== "Escape" || figurePanel.escaped(event)) return;
   if (ui.navOpen) {
     actions.toggleNav();
     $("menu").querySelector("button")?.focus();
@@ -1499,11 +1529,10 @@ document.addEventListener("keydown", (event) => {
 });
 new ResizeObserver(() => {
   fit($("stage"));
-  fit($("figure"));
   if (ready() && ui.view.kind === "plan") paint();
   if (!ready() || ui.view.kind !== "focus") return;
   if (width === $("main").clientWidth) {
-    place($("main"), $("now"), focused(), ui);
+    place($("main"), $("now"), focused());
     signalBeyond();
     return;
   }

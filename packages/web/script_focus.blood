@@ -1,9 +1,10 @@
 namespace maat.web
 
 priv const FOCUS_JS: str = r##"import { h, icon, render } from "./dom.js";
-import { agentText, askedLine, viewButton } from "./chat.js";
+import { agentText, askedLine, cardsOf, figureChip, viewButton } from "./chat.js";
 import { absentNote, drawing, fit, framed, listing, pin, plansView, reveal, scrollerOf, switcher } from "./center.js";
 import { mark } from "./scenario.js";
+import { figureKey, tabbable } from "./tabs.js";
 import { reviewCard, reviewSignature } from "./review.js";
 import { blocked, excluded, foldedRules, gate, gateOf, gateSignature, notesOf } from "./constraints.js";
 import { answering, canChoose, canClose, canDecide, canResume, factsOf } from "./delivery.js";
@@ -114,9 +115,9 @@ function renderTalk(container, state, model, actions) {
   const failed = Boolean(model.reply?.failure);
   const prior = priorOf(model);
   const settled = model.mode === "replied" && !state.focus.asked?.open && model.reply?.asked ? model.reply : null;
-  const views = (model.reply?.views || []).map((view, at) => ({ view, key: `talk:${model.reply.id}:${at}` }))
-    .filter(({ view }) => view.query !== model.figure?.query);
-  render(container, [prior?.asked, prior?.answered, model.person, text, failed, model.busy, settled?.asked, settled?.answered, views], () => [
+  const primary = model.figure && figureKey(model.figure.query);
+  const views = (model.reply ? cardsOf(model.reply, "talk") : []).filter(({ view }) => figureKey(view.query) !== primary);
+  render(container, [prior?.asked, prior?.answered, model.person, text, failed, model.busy, settled?.asked, settled?.answered, views, actions.marked()], () => [
     prior && askedLine(prior),
     model.person && h("p", { class: "said-person" }, model.person),
     text && agentText(text, failed),
@@ -132,6 +133,7 @@ function zoom(dialog, content, svg, actions) {
   const held = dialog.contains(document.activeElement) ? document.activeElement.getAttribute("data-key") : null;
   const title = content.title || dialog.querySelector("h2")?.textContent;
   const copy = svg?.cloneNode(true);
+  for (const node of copy?.querySelectorAll(".mt-node[role]") || []) for (const name of ["role", "tabindex"]) node.removeAttribute(name);
   for (const stub of copy?.querySelectorAll(".mt-stub") || []) stub.removeAttribute("transform");
   const close = h("button", { type: "button", class: "button", "data-key": "zoom-close", onclick: () => dialog.close() }, "閉じる");
   const body = h("div", { class: "zoom-body", tabindex: "0", onscroll: () => pin(body) }, copy || h("div", { class: "empty" }, content.message));
@@ -149,18 +151,14 @@ function zoom(dialog, content, svg, actions) {
 }
 
 function figureCard(model, content, actions) {
-  if (model.figure.query.startsWith("view=task-list")) {
-    return h("div", { class: "column" },
-      h("button", { type: "button", class: "button", "data-key": "tasks-link", onclick: () => actions.showView(model.figure.query) }, "タスク一覧を表示"));
-  }
   if (!content) return null;
   if (content.kind === "listing") return h("div", { class: "figure-card listed" }, h("div", { class: "sheet" }, listing(content.entries)));
   if (content.kind === "scenario") return h("figure", { class: "figure-card", "aria-label": content.title },
     h("header", {}, h("h2", {}, content.title)),
     h("div", { class: "sheet" }, plansView(content, model.figure.query, actions)));
   if (content.kind !== "drawing") return h("div", { class: "figure-card" }, h("div", { class: "sheet" }, switcher(content, actions), h("div", { class: "empty" }, content.message)));
-  const svg = drawing(content.svg, () => null);
-  svg.setAttribute("role", "img");
+  const svg = drawing(content.svg, model.choose || (() => null));
+  if (!model.choose) svg.setAttribute("role", "img");
   const marked = new Set(model.figure.highlight);
   for (const node of svg.querySelectorAll(".mt-node")) if (marked.has(node.getAttribute("data-id"))) node.classList.add("is-picked");
   const open = () => {
@@ -175,7 +173,7 @@ function figureCard(model, content, actions) {
     h("div", { class: "sheet" },
       switcher(content, actions),
       content.omitted ? h("p", { class: "omitted" }, `上限を超えた${content.omitted}件は表示していません`) : null,
-      h("div", { class: "zoomable", onclick: open }, framed(content.title, svg)),
+      h("div", { class: "zoomable", onclick: (event) => { if (!event.target.closest('.mt-node[role="button"]')) open(); } }, framed(content.title, svg)),
       absentNote(content)));
 }
 
@@ -189,28 +187,49 @@ export async function holding(node, change) {
   if (node.isConnected) main.scrollTop += node.getBoundingClientRect().top - before;
 }
 
-function renderFigure(container, model, ui, actions) {
-  if (!model.figure) {
+function renderChip(container, model, ui, actions) {
+  const query = model.figure?.query || "";
+  if (!query) {
+    render(container, "none", () => []);
+    return;
+  }
+  if (query.startsWith("view=task-list")) {
+    render(container, [query], () => h("div", { class: "column" },
+      h("button", { type: "button", class: "button", "data-key": "tasks-link", onclick: () => actions.showView(query) }, "タスク一覧を表示")));
+    return;
+  }
+  const replied = model.reply ? cardsOf(model.reply, "talk").find(({ view }) => view.query === query) : null;
+  const figure = actions.describe(query, replied?.view.title || (ui.figure.query === query ? ui.figure.content?.title : ""));
+  const current = actions.showing(query);
+  const open = tabbable(query) ? (key) => actions.openFigure(query, key, figure.title) : () => actions.showView(query);
+  render(container, [figure, current], () => h("div", { class: "column" }, figureChip(figure, current, "figure-card", open)));
+}
+
+export function renderPanelFigure(container, figure, ui, actions, choose) {
+  if (!figure) {
     document.getElementById("zoom").close();
-    container.style.minHeight = "";
+    delete container.dataset.query;
     render(container, "none", () => []);
     return;
   }
   // 次の図を読み込むまでは、前の図を残す。順に表示すると画面の位置が動くため
-  if (ui.figure.query !== model.figure.query) return;
+  if (ui.figure.query !== figure.query) {
+    if (!container.dataset.query) render(container, "none", () => []);
+    return;
+  }
   const same = container.dataset.query === ui.figure.query;
   const left = (same && scrollerOf(container)?.scrollLeft) || 0;
-  if (!same || !INLINE.matches) container.style.minHeight = "";
   const content = ui.figure.content;
   const plans = content?.kind === "scenario";
   const signature = plans
-    ? [ui.figure.query, { ...content, option: undefined }, model.figure.highlight]
-    : [ui.figure.key, ui.figure.option, content?.failure, model.figure.highlight];
-  const changed = render(container, signature, () => [figureCard(model, content, actions)]);
+    ? [ui.figure.query, { ...content, option: undefined }, figure.highlight]
+    : [ui.figure.query, ui.figure.key, ui.figure.option, content?.failure, figure.highlight];
+  const changed = render(container, signature, () => [figureCard({ figure, choose }, content, actions)]);
   if (changed) {
     container.dataset.query = ui.figure.query;
+    if (!same) container.scrollTop = 0;
     fit(container);
-    if (plans) scrollerOf(container).scrollLeft = left;
+    if (plans && scrollerOf(container)) scrollerOf(container).scrollLeft = left;
     else if (content?.options?.length) reveal(container.querySelector(".canvas"), left);
     const dialog = document.getElementById("zoom");
     if (dialog.open && dialog.dataset.query === ui.figure.query) {
@@ -233,7 +252,7 @@ function choices(state, asked, model, actions) {
   return h("div", { class: "choices", role: "group", "aria-label": "選択肢" }, asked.choices.map((choice, index) => {
     const option = choice.draft?.option;
     const barred = excluded(state, asked.topic, option);
-    const compare = () => option && actions.compare(option);
+    const compare = () => option && actions.lean(asked.topic, option);
     const pointed = (event) => !INLINE.matches && event.pointerType === "mouse" && compare();
     const focused = (event) => {
       const button = event.currentTarget;
@@ -314,21 +333,26 @@ export function renderFocus(elements, state, model, ui, actions) {
   elements.now.classList.toggle("waiting", model.busy && !model.notice);
   elements.question.classList.toggle("opening", model.mode === "fresh");
   renderTalk(elements.talk, state, model, actions);
-  renderFigure(elements.figure, model, ui, actions);
+  renderChip(elements.figure, model, ui, actions);
   renderQuestion(elements.question, state, model, ui, actions);
   dockCard(elements.question, elements.now, elements.dock, model.mode === "resume" || Boolean(cardedOf(model)));
 }
 
 let placed = "";
 let tall = 0;
+let wide = 0;
+let top = 0;
 
 // 応答の受信中は上の余白を変えず、文章の位置が動かないようにする
-export function place(main, now, model, ui, force) {
-  const key = JSON.stringify([model.mode, model.person, model.asked?.question, model.review?.headline, ui.figure.key, main.clientWidth]);
+export function place(main, now, model, force) {
+  const key = JSON.stringify([model.mode, model.person, model.asked?.question, model.review?.headline, model.figure?.query]);
   const moved = key !== placed || force;
-  if (!moved && tall === main.clientHeight) return;
+  if (!moved && tall === main.clientHeight && wide === main.clientWidth) return false;
+  const resized = wide !== main.clientWidth;
+  const held = main.scrollTop - top;
   placed = key;
   tall = main.clientHeight;
+  wide = main.clientWidth;
   const kept = main.scrollTop;
   if (!model.busy) {
     now.style.paddingTop = "0px";
@@ -337,8 +361,12 @@ export function place(main, now, model, ui, force) {
     now.style.paddingTop = Math.max(8, Math.floor(spare / 2)) + "px";
   }
   now.style.minHeight = main.clientHeight + "px";
-  main.scrollTop = moved ? now.offsetTop : kept;
+  main.scrollTop = moved ? now.offsetTop : resized ? now.offsetTop + held : kept;
+  top = now.offsetTop;
+  return Boolean(moved);
 }
+
+export const anchorOf = (main, now) => (placed ? main.scrollTop - now.offsetTop : null);
 
 export const unplace = () => { placed = ""; };
 
