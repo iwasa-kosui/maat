@@ -7,7 +7,7 @@ import type { SourceFile, SourceName } from "./domain/sources.ts";
 import type { Target } from "./domain/target.ts";
 import { DisplayText } from "./domain/text.ts";
 
-const DECISION_STATUS: Readonly<Record<string, string>> = {
+export const DECISION_STATUS: Readonly<Record<string, string>> = {
   considering: "検討中",
   drafted: "決定案",
   decided: "決定済み",
@@ -22,13 +22,13 @@ const TASK_STATUS: Readonly<Record<string, string>> = {
 };
 const PRIORITY: Readonly<Record<string, string>> = { highest: "最優先", high: "高", medium: "中", low: "低" };
 
-const cell = (value: unknown) => DisplayText.line(value) || "-";
-const word = (words: Readonly<Record<string, string>>, code: string) => (Object.hasOwn(words, code) ? words[code] : cell(code));
-const table = (rows: readonly (readonly unknown[])[]) => rows.map((row) => `${row.join("\t")}\n`).join("");
+export const cell = (value: unknown) => DisplayText.line(value) || "-";
+export const word = (words: Readonly<Record<string, string>>, code: string) => (Object.hasOwn(words, code) ? words[code] : cell(code));
+export const table = (rows: readonly (readonly unknown[])[]) => rows.map((row) => `${row.join("\t")}\n`).join("");
 const names = (list: readonly SourceName[]) => list.join(", ");
 const fileNames = (files: readonly SourceFile[]) => names(files.map((file) => file.name));
 
-function time(epoch: number) {
+export function time(epoch: number) {
   const date = new Date(epoch);
   return Number.isNaN(date.getTime()) ? "-" : date.toISOString();
 }

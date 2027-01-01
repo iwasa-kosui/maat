@@ -1,0 +1,277 @@
+namespace maat.web
+
+@derive(std.Json)
+priv struct WireRuns {
+    halted: bool
+    settings: WireSettings
+    runs: Vec<WireRun>
+}
+
+@derive(std.Json)
+priv struct WireSettings {
+    limit: u64
+    epics: Vec<WireEpicRepository>
+    tasks: Vec<WireTaskRepository>
+}
+
+@derive(std.Json)
+priv struct WireEpicRepository {
+    epic: str
+    repository: str
+}
+
+@derive(std.Json)
+priv struct WireTaskRepository {
+    task: str
+    repository: str
+}
+
+@derive(std.Json)
+priv struct WireRunReply {
+    run: WireRun
+}
+
+@derive(std.Json)
+priv struct WireRun {
+    task: str
+    name: str
+    planned: bool
+    run: str
+    state: str
+    cause: str
+    attempts: u64
+    repository: str
+    branch: str
+    pull_request: str
+    occupancy: Option<WireOccupancy>
+}
+
+@derive(std.Json)
+priv struct WireOccupancy {
+    id: str
+    role: str
+    session: str
+    environment: str
+    expires_at: u64
+    lease: str
+}
+
+@derive(std.Json)
+priv struct WireClaimed {
+    holding: Option<WireHolding>
+}
+
+@derive(std.Json)
+priv struct WireHolding {
+    task: str
+    name: str
+    description: str
+    role: str
+    occupancy: WireClaimedOccupancy
+    repository: str
+    branch: str
+    pull_request: str
+    verification: str
+    head: str
+    returned_reason: str
+    failed_reason: str
+    setback: str
+    basis: Vec<WireBasis>
+}
+
+@derive(std.Json)
+priv struct WireClaimedOccupancy {
+    id: str
+    expires_at: u64
+}
+
+priv fn wire_settings(settings: maat.factory.Settings) -> WireSettings {
+    let epics: Vec<WireEpicRepository> = []
+    for link in settings.epics() {
+        epics.push(WireEpicRepository { epic: link.epic.as_str().to_owned(), repository: link.repository.as_str().to_owned() })
+    }
+    let tasks: Vec<WireTaskRepository> = []
+    for found in settings.tasks() {
+        let repository = ""
+        if found.designation is .Repository(url) { repository = url.as_str().to_owned() }
+        tasks.push(WireTaskRepository { task: found.task.as_str().to_owned(), repository })
+    }
+    WireSettings { limit: settings.limit().to_u64(), epics, tasks }
+}
+
+priv fn wire_runs(factory: maat.app.Factory, plan: Option<maat.plan.Plan>, at: maat.core.Timestamp) -> WireRuns {
+    let ledger = factory.ledger()
+    let runs: Vec<WireRun> = []
+    for found in ledger.tasks() {
+        if wire_run(ledger, plan, found.task().to_owned(), at) is .Some(run) { runs.push(run.clone()) }
+    }
+    WireRuns { halted: ledger.intake() == .Halted, settings: wire_settings(factory.settings().to_owned()), runs }
+}
+
+priv fn wire_run(
+    ledger: maat.factory.Ledger,
+    plan: Option<maat.plan.Plan>,
+    task: maat.plan.TaskId,
+    at: maat.core.Timestamp,
+) -> Option<WireRun> {
+    let .Some(history) = ledger.task_runs(task) else { return .None }
+    let .Some(run) = ledger.latest(task) else { return .None }
+    let name = ""
+    let planned = true
+    if plan is .Some(readable) {
+        if readable.task(task) is .Some(found) {
+            name = found.content().name.as_str().to_owned()
+        } else {
+            planned = false
+        }
+    }
+    let branch = ""
+    let pull_request = ""
+    if ledger.latest_work(task) is .Some(work) {
+        branch = work.branch.as_str().to_owned()
+        if work.pull_request is .Some(url) { pull_request = url.as_str().to_owned() }
+    }
+    let occupancy: Option<WireOccupancy> = .None
+    if run.occupancy() is .Some(held) {
+        occupancy = .Some(WireOccupancy {
+            id: held.id().as_str().to_owned(),
+            role: role_code(held.role()),
+            session: held.session().as_str().to_owned(),
+            environment: environment_code(held.environment()),
+            expires_at: held.expires_at().to_millis(),
+            lease: lease_code(held.lease(at)),
+        })
+    }
+    let cause = ""
+    if run is .HumanWaiting(state) { cause = cause_code(state.cause()) }
+    .Some(WireRun {
+        task: task.as_str().to_owned(),
+        name,
+        planned,
+        run: run.id().as_str().to_owned(),
+        state: run_state_code(run),
+        cause,
+        attempts: history.attempts().to_u64(),
+        repository: run.repository().as_str().to_owned(),
+        branch,
+        pull_request,
+        occupancy,
+    })
+}
+
+priv fn wire_holding(holding: maat.factory.Holding, workspace: maat.workspace.Workspace) -> WireHolding {
+    let plan = workspace.plan()
+    let name = ""
+    let description = ""
+    let basis: Vec<WireBasis> = []
+    if plan.task(holding.task) is .Some(found) {
+        let content = found.content().to_owned()
+        name = content.name.as_str().to_owned()
+        if content.description is .Some(text) { description = text.as_str().to_owned() }
+        basis = [wire_basis(workspace, question) for question in plan.basis(content)]
+    }
+    let wire = WireHolding {
+        task: holding.task.as_str().to_owned(),
+        name,
+        description,
+        role: "",
+        occupancy: WireClaimedOccupancy {
+            id: holding.occupancy.id().as_str().to_owned(),
+            expires_at: holding.occupancy.expires_at().to_millis(),
+        },
+        repository: "",
+        branch: "",
+        pull_request: "",
+        verification: "",
+        head: "",
+        returned_reason: "",
+        failed_reason: "",
+        setback: "",
+        basis,
+    }
+    match holding.brief {
+        .Execute(handover) => {
+            wire.role = "execute"
+            wire.repository = handover.repository.as_str().to_owned()
+            if handover.work is .Some(work) {
+                wire.branch = work.branch.as_str().to_owned()
+                if work.pull_request is .Some(url) { wire.pull_request = url.as_str().to_owned() }
+            }
+            wire.returned_reason = reason_text(handover.feedback.returned)
+            wire.failed_reason = reason_text(handover.feedback.failed)
+        },
+        .Review(handover) => {
+            wire.role = "review"
+            wire.repository = handover.repository.as_str().to_owned()
+            submitted(mut wire, handover.submission)
+            wire.setback = reason_text(handover.setback)
+        },
+        .Merge(handover) => {
+            wire.role = "merge"
+            wire.repository = handover.repository.as_str().to_owned()
+            submitted(mut wire, handover.acceptance.submission().to_owned())
+            wire.head = handover.acceptance.head().as_str().to_owned()
+            wire.setback = reason_text(handover.setback)
+        },
+    }
+    wire
+}
+
+priv fn submitted(mut wire: WireHolding, submission: maat.factory.Submission) {
+    wire.branch = submission.branch.as_str().to_owned()
+    wire.pull_request = submission.pull_request.as_str().to_owned()
+    wire.verification = submission.verification.as_str().to_owned()
+}
+
+priv fn reason_text(reason: Option<maat.core.Prose>) -> str {
+    let text = ""
+    if reason is .Some(found) { text = found.as_str().to_owned() }
+    text
+}
+
+priv fn run_state_code(run: maat.factory.Run) -> str {
+    match run {
+        .Running(_) => "running",
+        .AwaitingReview(_) => "awaiting-review",
+        .Reviewing(_) => "reviewing",
+        .AwaitingMerge(.Unattended(_)) => "awaiting-merge",
+        .AwaitingMerge(.Merging(_)) => "merging",
+        .AwaitingRerun(_) => "awaiting-rerun",
+        .HumanWaiting(_) => "human-waiting",
+        .Stopped(_) => "stopped",
+        .Done(_) => "done",
+        .Ended(_) => "ended",
+    }.clone()
+}
+
+priv fn cause_code(cause: maat.factory.Cause) -> str {
+    match cause {
+        .TimeLimit => "time-limit",
+        .AttemptLimit => "attempt-limit",
+        .BasisUndecided => "basis-undecided",
+        .MergeFailed => "merge-failed",
+        .ChecksMissing => "checks-missing",
+    }.clone()
+}
+
+priv fn role_code(role: maat.factory.Role) -> str {
+    match role {
+        .Executor => "executor",
+        .Reviewer => "reviewer",
+    }.clone()
+}
+
+priv fn environment_code(environment: maat.factory.Environment) -> str {
+    match environment {
+        .Local => "local",
+        .Cloudflare => "cloudflare",
+    }.clone()
+}
+
+priv fn lease_code(lease: maat.factory.Lease) -> str {
+    match lease {
+        .Held => "held",
+        .Expired => "expired",
+        .TimedOut => "timed-out",
+    }.clone()
+}
