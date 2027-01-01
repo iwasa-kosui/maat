@@ -101,6 +101,9 @@ const variant =
     return shaped<T>(Object.fromEntries([["kind", one([name])], ...Object.entries(parsers)]))(value);
   };
 
+// 回数を持たない前の版の state.json は、0回として読む
+const refusals = (value: unknown) => Natural.parse(value ?? 0);
+
 function slot(repository: Repository) {
   const base = claimed(repository);
   const pullRequestOf = pullRequest(repository);
@@ -110,9 +113,9 @@ function slot(repository: Repository) {
     starting: { base },
     "awaiting-checks": { base, pullRequest: pullRequestOf, since: Instant.parse },
     working: { base, agent: shaped({ pid: Natural.parse, startedAt: Instant.parse }), lastOutputAt: Instant.parse },
-    publishing: { base, report: shaped({ summary: reason, verification: reason }), failures: Natural.parse },
+    publishing: { base, report: shaped({ summary: reason, verification: reason }), retryAt: optional(Instant.parse) },
     judging: { base, pullRequest: pullRequestOf, checks: one(["passed", "missing"]), head: CommitSha.parse },
-    merging: { base, pullRequest: pullRequestOf, head: CommitSha.parse },
+    merging: { base, pullRequest: pullRequestOf, head: CommitSha.parse, refusals },
     reporting: { base, outcome: outcome(repository) },
     closing: { slot: slotId, keep: one<KeepTree>(["remove", "keep", "keep-week"]) },
   });

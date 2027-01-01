@@ -10,6 +10,7 @@ import { createClaude } from "../src/adapter/claude.ts";
 import { createGit } from "../src/adapter/git.ts";
 import { createGitHub } from "../src/adapter/github.ts";
 import { createJournal } from "../src/adapter/journal.ts";
+import { acquireLock } from "../src/adapter/lock.ts";
 import { createWorkspaces, layoutOf } from "../src/adapter/workspace.ts";
 import { FactoryConfig } from "../src/domain/factory-config.ts";
 import { Factory, SessionId } from "../src/domain/factory.ts";
@@ -495,6 +496,20 @@ describe("停止と再起動", () => {
     assert.ok(!running(claudeCalls()[0].pid));
   });
 
+  it("監督の TZ が端末と違っても、起動したエージェントを生存と判定する", async () => {
+    const original = process.env["TZ"];
+    process.env["TZ"] = "Pacific/Kiritimati";
+    try {
+      const { created } = await working();
+      await cycle(created);
+      assert.equal(JSON.parse(savedState()).slots[0].kind, "working");
+      assert.equal(claudeCalls().length, 1);
+    } finally {
+      if (original === undefined) delete process.env["TZ"];
+      else process.env["TZ"] = original;
+    }
+  });
+
   it("claude にログインできなければ割り当ての要求を止め、再起動で再開する", async () => {
     holdings.push(holding("execute"), holding("execute"));
     behave({ error: "Not logged in · Please run /login" });
@@ -528,6 +543,21 @@ describe("停止と再起動", () => {
 });
 
 describe("起動の検査", () => {
+  it("動いている監督プロセスのロックがあれば取れず、終了したプロセスのロックは取り直す", async () => {
+    const path = join(base, "supervisor.lock");
+    const release = await acquireLock(base);
+    assert.ok(release);
+    assert.equal(await acquireLock(base), undefined);
+    release();
+    assert.ok(!existsSync(path));
+
+    const exited = execFileSync("/bin/sh", ["-c", "echo $$"]).toString().trim();
+    writeFileSync(path, JSON.stringify({ pid: Number(exited), startedAt: Date.now() }));
+    const again = await acquireLock(base);
+    assert.ok(again);
+    again();
+  });
+
   it("範囲の外の設定では起動しない", async () => {
     const box = await sandbox();
     const agent = { model: "claude-sonnet-5-6", effort: "medium" };

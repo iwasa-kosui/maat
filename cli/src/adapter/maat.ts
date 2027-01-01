@@ -7,7 +7,7 @@ import type { Maat, Trouble } from "../usecase/supervise.ts";
 import type { Api } from "./http.ts";
 
 const troubleOf = (failure: Failure): Trouble => ({
-  cause: failure.category === "conflict" || failure.duration === "lasting" ? "refused" : "unreachable",
+  cause: failure.duration === "lasting" ? "refused" : "unreachable",
   detail: failure.message,
 });
 

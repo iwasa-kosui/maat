@@ -82,4 +82,29 @@ describe("監督プロセスの maat への記録", () => {
     assert.deepEqual(sent, expected);
     assert.deepEqual(Object.values(CASES).map(([outcome]) => outcome.kind), Object.keys(CASES));
   });
+
+  it("409 の競合は再試行し、422 は拒否にする", async () => {
+    const answers = [
+      [409, { error: "版が違います", code: "conflict" }],
+      [422, { error: "占有は終了しています", code: "refused" }],
+    ] as const;
+    let next = 0;
+    const api = createApi({
+      target: must(Target.parse("http://127.0.0.1:8787")),
+      fetch: async () => {
+        const [status, body] = answers[next++] ?? answers[0];
+        return new Response(JSON.stringify(body), { status, headers: { "Content-Type": "application/json" } });
+      },
+      token: () => Promise.reject(new Error("unused")),
+      timeoutMs: 1_000,
+    });
+    const maat = createMaat(api, must(ProjectId.parse("library")));
+    const causes: unknown[] = [];
+    for (let count = 0; count < answers.length; count += 1) {
+      const recorded = await maat.record(must(TaskId.parse(held.task)), must(OccupancyId.parse(held.occupancy)), CASES.fail[0]);
+      assert.ok(!recorded.ok);
+      causes.push(recorded.error.cause);
+    }
+    assert.deepEqual(causes, ["unreachable", "refused"]);
+  });
 });

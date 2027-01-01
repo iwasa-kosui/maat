@@ -22,7 +22,7 @@ import { Result } from "./result.ts";
 export type Pid = Brand<number, "Pid">;
 export type AgentProcess = Brand<Readonly<{ pid: Pid; startedAt: Instant }>, "AgentProcess">;
 export type KeepTree = Brand<"remove" | "keep" | "keep-week", "KeepTree">;
-export type PublishFailures = Brand<number, "PublishFailures">;
+export type MergeRefusals = Brand<number, "MergeRefusals">;
 export type Pause = Brand<
   Readonly<{ kind: "none" } | { kind: "until"; until: Instant } | { kind: "manual" }>,
   "Pause"
@@ -62,9 +62,9 @@ type SlotShape = Readonly<
   | { kind: "starting"; base: Claimed }
   | { kind: "awaiting-checks"; base: Claimed; pullRequest: PullRequestUrl; since: Instant }
   | { kind: "working"; base: Claimed; agent: AgentProcess; lastOutputAt: Instant }
-  | { kind: "publishing"; base: Claimed; report: Report; failures: PublishFailures }
+  | { kind: "publishing"; base: Claimed; report: Report; retryAt: Instant | undefined }
   | { kind: "judging"; base: Claimed; pullRequest: PullRequestUrl; checks: "passed" | "missing"; head: CommitSha }
-  | { kind: "merging"; base: Claimed; pullRequest: PullRequestUrl; head: CommitSha }
+  | { kind: "merging"; base: Claimed; pullRequest: PullRequestUrl; head: CommitSha; refusals: MergeRefusals }
   | { kind: "reporting"; base: Claimed; outcome: Outcome }
   | { kind: "closing"; slot: SlotId; keep: KeepTree }
 >;
@@ -122,13 +122,15 @@ const CHECKS_GRACE = Span.minutes(2);
 const CHECKS_LIMIT = Span.minutes(20);
 const USAGE_PAUSE = Span.minutes(30);
 const TIME_OUT_REPORT_LIMIT = Span.minutes(10);
-const PUBLISH_LIMIT = 3;
+const PUBLISH_RETRY_AFTER = Span.minutes(0.5);
+const MERGE_RETRY_LIMIT = 5;
 const KEPT_STATES = new Set<unknown>(["human-waiting", "stopped"]);
 const CLOSED_STATES = new Set<unknown>(["done", "ended"]);
 
 const slot = (shape: SlotShape) => shape as Slot;
 const claimed = (shape: unknown) => shape as Claimed;
 const keepTree = (keep: "remove" | "keep" | "keep-week") => keep as KeepTree;
+const refusals = (count: unknown) => count as MergeRefusals;
 
 const roleOf = (base: Claimed): AgentRole => (base.role === "review" ? "reviewer" : "executor");
 const exitOf = (base: Claimed, stream: Text) => AgentExit.of(roleOf(base), stream);
@@ -234,6 +236,10 @@ function tick(current: Slot, now: Instant): Decision {
         : stay(current, [...renew, ...pending(current)]);
     case "merging":
       return stay(current, [...renew, ...pending(current)]);
+    case "publishing":
+      return current.retryAt !== undefined && Instant.reached(now, current.retryAt)
+        ? stay(current, [...renew, ...pending(current)])
+        : stay(current, renew);
     default:
       return stay(current, renew);
   }
@@ -271,7 +277,7 @@ function assigned(current: Claiming, holding: Holding, now: Instant): Decision {
   if (!known.ok || !pull.ok) return reject("割り当てにブランチと PR がありません");
   if (holding.role === "review") return enter(slot({ kind: "preparing", base }));
   if (!head.ok) return reject("割り当てに合格した head がありません");
-  return enter(slot({ kind: "merging", base, pullRequest: pull.value, head: head.value }));
+  return enter(slot({ kind: "merging", base, pullRequest: pull.value, head: head.value, refusals: refusals(0) }));
 }
 
 function finished(current: Working, exit: AgentExit, now: Instant): Decision {
@@ -285,7 +291,7 @@ function finished(current: Working, exit: AgentExit, now: Instant): Decision {
           kind: "publishing",
           base,
           report: { summary: exit.summary, verification: exit.verification },
-          failures: 0 as PublishFailures,
+          retryAt: undefined,
         }),
       );
     case "passed":
@@ -317,9 +323,11 @@ function merging(current: Merging, pull: PullRequest, refusal: Reason | undefine
   const { base, head } = current;
   const merge = Delivery.merge(base.repository, base.branch, pull, head);
   if (merge.ok) {
-    return refusal === undefined
-      ? stay(current, [{ kind: "merge", slot: base.slot, merge: merge.value }])
-      : report(base, { kind: "merge-failed", reason: refusal });
+    if (refusal === undefined) return stay(current, [{ kind: "merge", slot: base.slot, merge: merge.value }]);
+    if (current.refusals >= MERGE_RETRY_LIMIT) return report(base, { kind: "merge-failed", reason: refusal });
+    // 続けて merge すると一時的に失敗することがあるので、次の周期で PR を読み直して再試行する
+    const { pullRequest } = current;
+    return stay(slot({ kind: "merging", base, pullRequest, head, refusals: refusals(current.refusals + 1) }));
   }
   switch (merge.error) {
     case "merged":
@@ -362,7 +370,7 @@ function recorded(current: Slot, state: Text): Decision {
   if (current.kind === "judging") {
     const { base, pullRequest, head } = current;
     return String(state) === "merging"
-      ? enter(slot({ kind: "merging", base, pullRequest, head }))
+      ? enter(slot({ kind: "merging", base, pullRequest, head, refusals: refusals(0) }))
       : close(base.slot, keepTree(kept ? "keep" : "remove"));
   }
   if (current.kind !== "reporting") return stay(current);
@@ -373,13 +381,11 @@ function recorded(current: Slot, state: Text): Decision {
   return close(base.slot, keepTree(kept ? "keep" : outcome.kind === "fail" ? "keep-week" : "remove"));
 }
 
-function unreachable(current: Slot, command: Command["kind"]): Decision {
+function unreachable(current: Slot, command: Command["kind"], now: Instant): Decision {
   if (command === "extend") return stay(current);
   if (current.kind !== "publishing") return stay(current, redo(current));
-  const failures = (current.failures + 1) as PublishFailures;
-  return failures >= PUBLISH_LIMIT
-    ? fail(current.base, "push か PR の作成が続けて失敗しました")
-    : enter(slot({ kind: "publishing", base: current.base, report: current.report, failures }));
+  const { base, report } = current;
+  return stay(slot({ kind: "publishing", base, report, retryAt: Instant.after(now, PUBLISH_RETRY_AFTER) }));
 }
 
 export const AgentProcess = {
@@ -485,7 +491,7 @@ export const Slot = {
         return close(current.base.slot, keep, stopping(current));
       }
       case "unreachable":
-        return unreachable(current, event.command);
+        return unreachable(current, event.command, now);
       case "closed":
         return current.kind === "closing" ? released(current) : stay(current);
       case "tick":

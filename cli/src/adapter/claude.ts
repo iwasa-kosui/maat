@@ -1,4 +1,4 @@
-import { execFile, spawn } from "node:child_process";
+import { spawn } from "node:child_process";
 import { closeSync, existsSync, openSync, readFileSync, renameSync, writeFileSync } from "node:fs";
 import { readFile, stat } from "node:fs/promises";
 import { dirname, join } from "node:path";
@@ -10,7 +10,7 @@ import { Json, Text } from "../domain/json.ts";
 import { Result } from "../domain/result.ts";
 import { AgentProcess } from "../domain/supervisor.ts";
 import type { Claude, Launch, Trouble } from "../usecase/supervise.ts";
-import { signalGroup } from "./process.ts";
+import { signalGroup, startedNear, startOf } from "./process.ts";
 import type { Layout } from "./workspace.ts";
 
 export type ClaudeOptions = Readonly<{
@@ -22,23 +22,12 @@ export type ClaudeOptions = Readonly<{
 
 const INHERITED = ["HOME", "USER", "LANG", "TMPDIR"];
 const LIMITS = ["--max-turns", "60", "--max-budget-usd", "5"];
-// ps の起動時刻は秒の単位なので、記録した時刻とのずれを許容する
-const START_TOLERANCE_MS = 5_000;
 const STOP_WAIT_MS = 100;
 const STOP_ATTEMPTS = 50;
 
 const broken = (detail: string) => Result.err<Trouble>({ cause: "broken", detail });
 
-function startOf(pid: number): Promise<number | undefined> {
-  const options = { env: { LC_ALL: "C" } };
-  return new Promise((resolve) => {
-    execFile("/bin/ps", ["-o", "lstart=", "-p", String(pid)], options, (error, stdout) => {
-      resolve(error === null ? Date.parse(stdout.trim()) : undefined);
-    });
-  });
-}
-
-const same = (found: number, agent: AgentProcess) => Math.abs(found - agent.startedAt) <= START_TOLERANCE_MS;
+const same = (found: number, agent: AgentProcess) => startedNear(found, agent.startedAt);
 
 async function stop(agent: AgentProcess) {
   const found = await startOf(agent.pid);

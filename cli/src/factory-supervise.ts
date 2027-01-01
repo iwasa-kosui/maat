@@ -10,6 +10,7 @@ import { createGit } from "./adapter/git.ts";
 import { createGitHub } from "./adapter/github.ts";
 import { createApi } from "./adapter/http.ts";
 import { createJournal } from "./adapter/journal.ts";
+import { acquireLock } from "./adapter/lock.ts";
 import { createMaatServer } from "./adapter/maat-server.ts";
 import { createMaat } from "./adapter/maat.ts";
 import { createWorkspaces, layoutOf } from "./adapter/workspace.ts";
@@ -61,6 +62,10 @@ export async function superviseFactory(project: ProjectId, path: string): Promis
   if (!SlotId.within(config.maxParallel).every((slot) => workspaces.at(slot).ok)) {
     return refused(`作業場所に使えないパスなので起動しません。空白を含まないディレクトリに設定ファイルを置いてください: ${base}`);
   }
+  const unlock = await acquireLock(base);
+  if (unlock === undefined) {
+    return Result.err(Failure.of("failed", Message.of(`別の監督プロセスが動いているので起動しません: ${base}`)));
+  }
   const env = process.env;
   const controller = new AbortController();
   const { signal } = controller;
@@ -68,29 +73,33 @@ export async function superviseFactory(project: ProjectId, path: string): Promis
   mkdirSync(join(base, "runs"), { recursive: true });
   const release = preventSleep(log);
 
-  await supervise(
-    config,
-    {
-      maat: createMaat(createApi({ target: config.target, fetch, token: accessToken, timeoutMs: TIMEOUT_MS }), project),
-      git: createGit({ layout, env, signal }),
-      github: createGitHub({ cwd: base, env, signal }),
-      claude: createClaude({ layout, command: config.claude, env, signal }),
-      workspaces,
-      journal: createJournal(base),
-      server: createMaatServer({
-        origin: config.target.origin,
-        root: fileURLToPath(new URL("../..", import.meta.url)).replace(/\/$/, ""),
-        persistTo: join(base, "wrangler"),
-        env,
+  try {
+    await supervise(
+      config,
+      {
+        maat: createMaat(createApi({ target: config.target, fetch, token: accessToken, timeoutMs: TIMEOUT_MS }), project),
+        git: createGit({ layout, env, signal }),
+        github: createGitHub({ cwd: base, env, signal }),
+        claude: createClaude({ layout, command: config.claude, env, signal }),
+        workspaces,
+        journal: createJournal(base),
+        server: createMaatServer({
+          origin: config.target.origin,
+          root: fileURLToPath(new URL("../..", import.meta.url)).replace(/\/$/, ""),
+          persistTo: join(base, "wrangler"),
+          env,
+          log,
+        }),
+        now,
+        newSession,
+        wait: () => sleep(CYCLE_MS, undefined, { signal }).catch(() => undefined),
         log,
-      }),
-      now,
-      newSession,
-      wait: () => sleep(CYCLE_MS, undefined, { signal }).catch(() => undefined),
-      log,
-    },
-    signal,
-  );
-  release();
+      },
+      signal,
+    );
+  } finally {
+    release();
+    unlock();
+  }
   return Result.ok(undefined);
 }

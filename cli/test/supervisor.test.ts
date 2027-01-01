@@ -1,5 +1,6 @@
 import assert from "node:assert/strict";
 import { describe, it } from "node:test";
+import { Reason } from "../src/domain/agent-report.ts";
 import { Change, PullRequest } from "../src/domain/delivery.ts";
 import { FactoryConfig, SlotId } from "../src/domain/factory-config.ts";
 import { Factory, SessionId } from "../src/domain/factory.ts";
@@ -177,6 +178,34 @@ describe("監督の一連", () => {
     });
     assert.deepEqual(names(factory.send({ kind: "merged" })), ["record:complete"]);
     assert.deepEqual(names(factory.send(recorded("done"))), ["close"]);
+  });
+
+  it("push か PR の作成の失敗は、30秒以上空けて期限まで再試行する", () => {
+    const factory = working();
+    factory.send(done);
+    for (const minute of [1, 2, 3, 4]) {
+      assert.deepEqual(names(factory.send({ kind: "unreachable", command: "publish" }, minute)), []);
+      assert.ok(!names(factory.send({ kind: "tick" }, minute + 0.4)).includes("inspect-changes"));
+      assert.ok(names(factory.send({ kind: "tick" }, minute + 0.5)).includes("inspect-changes"));
+    }
+    assert.deepEqual(names(factory.send({ kind: "tick" }, 10)), ["close"]);
+  });
+
+  it("merge の失敗は5回まで再試行し、超えたら失敗を記録する", () => {
+    const factory = reviewing();
+    factory.send(pulled("SUCCESS"));
+    factory.send(started);
+    factory.send(passed);
+    factory.send(recorded("merging"));
+    const observed = pulled("SUCCESS");
+    assert.ok(observed.kind === "pull-request-observed");
+    const rejected: SlotEvent = { kind: "merge-rejected", pull: observed.pull, reason: Reason.of("Base branch was modified") };
+    for (let attempt = 0; attempt < 5; attempt += 1) {
+      assert.deepEqual(names(factory.send(observed)), ["merge"]);
+      assert.deepEqual(names(factory.send(rejected)), []);
+    }
+    assert.deepEqual(names(factory.send(observed)), ["merge"]);
+    assert.deepEqual(names(factory.send(rejected)), ["record:merge-failed"]);
   });
 
   it("合格の記録の応答が人の対応待ちなら merge せずに終了する", () => {
