@@ -1,0 +1,209 @@
+namespace maat.factory
+
+@derive(std.Eq, std.Show)
+pub enum StoredState {
+    Running(Occupancy),
+    AwaitingReview(Submission),
+    Reviewing { occupancy: Occupancy, submission: Submission },
+    Merging { occupancy: Occupancy, acceptance: Acceptance },
+    Unattended(Acceptance),
+    AwaitingRerun,
+    HumanWaiting { cause: Cause, stage: Stage },
+    Stopped(Stage),
+    Done { at: maat.core.Timestamp, on: maat.plan.Date },
+    Ended { at: maat.core.Timestamp, ending: Ending },
+}
+
+@derive(std.Eq, std.Show)
+pub struct StoredRun {
+    pub id: RunId
+    pub repository: RepositoryUrl
+    pub past: Vec<PastOccupancy>
+    pub state: StoredState
+}
+
+@derive(std.Eq, std.Show)
+pub struct StoredTask {
+    pub task: maat.plan.TaskId
+    pub runs: Vec<StoredRun>
+    pub attempts: Attempts
+    pub progress: maat.plan.Progress
+    pub work: Option<RepositoryWork>
+}
+
+@derive(Copy, std.Eq, std.Show)
+pub enum Breach {
+    DuplicateTask,
+    NoRun,
+    UnfinishedBeforeLast,
+    ProgressOfUnfinished,
+    AttemptsOverLimit,
+    WrongRole,
+    DependentReviewer,
+    OverTimeLimit,
+    ForeignPullRequest,
+    OccupiedWhileHalted,
+}
+
+@derive(std.Eq, std.Show)
+pub struct BrokenLedger {
+    pub task: maat.plan.TaskId
+    pub breach: Breach
+}
+
+pub fn TaskRuns.stored(found: TaskRuns) -> StoredTask {
+    StoredTask {
+        task: found.task.clone(),
+        runs: [Run.stored(run) for run in found.runs],
+        attempts: found.attempts,
+        progress: found.progress.clone(),
+        work: found.work.clone(),
+    }
+}
+
+pub fn Ledger.restore(move tasks: Vec<StoredTask>, intake: Intake) -> Ledger fails { BrokenLedger } {
+    let restored: Vec<TaskRuns> = []
+    for stored in tasks {
+        let found = TaskRuns.restore(stored.clone())
+        let task = found.task.clone()
+        if restored.any({ other => other.task == task }) { fail BrokenLedger { task, breach: .DuplicateTask } }
+        if breach_of(found, intake) is .Some(breach) { fail BrokenLedger { task, breach } }
+        restored.push(found)
+    }
+    Ledger { tasks: restored, intake }
+}
+
+priv fn breach_of(found: TaskRuns, intake: Intake) -> Option<Breach> {
+    let .Some(latest) = latest_of(found) else { return .Some(.NoRun) }
+    for at in 0..found.runs.len() - 1 {
+        if found.runs[at].open().is_some() { return .Some(.UnfinishedBeforeLast) }
+    }
+    if latest.open().is_some() && found.progress.status() != .InProgress { return .Some(.ProgressOfUnfinished) }
+    if over_limit(found.attempts) { return .Some(.AttemptsOverLimit) }
+    if latest.occupancy() is .Some(held) {
+        let expected: Role = if latest is .Running(_) { .Executor } else { .Reviewer }
+        if held.role() != expected { return .Some(.WrongRole) }
+        if expected == .Reviewer && (try require_independent(log_of(latest), found.runs, held.session().to_owned())).is_err() {
+            return .Some(.DependentReviewer)
+        }
+        if over_time_limit(held) { return .Some(.OverTimeLimit) }
+    }
+    for run in found.runs {
+        if run.history().any({ past => over_time_limit(past.occupancy().to_owned()) }) { return .Some(.OverTimeLimit) }
+    }
+    for run in found.runs {
+        if pull_request_of(run) is .Some(url) && (try run.repository().require_contains(url)).is_err() {
+            return .Some(.ForeignPullRequest)
+        }
+    }
+    if found.work is .Some(kept)
+        && kept.work.pull_request is .Some(url)
+        && (try kept.repository.require_contains(url)).is_err() {
+        return .Some(.ForeignPullRequest)
+    }
+    if intake == .Halted && latest.occupancy().is_some() { return .Some(.OccupiedWhileHalted) }
+    .None
+}
+
+priv fn pull_request_of(run: Run) -> Option<PullRequestUrl> {
+    match run {
+        .AwaitingReview(state) => .Some(state.submission.pull_request.clone()),
+        .Reviewing(state) => .Some(state.submission.pull_request.clone()),
+        .AwaitingMerge(waiting) => .Some(waiting.acceptance().submission().pull_request.clone()),
+        .HumanWaiting(state) => staged_pull_request(state.stage),
+        .Stopped(state) => staged_pull_request(state.stage),
+        .Running(_) | .AwaitingRerun(_) | .Done(_) | .Ended(_) => .None,
+    }
+}
+
+priv fn staged_pull_request(stage: Stage) -> Option<PullRequestUrl> {
+    match stage {
+        .Start => .None,
+        .Review(submission) => .Some(submission.pull_request.clone()),
+        .Merge(acceptance) => .Some(acceptance.submission().pull_request.clone()),
+    }
+}
+
+priv fn TaskRuns.restore(move stored: StoredTask) -> TaskRuns {
+    TaskRuns {
+        task: stored.task.clone(),
+        runs: [Run.restore(stored.task.clone(), run.clone()) for run in stored.runs],
+        attempts: stored.attempts,
+        progress: stored.progress.clone(),
+        work: stored.work.clone(),
+    }
+}
+
+priv fn Run.stored(run: Run) -> StoredRun {
+    let state: StoredState = match run {
+        .Running(held) => .Running(held.occupancy.clone()),
+        .AwaitingReview(waiting) => .AwaitingReview(waiting.submission.clone()),
+        .Reviewing(held) => .Reviewing { occupancy: held.occupancy.clone(), submission: held.submission.clone() },
+        .AwaitingMerge(.Merging(held)) => .Merging { occupancy: held.occupancy.clone(), acceptance: held.acceptance.clone() },
+        .AwaitingMerge(.Unattended(waiting)) => .Unattended(waiting.acceptance.clone()),
+        .AwaitingRerun(_) => .AwaitingRerun,
+        .HumanWaiting(waiting) => .HumanWaiting { cause: waiting.cause, stage: waiting.stage.clone() },
+        .Stopped(stopped) => .Stopped(stopped.stage.clone()),
+        .Done(done) => .Done { at: done.at, on: done.on.clone() },
+        .Ended(ended) => .Ended { at: ended.at, ending: ended.ending },
+    }
+    let log = log_of(run)
+    StoredRun { id: log.id.clone(), repository: log.repository.clone(), past: log.past.clone(), state }
+}
+
+priv fn Run.restore(move task: maat.plan.TaskId, move stored: StoredRun) -> Run {
+    let log = RunLog.restore(stored.id.clone(), move task, stored.repository.clone(), stored.past.clone())
+    match stored.state {
+        .Running(occupancy) => .Running(Running.restore(move log, occupancy.clone())),
+        .AwaitingReview(submission) => .AwaitingReview(AwaitingReview.restore(move log, submission.clone())),
+        .Reviewing { occupancy, submission } =>
+            .Reviewing(Reviewing.restore(move log, occupancy.clone(), submission.clone())),
+        .Merging { occupancy, acceptance } =>
+            .AwaitingMerge(.Merging(Merging.restore(move log, occupancy.clone(), acceptance.clone()))),
+        .Unattended(acceptance) => .AwaitingMerge(.Unattended(Unattended.restore(move log, acceptance.clone()))),
+        .AwaitingRerun => .AwaitingRerun(AwaitingRerun.restore(move log)),
+        .HumanWaiting { cause, stage } => .HumanWaiting(HumanWaiting.restore(move log, cause, stage.clone())),
+        .Stopped(stage) => .Stopped(Stopped.restore(move log, stage.clone())),
+        .Done { at, on } => .Done(Done.restore(move log, at, on.clone())),
+        .Ended { at, ending } => .Ended(Ended.restore(move log, at, ending)),
+    }
+}
+
+priv fn RunLog.restore(
+    move id: RunId,
+    move task: maat.plan.TaskId,
+    move repository: RepositoryUrl,
+    move past: Vec<PastOccupancy>,
+) -> RunLog {
+    RunLog { id, task, repository, past }
+}
+
+priv fn Running.restore(move log: RunLog, move occupancy: Occupancy) -> Running { Running { log, occupancy } }
+
+priv fn AwaitingReview.restore(move log: RunLog, move submission: Submission) -> AwaitingReview {
+    AwaitingReview { log, submission }
+}
+
+priv fn Reviewing.restore(move log: RunLog, move occupancy: Occupancy, move submission: Submission) -> Reviewing {
+    Reviewing { log, occupancy, submission }
+}
+
+priv fn Merging.restore(move log: RunLog, move occupancy: Occupancy, move acceptance: Acceptance) -> Merging {
+    Merging { log, occupancy, acceptance }
+}
+
+priv fn Unattended.restore(move log: RunLog, move acceptance: Acceptance) -> Unattended {
+    Unattended { log, acceptance }
+}
+
+priv fn AwaitingRerun.restore(move log: RunLog) -> AwaitingRerun { AwaitingRerun { log } }
+
+priv fn HumanWaiting.restore(move log: RunLog, cause: Cause, move stage: Stage) -> HumanWaiting {
+    HumanWaiting { log, cause, stage }
+}
+
+priv fn Stopped.restore(move log: RunLog, move stage: Stage) -> Stopped { Stopped { log, stage } }
+
+priv fn Done.restore(move log: RunLog, at: maat.core.Timestamp, move on: maat.plan.Date) -> Done { Done { log, at, on } }
+
+priv fn Ended.restore(move log: RunLog, at: maat.core.Timestamp, ending: Ending) -> Ended { Ended { log, at, ending } }

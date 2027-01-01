@@ -1,0 +1,234 @@
+namespace maat.spec.factory
+
+priv fn records(ledger: maat.factory.Ledger) -> Vec<maat.factory.StoredTask> {
+    [found.stored() for found in ledger.tasks()]
+}
+
+priv fn restored(ledger: maat.factory.Ledger) -> maat.factory.Ledger fails { maat.factory.BrokenLedger } {
+    maat.factory.Ledger.restore(records(ledger), ledger.intake())?
+}
+
+priv fn record_of(world: World) -> maat.factory.StoredTask fails { maat.plan.InvalidPlanId, NotFound } {
+    let .Some(found) = world.ledger.task_runs(task("extend-api")?) else { fail NotFound {} }
+    found.stored()
+}
+
+priv fn neighbour() -> maat.factory.StoredTask fails {
+    maat.core.BlankText,
+    maat.dsl.lexer.SyntaxError,
+    maat.dsl.assembler.PlanRejection,
+    maat.dsl.assembler.Rejection,
+    maat.factory.InvalidValue,
+    maat.factory.Refusal,
+    maat.plan.InvalidDate,
+    maat.plan.InvalidPlanId,
+    maat.plan.PlanViolation,
+    NotFound,
+} {
+    let world = submitted(claimed(fresh()?, "notify", "exec-9", "ninth", minutes(0))?, "notify", "exec-9", minutes(1))?
+    let .Some(found) = world.ledger.task_runs(task("notify")?) else { fail NotFound {} }
+    found.stored()
+}
+
+priv fn breached(record: maat.factory.StoredTask, intake: maat.factory.Intake) -> Option<maat.factory.BrokenLedger> fails {
+    maat.core.BlankText,
+    maat.dsl.lexer.SyntaxError,
+    maat.dsl.assembler.PlanRejection,
+    maat.dsl.assembler.Rejection,
+    maat.factory.InvalidValue,
+    maat.factory.Refusal,
+    maat.plan.InvalidDate,
+    maat.plan.InvalidPlanId,
+    maat.plan.PlanViolation,
+    NotFound,
+} {
+    (try maat.factory.Ledger.restore([neighbour()?, record.clone()], intake)).err()
+}
+
+priv fn broke(breach: maat.factory.Breach) -> maat.factory.BrokenLedger fails { maat.plan.InvalidPlanId } {
+    maat.factory.BrokenLedger { task: task("extend-api")?, breach }
+}
+
+priv fn held(id: str, session: str, role: maat.factory.Role, at: maat.core.Timestamp) -> maat.factory.Occupancy fails {
+    maat.factory.InvalidValue,
+} {
+    maat.factory.Occupancy.claim(claimant(id, session)?, role, at)
+}
+
+priv fn lasting(acquired: maat.core.Timestamp, expires: maat.core.Timestamp) -> maat.factory.Occupancy fails {
+    maat.factory.InvalidValue,
+} {
+    maat.factory.Occupancy.restore(
+        occupancy("exec-1")?, .Executor, maat.factory.SessionId.parse("executor")?, .Local, acquired, expires,
+    )
+}
+
+priv fn reheld(move record: maat.factory.StoredTask, move occupancy: maat.factory.Occupancy) -> maat.factory.StoredTask fails { NotFound } {
+    let next = move record
+    let last = next.runs.len() - 1
+    let state: maat.factory.StoredState = match next.runs[last].state {
+        .Running(_) => .Running(occupancy),
+        .Reviewing { submission, .. } => .Reviewing { occupancy, submission: submission.clone() },
+        .Merging { acceptance, .. } => .Merging { occupancy, acceptance: acceptance.clone() },
+        .AwaitingReview(_) | .Unattended(_) | .AwaitingRerun | .HumanWaiting { .. } | .Stopped(_) | .Done { .. } | .Ended { .. } => fail NotFound {},
+    }
+    next.runs[last].state = state
+    next
+}
+
+test "an empty ledger returns unchanged from its stored form" {
+    let empty = maat.factory.Ledger.empty()
+    assert restored(empty)? == empty
+}
+
+test "a ledger in every state returns unchanged from its stored form" {
+    let escalated = judged(reviewing()?, "extend-api", "review-1", .Missing, .Decided, minutes(3))?
+    let stopped = World { ledger: running()?.ledger.clone().stop(task("extend-api")?, minutes(1))?, plan: running()?.plan.clone() }
+    let rerunning = returned(reviewing()?, "extend-api", "review-1", minutes(3))?
+    let done = merged(accepted()?, "review-1", minutes(4))?
+    let ended = reclaimed(running()?, minutes(10))?
+    assert record_of(running()?)?.runs[0].state is .Running(_)
+    assert record_of(waiting()?)?.runs[0].state is .AwaitingReview(_)
+    assert record_of(reviewing()?)?.runs[0].state is .Reviewing { .. }
+    assert record_of(accepted()?)?.runs[0].state is .Merging { .. }
+    assert record_of(unattended()?)?.runs[0].state is .Unattended(_)
+    assert record_of(rerunning)?.runs[0].state is .AwaitingRerun
+    assert record_of(escalated)?.runs[0].state is .HumanWaiting { .. }
+    assert record_of(stopped)?.runs[0].state is .Stopped(_)
+    assert record_of(done)?.runs[0].state is .Done { .. }
+    assert record_of(ended)?.runs[0].state is .Ended { .. }
+    for world in [running()?, waiting()?, reviewing()?, accepted()?, unattended()?, rerunning, escalated, stopped, done, ended] {
+        assert restored(world.ledger)? == world.ledger
+    }
+}
+
+test "a ledger written while the clock went back is restored" {
+    let late = claimed(fresh()?, "extend-api", "exec-1", "executor", minutes(100))?
+    let ledger = late.ledger.clone().extend(task("extend-api")?, occupancy("exec-1")?, minutes(1))?
+    assert restored(ledger)? == ledger
+    let back = submitted(World { ledger, plan: late.plan.clone() }, "extend-api", "exec-1", minutes(2))?
+    assert restored(back.ledger)? == back.ledger
+}
+
+test "a completed task that the user put back to not started is restored" {
+    let done = merged(accepted()?, "review-1", minutes(4))?
+    let reopened = done.ledger.clone().revise_task(done.plan.clone(), task("extend-api")?, .InProgress, .User, minutes(5))?
+    let reset = reopened.ledger.clone().revise_task(reopened.plan.clone(), task("extend-api")?, .NotStarted, .User, minutes(6))?
+    let .Some(found) = reset.ledger.task_runs(task("extend-api")?) else { assert false; return }
+    assert found.progress().status() == .NotStarted
+    assert reset.ledger.latest(task("extend-api")?) is .Some(.Done(_))
+    assert restored(reset.ledger)? == reset.ledger
+}
+
+test "a merge taken over by another session is restored" {
+    let taken = merger(unattended()?, "extend-api", "merge-2", "other", minutes(13))?
+    let state = merging(taken)?
+    assert state.occupancy().session() != state.acceptance().reviewer().to_owned()
+    assert restored(taken.ledger)? == taken.ledger
+}
+
+test "a task claimed again after its run ended is restored" {
+    let again = claimed(reclaimed(running()?, minutes(10))?, "extend-api", "exec-2", "second", minutes(11))?
+    assert record_of(again)?.runs.len() == 2
+    assert restored(again.ledger)? == again.ledger
+}
+
+test "a task recorded twice is refused" {
+    let record = record_of(running()?)?
+    let result = try maat.factory.Ledger.restore([neighbour()?, record.clone(), record], .Accepting)
+    assert result.err() == .Some(broke(.DuplicateTask)?)
+}
+
+test "a task recorded without a run is refused" {
+    let record = record_of(running()?)?
+    record.runs = []
+    assert breached(record, .Accepting)? == .Some(broke(.NoRun)?)
+}
+
+test "an unfinished run before the last one is refused" {
+    let record = record_of(running()?)?
+    let first = record.runs[0].clone()
+    record.runs.push(first)
+    assert breached(record, .Accepting)? == .Some(broke(.UnfinishedBeforeLast)?)
+}
+
+test "an unfinished run of a task that is not in progress is refused" {
+    for progress in [maat.plan.Progress.NotStarted, .Done(today()?), .Cancelled(prose("窓口で対応します")?)] {
+        let record = record_of(waiting()?)?
+        record.progress = progress.clone()
+        assert breached(record, .Accepting)? == .Some(broke(.ProgressOfUnfinished)?)
+    }
+}
+
+test "more attempts than the limit and the one that spent it are refused" {
+    let record = record_of(running()?)?
+    record.attempts = maat.factory.Attempts.from_u64(3)
+    assert breached(record, .Accepting)? == .None
+    record.attempts = maat.factory.Attempts.from_u64(4)
+    assert breached(record, .Accepting)? == .Some(broke(.AttemptsOverLimit)?)
+}
+
+test "an occupancy whose role does not match the state is refused" {
+    let reviewer = held("exec-1", "other", .Reviewer, minutes(0))?
+    let executing = reheld(record_of(running()?)?, reviewer)?
+    assert breached(executing, .Accepting)? == .Some(broke(.WrongRole)?)
+    for world in [reviewing()?, accepted()?] {
+        let record = reheld(record_of(world)?, held("review-1", "other", .Executor, minutes(2))?)?
+        assert breached(record, .Accepting)? == .Some(broke(.WrongRole)?)
+    }
+}
+
+test "a reviewer or merger who executed the task is refused" {
+    let lost = reclaimed(running()?, minutes(10))?
+    let second = submitted(claimed(lost, "extend-api", "exec-2", "second", minutes(11))?, "extend-api", "exec-2", minutes(12))?
+    let later = reviewed(second, "extend-api", "review-1", "reviewer", minutes(13))?
+    for (world, session) in [(reviewing()?, "executor"), (accepted()?, "executor"), (later.clone(), "executor"), (later, "second")] {
+        let record = reheld(record_of(world)?, held("review-1", session, .Reviewer, minutes(13))?)?
+        assert breached(record, .Accepting)? == .Some(broke(.DependentReviewer)?)
+    }
+}
+
+test "a current occupancy may last sixty minutes and no longer" {
+    let largest = maat.core.Timestamp.from_millis(18446744073709551615)
+    for (acquired, expires) in [(minutes(0), minutes(60)), (largest, largest), (largest, minutes(0))] {
+        let record = reheld(record_of(running()?)?, lasting(acquired, expires)?)?
+        assert breached(record, .Accepting)? == .None
+    }
+    let over = reheld(record_of(running()?)?, lasting(minutes(0), just_after(60))?)?
+    assert breached(over, .Accepting)? == .Some(broke(.OverTimeLimit)?)
+}
+
+test "a past occupancy may last sixty minutes and no longer" {
+    let again = claimed(reclaimed(running()?, minutes(10))?, "extend-api", "exec-2", "second", minutes(11))?
+    let record = record_of(again)?
+    record.runs[0].past = [maat.factory.PastOccupancy.of(lasting(minutes(0), minutes(60))?, minutes(10), .Expired)]
+    assert breached(record, .Accepting)? == .None
+    record.runs[0].past = [maat.factory.PastOccupancy.of(lasting(minutes(0), just_after(60))?, minutes(10), .Expired)]
+    assert breached(record, .Accepting)? == .Some(broke(.OverTimeLimit)?)
+}
+
+test "a pull request of a state outside the repository of its run is refused" {
+    let escalated = judged(reviewing()?, "extend-api", "review-1", .Missing, .Decided, minutes(3))?
+    let failed = merge_failed(accepted()?, "review-1", minutes(4))?
+    let halted = World { ledger: accepted()?.ledger.clone().stop(task("extend-api")?, minutes(4))?, plan: accepted()?.plan.clone() }
+    for world in [waiting()?, reviewing()?, accepted()?, unattended()?, escalated, failed, halted] {
+        let record = record_of(world)?
+        record.runs[0].repository = repository("https://github.com/example/library-site")?
+        assert breached(record, .Accepting)? == .Some(broke(.ForeignPullRequest)?)
+    }
+}
+
+test "a pull request of the recorded work outside its repository is refused" {
+    let record = record_of(running()?)?
+    record.work = .Some(recorded(opened("feat/extend-loan", "https://github.com/example/library/pull/1")?)?)
+    assert breached(record, .Accepting)? == .None
+    record.work = .Some(recorded(opened("feat/extend-loan", "https://github.com/example/library-site/pull/1")?)?)
+    assert breached(record, .Accepting)? == .Some(broke(.ForeignPullRequest)?)
+}
+
+test "an occupancy while every run is halted is refused" {
+    for world in [running()?, reviewing()?, accepted()?] {
+        assert breached(record_of(world)?, .Halted)? == .Some(broke(.OccupiedWhileHalted)?)
+    }
+    assert breached(record_of(waiting()?)?, .Halted)? == .None
+}
