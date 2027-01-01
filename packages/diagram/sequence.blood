@@ -1,0 +1,889 @@
+namespace maat.diagram
+
+pub const MAX_SEQUENCE_PARTICIPANTS: u64 = 8
+pub const MAX_SEQUENCE_MESSAGES: u64 = 30
+pub const MAX_SEQUENCE_FRAMES: u64 = 8
+
+const SEQ_NARROWEST_SPACING: i64 = 72
+const SEQ_WIDEST_SPACING: i64 = 240
+const SEQ_WIDEST_HEAD: i64 = 160
+const SEQ_TEXT_PAD: i64 = 8
+const SEQ_TEXT_ROOM: i64 = 72
+const SEQ_SELF_NARROWEST: i64 = 96
+const SEQ_SELF_WIDEST: i64 = 220
+const SEQ_ROW_GAP: i64 = 10
+const SEQ_LINE_GAP: i64 = 6
+const SEQ_TIP: i64 = 9
+const SEQ_TIP_HALF: i64 = 5
+const SEQ_LOOP_WIDTH: i64 = 24
+const SEQ_LOOP_HEIGHT: i64 = 18
+const SEQ_FRAME_PAD: i64 = 10
+const SEQ_NEST_PAD: i64 = 6
+const SEQ_FRAME_GAP: i64 = 10
+const SEQ_HEADER_WANTED: i64 = 200
+const SEQ_HEADER_BESIDE: i64 = 96
+
+@derive(Copy, std.Eq, std.Show)
+pub enum SequenceMessageKind {
+    Sync
+    Async
+    Reply
+}
+
+pub struct SequenceParticipant {
+    pub id: NodeId
+    pub label: Label
+    pub basis: Basis
+}
+
+pub struct SequenceMessage {
+    pub id: EdgeId
+    pub from: NodeId
+    pub to: NodeId
+    pub text: Label
+    pub kind: SequenceMessageKind
+    pub basis: Basis
+}
+
+pub struct SequenceSection {
+    pub condition: Label
+    pub messages: Vec<EdgeId>
+}
+
+pub enum SequenceBlock {
+    Opt(SequenceSection)
+    Loop(SequenceSection)
+    Alt { first: SequenceSection, second: SequenceSection }
+}
+
+pub struct SequenceFrame {
+    pub id: GroupId
+    pub block: SequenceBlock
+    pub basis: Basis
+}
+
+pub struct SequenceCase {
+    pub participants: Vec<SequenceParticipant>
+    pub messages: Vec<SequenceMessage>
+    pub frames: Vec<SequenceFrame>
+}
+
+pub struct SequenceDiagram {
+    pub cases: Vec<SequenceCase>
+    pub shown: u64
+    pub focus: Vec<NodeId>
+    pub changed: Vec<NodeId> = []
+}
+
+priv struct SeqStage {
+    keys: Vec<str>
+    centres: Vec<i64>
+    spacing: i64
+    total: i64
+    head_width: i64
+    head_height: i64
+}
+
+priv struct SeqNote {
+    from: i64
+    to: i64
+    lines: Vec<str>
+    centre: i64
+    width: i64
+    height: i64
+    badge: Option<Point>
+    left: i64
+    right: i64
+}
+
+priv struct SeqPart {
+    condition: str
+    messages: Vec<str>
+}
+
+@derive(Copy)
+priv struct SeqCut {
+    part: u64
+    at: u64
+}
+
+@derive(Copy, std.Eq, std.Ord)
+priv struct SeqSpanKey {
+    start: u64
+    reach: i64
+    frame: u64
+}
+
+priv struct SeqRun {
+    frame: u64
+    start: u64
+    end: u64
+    cuts: Vec<SeqCut>
+    left: i64
+    right: i64
+    top: i64
+    bottom: i64
+}
+
+priv struct SeqHead {
+    kind: Vec<str>
+    condition: Vec<str>
+    beside: bool
+    width: i64
+    height: i64
+}
+
+priv struct SeqDivider {
+    run: u64
+    part: u64
+    y: i64
+    lines: Vec<str>
+}
+
+priv struct SeqFlow {
+    notes: Vec<SeqNote>
+    tops: Vec<i64>
+    lines: Vec<i64>
+    runs: Vec<SeqRun>
+    heads: Vec<SeqHead>
+    dividers: Vec<SeqDivider>
+    bottom: i64
+}
+
+@derive(Copy, std.Eq)
+priv enum SeqSign {
+    Solid
+    Open
+    Back
+    Guessed
+    Varying
+}
+
+priv fn seq_parts(block: SequenceBlock) -> Vec<SeqPart> {
+    match block {
+        .Opt(section) | .Loop(section) => [seq_part(section)],
+        .Alt { first, second } => [seq_part(first), seq_part(second)],
+    }
+}
+
+priv fn seq_part(section: SequenceSection) -> SeqPart {
+    let messages: Vec<str> = []
+    for id in section.messages { messages.push(id.value.clone()) }
+    SeqPart { condition: section.condition.value.clone(), messages }
+}
+
+priv fn seq_block_word(block: SequenceBlock) -> view str {
+    match block {
+        .Opt(_) => "条件を満たす場合",
+        .Loop(_) => "繰り返し",
+        .Alt { .. } => "条件による分岐",
+    }
+}
+
+priv fn seq_kind_word(kind: SequenceMessageKind) -> view str {
+    match kind {
+        .Sync => "同期",
+        .Async => "非同期",
+        .Reply => "応答",
+    }
+}
+
+priv fn check_sequence(diagram: SequenceDiagram) -> Set<str> fails { DiagramError } {
+    let known: Set<str> = Set.new()
+    for i in 0..diagram.cases.len() {
+        let case = diagram.cases[i]
+        check_count(case.participants.len(), .Element, MAX_SEQUENCE_PARTICIPANTS)?
+        check_count(case.messages.len(), .Association, MAX_SEQUENCE_MESSAGES)?
+        check_count(case.frames.len(), .Group, MAX_SEQUENCE_FRAMES)?
+        let seen: Set<str> = Set.new()
+        let participants: Set<str> = Set.new()
+        let messages: Set<str> = Set.new()
+        for participant in case.participants {
+            claim(mut seen, participant.id)?
+            let _ = participants.insert(participant.id.value.clone())
+            let _ = known.insert(participant.id.value.clone())
+        }
+        for message in case.messages {
+            if !seen.insert(message.id.value.clone()) { fail .DuplicateEdge { id: message.id.clone() } }
+            if !participants.contains(message.from.value) {
+                fail .UnknownEnd { edge: message.id.clone(), node: message.from.clone() }
+            }
+            if !participants.contains(message.to.value) {
+                fail .UnknownEnd { edge: message.id.clone(), node: message.to.clone() }
+            }
+            let _ = messages.insert(message.id.value.clone())
+            let _ = known.insert(message.id.value.clone())
+        }
+        for frame in case.frames {
+            if !seen.insert(frame.id.value.clone()) { fail .DuplicateGroup { id: frame.id.clone() } }
+            seq_check_members(frame, messages)?
+            let _ = known.insert(frame.id.value.clone())
+        }
+    }
+    focus_set(diagram.focus, known)?
+}
+
+priv fn seq_check_members(frame: SequenceFrame, messages: Set<str>) -> () fails { DiagramError } {
+    match frame.block {
+        .Opt(section) | .Loop(section) => seq_check_section(frame.id, section, messages)?,
+        .Alt { first, second } => {
+            seq_check_section(frame.id, first, messages)?
+            seq_check_section(frame.id, second, messages)?
+        }
+    }
+}
+
+priv fn seq_check_section(frame: GroupId, section: SequenceSection, messages: Set<str>) -> () fails { DiagramError } {
+    for id in section.messages {
+        if !messages.contains(id.value) { fail .UnknownMessage { group: frame.clone(), edge: id.clone() } }
+    }
+}
+
+priv fn seq_position(keys: Vec<str>, key: str) -> Option<u64> {
+    for i in 0..keys.len() {
+        if keys[i] == key { return .Some(i) }
+    }
+    .None
+}
+
+priv fn seq_keys(cases: Vec<SequenceCase>) -> Vec<str> {
+    let keys: Vec<str> = []
+    for case in cases {
+        for i in 0..case.participants.len() {
+            let key: str = case.participants[i].id.value.clone()
+            if seq_position(keys, key).is_some() { continue }
+            let before = keys.len()
+            for j in i + 1..case.participants.len() {
+                if seq_position(keys, case.participants[j].id.value) is .Some(found) {
+                    before = found
+                    break
+                }
+            }
+            let next: Vec<str> = []
+            for k in 0..before { next.push(keys[k].clone()) }
+            next.push(move key)
+            for k in before..keys.len() { next.push(keys[k].clone()) }
+            keys = move next
+        }
+    }
+    keys
+}
+
+priv fn seq_head_height(cases: Vec<SequenceCase>, width: i64) -> i64 {
+    let height = face_line(.Strong) + 16
+    for case in cases {
+        for participant in case.participants {
+            let own = lines_height(folded(participant.label.value, .Strong, width - 12), .Strong) + 16
+            if participant.basis == .Guess { own += GUESS_HEIGHT + 4 }
+            height = std.num.max(height, own)
+        }
+    }
+    height
+}
+
+priv fn seq_stage(cases: Vec<SequenceCase>, room: i64) -> SeqStage {
+    let keys = seq_keys(cases)
+    let count = std.num.max(1, keys.len().to_i64())
+    let spacing = std.num.clamp(room / count, SEQ_NARROWEST_SPACING, SEQ_WIDEST_SPACING)
+    let total = std.num.max(room, spacing * count)
+    let centres: Vec<i64> = []
+    for i in 0..keys.len() {
+        centres.push((total - spacing * count) / 2 + spacing * i.to_i64() + spacing / 2)
+    }
+    let head_width = std.num.min(spacing - 8, SEQ_WIDEST_HEAD)
+    SeqStage { keys, centres, spacing, total, head_width, head_height: seq_head_height(cases, head_width) }
+}
+
+priv fn seq_centre(stage: SeqStage, key: str) -> i64 {
+    stage.centres[seq_position(stage.keys, key) ?? 0]
+}
+
+priv fn seq_note(message: SequenceMessage, stage: SeqStage) -> SeqNote {
+    let from = seq_centre(stage, message.from.value)
+    let to = seq_centre(stage, message.to.value)
+    let guess = message.basis == .Guess
+    let own = from == to
+    let room = if own {
+        std.num.clamp(stage.spacing - 2 * SEQ_TEXT_PAD, SEQ_SELF_NARROWEST, SEQ_SELF_WIDEST)
+    } else {
+        dist(from, to) - 2 * SEQ_TEXT_PAD
+    }
+    let beside = guess && room - GUESS_WIDTH - 6 >= SEQ_TEXT_ROOM
+    let lines = folded(message.text.value, .Body, if beside { room - GUESS_WIDTH - 6 } else { room })
+    let width = widest(lines, face_font(.Body))
+    let height = lines_height(lines, .Body)
+    let group = if beside {
+        width + 6 + GUESS_WIDTH
+    } else if guess {
+        std.num.max(width, GUESS_WIDTH)
+    } else {
+        width
+    }
+    let left = if own {
+        std.num.max(0, std.num.min(from + SEQ_TEXT_PAD, stage.total - group - SEQ_FRAME_PAD))
+    } else {
+        (from + to) / 2 - group / 2
+    }
+    let centre = if beside { left + width / 2 } else { left + group / 2 }
+    let badge: Option<Point> = .None
+    if beside {
+        badge = .Some(point_of(left + width + 6, height - GUESS_HEIGHT))
+    } else if guess {
+        badge = .Some(point_of(left + (group - GUESS_WIDTH) / 2, height + 2))
+        height += GUESS_HEIGHT + 2
+    }
+    let reach = if own { from + SEQ_LOOP_WIDTH } else { std.num.max(from, to) }
+    SeqNote {
+        from,
+        to,
+        lines: lines.clone(),
+        centre,
+        width,
+        height,
+        badge,
+        left: std.num.min(left, std.num.min(from, to)),
+        right: std.num.max(left + group, reach),
+    }
+}
+
+priv fn seq_part_of(parts: Vec<SeqPart>, key: str) -> Option<u64> {
+    for i in 0..parts.len() {
+        if parts[i].messages.contains(key) { return .Some(i) }
+    }
+    .None
+}
+
+priv fn seq_stretches(case: SequenceCase, frame: u64, mut out: Vec<SeqRun>) {
+    let parts = seq_parts(case.frames[frame].block)
+    let held: Vec<bool> = Vec.filled(parts.len(), false)
+    let first = out.len()
+    let open = false
+    let last: u64 = 0
+    for i in 0..case.messages.len() {
+        let .Some(part) = seq_part_of(parts, case.messages[i].id.value) else {
+            open = false
+            continue
+        }
+        held[part] = true
+        if !open {
+            let cuts: Vec<SeqCut> = [SeqCut { part, at: i }]
+            out.push(SeqRun { frame, start: i, end: i, cuts, left: 0, right: 0, top: 0, bottom: 0 })
+            open = true
+        } else if part != last {
+            out[out.len() - 1].cuts.push(SeqCut { part, at: i })
+        }
+        out[out.len() - 1].end = i
+        last = part
+    }
+    if parts.len() != 2 || out.len() == first { return }
+    if !held[0] {
+        let cuts: Vec<SeqCut> = [SeqCut { part: 0, at: out[first].start }]
+        for cut in out[first].cuts { cuts.push(cut) }
+        out[first].cuts = move cuts
+    }
+    if !held[1] {
+        let at = out.len() - 1
+        let beyond = out[at].end + 1
+        out[at].cuts.push(SeqCut { part: 1, at: beyond })
+    }
+}
+
+priv fn seq_span_key(run: SeqRun) -> SeqSpanKey {
+    SeqSpanKey { start: run.start, reach: 0 - run.end.to_i64(), frame: run.frame }
+}
+
+priv fn seq_runs(case: SequenceCase) -> Vec<SeqRun> {
+    let runs: Vec<SeqRun> = []
+    for f in 0..case.frames.len() { seq_stretches(case, f, mut runs) }
+    runs.sort_by { a, b => seq_span_key(a).cmp(seq_span_key(b)) }
+    runs
+}
+
+priv fn seq_wanted_width(frame: SequenceFrame) -> i64 {
+    let widest_found = text_width(seq_block_word(frame.block), face_font(.Label))
+    for part in seq_parts(frame.block) {
+        widest_found = std.num.max(widest_found, text_width(part.condition, face_font(.Body)))
+    }
+    std.num.min(SEQ_HEADER_WANTED, widest_found + 24)
+}
+
+priv fn seq_widen(mut runs: Vec<SeqRun>, at: u64, wanted: i64, stage: SeqStage) {
+    let left = runs[at].left
+    let right = runs[at].right
+    if right - left >= wanted { return }
+    let ceiling = stage.total - 1
+    for centre in stage.centres {
+        if centre > right { ceiling = std.num.min(ceiling, centre - 6) }
+    }
+    right = std.num.max(right, std.num.min(ceiling, left + wanted))
+    let floor: i64 = 1
+    for centre in stage.centres {
+        if centre < left { floor = std.num.max(floor, centre + 6) }
+    }
+    runs[at].left = std.num.min(left, std.num.max(floor, right - wanted))
+    runs[at].right = right
+}
+
+priv fn seq_span_runs(mut runs: Vec<SeqRun>, case: SequenceCase, notes: Vec<SeqNote>, stage: SeqStage) {
+    for step in 0..runs.len() {
+        let i = runs.len() - 1 - step
+        let left = stage.total
+        let right: i64 = 0
+        for k in runs[i].start..=runs[i].end {
+            left = std.num.min(left, notes[k].left - SEQ_FRAME_PAD)
+            right = std.num.max(right, notes[k].right + SEQ_FRAME_PAD)
+        }
+        for j in i + 1..runs.len() {
+            if runs[j].start > runs[i].end { continue }
+            left = std.num.min(left, runs[j].left - SEQ_NEST_PAD)
+            right = std.num.max(right, runs[j].right + SEQ_NEST_PAD)
+        }
+        runs[i].left = std.num.max(1, left)
+        runs[i].right = std.num.min(stage.total - 1, right)
+        seq_widen(mut runs, i, seq_wanted_width(case.frames[runs[i].frame]), stage)
+    }
+}
+
+priv fn seq_head(frame: SequenceFrame, part: u64, width: i64) -> SeqHead {
+    let inner = width - 16
+    let parts = seq_parts(frame.block)
+    let kind = folded(seq_block_word(frame.block), .Label, inner)
+    let named = widest(kind, face_font(.Label))
+    let natural = std.num.min(SEQ_HEADER_BESIDE, text_width(parts[part].condition, face_font(.Body)))
+    let beside = kind.len() == 1 && inner - named - 8 >= natural
+    let condition = folded(parts[part].condition, .Body, if beside { inner - named - 8 } else { inner })
+    let worded = widest(condition, face_font(.Body))
+    let across = if beside { named + 8 + worded } else { std.num.max(named, worded) }
+    let height = if beside {
+        std.num.max(lines_height(kind, .Label), lines_height(condition, .Body))
+    } else {
+        lines_height(kind, .Label) + lines_height(condition, .Body)
+    }
+    if frame.basis == .Guess {
+        across = std.num.max(across, GUESS_WIDTH)
+        height += GUESS_HEIGHT + 2
+    }
+    SeqHead { kind: kind.clone(), condition: condition.clone(), beside, width: across + 16, height: height + 6 }
+}
+
+priv fn seq_divide(
+    case: SequenceCase,
+    runs: Vec<SeqRun>,
+    at: u64,
+    before: bool,
+    mut dividers: Vec<SeqDivider>,
+    mut y: i64,
+) {
+    for r in 0..runs.len() {
+        for c in 1..runs[r].cuts.len() {
+            let cut = runs[r].cuts[c]
+            let inside = if before { cut.at == at && at <= runs[r].end } else { cut.at == at + 1 && at == runs[r].end }
+            if !inside { continue }
+            let parts = seq_parts(case.frames[runs[r].frame].block)
+            let lines = folded(parts[cut.part].condition, .Body, runs[r].right - runs[r].left - 16)
+            y += 8
+            dividers.push(SeqDivider { run: r, part: cut.part, y, lines: lines.clone() })
+            y += lines_height(lines, .Body) + 6
+        }
+    }
+}
+
+priv fn seq_flow(case: SequenceCase, stage: SeqStage) -> SeqFlow {
+    let notes: Vec<SeqNote> = []
+    for message in case.messages { notes.push(seq_note(message, stage)) }
+    let runs = seq_runs(case)
+    seq_span_runs(mut runs, case, notes, stage)
+    let heads: Vec<SeqHead> = []
+    for run in runs {
+        heads.push(seq_head(case.frames[run.frame], run.cuts[0].part, run.right - run.left))
+    }
+    let tops: Vec<i64> = []
+    let lines: Vec<i64> = []
+    let dividers: Vec<SeqDivider> = []
+    let y = CAPTION_ROOM + stage.head_height + 6
+    for at in 0..case.messages.len() {
+        for r in 0..runs.len() {
+            if runs[r].start != at { continue }
+            y += SEQ_FRAME_GAP
+            runs[r].top = y
+            y += heads[r].height
+        }
+        seq_divide(case, runs, at, true, mut dividers, mut y)
+        y += SEQ_ROW_GAP
+        tops.push(y)
+        let line = y + notes[at].height + SEQ_LINE_GAP
+        lines.push(line)
+        y = line + SEQ_TIP_HALF
+        if notes[at].from == notes[at].to { y += SEQ_LOOP_HEIGHT }
+        seq_divide(case, runs, at, false, mut dividers, mut y)
+        for step in 0..runs.len() {
+            let r = runs.len() - 1 - step
+            if runs[r].end != at { continue }
+            y += 8
+            runs[r].bottom = y
+            y += 2
+        }
+    }
+    SeqFlow { notes, tops, lines, runs, heads, dividers, bottom: y }
+}
+
+priv fn seq_crossed(case: SequenceCase, stage: SeqStage, frame: Frame) -> bool {
+    for participant in case.participants {
+        let x = seq_centre(stage, participant.id.value)
+        if x >= frame.x.value - 2 && x <= frame.right().value + 2 { return true }
+    }
+    false
+}
+
+priv fn put_seq_participant(mut sheet: Sheet, participant: SequenceParticipant, frame: Frame, chosen: bool, varies: bool) {
+    let key: str = participant.id.value.clone()
+    let name = "参加者: ${one_line(participant.label)}${told(participant.basis, chosen, varies)}"
+    put_open(mut sheet, key, "mt-card-item mt-seq-participant", name)
+    let holder = put_box(mut sheet, key, .Card, frame)
+    let dashed = if participant.basis == .Guess { " mt-dash" } else { "" }
+    let base: str = if varies { "mt-changed-pane" } else if chosen { "mt-focus-pane" } else { "mt-pane" }
+    put_rect(mut sheet, "$base$dashed", frame, 6)
+    if varies && chosen { put_rect(mut sheet, "mt-focus-ring", inset(frame, 3), 4) }
+    let x = frame.x.value
+    let w = frame.width.value
+    let lines = folded(participant.label.value, .Strong, w - 12)
+    let tall = lines_height(lines, .Strong)
+    if participant.basis == .Guess { tall += GUESS_HEIGHT + 4 }
+    let top = frame.y.value + (frame.height.value - tall) / 2
+    let tone: str = if varies { " mt-fx-accent" } else { "" }
+    top += put_text(mut sheet, key, .Strong, tone, lines, x + w / 2, top, true, .Some(holder))
+    if participant.basis == .Guess { put_guess(mut sheet, key, x + (w - GUESS_WIDTH) / 2, top + 4) }
+    put_close(mut sheet)
+}
+
+priv fn put_seq_head(mut sheet: Sheet, class: str, open: bool, x: i64, y: i64, back: i64) {
+    let base = x + back * SEQ_TIP
+    if open {
+        put_path(mut sheet, class, "M$base ${y - SEQ_TIP_HALF}L$x ${y}L$base ${y + SEQ_TIP_HALF}")
+    } else {
+        put_path(mut sheet, class, "M$x ${y}L$base ${y - SEQ_TIP_HALF}L$base ${y + SEQ_TIP_HALF}Z")
+    }
+}
+
+priv fn put_seq_line(mut sheet: Sheet, message: SequenceMessage, note: SeqNote, y: i64, name: str, chosen: bool, varies: bool) {
+    let key: str = message.id.value.clone()
+    let own = note.from == note.to
+    let points: Vec<Point> = []
+    if own {
+        points = [
+            point_of(note.from, y),
+            point_of(note.from + SEQ_LOOP_WIDTH, y),
+            point_of(note.from + SEQ_LOOP_WIDTH, y + SEQ_LOOP_HEIGHT),
+            point_of(note.from, y + SEQ_LOOP_HEIGHT),
+        ]
+    } else {
+        points = [point_of(note.from, y), point_of(note.to, y)]
+    }
+    let d: str = "M${points[0].x.value} ${points[0].y.value}"
+    for k in 1..points.len() {
+        d.push("L${points[k].x.value} ${points[k].y.value}")
+    }
+    put_open(mut sheet, key, "mt-arrow mt-seq-message", name)
+    if chosen { put_path(mut sheet, "mt-focus-halo", d) }
+    let class: str = if varies { "mt-changed-flow" } else { "mt-flow" }
+    let dashed = if message.kind == .Reply { " mt-dash" } else { "" }
+    put_path(mut sheet, "$class$dashed", d)
+    let tip = points[points.len() - 1]
+    let back: i64 = if own || note.from > note.to { 1 } else { -1 }
+    let open = message.kind != .Sync
+    let head: str = if open { class.clone() } else if varies { "mt-changed-tip" } else { "mt-flow-tip" }
+    put_seq_head(mut sheet, head, open, tip.x.value, tip.y.value, back)
+    let left = if back > 0 { tip.x.value } else { tip.x.value - SEQ_TIP }
+    let _ = put_box(mut sheet, key, .Mark, frame_of(left, tip.y.value - SEQ_TIP_HALF, SEQ_TIP, 2 * SEQ_TIP_HALF))
+    put_close(mut sheet)
+    sheet.strokes.push(FigureStroke { key: key.clone(), points: points.clone() })
+}
+
+priv fn put_seq_words(
+    mut sheet: Sheet,
+    case: SequenceCase,
+    stage: SeqStage,
+    message: SequenceMessage,
+    note: SeqNote,
+    top: i64,
+    chosen: bool,
+    varies: bool,
+) {
+    let key: str = message.id.value.clone()
+    let left = note.centre - note.width / 2
+    let block = frame_of(left, top, note.width, lines_height(note.lines, .Body))
+    let area = block
+    if note.badge is .Some(at) {
+        area = union(block, frame_of(at.x.value, top + at.y.value, GUESS_WIDTH, GUESS_HEIGHT))
+    }
+    let back = frame_of(area.x.value - 2, area.y.value - 1, area.width.value + 4, area.height.value + 2)
+    if chosen || seq_crossed(case, stage, back) {
+        let _ = put_box(mut sheet, key, .Cell, back)
+        put_rect(mut sheet, if chosen { "mt-focus" } else { "mt-stub-back" }, back, 3)
+    }
+    let tone: str = if varies { " mt-fx-accent" } else { "" }
+    let _ = put_text(mut sheet, key, .Body, tone, note.lines, note.centre, top, true, .None)
+    if note.badge is .Some(at) { put_guess(mut sheet, key, at.x.value, top + at.y.value) }
+}
+
+priv fn put_seq_border(mut sheet: Sheet, key: str, run: SeqRun, dividers: Vec<SeqDivider>, index: u64, chosen: bool, varies: bool) {
+    let frame = frame_of(run.left, run.top, run.right - run.left, run.bottom - run.top)
+    let _ = put_box(mut sheet, key, .Row, frame)
+    if chosen { put_rect(mut sheet, "mt-focus-halo", frame, 6) }
+    let class: str = if varies { "mt-changed-flow" } else { "mt-frame" }
+    put_rect(mut sheet, class, frame, 6)
+    let right = frame.right().value
+    let bottom = frame.bottom().value
+    sheet.strokes.push(FigureStroke {
+        key: key.clone(),
+        points: [
+            point_of(run.left, run.top),
+            point_of(right, run.top),
+            point_of(right, bottom),
+            point_of(run.left, bottom),
+            point_of(run.left, run.top),
+        ],
+    })
+    for divider in dividers {
+        if divider.run != index { continue }
+        put_path(mut sheet, "$class mt-dash", "M${run.left} ${divider.y}H$right")
+        sheet.strokes.push(FigureStroke { key: key.clone(), points: [point_of(run.left, divider.y), point_of(right, divider.y)] })
+    }
+}
+
+priv fn put_seq_heading(mut sheet: Sheet, frame: SequenceFrame, head: SeqHead, run: SeqRun, chosen: bool, varies: bool) {
+    let key: str = frame.id.value.clone()
+    let edge: i64 = if chosen { 3 } else if varies { 2 } else { 1 }
+    let tab = frame_of(run.left + edge, run.top + edge, std.num.min(head.width, run.right - run.left - 2 * edge), head.height - edge)
+    let holder = put_box(mut sheet, key, .Cell, tab)
+    put_rect(mut sheet, "mt-head", tab, 5)
+    let x = run.left + 8
+    let y = run.top + 3
+    let tone: str = if varies { " mt-fx-accent" } else { "" }
+    let named = put_text(mut sheet, key, .Label, tone, head.kind, x, y, false, .Some(holder))
+    let beside = if head.beside { widest(head.kind, face_font(.Label)) + 8 } else { 0 }
+    let below = if head.beside { y } else { y + named }
+    let worded = put_text(mut sheet, key, .Body, tone, head.condition, x + beside, below, false, .Some(holder))
+    if frame.basis == .Guess {
+        let under = if head.beside { y + std.num.max(named, worded) } else { below + worded }
+        put_guess(mut sheet, key, x, under + 2)
+    }
+}
+
+priv fn put_seq_branch(mut sheet: Sheet, key: str, divider: SeqDivider, run: SeqRun, varies: bool) {
+    let x = run.left + 8
+    let back = frame_of(x - 2, divider.y + 3, widest(divider.lines, face_font(.Body)) + 4, lines_height(divider.lines, .Body) + 2)
+    let holder = put_box(mut sheet, key, .Cell, back)
+    put_rect(mut sheet, "mt-stub-back", back, 3)
+    let tone: str = if varies { " mt-fx-accent" } else { "" }
+    let _ = put_text(mut sheet, key, .Body, tone, divider.lines, x, divider.y + 4, false, .Some(holder))
+}
+
+priv fn seq_route_word(message: SequenceMessage, names: Map<str, str>) -> str {
+    let from = names.lookup(message.from.value) ?? ""
+    let to: str = if message.to == message.from { "自身" } else { names.lookup(message.to.value) ?? "" }
+    "${from}から${to}への「${one_line(message.text)}」（${seq_kind_word(message.kind)}）"
+}
+
+priv fn seq_frame_word(case: SequenceCase, frame: SequenceFrame) -> str {
+    let found: Vec<str> = []
+    for part in seq_parts(frame.block) {
+        let numbers: Vec<str> = []
+        for i in 0..case.messages.len() {
+            if part.messages.contains(case.messages[i].id.value) { numbers.push("${i + 1}番") }
+        }
+        let held = if numbers.is_empty() { "なし" } else { std.text.join(numbers, "、") }
+        found.push("条件「${part.condition.replace("\n", "")}」のメッセージは$held")
+    }
+    "${seq_block_word(frame.block)}の枠。${std.text.join(found, "。")}"
+}
+
+priv fn speak_sequence(case: SequenceCase, focus: Set<str>, changed: Set<str>) -> str {
+    let out: str = "シーケンス図。"
+    let names: Map<str, str> = Map.new()
+    if !case.participants.is_empty() { out.push("参加者: ") }
+    for i in 0..case.participants.len() {
+        let participant = case.participants[i]
+        let name = one_line(participant.label)
+        if i > 0 { out.push("、") }
+        out.push("「$name」")
+        out.push(told(participant.basis, focus.contains(participant.id.value), changed.contains(participant.id.value)))
+        names.insert(participant.id.value.clone(), move name)
+    }
+    if !case.participants.is_empty() { out.push("。") }
+    for i in 0..case.messages.len() {
+        let message = case.messages[i]
+        out.push("${i + 1}番、${seq_route_word(message, names)}")
+        out.push(told(message.basis, focus.contains(message.id.value), changed.contains(message.id.value)))
+        out.push("。")
+    }
+    for frame in case.frames {
+        out.push(seq_frame_word(case, frame))
+        out.push(told(frame.basis, focus.contains(frame.id.value), changed.contains(frame.id.value)))
+        out.push("。")
+    }
+    out
+}
+
+priv fn seq_signs(cases: Vec<SequenceCase>, only: Option<u64>, varying: bool) -> Vec<SeqSign> {
+    let kinds: Vec<SequenceMessageKind> = []
+    let guessed = false
+    for i in 0..cases.len() {
+        if only is .Some(chosen) && chosen != i { continue }
+        let case = cases[i]
+        for message in case.messages {
+            kinds.push(message.kind)
+            if message.basis == .Guess { guessed = true }
+        }
+        for participant in case.participants {
+            if participant.basis == .Guess { guessed = true }
+        }
+        for frame in case.frames {
+            if frame.basis == .Guess { guessed = true }
+        }
+    }
+    let out: Vec<SeqSign> = []
+    if kinds.contains(.Sync) { out.push(.Solid) }
+    if kinds.contains(.Async) { out.push(.Open) }
+    if kinds.contains(.Reply) { out.push(.Back) }
+    if guessed { out.push(.Guessed) }
+    if varying { out.push(.Varying) }
+    out
+}
+
+priv fn seq_sign_word(sign: SeqSign) -> view str {
+    match sign {
+        .Solid => "同期",
+        .Open => "非同期",
+        .Back => "応答",
+        .Guessed => "未検証の内容",
+        .Varying => legend_word(.Varying),
+    }
+}
+
+priv fn seq_sign_width(sign: SeqSign) -> i64 {
+    match sign {
+        .Solid | .Open | .Back => 36,
+        .Guessed => legend_sign_width(.Guessed),
+        .Varying => legend_sign_width(.Varying),
+    }
+}
+
+priv fn seq_legend_spots(signs: Vec<SeqSign>, right: i64) -> Vec<Point> {
+    let out: Vec<Point> = []
+    let x: i64 = 0
+    let y: i64 = 0
+    for sign in signs {
+        let width = seq_sign_width(sign) + text_width(seq_sign_word(sign), 12)
+        if x > 0 && x + width > right {
+            x = 0
+            y += 24
+        }
+        out.push(point_of(x, y))
+        x += width + 20
+    }
+    out
+}
+
+priv fn put_seq_legend(mut sheet: Sheet, signs: Vec<SeqSign>, top: i64, right: i64) {
+    let spots = seq_legend_spots(signs, right)
+    for i in 0..signs.len() {
+        let sign = signs[i]
+        let x = spots[i].x.value
+        let y = top + spots[i].y.value
+        match sign {
+            .Solid => {
+                put_path(mut sheet, "mt-flow", "M$x ${y + 9}h28")
+                put_seq_head(mut sheet, "mt-flow-tip", false, x + 28, y + 9, -1)
+            }
+            .Open => {
+                put_path(mut sheet, "mt-flow", "M$x ${y + 9}h28")
+                put_seq_head(mut sheet, "mt-flow", true, x + 28, y + 9, -1)
+            }
+            .Back => {
+                put_path(mut sheet, "mt-flow mt-dash", "M$x ${y + 9}h28")
+                put_seq_head(mut sheet, "mt-flow", true, x + 28, y + 9, -1)
+            }
+            .Guessed => put_guess(mut sheet, "", x, y),
+            .Varying => put_rect(mut sheet, "mt-changed-pane", frame_of(x, y + 2, 18, 14), 4),
+        }
+        let _ = put_text(mut sheet, "", .Small, "", [seq_sign_word(sign).to_owned()], x + seq_sign_width(sign), y, false, .None)
+    }
+}
+
+pub fn SequenceDiagram.layout(diagram: SequenceDiagram, width: FigureWidth) -> FigureLayout fails { DiagramError } {
+    let focus = check_sequence(diagram)?
+    let changed: Set<str> = Set.new()
+    for id in diagram.changed { let _ = changed.insert(id.value.clone()) }
+    let stage = seq_stage(diagram.cases, room_of(width))
+
+    let bottom = CAPTION_ROOM + stage.head_height + 6
+    for case in diagram.cases {
+        bottom = std.num.max(bottom, seq_flow(case, stage).bottom)
+    }
+    let case = diagram.cases[diagram.shown]
+    let flow = seq_flow(case, stage)
+
+    let sheet = sheet_new()
+    put_caption(mut sheet, "シーケンス図")
+    let life_top = CAPTION_ROOM + stage.head_height
+    let life_end = bottom + 12
+    for participant in case.participants {
+        let x = seq_centre(stage, participant.id.value)
+        put_path(mut sheet, "mt-zero", "M$x ${life_top}V$life_end")
+        sheet.strokes.push(FigureStroke { key: participant.id.value.clone(), points: [point_of(x, life_top), point_of(x, life_end)] })
+    }
+    for participant in case.participants {
+        let x = seq_centre(stage, participant.id.value)
+        let frame = frame_of(x - stage.head_width / 2, CAPTION_ROOM, stage.head_width, stage.head_height)
+        let chosen = focus.contains(participant.id.value)
+        put_seq_participant(mut sheet, participant, frame, chosen, changed.contains(participant.id.value))
+    }
+
+    for f in 0..case.frames.len() {
+        let frame = case.frames[f]
+        if !flow.runs.any({ r => r.frame == f }) { continue }
+        let chosen = focus.contains(frame.id.value)
+        let varies = changed.contains(frame.id.value)
+        let name = "${seq_frame_word(case, frame)}${told(frame.basis, chosen, varies)}"
+        put_open(mut sheet, frame.id.value, "mt-seq-frame", name)
+        for r in 0..flow.runs.len() {
+            if flow.runs[r].frame == f {
+                put_seq_border(mut sheet, frame.id.value, flow.runs[r], flow.dividers, r, chosen, varies)
+            }
+        }
+        put_close(mut sheet)
+    }
+    for r in 0..flow.runs.len() {
+        let frame = case.frames[flow.runs[r].frame]
+        put_seq_heading(mut sheet, frame, flow.heads[r], flow.runs[r], focus.contains(frame.id.value), changed.contains(frame.id.value))
+    }
+    for divider in flow.dividers {
+        let frame = case.frames[flow.runs[divider.run].frame]
+        put_seq_branch(mut sheet, frame.id.value, divider, flow.runs[divider.run], changed.contains(frame.id.value))
+    }
+
+    let names: Map<str, str> = Map.new()
+    for participant in case.participants { names.insert(participant.id.value.clone(), one_line(participant.label)) }
+    for i in 0..case.messages.len() {
+        let message = case.messages[i]
+        let chosen = focus.contains(message.id.value)
+        let varies = changed.contains(message.id.value)
+        let name = "メッセージ${i + 1}番: ${seq_route_word(message, names)}${told(message.basis, chosen, varies)}"
+        put_seq_line(mut sheet, message, flow.notes[i], flow.lines[i], name, chosen, varies)
+        put_seq_words(mut sheet, case, stage, message, flow.notes[i], flow.tops[i], chosen, varies)
+    }
+
+    let varying = !changed.is_empty() || diagram.cases.len() > 1
+    let reserved = seq_legend_spots(seq_signs(diagram.cases, .None, varying), stage.total)
+    let legend_top = life_end + 10
+    let height = if reserved.is_empty() { life_end } else { legend_top + reserved[reserved.len() - 1].y.value + 18 }
+    let signs = seq_signs(diagram.cases, .Some(diagram.shown), !changed.is_empty())
+    put_seq_legend(mut sheet, signs, legend_top, stage.total)
+    sheet.spoken = speak_sequence(case, focus, changed)
+    sheet_finish(move sheet, stage.total, height)
+}
+
+pub fn SequenceDiagram.render(diagram: SequenceDiagram, width: FigureWidth, options: RenderOptions) -> Svg fails { DiagramError } {
+    SequenceDiagram.layout(diagram, width)?.to_svg(options)
+}

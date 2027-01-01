@@ -1,0 +1,638 @@
+namespace maat.diagram
+
+priv fn sq_width(value: u64) -> FigureWidth fails { DiagramError } { FigureWidth.new(value)? }
+
+priv fn sq_who(id: str, name: str) -> SequenceParticipant fails { DiagramError } {
+    SequenceParticipant { id: NodeId.new(id)?, label: Label.new(name)?, basis: .Grounded }
+}
+
+priv fn sq_say(id: str, from: str, to: str, text: str, kind: SequenceMessageKind) -> SequenceMessage fails { DiagramError } {
+    SequenceMessage { id: EdgeId.new(id)?, from: NodeId.new(from)?, to: NodeId.new(to)?, text: Label.new(text)?, kind, basis: .Grounded }
+}
+
+priv fn sq_section(condition: str, ids: Vec<str>) -> SequenceSection fails { DiagramError } {
+    let messages: Vec<EdgeId> = []
+    for id in ids { messages.push(EdgeId.new(id)?) }
+    SequenceSection { condition: Label.new(condition)?, messages }
+}
+
+priv fn sq_frame(id: str, move block: SequenceBlock) -> SequenceFrame fails { DiagramError } {
+    SequenceFrame { id: GroupId.new(id)?, block, basis: .Grounded }
+}
+
+priv fn sq_four() -> Vec<SequenceParticipant> fails { DiagramError } {
+    [sq_who("employee", "社員")?, sq_who("app", "アプリ")?, sq_who("checker", "画像の検査")?, sq_who("storage", "保存先")?]
+}
+
+priv fn sq_inspect(shown: u64) -> SequenceDiagram fails { DiagramError } {
+    let before = SequenceCase {
+        participants: sq_four()?,
+        messages: [
+            sq_say("m1", "employee", "app", "画像を登録", .Sync)?,
+            sq_say("m2", "app", "checker", "検査を依頼", .Sync)?,
+            sq_say("m3", "checker", "app", "検査結果", .Reply)?,
+            sq_say("m6", "app", "storage", "画像を保存", .Sync)?,
+            sq_say("m4", "app", "employee", "登録完了", .Reply)?,
+        ],
+        frames: [],
+    }
+    let after = SequenceCase {
+        participants: sq_four()?,
+        messages: [
+            sq_say("m1", "employee", "app", "画像を登録", .Sync)?,
+            sq_say("m6", "app", "storage", "画像を保存", .Sync)?,
+            sq_say("m4", "app", "employee", "受付完了", .Reply)?,
+            sq_say("m2", "app", "checker", "検査を依頼", .Async)?,
+            sq_say("m3", "checker", "app", "検査結果", .Async)?,
+            sq_say("m5", "app", "employee", "撮り直しを依頼", .Async)?,
+        ],
+        frames: [sq_frame("f1", .Opt(sq_section("不備がある場合", ["m5"])?))?],
+    }
+    SequenceDiagram { cases: [before, after], shown, focus: [] }
+}
+
+priv fn sq_single(move case: SequenceCase) -> SequenceDiagram { SequenceDiagram { cases: [case], shown: 0, focus: [] } }
+
+priv fn sq_every_frame() -> SequenceCase fails { DiagramError } {
+    SequenceCase {
+        participants: sq_four()?,
+        messages: [
+            sq_say("m1", "employee", "app", "画像を登録", .Sync)?,
+            sq_say("m2", "app", "checker", "検査を依頼", .Sync)?,
+            sq_say("m3", "checker", "app", "検査結果", .Reply)?,
+            sq_say("m4", "app", "storage", "画像を保存", .Sync)?,
+            sq_say("m5", "app", "employee", "登録完了", .Reply)?,
+            sq_say("m6", "app", "employee", "撮り直しを依頼", .Async)?,
+        ],
+        frames: [
+            sq_frame("o", .Opt(sq_section("画像がある場合", ["m2", "m3"])?))?,
+            sq_frame("l", .Loop(sq_section("画像の件数だけ", ["m4"])?))?,
+            sq_frame("a", .Alt { first: sq_section("保存できた場合", ["m5"])?, second: sq_section("保存できない場合", ["m6"])? })?,
+        ],
+    }
+}
+
+priv fn sq_runs_of(layout: FigureLayout, key: str) -> Vec<Frame> {
+    let out: Vec<Frame> = []
+    for part in layout.boxes {
+        if part.role == .Row && part.key == key { out.push(part.frame) }
+    }
+    out
+}
+
+priv fn sq_backed(layout: FigureLayout, text: Frame) -> bool {
+    for part in layout.boxes {
+        if part.role == .Cell && part.frame.encloses(text) { return true }
+    }
+    false
+}
+
+priv fn sq_words_sound(layout: FigureLayout) -> bool {
+    for i in 0..layout.texts.len() {
+        let text = layout.texts[i]
+        if text.font < 12 || !layout.canvas.encloses(text.frame) { return false }
+        if text.container is .Some(holder) && !layout.boxes[holder].frame.encloses(text.frame) { return false }
+        for j in i + 1..layout.texts.len() {
+            if text.frame.overlaps(layout.texts[j].frame) { return false }
+        }
+    }
+    for i in 0..layout.boxes.len() {
+        let part = layout.boxes[i]
+        if !layout.canvas.encloses(part.frame) { return false }
+        if part.role != .Card && part.role != .Cell { continue }
+        for j in i + 1..layout.boxes.len() {
+            let other = layout.boxes[j]
+            if (other.role == .Card || other.role == .Cell) && part.frame.overlaps(other.frame) { return false }
+        }
+    }
+    true
+}
+
+priv fn sq_clean(layout: FigureLayout) -> bool {
+    if !sq_words_sound(layout) { return false }
+    let cards = boxes_of(layout, .Card)
+    let cells = boxes_of(layout, .Cell)
+    let marks = boxes_of(layout, .Mark)
+    for stroke in layout.strokes {
+        let lifeline = cards.any({ c => c.key == stroke.key })
+        let border = !sq_runs_of(layout, stroke.key).is_empty()
+        for k in 1..stroke.points.len() {
+            let a = stroke.points[k - 1]
+            let b = stroke.points[k]
+            for text in layout.texts {
+                if !segment_hits(a, b, text.frame) { continue }
+                if !lifeline || !sq_backed(layout, text.frame) { return false }
+            }
+            for card in cards {
+                if segment_hits(a, b, card.frame) { return false }
+            }
+            if lifeline { continue }
+            for cell in cells {
+                if segment_hits(a, b, cell.frame) && !(border && sq_tab_edge(layout, cell)) { return false }
+            }
+        }
+    }
+    for mark in marks {
+        for text in layout.texts {
+            if mark.frame.overlaps(text.frame) { return false }
+        }
+        for cell in cells {
+            if mark.frame.overlaps(cell.frame) { return false }
+        }
+    }
+    true
+}
+
+priv fn sq_tab_edge(layout: FigureLayout, cell: FigureBox) -> bool {
+    for run in sq_runs_of(layout, cell.key) {
+        if run.encloses(cell.frame) { return true }
+    }
+    false
+}
+
+priv fn sq_head(x: i64, y: i64, base: i64) -> str { "d=\"M$x ${y}L$base ${y - 5}L$base ${y + 5}Z\"" }
+
+priv fn sq_open_head(x: i64, y: i64, base: i64) -> str { "d=\"M$base ${y - 5}L$x ${y}L$base ${y + 5}\"" }
+
+priv fn sq_centre(layout: FigureLayout, key: str) -> i64 {
+    let card = box_of(layout, .Card, key)
+    card.x.value + card.width.value / 2
+}
+
+priv fn sq_word(layout: FigureLayout, value: str) -> bool {
+    layout.texts.any({ t => t.key == "" && std.text.join(t.lines, "") == value })
+}
+
+test "switching the option of a sequence diagram keeps the participants and the height" {
+    for width in [320u64, 500, 722] {
+        let before = SequenceDiagram.layout(sq_inspect(0)?, sq_width(width)?)?
+        let after = SequenceDiagram.layout(sq_inspect(1)?, sq_width(width)?)?
+        assert sq_clean(before)
+        assert sq_clean(after)
+        assert before.canvas == after.canvas
+        for key in ["employee", "app", "checker", "storage"] {
+            assert box_of(before, .Card, key) == box_of(after, .Card, key)
+        }
+        assert line_of(before, "m2")[0].y < line_of(before, "m6")[0].y
+        assert line_of(after, "m6")[0].y < line_of(after, "m2")[0].y
+        assert line_of(before, "m5").is_empty()
+        assert line_of(after, "m5").len() >= 2
+    }
+    let narrow = SequenceDiagram.layout(sq_inspect(1)?, sq_width(722)?)?
+    assert narrow.canvas.width.value == 722
+}
+
+test "a participant only one option has keeps its column and its place in the order" {
+    let without = SequenceCase {
+        participants: [sq_who("a", "社員")?, sq_who("c", "保存先")?],
+        messages: [sq_say("m1", "a", "c", "保存", .Sync)?],
+        frames: [],
+    }
+    let with = SequenceCase {
+        participants: [sq_who("a", "社員")?, sq_who("b", "アプリ")?, sq_who("c", "保存先")?, sq_who("d", "通知")?],
+        messages: [sq_say("m1", "a", "b", "保存", .Sync)?],
+        frames: [],
+    }
+    let diagram = SequenceDiagram { cases: [without, with], shown: 0, focus: [] }
+    let first = SequenceDiagram.layout(diagram, sq_width(722)?)?
+    diagram.shown = 1
+    let second = SequenceDiagram.layout(diagram, sq_width(722)?)?
+    assert boxes_of(first, .Card).len() == 2
+    assert box_of(first, .Card, "a") == box_of(second, .Card, "a")
+    assert box_of(first, .Card, "c") == box_of(second, .Card, "c")
+    assert box_of(second, .Card, "a").right() <= box_of(second, .Card, "b").x
+    assert box_of(second, .Card, "b").right() <= box_of(second, .Card, "c").x
+    assert box_of(second, .Card, "c").right() <= box_of(second, .Card, "d").x
+}
+
+test "synchronous, asynchronous and reply messages differ in line and arrowhead" {
+    let kinds: Vec<SequenceMessageKind> = [.Sync, .Async, .Reply]
+    for kind in kinds {
+        for backwards in [false, true] {
+            let from: str = if backwards { "app" } else { "employee" }
+            let to: str = if backwards { "employee" } else { "app" }
+            let case = SequenceCase { participants: sq_four()?, messages: [sq_say("m", from, to, "通知", kind)?], frames: [] }
+            let layout = SequenceDiagram.layout(sq_single(move case), sq_width(722)?)?
+            assert sq_clean(layout)
+            let points = line_of(layout, "m")
+            let x = points[1].x.value
+            let y = points[1].y.value
+            assert x == sq_centre(layout, to)
+            assert points[0].x.value == sq_centre(layout, from)
+            let base: i64 = if backwards { x + 9 } else { x - 9 }
+            let drawn = group_of(drawn_svg(layout)?, "m")
+            assert drawn.contains(sq_head(x, y, base)) == (kind == .Sync)
+            assert drawn.contains(sq_open_head(x, y, base)) == (kind != .Sync)
+            assert drawn.contains("class=\"mt-flow-tip\"") == (kind == .Sync)
+            assert drawn.contains("class=\"mt-flow mt-dash\" d=\"M${points[0].x.value} $y") == (kind == .Reply)
+            assert drawn.contains("mt-dash") == (kind == .Reply)
+        }
+    }
+}
+
+test "a message to itself leaves the lifeline to the right, returns and stays inside the figure" {
+    for width in [320u64, 500, 722] {
+        let case = SequenceCase {
+            participants: [],
+            messages: [
+                sq_say("m1", "p0", "p0", "入力の形式を確認して記録する", .Sync)?,
+                sq_say("m2", "p7", "p7", "保管期限を過ぎた画像がないかを毎日確認して削除の対象にする", .Async)?,
+            ],
+            frames: [sq_frame("f", .Loop(sq_section("残っている間", ["m2"])?))?],
+        }
+        for i in 0..MAX_SEQUENCE_PARTICIPANTS { case.participants.push(sq_who("p$i", "担当$i")?) }
+        let layout = SequenceDiagram.layout(sq_single(move case), sq_width(width)?)?
+        assert sq_clean(layout)
+        for pair in [("m1", "p0"), ("m2", "p7")] {
+            let points = line_of(layout, pair.0)
+            let x = sq_centre(layout, pair.1)
+            assert points.len() == 4
+            assert points[0].x.value == x && points[3].x.value == x
+            assert points[1].x.value > x && points[2].x.value == points[1].x.value
+            assert points[3].y > points[0].y
+            assert points[1].x.value <= layout.canvas.right().value - 16
+        }
+        let tip = line_of(layout, "m2")[3]
+        assert drawn_svg(layout)?.contains(sq_open_head(tip.x.value, tip.y.value, tip.x.value + 9))
+    }
+}
+
+test "frames enclose their messages under a heading and alt divides its two parts" {
+    for width in [320u64, 722] {
+        let layout = SequenceDiagram.layout(sq_single(sq_every_frame()?), sq_width(width)?)?
+        assert sq_clean(layout)
+        let held: Vec<(str, Vec<str>)> = [("o", ["m2", "m3"]), ("l", ["m4"]), ("a", ["m5", "m6"])]
+        for entry in held {
+            let runs = sq_runs_of(layout, entry.0)
+            assert runs.len() == 1
+            for id in ["m1", "m2", "m3", "m4", "m5", "m6"] {
+                let y = line_of(layout, id)[0].y.value
+                let inside = runs[0].y.value < y && y < runs[0].bottom().value
+                assert inside == entry.1.contains(id)
+                if inside {
+                    for point in line_of(layout, id) { assert runs[0].covers(point) }
+                }
+            }
+        }
+        let alt = sq_runs_of(layout, "a")[0]
+        let dividers: Vec<i64> = []
+        for stroke in layout.strokes {
+            if stroke.key == "a" && stroke.points.len() == 2 { dividers.push(stroke.points[0].y.value) }
+        }
+        assert dividers.len() == 1
+        assert line_of(layout, "m5")[0].y.value < dividers[0] && dividers[0] < line_of(layout, "m6")[0].y.value
+        assert alt.y.value < line_of(layout, "m5")[0].y.value
+        for word in ["条件を満たす場合", "繰り返し", "条件による分岐", "画像がある場合", "画像の件数だけ", "保存できた場合", "保存できない場合"] {
+            assert shows(layout, word)
+        }
+        assert group_of(drawn_svg(layout)?, "a").contains("class=\"mt-frame mt-dash\"")
+    }
+}
+
+test "a frame whose messages are apart is drawn once per unbroken stretch" {
+    let case = sq_every_frame()?
+    case.frames = [sq_frame("f", .Opt(sq_section("離れた条件", ["m1", "m2", "m4"])?))?]
+    let layout = SequenceDiagram.layout(sq_single(move case), sq_width(722)?)?
+    assert sq_clean(layout)
+    let runs = sq_runs_of(layout, "f")
+    assert runs.len() == 2
+    assert runs[0].bottom() <= runs[1].y
+    let apart = line_of(layout, "m3")[0].y.value
+    assert runs[0].bottom().value < apart && apart < runs[1].y.value
+    assert occurrences(drawn_svg(layout)?, ">離れた条件</text>") == 2
+}
+
+test "an alt with an empty or reversed part still shows both conditions" {
+    let parts: Vec<(Vec<str>, Vec<str>)> = [(["m2"], []), ([], ["m2"]), (["m3"], ["m2"])]
+    for part in parts {
+        let case = sq_every_frame()?
+        case.frames = [sq_frame("a", .Alt { first: sq_section("先の区分", part.0)?, second: sq_section("後の区分", part.1)? })?]
+        let layout = SequenceDiagram.layout(sq_single(move case), sq_width(722)?)?
+        assert sq_clean(layout)
+        assert sq_runs_of(layout, "a").len() == 1
+        assert shows(layout, "先の区分")
+        assert shows(layout, "後の区分")
+    }
+}
+
+test "overlapping frames keep their headings and messages readable" {
+    let case = sq_every_frame()?
+    case.frames = [
+        sq_frame("x", .Opt(sq_section("手前から始まる条件", ["m2", "m3", "m4"])?))?,
+        sq_frame("y", .Loop(sq_section("途中から始まる条件", ["m3", "m4", "m5"])?))?,
+        sq_frame("z", .Opt(sq_section("同じ範囲の条件", ["m3", "m4", "m5"])?))?,
+    ]
+    for width in [320u64, 722] {
+        let layout = SequenceDiagram.layout(sq_single(sq_copy(case)), sq_width(width)?)?
+        assert sq_words_sound(layout)
+        let outer = sq_runs_of(layout, "y")[0]
+        let inner = sq_runs_of(layout, "z")[0]
+        assert outer.encloses(inner) && outer != inner
+    }
+}
+
+priv fn sq_copy(case: SequenceCase) -> SequenceCase {
+    let out = SequenceCase { participants: [], messages: [], frames: [] }
+    for participant in case.participants {
+        out.participants.push(SequenceParticipant { id: participant.id.clone(), label: participant.label.clone(), basis: participant.basis })
+    }
+    for message in case.messages {
+        out.messages.push(SequenceMessage {
+            id: message.id.clone(),
+            from: message.from.clone(),
+            to: message.to.clone(),
+            text: message.text.clone(),
+            kind: message.kind,
+            basis: message.basis,
+        })
+    }
+    for frame in case.frames {
+        let block: SequenceBlock = match frame.block {
+            .Opt(section) => .Opt(sq_copy_section(section)),
+            .Loop(section) => .Loop(sq_copy_section(section)),
+            .Alt { first, second } => .Alt { first: sq_copy_section(first), second: sq_copy_section(second) },
+        }
+        out.frames.push(SequenceFrame { id: frame.id.clone(), block, basis: frame.basis })
+    }
+    out
+}
+
+priv fn sq_copy_section(section: SequenceSection) -> SequenceSection {
+    let messages: Vec<EdgeId> = []
+    for id in section.messages { messages.push(id.clone()) }
+    SequenceSection { condition: section.condition.clone(), messages }
+}
+
+test "varying and focused elements of a sequence diagram are marked where they can be found" {
+    let diagram = sq_inspect(1)?
+    diagram.changed = [NodeId.new("checker")?, NodeId.new("m2")?, NodeId.new("m5")?, NodeId.new("f1")?]
+    diagram.focus = [NodeId.new("app")?, NodeId.new("m2")?, NodeId.new("m6")?, NodeId.new("f1")?]
+    let layout = SequenceDiagram.layout(diagram, sq_width(722)?)?
+    assert sq_clean(layout)
+    let svg = drawn_svg(layout)?
+    assert svg.contains("class=\"mt-card-item mt-seq-participant\" data-id=\"checker\"")
+    assert group_of(svg, "checker").contains("class=\"mt-changed-pane\"")
+    assert group_of(svg, "app").contains("class=\"mt-focus-pane\"")
+    assert group_of(svg, "employee").contains("class=\"mt-pane\"")
+    assert group_of(svg, "m2").contains("class=\"mt-changed-flow\"")
+    assert group_of(svg, "m2").contains("class=\"mt-focus-halo\"")
+    assert group_of(svg, "m6").contains("class=\"mt-focus-halo\"")
+    assert group_of(svg, "m6").contains("class=\"mt-flow\"")
+    assert group_of(svg, "m5").contains("class=\"mt-changed-flow\"")
+    assert !group_of(svg, "m5").contains("mt-focus-halo")
+    assert !group_of(svg, "m1").contains("mt-changed")
+    assert group_of(svg, "f1").contains("class=\"mt-changed-flow\"")
+    assert group_of(svg, "f1").contains("class=\"mt-focus-halo\"")
+    assert svg.contains("class=\"mt-fx-body mt-fx-accent mt-fx-mid\"")
+    assert svg.contains("#t1 .mt-changed-flow{")
+    assert svg.contains("#t1 .mt-focus-halo{")
+    assert shows(layout, "案によって変わる箇所")
+    let quiet = SequenceDiagram.layout(sq_inspect(1)?, sq_width(722)?)?
+    let plain = drawn_svg(quiet)?
+    assert !plain.contains("class=\"mt-changed")
+    assert !plain.contains("案によって変わる")
+    assert quiet.canvas == layout.canvas
+}
+
+test "a guessed message keeps its line and carries a mark beside its words" {
+    let diagram = sq_inspect(0)?
+    diagram.cases[0].participants[2].basis = .Guess
+    diagram.cases[0].messages[0].basis = .Guess
+    for width in [320u64, 722] {
+        assert sq_clean(SequenceDiagram.layout(sq_every_guess()?, sq_width(width)?)?)
+    }
+    let layout = SequenceDiagram.layout(diagram, sq_width(722)?)?
+    assert sq_clean(layout)
+    let svg = drawn_svg(layout)?
+    assert group_of(svg, "checker").contains("class=\"mt-pane mt-dash\"")
+    assert group_of(svg, "checker").contains("class=\"mt-guess\"")
+    assert group_of(svg, "m1").contains("class=\"mt-flow\"")
+    assert !group_of(svg, "m1").contains("mt-dash")
+    assert boxes_of(layout, .Badge).any({ b => b.key == "m1" })
+    assert sq_word(layout, "未検証の内容")
+    assert svg.contains("社員からアプリへの「画像を登録」（同期）（仮説）")
+}
+
+priv fn sq_every_guess() -> SequenceDiagram fails { DiagramError } {
+    let case = sq_every_frame()?
+    for i in 0..case.messages.len() { case.messages[i].basis = .Guess }
+    for i in 0..case.frames.len() { case.frames[i].basis = .Guess }
+    case.messages.push(sq_say("m7", "storage", "storage", "古い画像を削除", .Async)?)
+    case.messages[6].basis = .Guess
+    sq_single(move case)
+}
+
+test "the spoken text of a sequence diagram names participants, ordered messages and frames" {
+    let case = sq_every_frame()?
+    case.messages.push(sq_say("m7", "app", "app", "記録", .Async)?)
+    let diagram = sq_single(move case)
+    diagram.changed = [NodeId.new("m4")?, NodeId.new("a")?]
+    diagram.focus = [NodeId.new("storage")?]
+    let svg = drawn_svg(SequenceDiagram.layout(diagram, sq_width(722)?)?)?
+    assert svg.contains("シーケンス図。参加者: 「社員」、「アプリ」、「画像の検査」、「保存先」（注目）。")
+    assert svg.contains("1番、社員からアプリへの「画像を登録」（同期）。2番、アプリから画像の検査への「検査を依頼」（同期）。")
+    assert svg.contains("3番、画像の検査からアプリへの「検査結果」（応答）。4番、アプリから保存先への「画像を保存」（同期）（案によって変わる）。")
+    assert svg.contains("7番、アプリから自身への「記録」（非同期）。")
+    assert svg.contains("条件を満たす場合の枠。条件「画像がある場合」のメッセージは2番、3番。")
+    assert svg.contains("繰り返しの枠。条件「画像の件数だけ」のメッセージは4番。")
+    assert svg.contains("条件による分岐の枠。条件「保存できた場合」のメッセージは5番。条件「保存できない場合」のメッセージは6番（案によって変わる）。")
+    assert svg.contains("aria-label=\"メッセージ4番: アプリから保存先への「画像を保存」（同期）（案によって変わる）\"")
+}
+
+test "the legend of a sequence diagram lists only the message kinds it draws" {
+    let synchronous = SequenceDiagram.layout(sq_inspect(0)?, sq_width(722)?)?
+    assert sq_word(synchronous, "同期")
+    assert sq_word(synchronous, "応答")
+    assert !sq_word(synchronous, "非同期")
+    assert !sq_word(synchronous, "未検証の内容")
+    assert !sq_word(synchronous, "案によって変わる箇所")
+    let case = SequenceCase { participants: sq_four()?, messages: [sq_say("m", "app", "checker", "依頼", .Async)?], frames: [] }
+    let asynchronous = SequenceDiagram.layout(sq_single(move case), sq_width(722)?)?
+    assert sq_word(asynchronous, "非同期")
+    assert !sq_word(asynchronous, "同期")
+    assert !sq_word(asynchronous, "応答")
+}
+
+test "long names, contents and conditions fold without covering anything" {
+    let name = "紙の領収書を廃棄してよいかを判断する経理の担当者"
+    let content = "紙の領収書を廃棄してよいかを経理が判断した日時と担当者を記録して通知する"
+    let latin = "receipt_image_original_file_name_before_upload"
+    let condition = "保管期限を過ぎた画像が残っていて経理の確認が終わっていない場合"
+    let case = SequenceCase {
+        participants: [],
+        messages: [
+            sq_say("m1", "p0", "p1", content, .Sync)?,
+            sq_say("m2", "p1", "p2", latin, .Async)?,
+            sq_say("m3", "p7", "p7", content, .Sync)?,
+            sq_say("m4", "p6", "p5", content, .Reply)?,
+        ],
+        frames: [sq_frame("f", .Alt { first: sq_section(condition, ["m1"])?, second: sq_section(content, ["m2"])? })?],
+    }
+    for i in 0..MAX_SEQUENCE_PARTICIPANTS { case.participants.push(sq_who("p$i", name)?) }
+    for width in [320u64, 722] {
+        let layout = SequenceDiagram.layout(sq_single(sq_copy(case)), sq_width(width)?)?
+        assert sq_clean(layout)
+        assert shows(layout, name)
+        assert shows(layout, content)
+        assert shows(layout, latin)
+        assert shows(layout, condition)
+        for text in layout.texts {
+            if text.key == "m1" { assert text.lines.len() > 1 }
+        }
+    }
+}
+
+priv fn sq_crowd(participants: u64, messages: u64, frames: u64) -> SequenceDiagram fails { DiagramError } {
+    let case = SequenceCase { participants: [], messages: [], frames: [] }
+    for i in 0..participants { case.participants.push(sq_who("p$i", "対象$i")?) }
+    let kinds: [SequenceMessageKind; 3] = [.Sync, .Async, .Reply]
+    for i in 0..messages {
+        let from = (i * 3) % participants
+        let to = (i * 5 + 1) % participants
+        case.messages.push(sq_say("m$i", "p$from", "p$to", "確認が終わった申請の内容", kinds[i % 3])?)
+    }
+    for i in 0..frames { case.frames.push(sq_frame("f$i", .Opt(sq_section("条件", ["m${i}"])?))?) }
+    sq_single(move case)
+}
+
+test "the largest sequence diagram fits the figure width" {
+    let layout = SequenceDiagram.layout(sq_crowd(MAX_SEQUENCE_PARTICIPANTS, MAX_SEQUENCE_MESSAGES, MAX_SEQUENCE_FRAMES)?, sq_width(722)?)?
+    assert sq_clean(layout)
+    assert layout.canvas.width.value == 722
+    assert boxes_of(layout, .Card).len() == MAX_SEQUENCE_PARTICIPANTS
+    assert boxes_of(layout, .Row).len() == MAX_SEQUENCE_FRAMES
+}
+
+priv fn sq_shuffled(seed: u64) -> SequenceDiagram fails { DiagramError } {
+    let kinds: [SequenceMessageKind; 3] = [.Sync, .Async, .Reply]
+    let state = (seed * 2654435761 + 12345) % 2147483648
+    let participants = 1 + seed % MAX_SEQUENCE_PARTICIPANTS
+    let cases = 1 + seed % 3
+    let drawn: Vec<SequenceCase> = []
+    let changed: Vec<NodeId> = []
+    for c in 0..cases {
+        let case = SequenceCase { participants: [], messages: [], frames: [] }
+        for i in 0..participants {
+            if participants > 2 && cases > 1 && i == c + 1 { continue }
+            state = (state * 1103515245 + 12345) % 2147483648
+            let name: str = if (state / 65536) % 4 == 0 { "経理が確認を終えた経費申請の保管先" } else { "担当$i" }
+            let who = sq_who("p$i", name)?
+            if (state / 1024) % 6 == 0 { who.basis = .Guess }
+            case.participants.push(who)
+        }
+        let count = case.participants.len()
+        state = (state * 1103515245 + 12345) % 2147483648
+        let messages = 1 + (state / 65536) % MAX_SEQUENCE_MESSAGES
+        for i in 0..messages {
+            state = (state * 1103515245 + 12345) % 2147483648
+            let from = case.participants[(state / 65536) % count].id.text().to_owned()
+            state = (state * 1103515245 + 12345) % 2147483648
+            let to = case.participants[(state / 65536) % count].id.text().to_owned()
+            let text: str = if (state / 256) % 4 == 0 { "確認が終わった経費の申請の内容を記録して通知する" } else { "通知$i" }
+            let said = sq_say("m$i", from, to, text, kinds[(state / 1024) % 3])?
+            if (state / 512) % 5 == 0 { said.basis = .Guess }
+            if (state / 2048) % 7 == 0 { changed.push(NodeId.new("m$i")?) }
+            case.messages.push(said)
+        }
+        let at: u64 = 0
+        let made: u64 = 0
+        while at < messages && made < MAX_SEQUENCE_FRAMES {
+            state = (state * 1103515245 + 12345) % 2147483648
+            at += (state / 65536) % 3
+            let length = 1 + (state / 1024) % 4
+            if at + length > messages { break }
+            let held: Vec<str> = []
+            for k in at..at + length { held.push("m$k") }
+            let condition: str = if (state / 16) % 3 == 0 { "保管期限を過ぎた画像が残っている場合" } else { "条件" }
+            let block: SequenceBlock = .Opt(sq_section(condition, held)?)
+            if (state / 64) % 3 == 1 {
+                block = .Loop(sq_section(condition, held)?)
+            } else if (state / 64) % 3 == 2 && length > 1 {
+                let first: Vec<str> = [held[0].clone()]
+                let second: Vec<str> = []
+                for k in 1..held.len() { second.push(held[k].clone()) }
+                block = .Alt { first: sq_section(condition, first)?, second: sq_section("それ以外の場合", second)? }
+            }
+            let framed = sq_frame("f$made", move block)?
+            if (state / 128) % 5 == 0 { framed.basis = .Guess }
+            case.frames.push(framed)
+            at += length
+            made += 1
+        }
+        drawn.push(case)
+    }
+    SequenceDiagram { cases: drawn, shown: seed % cases, focus: [], changed }
+}
+
+test "shuffled sequence diagrams keep words, frames and boxes apart at every width" {
+    for seed in 0..48u64 {
+        for width in [320u64, 500, 722] {
+            let layout = SequenceDiagram.layout(sq_shuffled(seed)?, sq_width(width)?)?
+            assert sq_clean(layout)
+            if width == 722 { assert layout.canvas.width.value == 722 }
+        }
+    }
+}
+
+test "shuffled sequence diagrams keep the same size and columns whichever option is shown" {
+    for seed in 0..30u64 {
+        let diagram = sq_shuffled(seed * 3 + 2)?
+        diagram.shown = 0
+        let first = SequenceDiagram.layout(diagram, sq_width(722)?)?
+        for shown in 1..diagram.cases.len() {
+            diagram.shown = shown
+            let other = SequenceDiagram.layout(diagram, sq_width(722)?)?
+            assert other.canvas == first.canvas
+            for card in boxes_of(other, .Card) {
+                let same = box_of(first, .Card, card.key)
+                if same.width.value > 0 { assert same == card.frame }
+            }
+        }
+    }
+}
+
+test "a sequence diagram is deterministic" {
+    let diagram = sq_shuffled(17)?
+    assert drawn_svg(SequenceDiagram.layout(diagram, sq_width(722)?)?)? == drawn_svg(SequenceDiagram.layout(diagram, sq_width(722)?)?)?
+}
+
+priv fn sq_refusal(diagram: SequenceDiagram) -> Option<DiagramError> fails { DiagramError } {
+    (try SequenceDiagram.layout(diagram, sq_width(722)?)).err()
+}
+
+test "a sequence diagram refuses broken references, shared ids and too many elements" {
+    let sender = sq_inspect(0)?
+    sender.cases[0].messages.push(sq_say("m9", "nowhere", "app", "通知", .Sync)?)
+    assert sq_refusal(sender)? is .Some(.UnknownEnd { .. })
+    let receiver = sq_inspect(0)?
+    receiver.cases[0].messages.push(sq_say("m9", "app", "nowhere", "通知", .Sync)?)
+    assert sq_refusal(receiver)? is .Some(.UnknownEnd { .. })
+    let lost = sq_inspect(0)?
+    lost.cases[0].frames.push(sq_frame("f", .Alt { first: sq_section("条件", ["m1"])?, second: sq_section("他", ["nowhere"])? })?)
+    assert sq_refusal(lost)? is .Some(.UnknownMessage { .. })
+    let twice = sq_inspect(0)?
+    twice.cases[0].participants.push(sq_who("app", "重複")?)
+    assert sq_refusal(twice)? is .Some(.DuplicateNode { .. })
+    let shared = sq_inspect(0)?
+    shared.cases[0].messages.push(sq_say("app", "app", "app", "重複", .Sync)?)
+    assert sq_refusal(shared)? is .Some(.DuplicateEdge { .. })
+    let framed = sq_inspect(0)?
+    framed.cases[0].frames.push(sq_frame("m1", .Opt(sq_section("条件", ["m1"])?))?)
+    assert sq_refusal(framed)? is .Some(.DuplicateGroup { .. })
+    let unfocused = sq_inspect(0)?
+    unfocused.focus = [NodeId.new("nowhere")?]
+    assert sq_refusal(unfocused)? is .Some(.UnknownFocus { .. })
+    assert sq_refusal(sq_crowd(MAX_SEQUENCE_PARTICIPANTS + 1, 0, 0)?)? is .Some(.TooMany { .. })
+    assert sq_refusal(sq_crowd(2, MAX_SEQUENCE_MESSAGES + 1, 0)?)? is .Some(.TooMany { .. })
+    assert sq_refusal(sq_crowd(2, MAX_SEQUENCE_MESSAGES, MAX_SEQUENCE_FRAMES + 1)?)? is .Some(.TooMany { .. })
+}
+
+test "an empty sequence diagram and lone participants are drawn" {
+    let empty = SequenceDiagram { cases: [SequenceCase { participants: [], messages: [], frames: [] }], shown: 0, focus: [] }
+    let layout = SequenceDiagram.layout(empty, sq_width(722)?)?
+    assert sq_clean(layout)
+    assert drawn_svg(layout)?.contains("シーケンス図。")
+    let lone = SequenceDiagram.layout(sq_crowd(3, 0, 0)?, sq_width(722)?)?
+    assert sq_clean(lone)
+    assert lone.canvas.width.value == 722
+}

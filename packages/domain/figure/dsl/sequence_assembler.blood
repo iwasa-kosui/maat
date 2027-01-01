@@ -1,0 +1,180 @@
+namespace maat.dsl.assembler
+
+priv fn sequence_of(written: maat.figure.dsl.SequenceBody) -> maat.figure.Sequence {
+    maat.figure.Sequence.new(
+        [sequence_participant_of(p) for p in written.participants],
+        [sequence_message_of(m) for m in written.messages],
+        [sequence_frame_of(f) for f in written.frames],
+        [
+            maat.figure.SequenceVariant.new(
+                v.option.value.clone(),
+                [d.value.clone() for d in v.drop],
+                [sequence_participant_of(p) for p in v.participants],
+                [sequence_message_of(m) for m in v.messages],
+                [sequence_frame_of(f) for f in v.frames],
+                [o.value.clone() for o in v.order],
+            )
+            for v in written.variants
+        ],
+    )
+}
+
+priv fn sequence_participant_of(written: maat.figure.dsl.ParticipantBlock) -> maat.figure.Participant {
+    maat.figure.Participant.new(written.id.value.clone(), written.name.value.clone(), grounding_of(written.grounding))
+}
+
+priv fn sequence_message_of(written: maat.figure.dsl.MessageBlock) -> maat.figure.Message {
+    maat.figure.Message.new(
+        written.id.value.clone(),
+        written.from.value.clone(),
+        written.to.value.clone(),
+        written.text.value.clone(),
+        written.kind,
+        grounding_of(written.grounding),
+    )
+}
+
+priv fn sequence_frame_of(written: maat.figure.dsl.FrameBlock) -> maat.figure.Frame {
+    let shape: maat.figure.FrameShape = match written.shape {
+        .Opt(branch) => .Opt(sequence_branch_of(branch)),
+        .Loop(branch) => .Loop(sequence_branch_of(branch)),
+        .Alt { first, otherwise } => .Alt { first: sequence_branch_of(first), otherwise: sequence_branch_of(otherwise) },
+    }
+    maat.figure.Frame.new(written.id.value.clone(), shape, grounding_of(written.grounding))
+}
+
+priv fn sequence_branch_of(written: maat.figure.dsl.BranchWords) -> maat.figure.Branch {
+    maat.figure.Branch.new(written.condition.value.clone(), [m.value.clone() for m in written.messages])
+}
+
+priv fn sequence_repeats(body: maat.figure.dsl.SequenceBody, mut found: Vec<maat.dsl.lexer.Span>) {
+    let frames = body.frames.clone()
+    repeated_names([v.option.clone() for v in body.variants], mut found)
+    for variant in body.variants {
+        let touched = variant.drop.clone()
+        for participant in variant.participants { touched.push(participant.id.clone()) }
+        for message in variant.messages { touched.push(message.id.clone()) }
+        for frame in variant.frames {
+            touched.push(frame.id.clone())
+            frames.push(frame.clone())
+        }
+        repeated_names(touched, mut found)
+    }
+    for frame in frames {
+        let listed: Vec<maat.dsl.tree.Name<maat.figure.FigureItemId>> = []
+        for branch in maat.figure.dsl.frame_branches(frame.shape) {
+            for name in branch.messages { listed.push(name.clone()) }
+        }
+        repeated_names(listed, mut found)
+    }
+}
+
+priv fn sequence_defect_span(
+    block: maat.figure.dsl.FigureBlock,
+    option: Option<maat.core.OptionId>,
+    defect: maat.figure.SequenceDefect,
+) -> Option<maat.dsl.lexer.Span> {
+    let .Sequence(body) = block.body else { return .None }
+    let messages: Vec<maat.figure.dsl.MessageBlock> = []
+    let frames: Vec<maat.figure.dsl.FrameBlock> = []
+    let drop: Vec<maat.dsl.tree.Name<maat.figure.FigureItemId>> = []
+    let order: Vec<maat.dsl.tree.Name<maat.figure.FigureItemId>> = []
+    for variant in body.variants {
+        if option == .Some(variant.option.value.clone()) {
+            for message in variant.messages { messages.push(message.clone()) }
+            for frame in variant.frames { frames.push(frame.clone()) }
+            for name in variant.drop { drop.push(name.clone()) }
+            for name in variant.order { order.push(name.clone()) }
+        }
+    }
+    for message in body.messages { messages.push(message.clone()) }
+    for frame in body.frames { frames.push(frame.clone()) }
+    match defect {
+        .UnknownEnd { message, end } => {
+            for written in messages {
+                if written.id.value != message { continue }
+                if written.from.value == end { return .Some(written.from.span) }
+                if written.to.value == end { return .Some(written.to.span) }
+            }
+        },
+        .UnknownFrameMessage { frame, message } => return sequence_listed_at(frames, frame, message, 0),
+        .RepeatedFrameMessage { frame, message } => return sequence_listed_at(frames, frame, message, 1),
+        .UnknownOrderMessage(item) => {
+            for name in order {
+                if name.value == item { return .Some(name.span) }
+            }
+        },
+        .UnknownDrop(item) => {
+            for name in drop {
+                if name.value == item { return .Some(name.span) }
+            }
+        },
+        .MixedId(item) => {
+            let declared = [f.id.clone() for f in body.frames]
+            for variant in body.variants {
+                for frame in variant.frames { declared.push(frame.id.clone()) }
+            }
+            for message in body.messages { declared.push(message.id.clone()) }
+            for variant in body.variants {
+                for message in variant.messages { declared.push(message.id.clone()) }
+            }
+            for name in declared {
+                if name.value == item { return .Some(name.span) }
+            }
+        },
+        .SelfReply(item) => {
+            for written in messages {
+                if written.id.value == item && written.from.value == written.to.value { return .Some(written.id.span) }
+            }
+        },
+        .EmptyFrameBranch(item) => {
+            for written in frames {
+                if written.id.value == item { return .Some(written.id.span) }
+            }
+        },
+        .Broken(_) => {},
+    }
+    .None
+}
+
+priv fn sequence_listed_at(
+    frames: Vec<maat.figure.dsl.FrameBlock>,
+    frame: maat.figure.FigureItemId,
+    message: maat.figure.FigureItemId,
+    nth: u64,
+) -> Option<maat.dsl.lexer.Span> {
+    for written in frames {
+        if written.id.value != frame { continue }
+        let at: Vec<maat.dsl.lexer.Span> = []
+        for branch in maat.figure.dsl.frame_branches(written.shape) {
+            for name in branch.messages {
+                if name.value == message { at.push(name.span) }
+            }
+        }
+        if at.len() > nth { return .Some(at[nth]) }
+    }
+    .None
+}
+
+priv fn sequence_variant_item(
+    body: maat.figure.dsl.SequenceBody,
+    option: maat.core.OptionId,
+    item: maat.figure.FigureItemId,
+) -> Option<maat.dsl.lexer.Span> {
+    for variant in body.variants {
+        if variant.option.value != option { continue }
+        for name in variant.drop {
+            if name.value == item { return .Some(name.span) }
+        }
+        for participant in variant.participants {
+            if participant.id.value == item { return .Some(participant.id.span) }
+        }
+        for message in variant.messages {
+            if message.id.value == item { return .Some(message.id.span) }
+        }
+        for frame in variant.frames {
+            if frame.id.value == item { return .Some(frame.id.span) }
+        }
+    }
+    .None
+}

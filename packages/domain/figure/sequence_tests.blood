@@ -1,0 +1,508 @@
+namespace maat.spec.sequence
+
+priv const SEQ_CORE: str = "requirement upload \"画像を登録したい\" {\n}\n\nquestion timing \"画像の検査をいつ実行しますか\" {\n  requirement upload\n  option before \"登録の完了前\"\n  option after \"登録の完了後\"\n  evidence log \"窓口の記録\"\n}\n"
+
+priv const SEQ_FIGURE: str = "figures\n\nsequence inspect \"検査の順番\" {\n  compare timing\n  participant employee \"社員\" {\n    guess\n  }\n  participant app \"アプリ\" {\n    evidence log\n  }\n  participant checker \"画像の検査\" {\n    source \"発言\"\n  }\n  message m1 employee app \"画像を登録\" sync {\n    guess\n  }\n  message m2 app checker \"検査を依頼\" sync {\n    guess\n  }\n  message m3 checker app \"検査結果\" reply {\n    guess\n  }\n  message m4 app employee \"登録完了\" reply {\n    guess\n  }\n  frame f1 alt \"画像が鮮明な場合\" m2, m3 else \"それ以外の場合\" m4 {\n    guess\n  }\n  variant after {\n    drop f1\n    message m2 app checker \"検査を依頼\" async {\n      guess\n    }\n    message m3 checker app \"検査結果\" async {\n      guess\n    }\n    message m5 app employee \"撮り直しを依頼\" async {\n      guess\n    }\n    frame f2 opt \"不備がある場合\" m5 {\n      guess\n    }\n    order m1, m4, m2, m3, m5\n  }\n}\n"
+
+priv const SEQ_COMMENTED: str = "figures\n\nsequence inspect \"検査の順番\" {\n  compare timing\n  # 利用する人\n  participant employee \"社員\" {\n    guess # 仮説の参加者\n  }\n  participant app \"アプリ\" {\n    guess\n  }\n  # 登録の呼び出し\n  message m1 employee app \"画像を登録\" sync {\n    guess\n  }\n  # 保存の依頼\n  message m2 app app \"画像を保存\" async { # 保存は待たない\n    guess\n  }\n  message m3 app employee \"登録完了\" reply {\n    guess\n    # 応答の後ろ\n  }\n  frame f1 alt \"保存できる場合\" m2\n    # 保存できないとき\n    else \"それ以外の場合\" m3 { # 応答を返す\n    guess\n  }\n  # 後で保存する案\n  variant after {\n    # 消す枠\n    drop f1\n    # 通知を追加\n    message m4 app employee \"保存の通知\" async {\n      guess\n    }\n    # 通知の条件\n    frame f2 opt \"通知が必要な場合\" m4 {\n      guess\n    }\n    # 順番を変える\n    order m1, m3, m2, m4 # 応答を先にする\n  }\n}\n"
+
+priv fn seq_read(figures: str) -> maat.workspace.Manuscript fails { maat.workspace.SourceFault } {
+    let sources = maat.history.Sources.new(
+        maat.dsl.lexer.Source.from_str(SEQ_CORE),
+        maat.dsl.lexer.Source.from_str(""),
+        maat.dsl.lexer.Source.from_str(""),
+        maat.dsl.lexer.Source.from_str(figures),
+    )
+    maat.workspace.Manuscript.read(sources)?
+}
+
+priv fn seq_refused(figures: str) -> maat.workspace.SourceFault fails { NotFound } {
+    let outcome = try seq_read(figures)
+    let .Some(fault) = outcome.err() else { fail NotFound {} }
+    fault.clone()
+}
+
+priv fn seq_defect(figures: str) -> maat.figure.SequenceDefect fails { NotFound } {
+    let fault = seq_refused(figures)?
+    let .Figures(.Interaction { defect, .. }) = fault.reason else { fail NotFound {} }
+    defect.clone()
+}
+
+priv fn seq_drawn(figures: str) -> maat.figure.Figure fails { maat.workspace.SourceFault, maat.figure.InvalidFigureId, NotFound } {
+    let manuscript = seq_read(figures)?
+    let workspace = manuscript.workspace().to_owned()
+    let .Some(figure) = workspace.figures().figure(maat.figure.FigureId.parse("inspect")?) else { fail NotFound {} }
+    figure.clone()
+}
+
+priv fn seq_option(raw: str) -> maat.core.OptionId fails { maat.core.InvalidId } { maat.core.OptionId.parse(raw)? }
+
+priv fn seq_both() -> Vec<maat.core.OptionId> fails { maat.core.InvalidId } { [seq_option("before")?, seq_option("after")?] }
+
+priv fn seq_item(raw: str) -> maat.figure.FigureItemId fails { maat.figure.InvalidFigureId } { maat.figure.FigureItemId.parse(raw)? }
+
+priv fn seq_ids(found: Vec<maat.figure.FigureItemId>) -> Vec<str> { [i.as_str().to_owned() for i in found] }
+
+priv fn seq_absent(resolved: maat.figure.Resolved) -> Vec<str> { [a.name.as_str().to_owned() for a in resolved.absent] }
+
+priv fn seq_shown(resolved: maat.figure.Resolved) -> maat.figure.Sequence fails { NotFound } {
+    let .Sequence(sequence) = resolved.figure.content() else { fail NotFound {} }
+    sequence.clone()
+}
+
+priv fn seq_messages(resolved: maat.figure.Resolved) -> Vec<str> fails { NotFound } {
+    let shown = seq_shown(resolved)?
+    [m.id.as_str().to_owned() for m in shown.messages]
+}
+
+priv fn seq_frames(resolved: maat.figure.Resolved) -> Vec<str> fails { NotFound } {
+    let shown = seq_shown(resolved)?
+    let found: Vec<str> = []
+    for frame in shown.frames {
+        let branches = frame.branches()
+        let sides = [std.text.join(seq_ids(b.messages), ",") for b in branches]
+        let joined = std.text.join(sides, "|")
+        found.push("${frame.id.as_str()}:$joined")
+    }
+    found
+}
+
+priv fn seq_resolved(figures: str, chosen: str) -> maat.figure.Resolved
+    fails { maat.workspace.SourceFault, maat.figure.InvalidFigureId, maat.core.InvalidId, NotFound }
+{
+    let figure = seq_drawn(figures)?
+    figure.resolve(.Some(seq_option(chosen)?), seq_both()?)
+}
+
+priv fn seq_call(id: str, from: str, to: str, kind: str) -> str { "  message $id $from $to \"$id\" $kind\n" }
+
+priv fn seq_joined(parts: Vec<str>) -> str { std.text.join(parts, "") }
+
+priv fn seq_plain(lines: str) -> str {
+    "figures\nsequence inspect \"順番\" {\n  participant a \"甲\"\n  participant b \"乙\"\n  participant c \"丙\"\n$lines}\n"
+}
+
+priv fn seq_compared(body: str, variant: str) -> str {
+    "figures\nsequence inspect \"順番\" {\n  compare timing\n  participant a \"甲\"\n  participant b \"乙\"\n  participant c \"丙\"\n$body  variant after {\n$variant  }\n}\n"
+}
+
+priv fn seq_found(figures: str) -> Vec<maat.figure.SequenceFault>
+    fails { maat.workspace.SourceFault, maat.figure.InvalidFigureId, maat.core.InvalidId, NotFound }
+{
+    let figure = seq_drawn(figures)?
+    let coherent = (try figure.require_coherent_interaction(seq_both()?)).is_ok()
+    let found = [i.fault.clone() for i in figure.interaction_faults(seq_both()?)]
+    assert coherent == found.is_empty()
+    found
+}
+
+priv fn seq_replaced(before: str, after: str) -> str
+    fails { maat.workspace.SourceFault, maat.figure.InvalidFigureId, maat.workspace.ChangeSetRefusal, maat.workspace.ApplyRefusal, maat.core.BlankText, NotFound }
+{
+    let manuscript = seq_read(before)?
+    let reason = maat.core.Prose.parse("置換する")?
+    let change = maat.workspace.ChangeSet.new([.ReplaceFigure(seq_drawn(after)?)], reason.clone(), reason)?
+    let (workspace, _) = manuscript.workspace().to_owned().apply(change, maat.core.Timestamp.from_millis(1))?
+    let written = manuscript.with_workspace(move workspace).write()
+    written.figures().as_str().to_owned()
+}
+
+test "a sequence diagram with frames and variants is read and written in the same form" {
+    let manuscript = seq_read(SEQ_FIGURE)?
+    let written = manuscript.write()
+    assert written.figures().as_str().to_owned() == SEQ_FIGURE
+    let figure = seq_drawn(SEQ_FIGURE)?
+    let again = seq_drawn(written.figures().as_str().to_owned())?
+    assert again == figure
+    assert figure.interaction_faults(seq_both()?).is_empty()
+    assert (try figure.require_coherent_interaction(seq_both()?)).is_ok()
+}
+
+test "lines of a sequence diagram may omit braces" {
+    let loose = seq_plain(seq_joined([seq_call("m1", "a", "b", "sync"), "  frame f1 loop \"繰り返す間\" m1\n"]))
+    let manuscript = seq_read(loose)?
+    let written = manuscript.write()
+    let printed = written.figures().as_str().to_owned()
+    assert printed.contains("participant a \"甲\" {\n    guess\n  }\n")
+    assert printed.contains("message m1 a b \"m1\" sync {\n    guess\n  }\n")
+    assert printed.contains("frame f1 loop \"繰り返す間\" m1 {\n    guess\n  }\n")
+}
+
+test "comments of a sequence diagram are written back on their lines" {
+    let manuscript = seq_read(SEQ_COMMENTED)?
+    let written = manuscript.write()
+    assert written.figures().as_str().to_owned() == SEQ_COMMENTED
+}
+
+test "comments stay on their lines after items are added, removed and reordered" {
+    let edited = SEQ_COMMENTED
+        .replace("  participant app \"アプリ\" {\n", "  participant store \"保存先\" {\n    guess\n  }\n  participant app \"アプリ\" {\n")
+        .replace("  # 登録の呼び出し\n  message m1", "  message m0 employee app \"画面を開く\" async {\n    guess\n  }\n  message m1")
+        .replace("    # 通知を追加\n    message m4", "    message m0 employee app \"画面を開く\" sync {\n      guess\n    }\n    message m4")
+        .replace("order m1, m3, m2, m4 # 応答を先にする", "order m2, m1, m3, m4, m0")
+    let printed = seq_replaced(SEQ_COMMENTED, edited)?
+    for kept in [
+        "  # 利用する人\n  participant employee \"社員\" {\n    guess # 仮説の参加者\n",
+        "  # 登録の呼び出し\n  message m1 employee app \"画像を登録\" sync {\n",
+        "  # 保存の依頼\n  message m2 app app \"画像を保存\" async { # 保存は待たない\n",
+        "    guess\n    # 応答の後ろ\n  }\n",
+        "  frame f1 alt \"保存できる場合\" m2\n    # 保存できないとき\n    else \"それ以外の場合\" m3 { # 応答を返す\n",
+        "  # 後で保存する案\n  variant after {\n",
+        "    # 消す枠\n    drop f1\n",
+        "    # 通知を追加\n    message m4 app employee \"保存の通知\" async {\n",
+        "    # 通知の条件\n    frame f2 opt \"通知が必要な場合\" m4 {\n",
+        "    # 順番を変える\n    order m2, m1, m3, m4, m0 # 応答を先にする\n",
+    ] {
+        assert printed.contains(kept)
+    }
+    let removed = SEQ_COMMENTED
+        .replace("message m2 app app", "message m5 app app")
+        .replace("m2\n    # 保存できないとき\n    else", "m5 else")
+        .replace("order m1, m3, m2, m4", "order m1, m3, m4, m5")
+    let fewer = seq_replaced(SEQ_COMMENTED, removed)?
+    for kept in [
+        "  # 登録の呼び出し\n  message m1 employee app",
+        "  message m5 app app \"画像を保存\" async {\n",
+        "  frame f1 alt \"保存できる場合\" m5\n    # 保存できないとき\n    else \"それ以外の場合\" m3 { # 応答を返す\n",
+        "    # 通知を追加\n    message m4",
+        "    # 順番を変える\n    order m1, m3, m4, m5 # 応答を先にする\n",
+        "\n# 保存の依頼\n# 保存は待たない\n",
+    ] {
+        assert fewer.contains(kept)
+    }
+}
+
+test "syntax that a sequence diagram does not have is refused" {
+    for (from, to) in [
+        ("\"画像を登録\" sync", "\"画像を登録\" call"),
+        ("frame f2 opt", "frame f2 par"),
+        (" else \"それ以外の場合\" m4", ""),
+        ("opt \"不備がある場合\" m5", "opt \"不備がある場合\""),
+        ("    order m1, m4, m2, m3, m5\n", "    order m1\n    order m4\n"),
+    ] {
+        let fault = seq_refused(SEQ_FIGURE.replace(from, to))?
+        let .Syntax(_) = fault.reason else { assert false; return }
+    }
+}
+
+test "references to missing items are refused on reading" {
+    let .UnknownEnd { .. } = seq_defect(SEQ_FIGURE.replace("message m1 employee app", "message m1 ghost app"))? else {
+        assert false
+        return
+    }
+    let .UnknownFrameMessage { .. } = seq_defect(SEQ_FIGURE.replace("m2, m3 else", "m2, ghost else"))? else { assert false; return }
+    let .UnknownFrameMessage { .. } = seq_defect(SEQ_FIGURE.replace("m2, m3 else", "m2, m5 else"))? else { assert false; return }
+    let .UnknownOrderMessage(_) = seq_defect(SEQ_FIGURE.replace("order m1, m4", "order ghost, m4"))? else { assert false; return }
+    let .UnknownDrop(_) = seq_defect(SEQ_FIGURE.replace("drop f1", "drop ghost"))? else { assert false; return }
+    let .UnknownEnd { .. } = seq_defect(SEQ_FIGURE.replace("    drop f1\n", "    drop f1\n    participant other \"別\"\n    message m6 other ghost \"依頼\" async\n"))? else {
+        assert false
+        return
+    }
+}
+
+test "repeated and mixed ids, self replies and a diagram without compare are refused on reading" {
+    for (from, to) in [
+        ("participant app", "participant employee"),
+        ("message m2 app checker \"検査を依頼\" sync", "message m1 app checker \"検査を依頼\" sync"),
+        ("frame f1 alt", "frame m1 alt"),
+    ] {
+        let fault = seq_refused(SEQ_FIGURE.replace(from, to))?
+        let .Figures(.Duplicate(.Item { .. })) = fault.reason else { assert false; return }
+    }
+    let twice = seq_refused(SEQ_FIGURE.replace("    drop f1\n", "    drop f1, f1\n"))?
+    let .Figures(.Duplicate(.VariantItem { .. })) = twice.reason else { assert false; return }
+    let .MixedId(_) = seq_defect(SEQ_FIGURE.replace("frame f2 opt", "frame app opt"))? else { assert false; return }
+    let .SelfReply(_) = seq_defect(SEQ_FIGURE.replace("message m3 checker app \"検査結果\" reply", "message m3 app app \"検査結果\" reply"))? else {
+        assert false
+        return
+    }
+    let .RepeatedFrameMessage { .. } = seq_defect(SEQ_FIGURE.replace("m2, m3 else", "m2, m2 else"))? else { assert false; return }
+    let .RepeatedFrameMessage { .. } = seq_defect(SEQ_FIGURE.replace("\"それ以外の場合\" m4", "\"それ以外の場合\" m3"))? else {
+        assert false
+        return
+    }
+    let bare = seq_refused(SEQ_FIGURE.replace("  compare timing\n", ""))?
+    let .Figures(.VariantWithoutComparison(_)) = bare.reason else { assert false; return }
+}
+
+test "resolving applies the difference, the order and tells what varies" {
+    let figure = seq_drawn(SEQ_FIGURE)?
+    let before = figure.resolve(.Some(seq_option("before")?), seq_both()?)
+    assert seq_messages(before)? == ["m1", "m2", "m3", "m4"]
+    assert seq_frames(before)? == ["f1:m2,m3|m4"]
+    assert seq_ids(before.changed) == ["m2", "m3", "m4", "f1"]
+    assert seq_absent(before) == ["アプリから社員への「撮り直しを依頼」", "「不備がある場合」の枠"]
+    let after = figure.resolve(.Some(seq_option("after")?), seq_both()?)
+    assert seq_messages(after)? == ["m1", "m4", "m2", "m3", "m5"]
+    assert seq_frames(after)? == ["f2:m5"]
+    assert seq_ids(after.changed) == ["m4", "m2", "m3", "m5", "f2"]
+    assert seq_absent(after) == ["「画像が鮮明な場合」の枠"]
+}
+
+test "dropping a participant removes its messages, and frames left without messages" {
+    let text = seq_compared(
+        seq_joined([seq_call("m1", "a", "b", "sync"), seq_call("m2", "b", "c", "async"), seq_call("m3", "b", "a", "reply"), "  frame f1 opt \"条件\" m2\n  frame f2 loop \"間\" m1, m3\n"]),
+        "    drop c\n",
+    )
+    let resolved = seq_resolved(text, "after")?
+    assert seq_messages(resolved)? == ["m1", "m3"]
+    assert seq_frames(resolved)? == ["f2:m1,m3"]
+    assert seq_absent(resolved) == ["丙", "乙から丙への「m2」", "「条件」の枠"]
+    let dropped = seq_resolved(seq_compared(seq_joined([seq_call("m1", "a", "b", "sync"), seq_call("m2", "b", "c", "async"), "  frame f1 loop \"間\" m1, m2\n"]), "    drop m2\n"), "after")?
+    assert seq_frames(dropped)? == ["f1:m1"]
+}
+
+test "without an order the body order is kept and added messages come last" {
+    let text = seq_compared(
+        seq_joined([seq_call("m1", "a", "b", "async"), seq_call("m2", "b", "c", "async")]),
+        "    message m3 c a \"追加\" async\n    message m1 a b \"置換\" async\n",
+    )
+    let resolved = seq_resolved(text, "after")?
+    assert seq_messages(resolved)? == ["m1", "m2", "m3"]
+    assert seq_shown(resolved)?.messages[0].text.as_str().to_owned() == "置換"
+}
+
+test "a saved order with omissions and repeats is shown with the rest last and the first use" {
+    let body = seq_joined([seq_call("m1", "a", "b", "async"), seq_call("m2", "b", "c", "async"), seq_call("m3", "c", "a", "async")])
+    let text = seq_compared(body, "    order m3, m1, m3\n")
+    assert seq_messages(seq_resolved(text, "after")?)? == ["m3", "m1", "m2"]
+    assert seq_found(text)? == [.MissingFromOrder(seq_item("m2")?), .RepeatedInOrder(seq_item("m3")?)]
+    let dropped = seq_compared(body, "    drop m2\n    order m3, m2, m1\n")
+    assert seq_messages(seq_resolved(dropped, "after")?)? == ["m3", "m1"]
+    assert seq_found(dropped)? == [.ExtraInOrder(seq_item("m2")?)]
+    let exact = seq_compared(body, "    order m3, m1, m2\n")
+    assert seq_found(exact)?.is_empty()
+}
+
+test "a reply needs an earlier synchronous call that is not yet answered" {
+    let call = seq_call("m1", "a", "b", "sync")
+    let reply = seq_call("m2", "b", "a", "reply")
+    let again = seq_call("m3", "b", "a", "reply")
+    assert seq_found(seq_plain("$call$reply"))?.is_empty()
+    assert seq_found(seq_plain(call))?.is_empty()
+    assert seq_found(seq_plain("$reply$call"))? == [.UncalledReply(seq_item("m2")?)]
+    assert seq_found(seq_plain("$call$reply$again"))? == [.UncalledReply(seq_item("m3")?)]
+    assert seq_found(seq_plain(seq_joined([seq_call("m1", "a", "b", "async"), "$reply"])))? == [.UncalledReply(seq_item("m2")?)]
+    assert seq_found(seq_plain(seq_joined([seq_call("m1", "a", "c", "sync"), "$reply"])))? == [.UncalledReply(seq_item("m2")?)]
+    assert seq_found(seq_plain(seq_joined(["$call", seq_call("m4", "a", "b", "sync"), "$reply$again"])))?.is_empty()
+}
+
+test "a frame that may not run neither answers nor leaves calls for later messages" {
+    let call = seq_call("m1", "a", "b", "sync")
+    let early = seq_call("m2", "b", "a", "reply")
+    let late = seq_call("m3", "b", "a", "reply")
+    for kind in ["opt", "loop"] {
+        assert seq_found(seq_plain("$call$early$late  frame f1 $kind \"条件\" m2\n"))?.is_empty()
+        assert seq_found(seq_plain("$call$early  frame f1 $kind \"条件\" m1\n"))? == [.UncalledReply(seq_item("m2")?)]
+        assert seq_found(seq_plain("$call$early  frame f1 $kind \"条件\" m1, m2\n"))?.is_empty()
+    }
+}
+
+test "a call is carried past a branch only when both sides leave it unanswered" {
+    let call = seq_call("m1", "a", "b", "sync")
+    let one = seq_call("m2", "b", "a", "reply")
+    let other = seq_call("m3", "b", "a", "reply")
+    let later = seq_call("m4", "b", "a", "reply")
+    let answered = "$call$one$other  frame f1 alt \"条件\" m2 else \"別\" m3\n"
+    assert seq_found(seq_plain(answered))?.is_empty()
+    assert seq_found(seq_plain("$call$one$other$later  frame f1 alt \"条件\" m2 else \"別\" m3\n"))?
+        == [.UncalledReply(seq_item("m4")?)]
+    let both = seq_joined([seq_call("m1", "a", "b", "sync"), seq_call("m2", "a", "b", "sync"), "$later  frame f1 alt \"条件\" m1 else \"別\" m2\n"])
+    assert seq_found(seq_plain(both))?.is_empty()
+    let single = seq_joined([seq_call("m1", "a", "b", "sync"), seq_call("m2", "a", "c", "sync"), "$later  frame f1 alt \"条件\" m1 else \"別\" m2\n"])
+    assert seq_found(seq_plain(single))? == [.UncalledReply(seq_item("m4")?)]
+    let half = seq_joined(["$call$one", seq_call("m3", "a", "c", "async"), "$later  frame f1 alt \"条件\" m2 else \"別\" m3\n"])
+    assert seq_found(seq_plain(half))? == [.UncalledReply(seq_item("m4")?)]
+}
+
+test "frames must hold consecutive messages without overlapping or nesting" {
+    let body = seq_joined([seq_call("m1", "a", "b", "async"), seq_call("m2", "a", "b", "async"), seq_call("m3", "a", "b", "async")])
+    assert seq_found(seq_plain("$body  frame f1 opt \"x\" m1, m2\n  frame f2 loop \"y\" m3\n"))?.is_empty()
+    assert seq_found(seq_plain("$body  frame f1 opt \"x\" m1, m3\n"))? == [.ScatteredFrame(seq_item("f1")?)]
+    let overlapped: maat.figure.SequenceFault = .OverlappingFrames { first: seq_item("f1")?, second: seq_item("f2")? }
+    assert seq_found(seq_plain("$body  frame f1 opt \"x\" m1, m2\n  frame f2 loop \"y\" m2, m3\n"))? == [overlapped.clone()]
+    assert seq_found(seq_plain("$body  frame f1 opt \"x\" m1, m2, m3\n  frame f2 loop \"y\" m2\n"))? == [overlapped]
+}
+
+test "a branch needs messages on both sides in order" {
+    let body = seq_joined([seq_call("m1", "a", "b", "async"), seq_call("m2", "a", "c", "async")])
+    let reversed = seq_plain("$body  frame f1 alt \"x\" m2 else \"y\" m1\n")
+    assert seq_found(reversed)? == [.ReversedBranches(seq_item("f1")?)]
+    let emptied = seq_compared("$body  frame f1 alt \"x\" m1 else \"y\" m2\n", "    drop c\n")
+    assert seq_found(emptied)? == [.EmptyBranch(seq_item("f1")?)]
+    assert seq_frames(seq_resolved(emptied, "after")?)? == ["f1:m1|"]
+    let reordered = seq_compared("$body  frame f1 alt \"x\" m1 else \"y\" m2\n", "    order m2, m1\n")
+    assert seq_found(reordered)? == [.ReversedBranches(seq_item("f1")?)]
+}
+
+test "a fault of a difference names the option, and adding the diagram is refused" {
+    let text = seq_compared(seq_joined([seq_call("m1", "a", "b", "sync"), seq_call("m2", "b", "a", "reply")]), "    drop m1\n")
+    let figure = seq_drawn(text)?
+    let faults = figure.interaction_faults(seq_both()?)
+    assert faults.len() == 1
+    assert faults[0].options == [seq_option("after")?]
+    let .Some(violation) = (try figure.require_coherent_interaction(seq_both()?)).err() else { assert false; return }
+    let .Interaction { option: refused_in, defect: .Broken(.UncalledReply(_)), .. } = violation else { assert false; return }
+    assert refused_in == .Some(seq_option("after")?)
+    let manuscript = seq_read(text)?
+    let found = manuscript.workspace().to_owned().inconsistencies()
+    assert found.len() == 1
+    let .Interaction(_) = found[0] else { assert false; return }
+}
+
+test "moving one message highlights only that message in both views" {
+    let body = seq_joined([seq_call("m1", "a", "b", "async"), seq_call("m2", "b", "c", "async"), seq_call("m3", "c", "a", "async"), seq_call("m4", "a", "c", "async")])
+    for (order, moved) in [("m1, m4, m2, m3", "m4"), ("m2, m3, m4, m1", "m1"), ("m1, m3, m4, m2", "m2"), ("m3, m1, m2, m4", "m3")] {
+        let text = seq_compared(body, "    order $order\n")
+        for chosen in ["before", "after"] {
+            assert seq_ids(seq_resolved(text, chosen)?.changed) == [moved.clone()]
+        }
+    }
+    let swapped = seq_compared(body, "    order m2, m1, m3, m4\n")
+    for chosen in ["before", "after"] {
+        assert seq_ids(seq_resolved(swapped, chosen)?.changed) == ["m2"]
+    }
+    let inserted = seq_compared(body, "    message m5 a b \"追加\" async\n    order m1, m2, m5, m3, m4\n")
+    assert seq_ids(seq_resolved(inserted, "after")?.changed) == ["m5"]
+    assert seq_ids(seq_resolved(inserted, "before")?.changed).is_empty()
+}
+
+test "names, ends, text, kind, frames and conditions are highlighted, grounding is not" {
+    let body = seq_joined([seq_call("m1", "a", "b", "async"), seq_call("m2", "a", "b", "async"), "  frame f1 opt \"x\" m1\n"])
+    let cases: Vec<(str, Vec<str>)> = [
+        ("    participant a \"甲\" { source \"発言\" }\n", []),
+        ("    participant a \"甲1\"\n", ["a"]),
+        ("    message m1 a b \"m1\" async { source \"発言\" }\n", []),
+        ("    message m1 c b \"m1\" async\n", ["m1"]),
+        ("    message m1 a c \"m1\" async\n", ["m1"]),
+        ("    message m1 a b \"別\" async\n", ["m1"]),
+        ("    message m1 a b \"m1\" sync\n", ["m1"]),
+        ("    frame f1 opt \"x\" m1 { source \"発言\" }\n", []),
+        ("    frame f1 loop \"x\" m1\n", ["f1"]),
+        ("    frame f1 opt \"y\" m1\n", ["f1"]),
+        ("    frame f1 opt \"x\" m1, m2\n", ["f1"]),
+        ("    frame f1 alt \"x\" m1 else \"y\" m2\n", ["f1"]),
+    ]
+    for (variant, changed) in cases {
+        for chosen in ["before", "after"] {
+            let resolved = seq_resolved(seq_compared(body, variant), chosen)?
+            assert seq_ids(resolved.changed) == changed
+            assert seq_absent(resolved).is_empty()
+        }
+    }
+}
+
+test "the items of a sequence diagram and its grounding are listed" {
+    let figure = seq_drawn(SEQ_FIGURE)?
+    assert seq_ids(figure.item_ids()) == ["employee", "app", "checker", "m1", "m2", "m3", "m4", "f1", "m5", "f2"]
+    assert figure.evidence_refs() == [maat.core.EvidenceId.parse("log")?]
+}
+
+test "the limits of a sequence diagram are accepted at the bound and reported above it" {
+    let cases: Vec<(u64, u64, u64, u64)> = [(8, 30, 8, 0), (9, 30, 8, 1), (8, 31, 8, 1), (8, 30, 9, 1)]
+    for (participants, messages, frames, faults) in cases {
+        let text = "figures\nsequence inspect \"順番\" {\n"
+        for i in 0..participants { text.push("  participant p$i \"参加者\"\n") }
+        for i in 0..messages { text.push("  message m$i p0 p1 \"内容\" async\n") }
+        for i in 0..frames { text.push("  frame f$i opt \"条件\" m$i\n") }
+        text.push("}\n")
+        let figure = seq_drawn(text)?
+        assert figure.range_faults().len() == faults
+        assert (try figure.require_drawable()).is_ok() == (faults == 0)
+    }
+}
+
+test "a variant that draws too many participants is reported for the figure" {
+    let text = "figures\nsequence inspect \"順番\" {\n  compare timing\n"
+    for i in 0..8 { text.push("  participant p$i \"参加者\"\n") }
+    text.push("  variant after {\n    participant extra \"追加\"\n  }\n}\n")
+    let figure = seq_drawn(text)?
+    assert figure.range_faults().len() == 1
+}
+
+priv fn seq_refusal(operation: maat.workspace.Operation, before: str) -> Option<maat.figure.SequenceDefect>
+    fails { maat.workspace.SourceFault, maat.workspace.ChangeSetRefusal, maat.core.BlankText, NotFound }
+{
+    let manuscript = seq_read(before)?
+    let reason = maat.core.Prose.parse("反映する")?
+    let change = maat.workspace.ChangeSet.new([operation.clone()], reason.clone(), reason)?
+    let outcome = try manuscript.workspace().to_owned().apply(change, maat.core.Timestamp.from_millis(1))
+    let .Some(refusal) = outcome.err() else { return .None }
+    let .Figures(.Interaction { defect, .. }) = refusal.fault else { fail NotFound {} }
+    .Some(defect.clone())
+}
+
+priv fn seq_reply_body(variants: str) -> str {
+    "figures\nsequence inspect \"順番\" {\n  compare timing\n  participant a \"甲\"\n  participant b \"乙\"\n  message done b a \"完了\" reply\n$variants}\n"
+}
+
+priv fn seq_calling(option: str, call: str) -> str {
+    "  variant $option {\n    message $call a b \"依頼\" sync\n    order $call, done\n  }\n"
+}
+
+priv fn seq_reordered(before: str, after: str) -> Vec<str>
+    fails { maat.workspace.SourceFault, maat.figure.InvalidFigureId, NotFound }
+{
+    let first = seq_drawn(before)?
+    let second = seq_drawn(after)?
+    let .Sequence(old) = first.content() else { fail NotFound {} }
+    let .Sequence(new) = second.content() else { fail NotFound {} }
+    let found: Vec<str> = []
+    for reordering in maat.figure.Sequence.reorderings(old, new) {
+        let (kind, option, ids) = match reordering {
+            .Participants { option, participants } => ("participants", option.clone(), [p.id.clone() for p in participants]),
+            .Messages { option, messages } => ("messages", option.clone(), [m.id.clone() for m in messages]),
+        }
+        let place: str = "body"
+        if option is .Some(chosen) { place = chosen.as_str().to_owned() }
+        let listed = std.text.join(seq_ids(ids), ",")
+        found.push("$kind $place $listed")
+    }
+    found
+}
+
+test "a body that no option shows is not checked on adding, replacing or reading" {
+    let text = seq_reply_body(seq_joined([seq_calling("before", "c1"), seq_calling("after", "c2")]))
+    let figure = seq_drawn(text)?
+    assert figure.interaction_faults(seq_both()?).is_empty()
+    let manuscript = seq_read(text)?
+    assert manuscript.workspace().to_owned().inconsistencies().is_empty()
+    assert seq_refusal(.AddFigure(figure.clone()), "")?.is_none()
+    assert seq_refusal(.ReplaceFigure(figure), text)?.is_none()
+}
+
+test "a body that an option shows without a difference is checked" {
+    let text = seq_reply_body(seq_calling("after", "c2"))
+    let figure = seq_drawn(text)?
+    assert [f.fault.clone() for f in figure.interaction_faults(seq_both()?)] == [.UncalledReply(seq_item("done")?)]
+    let manuscript = seq_read(text)?
+    assert manuscript.workspace().to_owned().inconsistencies().len() == 1
+    let .Some(.Broken(.UncalledReply(_))) = seq_refusal(.AddFigure(figure.clone()), "")? else { assert false; return }
+    let .Some(.Broken(.UncalledReply(_))) = seq_refusal(.ReplaceFigure(figure), text)? else { assert false; return }
+}
+
+test "a new order of the body is reported once, not again for each option" {
+    let lines: Vec<str> = [seq_call("m1", "a", "b", "async"), seq_call("m2", "b", "c", "async")]
+    let before = seq_compared(seq_joined(lines), "    message m3 c a \"追加\" async\n")
+    let turned = before.replace(seq_joined(lines), seq_joined([lines[1].clone(), lines[0].clone()]))
+    assert seq_reordered(before, turned)? == ["messages body m2,m1"]
+    let seated = before.replace("  participant a \"甲\"\n  participant b \"乙\"\n", "  participant b \"乙\"\n  participant a \"甲\"\n")
+    assert seq_reordered(before, seated)? == ["participants body b,a,c"]
+    assert seq_reordered(before, before)?.is_empty()
+}
+
+test "the resolved order of an option is reported unless its order line was rewritten" {
+    let body = seq_joined([seq_call("m1", "a", "b", "async"), seq_call("m2", "b", "c", "async")])
+    let first = "    message m3 c a \"一\" async\n"
+    let second = "    message m4 c a \"二\" async\n"
+    let before = seq_compared(body, "$first$second")
+    assert seq_reordered(before, seq_compared(body, "$second$first"))? == ["messages after m1,m2,m4,m3"]
+    let ordered = seq_compared(body, "$first$second    order m1, m2, m3, m4\n")
+    assert seq_reordered(ordered, seq_compared(body, "$first$second    order m2, m1, m3, m4\n"))?.is_empty()
+    assert seq_reordered(before, ordered)?.is_empty()
+    let added = seq_compared(seq_joined([seq_call("m3", "c", "a", "async"), body.clone()]), "$first$second")
+    assert seq_reordered(before, added)? == ["messages after m3,m1,m2,m4"]
+    let joined = "    participant d \"丁\"\n    participant e \"戊\"\n"
+    let rejoined = "    participant e \"戊\"\n    participant d \"丁\"\n"
+    assert seq_reordered(seq_compared(body, joined), seq_compared(body, rejoined))? == ["participants after a,b,c,e,d"]
+}
