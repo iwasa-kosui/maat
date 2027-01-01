@@ -1,32 +1,23 @@
 namespace maat.web
 
 priv const PLAN_JS: str = r##"import { h, icon, render } from "./dom.js";
-import { drawing, fit, framed } from "./center.js";
+import { alignToday, day, missing, Narrowing, NoticeList, Outline, positionOf, restorePosition, roadmap, Scale, STATUS, stateMark } from "./roadmap.js";
 
-const STATUS = { "not-started": "未着手", "in-progress": "進行中", done: "完了", cancelled: "中止" };
 const DECISION = { considering: "検討中", drafted: "決定案", decided: "決定済み", "needs-review": "要見直し", withdrawn: "取り下げ" };
 const MOVES = { "not-started": "未着手に戻す", "in-progress": "進行中にする", done: "完了にする", cancelled: "中止する" };
 const TIME = new Intl.DateTimeFormat("ja-JP", { dateStyle: "long", timeStyle: "short" });
 const SHOWN_NOTICES = 3;
+const PRIORITY = { highest: "最優先", high: "高", medium: "中", low: "低" };
 
 const moveLabel = (from, to) => (from === "done" && to === "in-progress" ? "進行中に戻す" : MOVES[to]);
-
-const stateMark = (status) =>
-  h("span", { class: "state " + status, role: "img", "aria-label": STATUS[status] || "タスクなし" }, icon(STATUS[status] ? status : "not-started"));
 
 const decisionMark = (status) => h("span", { class: "mark " + status, role: "img", "aria-label": DECISION[status] }, icon(status));
 
 const link = (key, label, onclick, leading) =>
   h("button", { type: "button", class: "link", "data-key": key, onclick }, leading, h("span", {}, label));
 
-function day(plan, iso) {
-  const [year, month, date] = iso.split("-").map(Number);
-  const short = `${month}月${date}日`;
-  return year === Number(plan.today.slice(0, 4)) ? short : `${year}年${short}`;
-}
-
 function period(plan, start, due) {
-  if (!start && !due) return "日付 未定";
+  if (!start && !due) return "期間未定";
   return `${start ? day(plan, start) : "未定"}〜${due ? day(plan, due) : "未定"}`;
 }
 
@@ -155,7 +146,7 @@ function progress(done, total) {
 }
 
 function bounds(plan, start, due) {
-  if (start.state === "unset" && due.state === "unset") return "未定";
+  if (start.state === "unset" && due.state === "unset") return "期間未定";
   const text = (bound) => (bound.state === "unset" ? "未定" : day(plan, bound.date));
   const tentative = start.state === "tentative" || due.state === "tentative";
   return `${text(start)}〜${text(due)}${tentative ? "（日付が未定のタスクを含む）" : ""}`;
@@ -176,35 +167,9 @@ function epicDetail(epic, plan, ui, actions) {
       tasks.length ? h("ul", { class: "tasks" }, tasks.map((task) => taskRow(task, plan, ui, actions))) : h("p", { class: "muted" }, "タスクはありません")));
 }
 
-function omissions(content, actions) {
-  const parts = [["エピック", content.omitted_epics, "件"], ["タスク", content.omitted_tasks, "件"], ["マイルストーン", content.omitted_milestones, "件"], ["依存関係の線", content.omitted_dependencies, "本"]]
-    .filter(([, count]) => count)
-    .map(([name, count, unit]) => `${name}${count}${unit}`);
-  return [
-    parts.length ? h("p", { class: "omitted" }, `上限を超えた${parts.join("と")}は表示していません`) : null,
-    content.loose ? h("p", { class: "omitted" }, `エピックのないタスク${content.loose}件は、この図に表示していません。`,
-      h("button", { type: "button", class: "inline-link", "data-key": "loose", onclick: () => actions.showTasks() }, "タスク一覧を表示")) : null,
-  ];
-}
-
-function roadmap(content, actions) {
-  if (content.kind === "loading") return [];
-  if (content.kind !== "drawing") return [h("div", { class: "empty" }, content.message)];
-  const svg = drawing(content.svg, (id) => {
-    const [kind, key] = id.split(":");
-    if (kind === "task") return { suffix: "。詳細を表示", run: () => actions.openTask(key) };
-    if (kind === "epic") return { suffix: "。詳細を表示", run: () => actions.openEpic(key) };
-    return null;
-  });
-  svg.classList.add("roadmap");
-  return [...omissions(content, actions), framed(content.title, svg)];
-}
-
-const missing = () => h("div", { class: "empty" }, "この項目は削除されました");
-
-function screen(content, state, plan, ui, actions) {
+function screen(state, plan, ui, actions, room) {
   const view = ui.view;
-  if (view.screen === "roadmap") return roadmap(content, actions);
+  if (view.screen === "roadmap") return roadmap(plan, ui, actions, room);
   if (view.screen === "tasks") return taskList(plan, ui, actions);
   if (view.screen === "task") {
     const task = plan.tasks.find((found) => found.id === view.id);
@@ -214,15 +179,19 @@ function screen(content, state, plan, ui, actions) {
   return epic ? epicDetail(epic, plan, ui, actions) : missing();
 }
 
-export function renderPlanStage(container, content, state, plan, ui, actions) {
-  const signature = ui.view.screen === "roadmap"
-    ? ["plan", content, ui.view]
+const roomOf = (main) => Math.ceil((main.clientWidth || 0) / 200) * 200;
+
+export function renderPlanStage(container, state, plan, ui, actions) {
+  const outline = ui.view.screen === "roadmap";
+  const held = outline ? positionOf(container) : null;
+  const room = outline ? roomOf(container.closest("main")) : 0;
+  const signature = outline
+    ? ["roadmap", plan, ui.narrowing, ui.outline, ui.scale, room]
     : ["plan", plan, ui.view, ui.menu, ui.cancelling, ui.editing, ui.working, state.elements];
-  const changed = render(container, signature, () => screen(content, state, plan, ui, actions));
-  if (!changed) return;
-  fit(container);
-  const canvas = container.querySelector(".canvas");
-  if (canvas && ui.view.scroll) [canvas.scrollLeft, canvas.scrollTop] = ui.view.scroll;
+  const changed = render(container, signature, () => screen(state, plan, ui, actions, room));
+  if (!changed || !outline) return;
+  restorePosition(container, held || ui.view.scroll);
+  if (!held && ui.view.scroll) container.closest("main").scrollTop = ui.view.scroll.page;
 }
 
 function heading(plan, view) {
@@ -234,26 +203,37 @@ function heading(plan, view) {
 
 const backLabel = (from) => (from?.screen === "roadmap" ? "ロードマップに戻る" : from?.screen === "epic" ? "エピックに戻る" : from?.screen === "task" ? "タスクの詳細に戻る" : from?.kind === "question" ? "論点に戻る" : "タスク一覧に戻る");
 
-function scopeSelect(plan, view, actions) {
-  const options = (label, prefix, items) => items.length
-    ? h("optgroup", { label }, items.map((item) => h("option", { value: `${prefix}=${item.id}` }, item.name)))
-    : null;
-  const select = h("select", { "aria-label": "テーマかマイルストーンで絞り込み", "data-key": "scope", onchange: (event) => actions.scope(event.target.value) },
-    h("option", { value: "" }, "すべてのテーマ"),
-    options("テーマ", "theme", plan.themes),
-    options("マイルストーン", "milestone", plan.milestones));
-  select.value = view.scope || "";
-  return select;
+const peopleOf = (plan) => [...new Set(plan.tasks.filter((task) => task.disclosure !== "excluded").map((task) => task.assignee).filter(Boolean))];
+
+function narrowingControls(plan, ui, actions) {
+  const narrowing = ui.narrowing;
+  const choice = (field, label, options) => {
+    const select = h("select", { "aria-label": label, "data-key": "narrow-" + field, onchange: (event) => actions.narrow(field, event.target.value, plan.epics) },
+      options.map(([value, text]) => h("option", { value }, text)));
+    select.value = narrowing[field];
+    return select;
+  };
+  const epics = plan.epics.filter((epic) => !narrowing.theme || epic.theme?.id === narrowing.theme);
+  const milestone = plan.milestones.find((found) => found.id === narrowing.milestone);
+  const count = Narrowing.count(narrowing);
+  return h("div", { class: "rm-controls", role: "search", "aria-label": "絞り込み" },
+    h("input", { type: "search", "data-key": "narrow-text", placeholder: "検索", "aria-label": "文字で絞り込み", value: narrowing.text, oninput: (event) => actions.search(event.target.value) }),
+    h("button", { type: "button", class: "button rm-filter-toggle", "data-key": "filters", "aria-expanded": String(ui.filtersOpen), onclick: actions.toggleFilters }, count ? `絞り込み ${count}` : "絞り込み"),
+    h("div", { class: "rm-filters" + (ui.filtersOpen ? " open" : "") },
+      choice("theme", "テーマ", [["", "テーマ: すべて"], ...plan.themes.map((theme) => [theme.id, theme.name])]),
+      choice("epic", "エピック", [["", "エピック: すべて"], ...epics.map((epic) => [epic.id, epic.name])]),
+      choice("assignee", "担当", [["", "担当: すべて"], ["none", "担当: 未定"], ...peopleOf(plan).map((person) => [person, person])]),
+      choice("priority", "優先度", [["", "優先度: すべて"], ...Object.entries(PRIORITY).map(([value, text]) => [value, "優先度: " + text]), ["none", "優先度: なし"]])),
+    milestone ? h("button", { type: "button", class: "chip", "data-key": "milestone-filter", "aria-label": `マイルストーン「${milestone.name}」の絞り込みを解除`, onclick: () => actions.narrow("milestone", "", plan.epics) },
+      h("span", {}, "マイルストーン: " + milestone.name), h("span", { "aria-hidden": "true" }, "×")) : null,
+    h("button", { type: "button", class: "button quiet", "data-key": "clear-narrowing", onclick: actions.clearNarrowing }, "絞り込みを解除"));
 }
 
-function controls(plan, content, view, actions) {
+function controls(plan, ui, actions) {
+  const view = ui.view;
   if (view.screen === "roadmap") {
-    const shown = view.detail || content.detail;
-    return [
-      h("div", { class: "segment", role: "group", "aria-label": "詳細度" }, [["epics", "エピックまで"], ["tasks", "タスクまで"]].map(([detail, label]) =>
-        h("button", { type: "button", class: "tab", "data-key": "detail:" + detail, "aria-pressed": String(shown === detail), onclick: () => actions.detail(detail) }, label))),
-      scopeSelect(plan, view, actions),
-    ];
+    const filled = [plan.themes, plan.epics, plan.tasks, plan.milestones].some((items) => items.length);
+    return filled ? [narrowingControls(plan, ui, actions)] : [];
   }
   if (view.screen === "tasks") {
     const select = h("select", { "aria-label": "エピックで絞り込み", "data-key": "epic-filter", onchange: (event) => actions.filter({ epic: event.target.value }) },
@@ -271,16 +251,31 @@ function controls(plan, content, view, actions) {
   return [h("button", { type: "button", class: "back", "data-key": "back", onclick: actions.back }, backLabel(view.from))];
 }
 
-export function renderPlanHead(title, tabs, plan, ui, actions, content) {
+export function renderPlanHead(title, tabs, plan, ui, actions) {
   const text = heading(plan, ui.view);
   render(title, text, () => [document.createTextNode(text)]);
-  const options = [plan.themes.map((t) => [t.id, t.name]), plan.milestones.map((m) => [m.id, m.name]), plan.epics.map((e) => [e.id, e.name])];
-  render(tabs, ["plan", ui.view, content.detail, options], () => controls(plan, content, ui.view, actions));
+  const options = [
+    plan.themes.map((t) => [t.id, t.name]), plan.milestones.map((m) => [m.id, m.name]), plan.epics.map((e) => [e.id, e.name, e.theme?.id]),
+    ui.view.screen === "roadmap" ? peopleOf(plan) : [],
+  ];
+  const chosen = Narrowing.typed(ui.narrowing, "");
+  render(tabs, ["plan", ui.view, chosen, ui.filtersOpen, options], () => controls(plan, ui, actions));
+  const field = tabs.querySelector('[data-key="narrow-text"]');
+  if (!field) return;
+  if (field.value !== ui.narrowing.text) field.value = ui.narrowing.text;
+  tabs.querySelector('[data-key="clear-narrowing"]').hidden = !Narrowing.active(ui.narrowing);
 }
 
-export function renderPlanNotices(container, plan, ui, actions) {
-  const shown = ["roadmap", "tasks"].includes(ui.view.screen) ? plan.notices : [];
-  render(container, ["notices", shown, ui.allNotices], () => {
+export function renderPlanNotices(container, toggle, plan, ui, actions) {
+  const found = ["roadmap", "tasks"].includes(ui.view.screen) ? plan.notices : [];
+  const folding = ui.view.screen === "roadmap";
+  const shown = folding && !ui.noticeList.open ? [] : found;
+  const count = folding ? found.length : 0;
+  render(toggle, ["notice-list", count, ui.noticeList], () => count
+    ? [h("button", { type: "button", class: "button", "data-key": "notice-list", "aria-expanded": String(ui.noticeList.open), "aria-controls": container.id, onclick: actions.toggleNoticeList },
+      h("span", {}, "要注意"), h("span", { class: "count" }, String(count)))]
+    : []);
+  render(container, ["notices", folding, shown, ui.allNotices], () => {
     if (!shown.length) return [];
     const open = {
       task: actions.openTask,
@@ -290,7 +285,7 @@ export function renderPlanNotices(container, plan, ui, actions) {
     };
     const listed = ui.allNotices ? shown : shown.slice(0, SHOWN_NOTICES);
     return [h("section", { class: "panel notices", "aria-label": "要注意" },
-      h("h2", {}, h("span", {}, "要注意"), h("span", { class: "count" }, String(shown.length))),
+      folding ? null : h("h2", {}, h("span", {}, "要注意"), h("span", { class: "count" }, String(shown.length))),
       h("ul", {}, listed.map((notice, index) =>
         h("li", {}, h("button", { type: "button", "data-key": "notice:" + index, onclick: () => open[notice.target](notice.id) },
           icon("alert", 14), h("span", {}, h("b", {}, notice.name), h("span", {}, notice.message)))))),
@@ -347,13 +342,34 @@ export function planActions({ ui, show, paint, operate, content, latest }) {
     paint();
     focus(ui.cancelling === task ? "cancel-reason" : "status:" + task);
   };
-  // 図に戻るときのために、表示していた位置を残す
   const origin = () => {
-    const canvas = ui.view.screen === "roadmap" && document.querySelector("#stage .canvas");
-    return canvas ? { ...ui.view, scroll: [canvas.scrollLeft, canvas.scrollTop] } : ui.view;
+    const position = ui.view.screen === "roadmap" && positionOf(document.querySelector("#stage"));
+    return position ? { ...ui.view, scroll: { ...position, page: content.scrollTop } } : ui.view;
+  };
+  const arrange = (outline) => {
+    ui.outline = outline;
+    paint();
+  };
+  const narrowed = (narrowing) => {
+    ui.narrowing = narrowing;
+    ui.outline = Outline.released(ui.outline);
+    paint();
+  };
+  const today = () => {
+    const scroller = document.querySelector("#stage .rm-scroll");
+    if (scroller) alignToday(scroller);
+  };
+  const roadmapScreen = () => {
+    open({ screen: "roadmap" });
+    today();
   };
   return {
-    showRoadmap: () => open({ screen: "roadmap" }),
+    showRoadmap: roadmapScreen,
+    narrowRoadmap(scope) {
+      ui.narrowing = Narrowing.linked(scope);
+      ui.outline = Outline.released(ui.outline);
+      roadmapScreen();
+    },
     showTasks: (filter) => open({ screen: "tasks", ...filter }),
     openTask: (id) => open({ screen: "task", id, from: origin() }),
     openEpic: (id) => open({ screen: "epic", id, from: origin() }),
@@ -363,8 +379,24 @@ export function planActions({ ui, show, paint, operate, content, latest }) {
       show(from || { kind: "plan", screen: "tasks" });
       content.focus({ preventScroll: true });
     },
-    detail: (detail) => show({ ...ui.view, detail }),
-    scope: (scope) => show({ ...ui.view, scope }),
+    toggleEpic: (epics, epic, matched) => arrange(Outline.toggled(ui.outline, epics, epic, matched)),
+    unfold: (epics, targets, unfolds, matched) => arrange((unfolds ? Outline.expanded : Outline.collapsed)(ui.outline, epics, targets, matched)),
+    toggleUnfinished: () => arrange(Outline.limited(ui.outline, !ui.outline.unfinishedOnly)),
+    zoom(unit) {
+      ui.scale = Scale.chosen(ui.scale, unit);
+      paint();
+    },
+    today,
+    search: (text) => narrowed(Narrowing.typed(ui.narrowing, text)),
+    narrow: (field, value, epics) => narrowed(Narrowing.selected(ui.narrowing, field, value, epics)),
+    clearNarrowing() {
+      narrowed(Narrowing.cleared());
+      focus("narrow-text");
+    },
+    toggleFilters() {
+      ui.filtersOpen = !ui.filtersOpen;
+      paint();
+    },
     filter(change) {
       close();
       show({ ...ui.view, ...change });
@@ -418,6 +450,11 @@ export function planActions({ ui, show, paint, operate, content, latest }) {
       if (current) for (const name in edits) edits[name].seen = current[name];
       paint();
       focus("save:" + task.id);
+    },
+    toggleNoticeList() {
+      ui.noticeList = NoticeList.toggled(ui.noticeList);
+      paint();
+      focus("notice-list");
     },
     toggleNotices() {
       ui.allNotices = !ui.allNotices;
