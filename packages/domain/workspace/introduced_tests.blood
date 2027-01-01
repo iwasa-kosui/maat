@@ -1,0 +1,389 @@
+namespace maat.spec.introduced
+
+priv const DECISIONS: str = """
+requirement extend "会員は延長したい" {
+  from member
+}
+"""
+
+priv const ELEMENTS: str = """
+method rdra
+
+actor member "会員"
+
+information loan "貸出"
+"""
+
+priv const GROWN_ELEMENTS: str = """
+method rdra
+
+actor member "会員"
+
+information loan "貸出"
+
+information shelf "予約棚"
+"""
+
+priv const TASKS: str = """
+plan
+
+task count "延長の件数を数える" {
+  due 2027-01-10
+}
+"""
+
+priv const GROWN_TASKS: str = """
+plan
+
+task count "延長の件数を数える" {
+  due 2027-01-10
+}
+
+task ask "会員に聞き取る" {
+  due 2027-01-12
+}
+"""
+
+priv const TABLES: str = """
+figures
+
+table rule "延長の条件" {
+  result "延長"
+  condition held "予約がある" values "いいえ", "はい"
+  rule free {
+    when held "いいえ"
+    then "できる"
+    guess
+  }
+}
+"""
+
+priv const GROWN_TABLES: str = """
+figures
+
+table rule "延長の条件" {
+  result "延長"
+  condition held "予約がある" values "いいえ", "はい"
+  rule free {
+    when held "いいえ"
+    then "できる"
+    guess
+  }
+}
+
+table fee "督促の条件" {
+  result "督促"
+  condition late "返却が遅れている" values "いいえ", "はい"
+  rule keep {
+    when late "いいえ"
+    then "しない"
+    guess
+  }
+}
+"""
+
+priv fn read(elements: str, plan: str, figures: str) -> maat.workspace.Workspace fails { maat.workspace.SourceFault } {
+    let sources = maat.history.Sources.new(
+        maat.dsl.lexer.Source.from_str(DECISIONS),
+        maat.dsl.lexer.Source.from_str(elements),
+        maat.dsl.lexer.Source.from_str(plan),
+        maat.dsl.lexer.Source.from_str(figures),
+    )
+    let manuscript = maat.workspace.Manuscript.read(sources)?
+    manuscript.workspace().to_owned()
+}
+
+test "only what the change added is introduced" {
+    let today = maat.plan.Date.parse("2027-01-20")?
+    let before = read(ELEMENTS, TASKS, TABLES)?
+    let after = read(GROWN_ELEMENTS, GROWN_TASKS, GROWN_TABLES)?
+    let found = before.introduced(after, today)
+    let earlier = before.inconsistencies()
+    assert !earlier.is_empty()
+    assert !found.inconsistencies.is_empty()
+    assert found.inconsistencies.all({ i => !earlier.contains(i) })
+    assert found.inconsistencies.len() == after.inconsistencies().len() - earlier.len()
+    assert found.attentions == [.Overdue {
+        task: maat.plan.TaskId.parse("ask")?,
+        due: maat.plan.Date.parse("2027-01-12")?,
+    }]
+    assert found.findings.len() == 1
+    assert after.figures().findings().len() == 2
+}
+
+test "nothing is introduced by a workspace compared with itself" {
+    let today = maat.plan.Date.parse("2027-01-20")?
+    let grown = read(GROWN_ELEMENTS, GROWN_TASKS, GROWN_TABLES)?
+    let found = grown.introduced(grown, today)
+    assert found.inconsistencies.is_empty() && found.attentions.is_empty() && found.findings.is_empty()
+}
+
+priv const LIMITED: str = """
+requirement extend "会員は延長したい" {
+  from member
+}
+
+constraint limit-rule "延長は1回までにする" {
+  kind internal-rule
+  source "架空の規程" section "第2条"
+  level must
+  unverified
+}
+
+question once "延長の回数を決めるか" {
+  requirement extend
+  constraint limit-rule
+  option one "1回まで"
+}
+
+question desk "窓口の時間を決めるか" {
+  requirement extend
+  constraint limit-rule
+  option keep "今の時間を続ける"
+}
+"""
+
+priv const CONFLICTING: str = """
+figures
+
+table rule "延長の条件" {
+  result "延長"
+  condition held "予約がある" values "いいえ", "はい"
+  rule free {
+    when held "いいえ"
+    then "できる"
+    guess
+  }
+  rule deny {
+    when held "いいえ"
+    then "できない"
+    guess
+  }
+}
+"""
+
+priv const NARROWED: str = """
+figures
+
+table rule "延長の条件" {
+  result "延長"
+  condition late "返却が遅れている" values "はい", "いいえ"
+  condition held "予約がある" values "いいえ", "はい"
+  rule free {
+    when held "いいえ"
+    then "できる"
+    guess
+  }
+  rule deny {
+    when held "いいえ"
+    then "できない"
+    guess
+  }
+}
+"""
+
+priv fn limited() -> maat.workspace.Workspace fails { maat.workspace.SourceFault } {
+    let sources = maat.history.Sources.new(
+        maat.dsl.lexer.Source.from_str(LIMITED),
+        maat.dsl.lexer.Source.from_str(ELEMENTS),
+        maat.dsl.lexer.Source.from_str("plan\n"),
+        maat.dsl.lexer.Source.from_str("figures\n"),
+    )
+    let manuscript = maat.workspace.Manuscript.read(sources)?
+    manuscript.workspace().to_owned()
+}
+
+priv fn drafted(before: maat.workspace.Workspace, id: str, option: str) -> maat.workspace.Workspace fails {
+    maat.core.InvalidId,
+    maat.core.BlankText,
+    maat.workspace.ChangeSetRefusal,
+    maat.workspace.ApplyRefusal,
+} {
+    let words = maat.core.Prose.parse("理由")?
+    let proposal = maat.core.Proposal.new(maat.core.OptionId.parse(option)?, words.clone(), .Unheard, words.clone())
+    let operation: maat.workspace.Operation = .DraftDecision { question: maat.core.QuestionId.parse(id)?, proposal }
+    let change = maat.workspace.ChangeSet.new([operation], words.clone(), words)?
+    let (after, _) = before.apply(change, .Agent(.None), maat.core.Timestamp.from_millis(1))?
+    after
+}
+
+test "an attention already listed is introduced only for what newly joins it" {
+    let today = maat.plan.Date.parse("2027-01-20")?
+    let one = drafted(limited()?, "once", "one")?
+    let both = drafted(one, "desk", "keep")?
+    let joined: maat.plan.Attention = .ConstraintUnconfirmed {
+        constraint: maat.core.ConstraintId.parse("limit-rule")?,
+        questions: [maat.core.QuestionId.parse("desk")?],
+    }
+    assert one.introduced(both, today).attentions == [joined]
+    assert both.introduced(one, today).attentions.is_empty()
+}
+
+test "a deadline moved while it stays overdue is not introduced again" {
+    let today = maat.plan.Date.parse("2027-01-20")?
+    let before = read(ELEMENTS, TASKS, "figures\n")?
+    let after = read(ELEMENTS, TASKS.replace("2027-01-10", "2027-01-11"), "figures\n")?
+    assert before.introduced(after, today).attentions.is_empty()
+}
+
+test "a contradiction of the same two rules is not introduced again when its combination changes" {
+    let today = maat.plan.Date.parse("2027-01-20")?
+    let before = read(ELEMENTS, "plan\n", CONFLICTING)?
+    let after = read(ELEMENTS, "plan\n", NARROWED)?
+    assert before.figures().findings().any({ f => f is .Contradiction { .. } })
+    assert after.figures().findings().any({ f => f is .Contradiction { .. } })
+    assert !before.introduced(after, today).findings.any({ f => f is .Contradiction { .. } })
+}
+
+priv const LINKING: str = """
+requirement extend "会員は延長したい" {
+  from member
+}
+
+question link "会計への連携の方法を決めるか" {
+  requirement extend
+  option csv "CSVで渡す"
+  option api "APIで渡す"
+  option manual "手作業で渡す"
+}
+"""
+
+priv const FAULTY: str = """
+figures
+
+journey visit "来館の流れ" {
+  persona "会員" "本を借りる"
+}
+
+dfd hand-over "会計への連携" {
+  external accountant "経理"
+  process journal "仕訳を作成"
+  flow f1 journal accountant "仕訳"
+}
+
+er lending "貸出のデータ" {
+  entity loan "貸出" {
+    attribute "貸出番号"
+  }
+}
+
+sequence extension "延長の処理" {
+  participant member "会員"
+  participant site "予約サイト"
+  message done site member "延長の完了" reply
+}
+
+scenario counter "窓口の時間" {
+  compare link
+  input days "確認までの日数" unit "日" range 1 20 step 1 default 30 guess
+  metric held "保管する紙"
+  plan csv {
+    text held "できる"
+  }
+}
+"""
+
+priv const VARIED: str = """
+figures
+
+dfd hand-over "会計への連携" {
+  compare link
+  external accountant "経理"
+  process journal "仕訳を作成"
+  store claims "経費申請"
+  flow f1 claims journal "申請"
+  flow f2 journal accountant "仕訳"
+  variant csv {
+    process audit "監査"
+  }
+  variant api {
+    process audit "監査"
+  }
+}
+"""
+
+priv fn linked(figures: str) -> maat.workspace.Workspace fails { maat.workspace.SourceFault } {
+    let sources = maat.history.Sources.new(
+        maat.dsl.lexer.Source.from_str(LINKING),
+        maat.dsl.lexer.Source.from_str(ELEMENTS),
+        maat.dsl.lexer.Source.from_str("plan\n"),
+        maat.dsl.lexer.Source.from_str(figures),
+    )
+    let manuscript = maat.workspace.Manuscript.read(sources)?
+    manuscript.workspace().to_owned()
+}
+
+priv fn affected(found: Vec<maat.workspace.Inconsistency>) -> Vec<Vec<maat.core.OptionId>> {
+    let listed: Vec<Vec<maat.core.OptionId>> = []
+    for item in found {
+        let .Dataflow(fault) = item else { continue }
+        listed.push(fault.options.clone())
+    }
+    listed
+}
+
+test "retitling a figure and renaming its parts introduces no inconsistency" {
+    let today = maat.plan.Date.parse("2027-01-20")?
+    let before = linked(FAULTY)?
+    let retitled = FAULTY
+        .replace("来館の流れ", "来館の順序")
+        .replace("会計への連携", "会計との連携")
+        .replace("貸出のデータ", "貸出の情報")
+        .replace("\"貸出\" {", "\"貸出記録\" {")
+        .replace("延長の処理", "延長の手順")
+        .replace("窓口の時間", "窓口の開館")
+    let after = linked(retitled)?
+    assert before.inconsistencies().any({ i => i is .Figure(_) })
+    assert before.inconsistencies().any({ i => i is .Numbers(_) })
+    assert before.inconsistencies().any({ i => i is .Dataflow(_) })
+    assert before.inconsistencies().any({ i => i is .DataModel(_) })
+    assert before.inconsistencies().any({ i => i is .Interaction(_) })
+    assert before.inconsistencies() != after.inconsistencies()
+    assert before.introduced(after, today).inconsistencies.is_empty()
+}
+
+test "an inconsistency is introduced only for the options it newly affects" {
+    let today = maat.plan.Date.parse("2027-01-20")?
+    let both = linked(VARIED)?
+    let one = linked(VARIED.replace("variant api {\n    process audit \"監査\"", "variant api {\n    external auditor \"監査役\""))?
+    assert affected(both.inconsistencies()).len() == 2
+    assert both.introduced(one, today).inconsistencies.is_empty()
+    let api: maat.core.OptionId = maat.core.OptionId.parse("api")?
+    assert affected(one.introduced(both, today).inconsistencies) == [[api.clone()], [api]]
+}
+
+test "a part named differently by each option is not introduced again" {
+    let today = maat.plan.Date.parse("2027-01-20")?
+    let both = linked(VARIED)?
+    let split = linked(VARIED.replace("variant api {\n    process audit \"監査\"", "variant api {\n    process audit \"監査の確認\""))?
+    assert affected(split.inconsistencies()).len() == 4
+    assert both.introduced(split, today).inconsistencies.is_empty()
+    assert split.introduced(both, today).inconsistencies.is_empty()
+}
+
+priv const CROSSED: str = """
+figures
+
+sequence extension "延長の処理" {
+  participant member "会員"
+  participant site "予約サイト"
+  message ask member site "延長を申請" sync
+  message check site member "予約の確認" async
+  message tell site member "結果の通知" async
+  frame early opt "予約がない場合" ask, check
+  frame late opt "期限内の場合" check, tell
+}
+"""
+
+test "two overlapping frames are not introduced again when their order changes" {
+    let today = maat.plan.Date.parse("2027-01-20")?
+    let before = linked(CROSSED)?
+    let reordered = CROSSED.replace(
+        "  frame early opt \"予約がない場合\" ask, check\n  frame late opt \"期限内の場合\" check, tell\n",
+        "  frame late opt \"期限内の場合\" check, tell\n  frame early opt \"予約がない場合\" ask, check\n",
+    )
+    let after = linked(reordered)?
+    assert before.inconsistencies().any({ i => i is .Interaction(_) })
+    assert before.inconsistencies() != after.inconsistencies()
+    assert before.introduced(after, today).inconsistencies.is_empty()
+}

@@ -1,53 +1,5 @@
 namespace maat.app
 
-pub fn describe_model(
-    model: maat.history.Sources,
-    inconsistencies: Vec<maat.workspace.Inconsistency>,
-    attentions: Vec<maat.plan.Attention>,
-    today: maat.plan.Date,
-) -> str {
-    let out = "## 論点と決定の DSL\n"
-    out.push(model.decisions().as_str())
-    out.push("\n## RDRA の DSL\n")
-    out.push(model.rdra().as_str())
-    out.push("\n## 計画の DSL\n")
-    out.push(model.plan().as_str())
-    out.push("\n## 図の内容の DSL\n")
-    out.push(model.figures().as_str())
-    out.push("\n## 不整合\n")
-    if inconsistencies.is_empty() { out.push("なし\n") }
-    for found in inconsistencies {
-        out.push("- ")
-        out.push(inconsistency_text(found))
-        out.push("\n")
-    }
-    out.push("\n## 注意が必要なタスクと決定\n")
-    if attentions.is_empty() { out.push("なし\n") }
-    for found in attentions {
-        out.push("- ")
-        out.push(attention_text(found))
-        out.push("\n")
-    }
-    let order = ranking_lines(model)
-    if !order.is_empty() { out.push("\n## 未決の論点の順位\n") }
-    for found in order {
-        out.push("- ")
-        out.push(found)
-        out.push("\n")
-    }
-    // 長い検査の結果が先にあると、長さの上限で注意が読まれなくなる
-    out.push("\n## 図の内容の検査\n")
-    let checks = finding_lines(findings_in(model.figures()))
-    if checks.is_empty() { out.push("なし\n") }
-    for found in checks {
-        out.push("- ")
-        out.push(found)
-        out.push("\n")
-    }
-    out.push("\n## 今日の日付\n${today.as_str()}\n")
-    out
-}
-
 priv fn attention_text(found: maat.plan.Attention) -> str {
     match found {
         .BasisNeedsReview { task, question } =>
@@ -189,6 +141,10 @@ priv fn store_text(error: StoreError) -> str {
     }.clone()
 }
 
+priv fn reread_guidance(version: maat.history.Sequence) -> str {
+    "版: ${version.to_u64()}\n変更する項目を read_model で読み直してから、作り直してください。"
+}
+
 priv fn change_set_text(refusal: maat.workspace.ChangeSetRefusal) -> str {
     match refusal {
         .Empty => "操作が1件もありません",
@@ -209,6 +165,63 @@ priv fn refusal_text(refusal: maat.workspace.ApplyRefusal) -> str {
     let left = refusal.others.len() + 1 - shown
     if left > 0 { out.push("。ほかに $left 件の拒否があります") }
     out
+}
+
+priv fn blind_change_text(found: maat.workspace.BlindChange, closed: bool) -> str {
+    let unread: Vec<str> = []
+    let changed: Vec<str> = []
+    let rest: Vec<str> = []
+    let asked: Vec<str> = []
+    let waiting: Vec<str> = []
+    for target in found.targets {
+        let word = reference_word(target.record.reference)
+        match target.remedy {
+            .Read => asked.push(word.clone()),
+            .Wait => waiting.push(word.clone()),
+        }
+        if unread.len() + changed.len() >= SHOWN_REFUSALS {
+            rest.push(word)
+            continue
+        }
+        let named = record_text(target.record)
+        match target.blindness {
+            .Unread => unread.push(named),
+            .Changed => changed.push(named),
+        }
+    }
+    let out = "現在の内容を読んでいない項目があるため、変更セット全体を適用していません。"
+    if !unread.is_empty() { out.push("読んでいない項目: ${std.text.join(unread, "、")}。") }
+    if !changed.is_empty() { out.push("読んだ後に変更された項目: ${std.text.join(changed, "、")}。") }
+    if !rest.is_empty() { out.push("ほかに ${rest.len()} 件の項目があります。その識別子は ${std.text.join(rest, "、")} です。") }
+    if closed {
+        out.push("再試行の上限に達したため、ツールを呼ばずに応答を終えてください。")
+    } else if waiting.is_empty() {
+        out.push("read_model の ids に上の項目の識別子だけを指定して最後まで読み、内容を確認してから全ての操作を送り直してください。読み取りの上限に達していても、上の項目は読めます。")
+    } else {
+        if !asked.is_empty() {
+            out.push("read_model の ids に ${std.text.join(asked, "、")} だけを指定して最後まで読んでください。読み取りの上限に達していても読めます。")
+        }
+        out.push("${std.text.join(waiting, "、")} の内容は、この応答の読み取りの結果に含まれます。読み直さずに、結果を確認してから次の応答で全ての操作を送り直してください。")
+    }
+    out
+}
+
+priv fn record_text(record: maat.workspace.Record) -> str {
+    let (kind, id) = match record.reference {
+        .Requirement(id) => ("要求", id.as_str().to_owned()),
+        .Constraint(id) => ("制約", id.as_str().to_owned()),
+        .Question(id) => ("論点", id.as_str().to_owned()),
+        .Parked(id) => ("保留事項", id.as_str().to_owned()),
+        .Figure(id) => ("図", id.as_str().to_owned()),
+        .Theme(id) => ("テーマ", id.as_str().to_owned()),
+        .Epic(id) => ("エピック", id.as_str().to_owned()),
+        .Milestone(id) => ("マイルストーン", id.as_str().to_owned()),
+        .Sprint(id) => ("スプリント", id.as_str().to_owned()),
+        .Task(id) => ("タスク", id.as_str().to_owned()),
+        .Element(id) => ("要素", id.as_str().to_owned()),
+    }
+    if record.kind is .Element(element) { kind = "${kind_text(element)} の要素" }
+    "$kind $id「${abbreviated(title_word(record.title))}」"
 }
 
 priv fn problem_text(fault: maat.workspace.OperationFault, occupant: Option<maat.workspace.Occupant>) -> str {
@@ -517,53 +530,58 @@ pub fn phase_label(phase: maat.core.Phase) -> str {
     }.clone()
 }
 
-priv fn asked_text(asked: maat.workspace.Asked) -> str {
-    if asked.prompt.review() is .Some(review) { return review_text(asked.prompt, review) }
+priv fn asked_text(asked: maat.workspace.Asked, decisions: maat.core.DecisionModel) -> str {
+    if asked.prompt.review() is .Some(review) { return review_text(asked.prompt, review, decisions) }
     let out = "（このとき画面に示した論点。工程は${phase_label(asked.prompt.phase())}）\n${asked.prompt.question().as_str()}"
-    let labels: Vec<str> = [c.label.as_str().to_owned() for c in asked.prompt.choices()]
-    if !labels.is_empty() { out.push("\n選択肢: ${std.text.join(labels, "、")}") }
+    if asked.prompt.topic() is .Some(topic) { out.push("\n対象の論点: ${topic_words(topic, decisions)}") }
+    let choices = choice_words(asked.prompt.choices().to_owned())
+    if !choices.is_empty() { out.push("\n選択肢: $choices") }
     out
 }
 
-priv fn answering_note(question: str) -> str { "注記: 次の発言は論点「$question」への回答です。" }
-
-priv fn passing_note(question: str) -> str { "注記: 次の発言は、未回答の論点「$question」への回答ではありません。" }
-
-priv fn review_text(prompt: maat.workspace.Prompt, review: maat.workspace.Review) -> str {
-    let questions: Vec<str> = [q.as_str().to_owned() for q in review.drafts]
-    "（このとき画面に示した決定案の確認。工程は${phase_label(prompt.phase())}、次の工程は${phase_label(review.next)}）\n${prompt.question().as_str()}\n確認する論点: ${std.text.join(questions, "、")}"
-}
-
-priv fn ranking_lines(model: maat.history.Sources) -> Vec<str> {
-    let read = try maat.workspace.Manuscript.read(model)
-    let .Some(manuscript) = (move read).ok() else { return [] }
-    let ranking = manuscript.workspace().ranking()
-    [ranked_line(r) for r in ranking.entries()]
-}
-
-priv fn ranked_line(ranked: maat.workspace.Ranked) -> str {
-    let notes: Vec<str> = []
-    if ranked.status == .Drafted { notes.push("決定案。人の確定を待っています") }
-    if ranked.status == .NeedsReview { notes.push("要見直し") }
-    if !ranked.waiting_on.is_empty() {
-        let names = [q.as_str().to_owned() for q in ranked.waiting_on]
-        notes.push("前提待ち: ${std.text.join(names, "、")}")
+priv fn topic_words(topic: maat.core.QuestionId, decisions: maat.core.DecisionModel) -> str {
+    for entry in decisions.entries() {
+        let question = entry.question()
+        if question.id() == topic { return "${topic.as_str()}「${question.title().as_str()}」" }
     }
-    if !ranked.pins.is_empty() { notes.push("上位に固定") }
-    if !ranked.goals.is_empty() { notes.push("スプリントゴールに必要") }
-    if ranked.due is .Some(due) { notes.push("期限 ${due.date.as_str()}") }
-    if !ranked.holding.is_empty() { notes.push("止めているタスク ${ranked.holding.len()}件") }
-    if notes.is_empty() { return ranked.question.as_str().to_owned() }
-    "${ranked.question.as_str()}（${std.text.join(notes, "。")}）"
+    topic.as_str().to_owned()
 }
 
-priv fn findings_in(source: maat.dsl.lexer.Source) -> Vec<maat.figure.Finding> {
-    if source.as_str().trim().is_empty() { return [] }
-    let parsed = try maat.dsl.parser.parse_figures(source)
-    let .Some(tree) = (move parsed).ok() else { return [] }
-    let assembled = try maat.dsl.assembler.assemble_figures(tree)
-    let .Some(document) = (move assembled).ok() else { return [] }
-    document.model().findings()
+priv fn reviewed_words(review: maat.workspace.Review, decisions: maat.core.DecisionModel) -> str {
+    std.text.join([topic_words(q, decisions) for q in review.drafts], "、")
+}
+
+priv fn choice_words(choices: Vec<maat.workspace.Choice>) -> str {
+    let found: Vec<str> = []
+    for i in 0..choices.len() {
+        let words = "${i + 1}. ${choices[i].label.as_str()}"
+        if choices[i].draft is .Some(draft) { words.push("（${draft.option.as_str()}）") }
+        found.push(words)
+    }
+    std.text.join(found, "、")
+}
+
+priv fn answering_note(prompt: maat.workspace.Prompt, decisions: maat.core.DecisionModel) -> str {
+    let out = "注記: 次の発言は論点「${prompt.question().as_str()}」への回答です。"
+    if prompt.topic() is .Some(topic) { out.push("対象の論点: ${topic_words(topic, decisions)}。") }
+    let choices = choice_words(prompt.choices().to_owned())
+    if !choices.is_empty() { out.push("選択肢: $choices。") }
+    if prompt.review() is .Some(review) { out.push("確認する論点: ${reviewed_words(review, decisions)}。") }
+    out
+}
+
+priv fn passing_note(prompt: maat.workspace.Prompt, decisions: maat.core.DecisionModel) -> str {
+    let out = "注記: 次の発言は、未回答の論点「${prompt.question().as_str()}」への回答ではありません。"
+    if prompt.topic() is .Some(topic) { out.push("対象の論点: ${topic_words(topic, decisions)}。") }
+    out
+}
+
+priv fn review_text(
+    prompt: maat.workspace.Prompt,
+    review: maat.workspace.Review,
+    decisions: maat.core.DecisionModel,
+) -> str {
+    "（このとき画面に示した決定案の確認。工程は${phase_label(prompt.phase())}、次の工程は${phase_label(review.next)}）\n${prompt.question().as_str()}\n確認する論点: ${reviewed_words(review, decisions)}"
 }
 
 priv fn cell_words(cells: Vec<maat.figure.Cell>) -> str {
