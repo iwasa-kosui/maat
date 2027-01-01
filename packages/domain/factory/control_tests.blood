@@ -1,0 +1,129 @@
+namespace maat.spec.factory
+
+priv fn stopped(world: World, at: maat.core.Timestamp) -> World fails { maat.factory.Refusal, maat.plan.InvalidPlanId } {
+    World { ledger: world.ledger.clone().stop(task("extend-api")?, at)?, plan: world.plan.clone() }
+}
+
+priv fn resumed(world: World, at: maat.core.Timestamp) -> World fails {
+    maat.factory.Refusal,
+    maat.plan.InvalidPlanId,
+    maat.plan.PlanViolation,
+} {
+    let settled = world.ledger.clone().resume(world.plan.clone(), task("extend-api")?, at)?
+    World { ledger: settled.ledger.clone(), plan: settled.plan.clone() }
+}
+
+test "running, waiting, reviewing and rerun waiting runs can be stopped" {
+    let rerunning = returned(reviewing()?, "extend-api", "review-1", minutes(3))?
+    for world in [running()?, waiting()?, reviewing()?, rerunning] {
+        let halted = stopped(world, minutes(4))?
+        assert latest(halted, "extend-api")? is .Stopped(_)
+        assert status(halted, "extend-api")? == .InProgress
+        assert (try halted.ledger.clone().stop(task("extend-api")?, minutes(5))).err() == .Some(.NotStoppable)
+    }
+    let escalated = judged(reviewing()?, "extend-api", "review-1", .Missing, .Decided, minutes(3))?
+    assert (try escalated.ledger.clone().stop(task("extend-api")?, minutes(4))).err() == .Some(.NotStoppable)
+}
+
+test "stopping all runs leaves no slot occupied and ends every occupancy" {
+    let world = claimed(submitted(running()?, "extend-api", "exec-1", minutes(1))?, "notify", "exec-2", "second", minutes(2))?
+    let halted = World { ledger: world.ledger.clone().stop_all(minutes(3)), plan: world.plan.clone() }
+    assert latest(halted, "extend-api")? is .Stopped(_)
+    assert latest(halted, "notify")? is .Stopped(_)
+    assert latest(halted, "notify")?.history()[0].outcome() == .Stopped
+    let late = try halted.ledger.clone().submit(task("notify")?, occupancy("exec-2")?, submission()?, minutes(4))
+    assert late.err() == .Some(.NotRunning)
+    assert halted.ledger.next_assignment(halted.plan.clone(), decisions()?, settings()?, today()?) == .Some(.Start(task("shelf")?))
+}
+
+test "resuming closes the run, puts the task back and clears the attempts" {
+    let sent = returned(reviewing()?, "extend-api", "review-1", minutes(3))?
+    let open = resumed(stopped(sent, minutes(4))?, minutes(5))?
+    assert latest(open, "extend-api")? is .Ended(_)
+    assert status(open, "extend-api")? == .NotStarted
+    assert attempts(open, "extend-api")? == 0
+    assert latest(claimed(open, "extend-api", "exec-2", "second", minutes(6))?, "extend-api")? is .Running(_)
+}
+
+test "resuming an accepted run returns it to review with the task still in progress" {
+    let passed = accepted()?
+    let failed = World {
+        ledger: passed.ledger.clone().fail_merge(task("extend-api")?, occupancy("review-1")?, prose("競合しています")?, minutes(4))?,
+        plan: passed.plan.clone(),
+    }
+    for halted in [failed, stopped(accepted()?, minutes(4))?] {
+        let again = resumed(halted, minutes(5))?
+        let .AwaitingReview(state) = latest(again, "extend-api")? else { assert false; continue }
+        assert state.candidate().acceptance().is_some()
+        assert status(again, "extend-api")? == .InProgress
+        assert attempts(again, "extend-api")? == 0
+    }
+}
+
+test "only a run waiting for a person or stopped can be resumed" {
+    let world = running()?
+    let refused = try {
+        let _ = world.ledger.clone().resume(world.plan.clone(), task("extend-api")?, minutes(1))?
+        false
+    } catch { maat.factory.Refusal.NotResumable => true, _ => ? }
+    assert refused
+}
+
+test "a person can complete or cancel an unfinished run" {
+    let escalated = judged(reviewing()?, "extend-api", "review-1", .Missing, .Decided, minutes(3))?
+    for world in [running()?, escalated] {
+        let finished = world.ledger.clone().complete_by_user(world.plan.clone(), task("extend-api")?, today()?, minutes(4))?
+        let done = World { ledger: finished.ledger.clone(), plan: finished.plan.clone() }
+        assert latest(done, "extend-api")? is .Done(_)
+        assert status(done, "extend-api")? == .Done
+        let dropped = world.ledger.clone().cancel_by_user(world.plan.clone(), task("extend-api")?, prose("窓口で対応します")?, minutes(4))?
+        let cancelled = World { ledger: dropped.ledger.clone(), plan: dropped.plan.clone() }
+        assert latest(cancelled, "extend-api")? is .Ended(_)
+        assert status(cancelled, "extend-api")? == .Cancelled
+    }
+    let untouched = fresh()?
+    let nothing = try {
+        let _ = untouched.ledger.clone().complete_by_user(untouched.plan.clone(), task("notify")?, today()?, minutes(0))?
+        false
+    } catch { maat.factory.Refusal.NoOpenRun => true, _ => ? }
+    assert nothing
+}
+
+test "while a run is unfinished only a person's completion or cancellation changes the task" {
+    let world = running()?
+    let done: maat.plan.Progress = .Done(today()?)
+    for (to, editor) in [(done.clone(), maat.factory.Editor.Agent), (.NotStarted, .User), (.NotStarted, .Agent)] {
+        let refused = try {
+            let _ = world.ledger.clone().revise_task(world.plan.clone(), task("extend-api")?, to.clone(), editor, minutes(1))?
+            false
+        } catch { maat.factory.Refusal.RunOpen => true, _ => ? }
+        assert refused
+    }
+    let finished = world.ledger.clone().revise_task(world.plan.clone(), task("extend-api")?, done, .User, minutes(1))?
+    assert finished.ledger.latest(task("extend-api")?) is .Some(.Done(_))
+    let other = world.ledger.clone().revise_task(world.plan.clone(), task("notify")?, .InProgress, .Agent, minutes(1))?
+    assert other.ledger.task_runs(task("notify")?).is_none()
+}
+
+test "resuming a run that waits for a person without an acceptance starts the task over" {
+    let escalated = judged(reviewing()?, "extend-api", "review-1", .Missing, .Decided, minutes(3))?
+    let open = resumed(escalated, minutes(4))?
+    assert latest(open, "extend-api")? is .Ended(_)
+    assert status(open, "extend-api")? == .NotStarted
+}
+
+test "a finished run cannot be cancelled" {
+    let world = fresh()?
+    let nothing = try {
+        let _ = world.ledger.clone().cancel_by_user(world.plan.clone(), task("notify")?, prose("不要")?, minutes(0))?
+        false
+    } catch { maat.factory.Refusal.NoOpenRun => true, _ => ? }
+    assert nothing
+    let passed = accepted()?
+    let settled = passed.ledger.clone().complete(passed.plan.clone(), task("extend-api")?, occupancy("review-1")?, today()?, minutes(4))?
+    let finished = try {
+        let _ = settled.ledger.clone().cancel_by_user(settled.plan.clone(), task("extend-api")?, prose("不要")?, minutes(5))?
+        false
+    } catch { maat.factory.Refusal.NoOpenRun => true, _ => ? }
+    assert finished
+}

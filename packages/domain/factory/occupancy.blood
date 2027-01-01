@@ -1,0 +1,103 @@
+namespace maat.factory
+
+priv const LEASE_MILLIS: u64 = 600000
+priv const LIMIT_MILLIS: u64 = 3600000
+
+@derive(Copy, std.Eq, std.Show)
+pub enum Role {
+    Executor,
+    Reviewer,
+}
+
+@derive(Copy, std.Eq, std.Show)
+pub enum Environment {
+    Local,
+    Cloudflare,
+}
+
+@derive(std.Eq, std.Show)
+pub struct Claimant {
+    pub occupancy: OccupancyId
+    pub session: SessionId
+    pub environment: Environment
+}
+
+@derive(std.Eq, std.Show)
+pub struct Occupancy {
+    priv id: OccupancyId
+    priv role: Role
+    priv session: SessionId
+    priv environment: Environment
+    priv acquired_at: maat.core.Timestamp
+    priv expires_at: maat.core.Timestamp
+}
+
+@derive(Copy, std.Eq, std.Show)
+pub enum Lease {
+    Held,
+    Expired,
+    TimedOut,
+}
+
+pub fn Occupancy.claim(move claimant: Claimant, role: Role, at: maat.core.Timestamp) -> Occupancy {
+    Occupancy {
+        id: claimant.occupancy.clone(),
+        role,
+        session: claimant.session.clone(),
+        environment: claimant.environment,
+        acquired_at: at,
+        expires_at: later(at, LEASE_MILLIS),
+    }
+}
+
+pub fn Occupancy.id(occupancy: Occupancy) -> view OccupancyId { occupancy.id }
+
+pub fn Occupancy.role(occupancy: Occupancy) -> Role { occupancy.role }
+
+pub fn Occupancy.session(occupancy: Occupancy) -> view SessionId { occupancy.session }
+
+pub fn Occupancy.environment(occupancy: Occupancy) -> Environment { occupancy.environment }
+
+pub fn Occupancy.acquired_at(occupancy: Occupancy) -> maat.core.Timestamp { occupancy.acquired_at }
+
+pub fn Occupancy.expires_at(occupancy: Occupancy) -> maat.core.Timestamp { occupancy.expires_at }
+
+pub fn Occupancy.lease(occupancy: Occupancy, at: maat.core.Timestamp) -> Lease {
+    if at.to_millis() < occupancy.expires_at.to_millis() { return .Held }
+    if occupancy.expires_at == later(occupancy.acquired_at, LIMIT_MILLIS) { .TimedOut } else { .Expired }
+}
+
+pub fn Occupancy.authorize(occupancy: Occupancy, id: OccupancyId, at: maat.core.Timestamp) fails { Refusal } {
+    require_holder(occupancy, id)?
+    match occupancy.lease(at) {
+        .Held => {},
+        .Expired => fail Refusal.OccupancyExpired,
+        .TimedOut => fail Refusal.TimeLimitReached,
+    }
+}
+
+pub fn Occupancy.require_timed_out(occupancy: Occupancy, id: OccupancyId, at: maat.core.Timestamp) fails { Refusal } {
+    require_holder(occupancy, id)?
+    match occupancy.lease(at) {
+        .Held => fail Refusal.TimeLimitNotReached,
+        .Expired => fail Refusal.OccupancyExpired,
+        .TimedOut => {},
+    }
+}
+
+pub fn Occupancy.extend(move occupancy: Occupancy, id: OccupancyId, at: maat.core.Timestamp) -> Occupancy fails { Refusal } {
+    occupancy.authorize(id, at)?
+    let next = later(at, LEASE_MILLIS)
+    let cap = later(occupancy.acquired_at, LIMIT_MILLIS)
+    let extended = occupancy.clone()
+    extended.expires_at = if next.to_millis() > cap.to_millis() { cap } else { next }
+    extended
+}
+
+priv fn require_holder(occupancy: Occupancy, id: OccupancyId) fails { Refusal } {
+    if occupancy.id != id { fail Refusal.OccupancyMismatch }
+}
+
+priv fn later(at: maat.core.Timestamp, millis: u64) -> maat.core.Timestamp {
+    maat.core.Timestamp.from_millis(at.to_millis() + millis)
+}

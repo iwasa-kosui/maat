@@ -1,0 +1,156 @@
+namespace maat.factory
+
+pub fn Ledger.extend(
+    move ledger: Ledger,
+    task: maat.plan.TaskId,
+    id: OccupancyId,
+    at: maat.core.Timestamp,
+) -> Ledger fails { Refusal } {
+    let .Some(run) = ledger.latest(task) else { fail Refusal.NotOccupied }
+    let next: Run = match run {
+        .Running(state) => .Running(state.clone().extend(id, at)?),
+        .Reviewing(state) => .Reviewing(state.clone().extend(id, at)?),
+        .AwaitingReview(_) | .AwaitingRerun(_) | .HumanWaiting(_) | .Stopped(_) | .Done(_) | .Ended(_) => fail Refusal.NotOccupied,
+    }
+    with_run(move ledger, task, move next)
+}
+
+pub fn Ledger.record_branch(
+    move ledger: Ledger,
+    task: maat.plan.TaskId,
+    id: OccupancyId,
+    move branch: BranchName,
+    at: maat.core.Timestamp,
+) -> Ledger fails { Refusal } {
+    let state = running_of(ledger, task)?
+    state.occupancy().authorize(id, at)?
+    with_branch(move ledger, task, move branch)
+}
+
+pub fn Ledger.record_pull_request(
+    move ledger: Ledger,
+    task: maat.plan.TaskId,
+    id: OccupancyId,
+    move pull_request: PullRequestUrl,
+    at: maat.core.Timestamp,
+) -> Ledger fails { Refusal } {
+    let state = running_of(ledger, task)?
+    state.occupancy().authorize(id, at)?
+    with_pull_request(move ledger, task, move pull_request)
+}
+
+pub fn Ledger.submit(
+    move ledger: Ledger,
+    task: maat.plan.TaskId,
+    id: OccupancyId,
+    move submission: Submission,
+    at: maat.core.Timestamp,
+) -> Ledger fails { Refusal } {
+    let pull_request = submission.pull_request.clone()
+    let waiting = running_of(ledger, task)?.submit(id, move submission, at)?
+    let next = with_run(move ledger, task, .AwaitingReview(waiting))
+    with_pull_request(move next, task, move pull_request)
+}
+
+pub fn Ledger.send_back(
+    move ledger: Ledger,
+    task: maat.plan.TaskId,
+    id: OccupancyId,
+    move reason: maat.core.Prose,
+    at: maat.core.Timestamp,
+) -> Ledger fails { Refusal } {
+    let state = reviewing_of(ledger, task)?
+    let .Some(found) = ledger.task_runs(task) else { fail Refusal.NotReviewing }
+    let next: Run = match state.send_back(id, move reason, found.attempts(), at)? {
+        .AwaitingRerun(waiting) => .AwaitingRerun(waiting.clone()),
+        .HumanWaiting(waiting) => .HumanWaiting(waiting.clone()),
+    }
+    let sent = with_run(move ledger, task, move next)
+    with_counted_attempt(move sent, task)
+}
+
+pub fn Ledger.accept(
+    move ledger: Ledger,
+    task: maat.plan.TaskId,
+    id: OccupancyId,
+    move head: CommitSha,
+    checks: Checks,
+    basis: Basis,
+    at: maat.core.Timestamp,
+) -> Ledger fails { Refusal } {
+    let next: Run = match reviewing_of(ledger, task)?.accept(id, move head, checks, basis, at)? {
+        .Reviewing(state) => .Reviewing(state.clone()),
+        .HumanWaiting(state) => .HumanWaiting(state.clone()),
+    }
+    with_run(move ledger, task, move next)
+}
+
+pub fn Ledger.complete(
+    move ledger: Ledger,
+    move plan: maat.plan.Plan,
+    task: maat.plan.TaskId,
+    id: OccupancyId,
+    move on: maat.plan.Date,
+    at: maat.core.Timestamp,
+) -> Settled fails { Refusal, maat.plan.PlanViolation } {
+    let done = reviewing_of(ledger, task)?.complete(id, on.clone(), at)?
+    Settled { ledger: with_closing_run(move ledger, task, .Done(done)), plan: put_done(move plan, task, move on)? }
+}
+
+pub fn Ledger.fail_merge(
+    move ledger: Ledger,
+    task: maat.plan.TaskId,
+    id: OccupancyId,
+    move reason: maat.core.Prose,
+    at: maat.core.Timestamp,
+) -> Ledger fails { Refusal } {
+    let waiting = reviewing_of(ledger, task)?.fail_merge(id, move reason, at)?
+    with_run(move ledger, task, .HumanWaiting(waiting))
+}
+
+pub fn Ledger.report_failure(
+    move ledger: Ledger,
+    move plan: maat.plan.Plan,
+    task: maat.plan.TaskId,
+    id: OccupancyId,
+    move reason: maat.core.Prose,
+    at: maat.core.Timestamp,
+) -> Settled fails { Refusal, maat.plan.PlanViolation } {
+    let .Some(found) = ledger.task_runs(task) else { fail Refusal.NotOccupied }
+    let .Some(run) = latest_of(found) else { fail Refusal.NotOccupied }
+    let next: Run = match run {
+        .Running(state) => state.clone().report_failure(id, move reason, found.attempts(), at)?.run(),
+        .Reviewing(state) => state.clone().report_failure(id, move reason, found.attempts(), at)?.run(),
+        .AwaitingReview(_) | .AwaitingRerun(_) | .HumanWaiting(_) | .Stopped(_) | .Done(_) | .Ended(_) => fail Refusal.NotOccupied,
+    }
+    let released: maat.plan.Plan = if next is .Ended(_) { put_back(move plan, task)? } else { plan }
+    let failed = with_run(move ledger, task, move next)
+    Settled { ledger: with_counted_attempt(move failed, task), plan: released }
+}
+
+pub fn Ledger.time_out(
+    move ledger: Ledger,
+    task: maat.plan.TaskId,
+    id: OccupancyId,
+    at: maat.core.Timestamp,
+) -> Ledger fails { Refusal } {
+    let .Some(run) = ledger.latest(task) else { fail Refusal.NotOccupied }
+    let waiting: HumanWaiting = match run {
+        .Running(state) => state.clone().time_out(id, at)?,
+        .Reviewing(state) => state.clone().time_out(id, at)?,
+        .AwaitingReview(_) | .AwaitingRerun(_) | .HumanWaiting(_) | .Stopped(_) | .Done(_) | .Ended(_) => fail Refusal.NotOccupied,
+    }
+    with_run(move ledger, task, .HumanWaiting(waiting))
+}
+
+priv fn running_of(ledger: Ledger, task: maat.plan.TaskId) -> Running fails { Refusal } {
+    let .Some(run) = ledger.latest(task) else { fail Refusal.NotRunning }
+    let .Running(state) = run else { fail Refusal.NotRunning }
+    state.clone()
+}
+
+priv fn reviewing_of(ledger: Ledger, task: maat.plan.TaskId) -> Reviewing fails { Refusal } {
+    let .Some(run) = ledger.latest(task) else { fail Refusal.NotReviewing }
+    let .Reviewing(state) = run else { fail Refusal.NotReviewing }
+    state.clone()
+}

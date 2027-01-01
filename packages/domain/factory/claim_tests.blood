@@ -1,0 +1,143 @@
+namespace maat.spec.factory
+
+test "claiming a new task starts its run and puts the task in progress" {
+    let world = running()?
+    assert status(world, "extend-api")? == .InProgress
+    let .Running(state) = latest(world, "extend-api")? else { assert false; return }
+    assert state.occupancy().role() == .Executor
+    assert state.occupancy().expires_at() == minutes(10)
+}
+
+test "a claim hands over the repository and no branch for a task never worked on" {
+    let world = fresh()?
+    let started = world.ledger.clone().claim_new(
+        world.plan.clone(),
+        decisions()?,
+        settings()?,
+        task("extend-api")?,
+        run_id("run-1")?,
+        claimant("exec-1", "executor")?,
+        today()?,
+        minutes(0),
+    )?
+    assert started.handover.repository == repository("https://github.com/example/library")?
+    assert started.handover.branch.is_none()
+    assert started.handover.pull_request.is_none()
+}
+
+test "a task with an unfinished run cannot be claimed again" {
+    let world = running()?
+    let refused = try {
+        let _ = claimed(world, "extend-api", "exec-2", "other", minutes(1))?
+        false
+    } catch { maat.factory.Refusal.RunOpen => true, _ => ? }
+    assert refused
+}
+
+test "a task that is not ready, not due to start or without a repository cannot be claimed" {
+    let world = fresh()?
+    let undecided = maat.spec.model(maat.spec.undecided())?
+    let unready = try {
+        let _ = world.ledger.clone().claim_new(
+            world.plan.clone(), undecided, settings()?, task("extend-api")?, run_id("run-1")?, claimant("exec-1", "executor")?, today()?, minutes(0),
+        )?
+        false
+    } catch { maat.factory.Refusal.NotReady => true, _ => ? }
+    assert unready
+    let later = plan_of("plan\ntask notify \"延長の結果を会員に案内する\" { start 2027-01-02 }\n")?
+    let early = try {
+        let _ = world.ledger.clone().claim_new(
+            later.clone(), decisions()?, settings()?, task("notify")?, run_id("run-1")?, claimant("exec-1", "executor")?, today()?, minutes(0),
+        )?
+        false
+    } catch { maat.factory.Refusal.BeforeStartDate => true, _ => ? }
+    assert early
+    let started = world.ledger.clone().claim_new(
+        later.clone(), decisions()?, settings()?, task("notify")?, run_id("run-1")?, claimant("exec-1", "executor")?, date("2027-01-02")?, minutes(0),
+    )?
+    assert started.ledger.latest(task("notify")?) is .Some(.Running(_))
+    let unlinked = try {
+        let _ = world.ledger.clone().claim_new(
+            world.plan.clone(), decisions()?, maat.factory.Settings.standard(), task("notify")?, run_id("run-1")?, claimant("exec-1", "executor")?, today()?, minutes(0),
+        )?
+        false
+    } catch { maat.factory.Refusal.NoRepository => true, _ => ? }
+    assert unlinked
+}
+
+test "executors and reviewers together are held to the parallel limit" {
+    let world = claimed(claimed(running()?, "notify", "exec-2", "second", minutes(0))?, "shelf", "exec-3", "third", minutes(0))?
+    let full = try {
+        let _ = world.ledger.clone().claim_new(
+            world.plan.clone(), decisions()?, settings()?, task("catalog")?, run_id("run-4")?, claimant("exec-4", "fourth")?, today()?, minutes(1),
+        )?
+        false
+    } catch { maat.factory.Refusal.ParallelLimitReached => true, _ => ? }
+    assert full
+    assert world.ledger.next_assignment(world.plan.clone(), decisions()?, settings()?, today()?) == .None
+    let one = submitted(running()?, "extend-api", "exec-1", minutes(1))?
+    let busy = claimed(one, "notify", "exec-2", "second", minutes(2))?
+    let review = try busy.ledger.clone().claim_review(
+        busy.plan.clone(), limited(1)?, task("extend-api")?, claimant("review-1", "reviewer")?, minutes(3),
+    )
+    assert review.err() == .Some(.ParallelLimitReached)
+    let sent = returned(reviewed(busy, "extend-api", "review-1", "reviewer", minutes(3))?, "extend-api", "review-1", minutes(4))?
+    let again = try sent.ledger.clone().claim_rerun(
+        sent.plan.clone(), limited(1)?, task("extend-api")?, claimant("exec-5", "fifth")?, minutes(5),
+    )
+    assert again.err() == .Some(.ParallelLimitReached)
+}
+
+test "a free slot goes to a waiting review, then a rerun, then the most urgent new task" {
+    let first = submitted(running()?, "extend-api", "exec-1", minutes(1))?
+    let second = submitted(claimed(first, "notify", "exec-2", "second", minutes(2))?, "notify", "exec-2", minutes(3))?
+    let sent = returned(reviewed(second, "notify", "review-2", "reviewer-2", minutes(4))?, "notify", "review-2", minutes(5))?
+    let model = decisions()?
+    let links = settings()?
+    assert sent.ledger.next_assignment(sent.plan.clone(), model.clone(), links.clone(), today()?) == .Some(.Review(task("extend-api")?))
+    let checking = reviewed(sent, "extend-api", "review-1", "reviewer", minutes(6))?
+    assert checking.ledger.next_assignment(checking.plan.clone(), model.clone(), links.clone(), today()?) == .Some(.Rerun(task("notify")?))
+    let retried = rerun(checking, "notify", "exec-3", "third", minutes(7))?
+    assert retried.ledger.next_assignment(retried.plan.clone(), model.clone(), links.clone(), today()?) == .Some(.Start(task("shelf")?))
+    let full = claimed(retried, "shelf", "exec-4", "fourth", minutes(8))?
+    assert full.ledger.next_assignment(full.plan.clone(), model.clone(), links.clone(), today()?) == .None
+}
+
+test "a task without a repository is passed over when choosing the next assignment" {
+    let world = fresh()?
+    let only = maat.factory.Settings.standard().link_task(maat.factory.TaskRepository {
+        task: task("shelf")?,
+        repository: repository("https://github.com/example/library-site")?,
+    })
+    assert world.ledger.next_assignment(world.plan.clone(), decisions()?, only, today()?) == .Some(.Start(task("shelf")?))
+}
+
+test "a rerun is claimed without judging readiness again and hands over the reason" {
+    let world = returned(reviewing()?, "extend-api", "review-1", minutes(3))?
+    let unready = maat.spec.stale(decisions()?)?
+    assert world.ledger.next_assignment(world.plan.clone(), unready, settings()?, today()?) == .Some(.Rerun(task("extend-api")?))
+    let assigned = world.ledger.clone().claim_rerun(
+        world.plan.clone(), settings()?, task("extend-api")?, claimant("exec-2", "second")?, minutes(4),
+    )?
+    assert assigned.handover.feedback.returned == .Some(prose("予約がある本の扱いが違います")?)
+    assert assigned.handover.feedback.failed.is_none()
+    assert assigned.handover.pull_request == .Some(pull_request("https://github.com/example/library/pull/1")?)
+}
+
+test "the next executor takes over the branch and pull request of the task" {
+    let working = running()?.ledger.clone()
+    let branched = working.record_branch(task("extend-api")?, occupancy("exec-1")?, branch("feat/extend-loan")?, minutes(1))?
+    let opened = branched.record_pull_request(
+        task("extend-api")?, occupancy("exec-1")?, pull_request("https://github.com/example/library/pull/2")?, minutes(2),
+    )?
+    let lost = reclaimed(World { ledger: opened, plan: running()?.plan.clone() }, minutes(20))?
+    let started = lost.ledger.clone().claim_new(
+        lost.plan.clone(), decisions()?, settings()?, task("extend-api")?, run_id("run-2")?, claimant("exec-2", "second")?, today()?, minutes(21),
+    )?
+    assert started.handover.branch == .Some(branch("feat/extend-loan")?)
+    assert started.handover.pull_request == .Some(pull_request("https://github.com/example/library/pull/2")?)
+    let renewed = started.ledger.clone().record_branch(task("extend-api")?, occupancy("exec-2")?, branch("feat/extend-loan-2")?, minutes(22))?
+    let .Some(found) = renewed.task_runs(task("extend-api")?) else { assert false; return }
+    assert found.pull_request().is_none()
+    assert found.runs().len() == 2
+}

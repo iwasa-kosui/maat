@@ -1,0 +1,170 @@
+namespace maat.spec.factory
+
+priv fn broken(world: World, id: str, reason: str, at: maat.core.Timestamp) -> World fails {
+    maat.core.BlankText,
+    maat.factory.InvalidValue,
+    maat.factory.Refusal,
+    maat.plan.InvalidPlanId,
+    maat.plan.PlanViolation,
+} {
+    let settled = world.ledger.clone().report_failure(world.plan.clone(), task("extend-api")?, occupancy(id)?, prose(reason)?, at)?
+    World { ledger: settled.ledger.clone(), plan: settled.plan.clone() }
+}
+
+priv fn retrying() -> World fails {
+    maat.core.BlankText,
+    maat.dsl.lexer.SyntaxError,
+    maat.dsl.assembler.PlanRejection,
+    maat.dsl.assembler.Rejection,
+    maat.factory.InvalidValue,
+    maat.factory.Refusal,
+    maat.plan.InvalidDate,
+    maat.plan.InvalidPlanId,
+    maat.plan.PlanViolation,
+} {
+    rerun(returned(reviewing()?, "extend-api", "review-1", minutes(3))?, "extend-api", "exec-2", "second", minutes(4))?
+}
+
+priv fn handed(world: World, id: str, session: str, at: maat.core.Timestamp) -> maat.factory.Reasons fails {
+    maat.dsl.lexer.SyntaxError,
+    maat.dsl.assembler.Rejection,
+    maat.factory.InvalidValue,
+    maat.factory.Refusal,
+    maat.plan.InvalidDate,
+    maat.plan.InvalidPlanId,
+    maat.plan.PlanViolation,
+} {
+    let started = world.ledger.clone().claim_new(
+        world.plan.clone(),
+        decisions()?,
+        settings()?,
+        task("extend-api")?,
+        run_id("run-$id")?,
+        claimant(id, session)?,
+        today()?,
+        at,
+    )?
+    started.handover.feedback.clone()
+}
+
+priv fn reasons_of(world: World) -> maat.factory.Reasons fails { maat.plan.InvalidPlanId } {
+    world.ledger.reasons(task("extend-api")?)
+}
+
+test "a failure of an executor ends the run, puts the task back and keeps the reason" {
+    let world = broken(running()?, "exec-1", "起動に失敗しました", minutes(1))?
+    assert latest(world, "extend-api")? is .Ended(_)
+    assert latest(world, "extend-api")?.history()[0].outcome() == .Failed(prose("起動に失敗しました")?)
+    assert status(world, "extend-api")? == .NotStarted
+    assert attempts(world, "extend-api")? == 1
+}
+
+test "the third failure of an executor waits for a person" {
+    let first = broken(running()?, "exec-1", "起動に失敗しました", minutes(1))?
+    let second = broken(claimed(first, "extend-api", "exec-2", "second", minutes(2))?, "exec-2", "起動に失敗しました", minutes(3))?
+    let third = broken(claimed(second, "extend-api", "exec-3", "third", minutes(4))?, "exec-3", "検証の環境がありません", minutes(5))?
+    assert cause(third, "extend-api")? == .AttemptLimit
+    assert status(third, "extend-api")? == .InProgress
+    assert attempts(third, "extend-api")? == 3
+    assert latest(third, "extend-api")?.history()[0].outcome() == .Failed(prose("検証の環境がありません")?)
+}
+
+test "a failure of a reviewer returns the run to review, and the third waits for a person" {
+    let first = broken(accepted()?, "review-1", "起動に失敗しました", minutes(4))?
+    let .AwaitingReview(state) = latest(first, "extend-api")? else { assert false; return }
+    assert state.candidate().acceptance().is_some()
+    assert status(first, "extend-api")? == .InProgress
+    assert attempts(first, "extend-api")? == 1
+    let second = broken(reviewed(first, "extend-api", "review-2", "reviewer", minutes(5))?, "review-2", "起動に失敗しました", minutes(6))?
+    let third = broken(reviewed(second, "extend-api", "review-3", "reviewer", minutes(7))?, "review-3", "起動に失敗しました", minutes(8))?
+    assert cause(third, "extend-api")? == .AttemptLimit
+    let .HumanWaiting(waiting) = latest(third, "extend-api")? else { assert false; return }
+    assert waiting.acceptance().is_some()
+}
+
+test "a failure is reported only by the holder of a live occupancy" {
+    let world = running()?
+    let other = try {
+        let _ = broken(world, "exec-9", "理由", minutes(1))?
+        false
+    } catch { maat.factory.Refusal.OccupancyMismatch => true, _ => ? }
+    assert other
+    let late = try {
+        let _ = broken(world, "exec-1", "理由", minutes(10))?
+        false
+    } catch { maat.factory.Refusal.OccupancyExpired => true, _ => ? }
+    assert late
+    let idle = try {
+        let _ = broken(waiting()?, "exec-1", "理由", minutes(2))?
+        false
+    } catch { maat.factory.Refusal.NotOccupied => true, _ => ? }
+    assert idle
+}
+
+test "completion and cancellation clear the attempts of a task" {
+    let world = retrying()?
+    assert attempts(world, "extend-api")? == 1
+    let checked = reviewed(submitted(world, "extend-api", "exec-2", minutes(5))?, "extend-api", "review-2", "reviewer", minutes(6))?
+    let passed = judged(checked, "extend-api", "review-2", .Passed, .Decided, minutes(7))?
+    let completed = passed.ledger.clone().complete(passed.plan.clone(), task("extend-api")?, occupancy("review-2")?, today()?, minutes(8))?
+    assert attempts(World { ledger: completed.ledger.clone(), plan: completed.plan.clone() }, "extend-api")? == 0
+    let finished = world.ledger.clone().complete_by_user(world.plan.clone(), task("extend-api")?, today()?, minutes(5))?
+    assert attempts(World { ledger: finished.ledger.clone(), plan: finished.plan.clone() }, "extend-api")? == 0
+    let dropped = world.ledger.clone().cancel_by_user(world.plan.clone(), task("extend-api")?, prose("窓口で対応します")?, minutes(5))?
+    assert attempts(World { ledger: dropped.ledger.clone(), plan: dropped.plan.clone() }, "extend-api")? == 0
+    let removed = reconciled(world, plan_of("plan\ntask notify \"延長の結果を会員に案内する\"\n")?, minutes(5))?
+    assert attempts(removed, "extend-api")? == 0
+}
+
+test "the reasons of a return and of an executor failure are handed over separately" {
+    assert reasons_of(fresh()?)? == maat.factory.Reasons.none()
+    assert reasons_of(waiting()?)? == maat.factory.Reasons.none()
+    let sent = returned(reviewing()?, "extend-api", "review-1", minutes(3))?
+    let only_returned = reasons_of(sent)?
+    assert only_returned.returned == .Some(prose("予約がある本の扱いが違います")?)
+    assert only_returned.failed.is_none()
+    let failed = broken(rerun(sent, "extend-api", "exec-2", "second", minutes(4))?, "exec-2", "起動に失敗しました", minutes(5))?
+    let both = handed(failed, "exec-3", "third", minutes(6))?
+    assert both.returned == .Some(prose("予約がある本の扱いが違います")?)
+    assert both.failed == .Some(prose("起動に失敗しました")?)
+}
+
+test "a failure of a reviewer is not handed to an executor" {
+    let sent = returned(reviewing()?, "extend-api", "review-1", minutes(3))?
+    let again = submitted(rerun(sent, "extend-api", "exec-2", "second", minutes(4))?, "extend-api", "exec-2", minutes(5))?
+    let checking = reviewed(again, "extend-api", "review-2", "reviewer", minutes(6))?
+    let failed = broken(checking, "review-2", "検収者の起動に失敗しました", minutes(7))?
+    let reasons = reasons_of(failed)?
+    assert reasons.returned == .Some(prose("予約がある本の扱いが違います")?)
+    assert reasons.failed.is_none()
+}
+
+test "a completed or cancelled task hands over no earlier reason but keeps its record" {
+    let sent = returned(reviewing()?, "extend-api", "review-1", minutes(3))?
+    let failed = broken(rerun(sent, "extend-api", "exec-2", "second", minutes(4))?, "exec-2", "起動に失敗しました", minutes(5))?
+    let working = claimed(failed, "extend-api", "exec-3", "third", minutes(6))?
+    let finished = working.ledger.clone().complete_by_user(working.plan.clone(), task("extend-api")?, today()?, minutes(7))?
+    let done = World { ledger: finished.ledger.clone(), plan: finished.plan.clone() }
+    assert reasons_of(done)? == maat.factory.Reasons.none()
+    let reopened = done.ledger.clone().revise_task(done.plan.clone(), task("extend-api")?, .InProgress, .User, minutes(8))?
+    let waiting_again = reopened.ledger.clone().revise_task(reopened.plan.clone(), task("extend-api")?, .NotStarted, .User, minutes(9))?
+    let back = World { ledger: waiting_again.ledger.clone(), plan: waiting_again.plan.clone() }
+    assert handed(back, "exec-4", "fourth", minutes(10))? == maat.factory.Reasons.none()
+    let .Some(found) = back.ledger.task_runs(task("extend-api")?) else { assert false; return }
+    assert found.runs().len() == 2
+    assert found.runs()[0].history().len() == 3
+    let dropped = working.ledger.clone().cancel_by_user(working.plan.clone(), task("extend-api")?, prose("窓口で対応します")?, minutes(7))?
+    assert dropped.ledger.reasons(task("extend-api")?) == maat.factory.Reasons.none()
+    let removed = reconciled(working, plan_of("plan\ntask notify \"延長の結果を会員に案内する\"\n")?, minutes(7))?
+    assert reasons_of(removed)? == maat.factory.Reasons.none()
+}
+
+test "a run started over after a person resumed it still hands over the earlier reason" {
+    let sent = returned(reviewing()?, "extend-api", "review-1", minutes(3))?
+    let halted = World { ledger: sent.ledger.clone().stop(task("extend-api")?, minutes(4))?, plan: sent.plan.clone() }
+    let settled = halted.ledger.clone().resume(halted.plan.clone(), task("extend-api")?, minutes(5))?
+    let open = World { ledger: settled.ledger.clone(), plan: settled.plan.clone() }
+    let reasons = handed(open, "exec-2", "second", minutes(6))?
+    assert reasons.returned == .Some(prose("予約がある本の扱いが違います")?)
+    assert reasons.failed.is_none()
+}

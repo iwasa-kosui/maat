@@ -1,0 +1,61 @@
+namespace maat.factory
+
+pub fn Ledger.reclaim(
+    move ledger: Ledger,
+    move plan: maat.plan.Plan,
+    at: maat.core.Timestamp,
+) -> Settled fails { maat.plan.PlanViolation } {
+    let next = move ledger
+    let current = move plan
+    for found in next.tasks().to_owned() {
+        let task = found.task().to_owned()
+        let .Some(run) = latest_of(found) else { continue }
+        let .Some(occupancy) = run.occupancy() else { continue }
+        let lease = occupancy.lease(at)
+        let .Some(lapsed) = lapsed_from(run, found.attempts(), at) else { continue }
+        if lapsed is .Ended(_) { current = put_back(move current, task)? }
+        if lease == .Expired { next = with_counted_attempt(move next, task) }
+        next = with_run(move next, task, lapsed.clone())
+    }
+    Settled { ledger: next, plan: current }
+}
+
+pub fn Ledger.reconcile(
+    move ledger: Ledger,
+    move plan: maat.plan.Plan,
+    at: maat.core.Timestamp,
+) -> Settled fails { maat.plan.PlanViolation } {
+    let next = move ledger
+    let current = move plan
+    for found in next.tasks().to_owned() {
+        let task = found.task().to_owned()
+        let .Some(run) = latest_of(found) else { continue }
+        let open = run.open()
+        if current.task(task) is .None {
+            if open is .Some(abandoned) { next = with_closing_run(move next, task, .Ended(abandoned.clone().remove(at))) }
+            continue
+        }
+        if open.is_some() {
+            current = put_in_progress(move current, task)?
+        } else if run is .Done(done) && done.hold() == .Binding {
+            current = put_done(move current, task, done.on().to_owned())?
+        } else if found.source() == .Run {
+            current = put_back(move current, task)?
+        }
+    }
+    Settled { ledger: next, plan: current }
+}
+
+priv fn lapsed_from(run: Run, attempts: Attempts, at: maat.core.Timestamp) -> Option<Run> {
+    match run {
+        .Running(state) => {
+            let .Some(release) = state.clone().lapse(attempts, at) else { return .None }
+            .Some(release.run())
+        },
+        .Reviewing(state) => {
+            let .Some(release) = state.clone().lapse(attempts, at) else { return .None }
+            .Some(release.run())
+        },
+        .AwaitingReview(_) | .AwaitingRerun(_) | .HumanWaiting(_) | .Stopped(_) | .Done(_) | .Ended(_) => .None,
+    }
+}
