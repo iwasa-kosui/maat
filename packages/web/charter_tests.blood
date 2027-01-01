@@ -16,10 +16,10 @@ priv fn charter_answer(request: http.TestReq) -> (u32, str) needs { http.Exchang
 priv fn check_charter() needs { http.Exchange } {
     let empty = charter_answer(fetched("/api/charter"))
     assert empty.0 == 200
-    assert empty.1 == "{\"version\":1,\"background\":\"\",\"purpose\":\"\",\"in_scope\":[],\"out_of_scope\":[]}"
+    assert empty.1 == "{\"version\":1,\"background\":\"\",\"purpose\":\"\",\"in_scope\":[],\"out_of_scope\":[],\"empty\":true,\"editable\":true,\"reason_required\":[],\"limits\":{\"background\":400,\"purpose\":200,\"scope_count\":10,\"scope_item\":80}}"
     assert charter_answer(posted("/api/charter/edit", CHARTER_FIRST)) == (200, "{\"version\":2}")
     let shown = charter_answer(fetched("/api/charter"))
-    assert shown.1 == "{\"version\":2,\"background\":\"\",\"purpose\":\"手作業の連絡を減らす\",\"in_scope\":[\"延長\",\"予約\"],\"out_of_scope\":[]}"
+    assert shown.1 == "{\"version\":2,\"background\":\"\",\"purpose\":\"手作業の連絡を減らす\",\"in_scope\":[\"延長\",\"予約\"],\"out_of_scope\":[],\"empty\":false,\"editable\":true,\"reason_required\":[\"in_scope\"],\"limits\":{\"background\":400,\"purpose\":200,\"scope_count\":10,\"scope_item\":80}}"
     let clashed = charter_answer(posted("/api/charter/edit", CHARTER_STALE))
     assert clashed.0 == 409
     assert clashed.1.contains("\"code\":\"edit-clash\"")
@@ -53,6 +53,9 @@ test "the list of changes shows what changed in the charter, including its order
     let reordered_items = differences(before, after, today)
     assert summary_of(reordered_items) == "プロジェクトのテーマを1件変更"
     assert reordered_items[0].detail == "並び順を変更"
+    let stated = ruled("charter {\n  purpose \"手作業の連絡を減らす\"\n}\n")?
+    let restated = ruled("charter {\n  purpose \"待ち時間を減らす\"\n}\n")?
+    assert differences(stated, restated, today)[0].detail == "目的を「手作業の連絡を減らす」から「待ち時間を減らす」に変更"
     let added = differences(ruled("")?, before, today)
     assert summary_of(added) == "プロジェクトのテーマを1件追加"
     assert added[0].detail.contains("スコープ「延長」")
@@ -94,10 +97,34 @@ priv fn check_charter_spaces() needs { http.Exchange } {
     let padded = "{\"version\":1,\"background\":{\"seen\":\"\",\"next\":\"　背景 \"},\"purpose\":{\"seen\":\"　\",\"next\":\" 目的　\"},\"in_scope\":{\"seen\":[],\"next\":[\" 延長　\"]}}"
     assert charter_answer(posted("/api/charter/edit", padded)) == (200, "{\"version\":2}")
     let shown = charter_answer(fetched("/api/charter"))
-    assert shown.1 == "{\"version\":2,\"background\":\"背景\",\"purpose\":\"目的\",\"in_scope\":[\"延長\"],\"out_of_scope\":[]}"
+    assert shown.1 == "{\"version\":2,\"background\":\"背景\",\"purpose\":\"目的\",\"in_scope\":[\"延長\"],\"out_of_scope\":[],\"empty\":false,\"editable\":true,\"reason_required\":[\"in_scope\"],\"limits\":{\"background\":400,\"purpose\":200,\"scope_count\":10,\"scope_item\":80}}"
     let cleared = "{\"version\":2,\"purpose\":{\"seen\":\"目的 \",\"next\":\"　\"}}"
     assert charter_answer(posted("/api/charter/edit", cleared)) == (200, "{\"version\":3}")
     assert charter_answer(fetched("/api/charter")).1.contains("\"purpose\":\"\"")
+}
+
+test "a service reads the charter without being offered to edit it" {
+    provide { std.sys.Host } {
+        let temp = std.r#test.TempDir.with_prefix("maat-web-charter-service")?
+        let root = temp.path()
+        defer std.r#test.TempDir.close_quiet(move temp)
+        seed(root, RULED_DECISIONS, LIBRARY_RDRA)?
+        provide { maat.storage.Directory(root) } {
+            provide { maat.storage.SystemTime, maat.storage.RandomIds, maat.storage.TurnLog(root), maat.storage.ShortPause } {
+                provide {
+                    maat.app.AgentDesk.Live,
+                    maat.app.HostedAgent.None(.Disabled),
+                    maat.app.HostedTurns.Live,
+                    LiveChatDesk,
+                    Outbox,
+                    HubFeed,
+                    MaatExchange(site_of(false).serving(.Service))
+                } {
+                    assert charter_answer(fetched("/api/charter")).1.contains("\"editable\":false")
+                }
+            }
+        }
+    }
 }
 
 test "the API removes surrounding spaces and refuses items that differ only in them" {
