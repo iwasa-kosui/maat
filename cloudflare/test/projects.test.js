@@ -130,7 +130,7 @@ test("プロジェクトの画面と資源は、接頭辞の下で返す", async
   for (const [, asset] of html.matchAll(/(?:href|src)="(assets\/[^"]+)"/g)) {
     assert.equal((await worker.get(`/p/archive/${asset}`)).status, 200, asset);
   }
-  assert.equal(html.match(/(?:href|src)="assets\//g).length, 5);
+  assert.equal(html.match(/(?:href|src)="assets\//g).length, 6);
   assert.doesNotMatch(html, /(?:href|src)="\/assets/);
 });
 
