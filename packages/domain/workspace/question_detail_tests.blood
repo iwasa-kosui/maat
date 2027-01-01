@@ -1,0 +1,388 @@
+namespace maat.workspace
+
+priv const STAGED_DECISIONS: str = """
+requirement renew "会員は延長したい" {
+  from member
+}
+
+requirement quiet "職員は督促の手間を減らしたい" {
+  from staff
+}
+
+constraint desk-rule "閉館の後は延長を受け付けない" {
+  kind internal-rule
+  source "架空の利用規則" section "第1条"
+  level must-not
+  verified
+  applies loan
+}
+
+constraint renew-rule "延長の回数を記録する" {
+  kind law
+  source "架空の図書館条例" section "第2条"
+  level should
+  unverified
+  applies-requirement renew
+}
+
+constraint waived-rule "督促の記録を残す" {
+  kind law
+  source "架空の図書館条例" section "第3条"
+  level should
+  unverified
+  applies-requirement quiet
+}
+
+constraint far-rule "画面の文字を大きくする" {
+  kind standard
+  source "架空の規格" section "1"
+  level may
+  unverified
+  applies my-page
+}
+
+question waiting "予約がある本の延長を認めるか" {
+  requirement renew
+  phase definition
+  exempt waived-rule "督促は扱わない"
+  criterion effort "会員の手間"
+  option refuse "認めない" {
+    affects can-extend, ghost-mail
+    assess effort "返却の来館が増える"
+  }
+  option allow "1回だけ認める" { affects extend, loan, can-extend }
+  assumption few-requests "延長の希望は少ない" unverified
+  evidence voices "待つ会員は遅れを受け入れる" { supports allow }
+  evidence season "年末は予約が増える"
+}
+
+question heard "督促をメールにするか" {
+  requirement quiet
+  option mail "メールにする" { affects extend }
+  option keep "今の方法を続ける"
+}
+
+decision heard drafted {
+  adopt mail
+  reason "手間を減らすため"
+  accept "メールのない会員には届かない"
+  said "メールがよい"
+}
+
+question unheard "督促の回数を減らすか" {
+  requirement quiet
+  option once "1回にする"
+}
+
+decision unheard drafted {
+  adopt once
+  reason "手間を減らすため"
+  said "1回でよい"
+}
+
+question settled "返却棚を増やすか" {
+  requirement quiet
+  option keep "増やさない"
+  option add "増やす" { affects loan }
+}
+
+decision settled decided {
+  adopt add
+  reason "返却の列を短くするため"
+  accept "棚の場所が要る"
+}
+
+question revisit "延長の日数を7日にするか" {
+  requirement renew
+  option week "7日にする"
+  option month "30日にする"
+  assumption short-queue "予約の列は短い" falsified
+}
+
+decision revisit needs-review {
+  adopt week
+  reason "待つ人を優先するため"
+  accept "読み終わらない会員がいる"
+  cause changed assumption short-queue
+}
+
+question dropped "読書の記録を残すか" {
+  requirement renew
+  option keep "残す"
+}
+
+decision dropped withdrawn {
+  reason "今回の対象から外したため"
+}
+"""
+
+priv const STAGED_PLAN: str = """
+plan
+
+epic online "延長をオンラインで受け付ける" {
+  based-on waiting
+}
+
+task count "断った件数を数える" {
+  epic online
+}
+
+task sketch "画面を試作する" {
+  based-on settled
+}
+
+task survey "予約の状況を調べる" done 2026-12-01 {
+  based-on waiting
+}
+
+task touch "案内を書く" {
+  touches extend
+}
+"""
+
+priv fn staged() -> maat.workspace.Workspace fails { maat.workspace.SourceFault } {
+    detail_workspace(STAGED_DECISIONS, DETAIL_ELEMENTS, STAGED_PLAN)?
+}
+
+priv fn question_of(id: str) -> maat.workspace.QuestionDetail fails {
+    maat.core.InvalidId,
+    maat.workspace.SourceFault,
+    maat.workspace.DetailFailure,
+} {
+    staged()?.question_detail(maat.core.QuestionId.parse(id)?)?
+}
+
+priv fn name_text(name: maat.workspace.OptionName) -> str {
+    match name {
+        .Named(label) => label.as_str().to_owned(),
+        .Unlisted(id) => "id:${id.as_str()}",
+    }
+}
+
+priv fn cost_text(cost: maat.core.Cost) -> str {
+    match cost {
+        .Unheard => "-",
+        .Stated(text) => text.as_str().to_owned(),
+    }
+}
+
+priv fn content_lines(detail: maat.workspace.QuestionDetail) -> Vec<str> {
+    match detail.decision {
+        .Considering => ["considering"],
+        .Drafted(content) =>
+            ["drafted", name_text(content.adopted), content.reason.as_str().to_owned(), cost_text(content.accepts)],
+        .Decided(content) =>
+            ["decided", name_text(content.adopted), content.reason.as_str().to_owned(), content.accepts.as_str().to_owned()],
+        .NeedsReview { previous, .. } =>
+            ["needs-review", name_text(previous.adopted), previous.reason.as_str().to_owned(), previous.accepts.as_str().to_owned()],
+        .Withdrawn(reason) => ["withdrawn", reason.as_str().to_owned()],
+    }
+}
+
+priv fn constraint_lines(detail: maat.workspace.QuestionDetail) -> Vec<str> {
+    let lines: Vec<str> = []
+    for found in detail.constraints {
+        let id = found.constraint.id.as_str().to_owned()
+        match found.applicability {
+            .Applied => lines.push("$id|-"),
+            .Exempted(reason) => lines.push("$id|${reason.as_str()}"),
+        }
+    }
+    lines
+}
+
+priv fn settled_lines(content: maat.workspace.SettledContent) -> Vec<str> {
+    let lines: Vec<str> = [name_text(content.adopted), content.reason.as_str().to_owned(), content.accepts.as_str().to_owned()]
+    for deviation in content.deviations {
+        match deviation.constraint {
+            .Known(found) => lines.push("${found.id.as_str()}|${found.statement.as_str()}|${deviation.reason.as_str()}"),
+            .Unlisted(id) => lines.push("id:${id.as_str()}|${deviation.reason.as_str()}"),
+        }
+    }
+    lines
+}
+
+priv fn adopted_of(detail: maat.workspace.QuestionDetail) -> Vec<str> {
+    [o.id.as_str().to_owned() for o in detail.options if o.adoption == .Adopted]
+}
+
+test "a question being considered has no decision content and no adopted option" {
+    let detail = question_of("waiting")?
+    assert detail.status == .Considering
+    assert detail.title == maat.core.DisplayName.parse("予約がある本の延長を認めるか")?
+    assert detail.phase == .Some(.Definition)
+    assert content_lines(detail) == ["considering"]
+    assert adopted_of(detail).is_empty()
+}
+
+test "a drafted question shows the proposal, with or without a heard cost" {
+    let heard = question_of("heard")?
+    assert heard.status == .Drafted
+    assert heard.phase == .None
+    assert content_lines(heard) == ["drafted", "メールにする", "手間を減らすため", "メールのない会員には届かない"]
+    assert adopted_of(heard) == ["mail"]
+    assert content_lines(question_of("unheard")?) == ["drafted", "1回にする", "手間を減らすため", "-"]
+}
+
+test "a decided question shows the adopted option, its reason and what it accepts" {
+    let detail = question_of("settled")?
+    assert detail.status == .Decided
+    assert content_lines(detail) == ["decided", "増やす", "返却の列を短くするため", "棚の場所が要る"]
+    assert adopted_of(detail) == ["add"]
+}
+
+test "a question under review shows the cause and the previous decision" {
+    let detail = question_of("revisit")?
+    assert detail.status == .NeedsReview
+    assert content_lines(detail) == ["needs-review", "7日にする", "待つ人を優先するため", "読み終わらない会員がいる"]
+    assert adopted_of(detail) == ["week"]
+    let .NeedsReview { cause, .. } = detail.decision else { assert false; return }
+    let expected: maat.core.Change = .Changed(.Assumption(maat.core.AssumptionId.parse("short-queue")?))
+    assert cause == expected
+}
+
+test "a withdrawn question shows the reason and no adopted option" {
+    let detail = question_of("dropped")?
+    assert detail.status == .Withdrawn
+    assert content_lines(detail) == ["withdrawn", "今回の対象から外したため"]
+    assert adopted_of(detail).is_empty()
+}
+
+test "the grounds of a question are its requirement, constraints, every evidence and assumptions" {
+    let detail = question_of("waiting")?
+    assert [r.id.as_str().to_owned() for r in detail.requirements] == ["renew"]
+    assert constraint_lines(detail) == ["desk-rule|-", "renew-rule|-", "waived-rule|督促は扱わない"]
+    assert [e.id().as_str().to_owned() for e in detail.evidence] == ["voices", "season"]
+    assert detail.evidence[1].supports().is_empty()
+    assert [a.id().as_str().to_owned() for a in detail.assumptions] == ["few-requests"]
+    assert [o.id.as_str().to_owned() for o in detail.options] == ["refuse", "allow"]
+    assert [a.statement().as_str().to_owned() for a in detail.options[0].assessments] == ["返却の来館が増える"]
+    assert detail.options[1].assessments.is_empty()
+}
+
+test "the elements affected by several options are listed once and grouped by kind" {
+    let groups: Vec<(Option<maat.rdra.ElementKind>, Vec<str>)> = []
+    for group in question_of("waiting")?.related {
+        match group {
+            .Defined { kind, elements } => {
+                let kind_found: Option<maat.rdra.ElementKind> = .Some(kind)
+                groups.push((kind_found, [e.id.as_str().to_owned() for e in elements]))
+            },
+            .Undefined(ids) => {
+                let kind_found: Option<maat.rdra.ElementKind> = .None
+                groups.push((kind_found, [id.as_str().to_owned() for id in ids]))
+            },
+        }
+    }
+    assert groups == [
+        (.Some(.Condition), ["can-extend"]),
+        (.None, ["ghost-mail"]),
+        (.Some(.Usecase), ["extend"]),
+        (.Some(.Information), ["loan"]),
+    ]
+}
+
+test "a question lists the tasks grounded on it directly or through an epic" {
+    let detail = question_of("waiting")?
+    assert [t.id.as_str().to_owned() for t in detail.tasks] == ["count", "survey"]
+    assert detail.tasks[1].status == .Done
+    assert question_of("heard")?.tasks.is_empty()
+}
+
+test "a missing question fails" {
+    let workspace = staged()?
+    let missing = maat.core.QuestionId.parse("renew")?
+    let found = try workspace.question_detail(missing)
+    assert found is .Err(.Missing(.Question(_)))
+}
+
+priv const REVISED_DECISIONS: str = """
+requirement renew "会員は延長したい" {
+  from member
+}
+
+constraint advised "延長の回数を記録する" {
+  kind law
+  source "架空の図書館条例" section "第2条"
+  level should
+  unverified
+  applies-requirement renew
+}
+
+question deviating "延長の日数を30日にするか" {
+  requirement renew
+  option week "7日にする" { satisfies advised "記録する" }
+  option month "30日にする" { violates advised "記録しない" }
+}
+
+decision deviating decided {
+  adopt month
+  reason "返却の来館を減らすため"
+  accept "記録が残らない"
+  deviate advised "記録の仕組みがまだない"
+}
+
+question redrafted "延長の回数を増やすか" {
+  requirement renew
+  option twice "2回にする" { satisfies advised "記録する" }
+  assumption short-queue "予約の列は短い" falsified
+  assumption few-requests "延長の希望は少ない" verified
+}
+
+decision redrafted drafted {
+  adopt twice
+  reason "希望に応えるため"
+  said "2回まで認めたい"
+  cause changed assumption few-requests
+  needs-review {
+    adopt once
+    reason "待つ人を優先するため"
+    accept "読み終わらない会員がいる"
+    deviate retired "当時は記録していなかった"
+    cause changed assumption short-queue
+  }
+}
+"""
+
+priv fn revised_question(id: str) -> maat.workspace.QuestionDetail fails {
+    maat.core.InvalidId,
+    maat.workspace.SourceFault,
+    maat.workspace.DetailFailure,
+} {
+    let workspace = detail_workspace(REVISED_DECISIONS, DETAIL_ELEMENTS, "plan\n")?
+    workspace.question_detail(maat.core.QuestionId.parse(id)?)?
+}
+
+test "a decision shows the constraints it departs from and why" {
+    let detail = revised_question("deviating")?
+    let .Decided(content) = detail.decision else { assert false; return }
+    assert settled_lines(content) == [
+        "30日にする",
+        "返却の来館を減らすため",
+        "記録が残らない",
+        "advised|延長の回数を記録する|記録の仕組みがまだない",
+    ]
+}
+
+test "a draft made under review shows what changed since, and the previous decision with its cause" {
+    let detail = revised_question("redrafted")?
+    let .Drafted(content) = detail.decision else { assert false; return }
+    let changed: maat.core.Change = .Changed(.Assumption(maat.core.AssumptionId.parse("few-requests")?))
+    assert content.change == .Some(changed)
+    let .UnderReview { previous, cause } = content.origin else { assert false; return }
+    let trigger: maat.core.Change = .Changed(.Assumption(maat.core.AssumptionId.parse("short-queue")?))
+    assert cause == trigger
+    assert settled_lines(previous) == [
+        "id:once",
+        "待つ人を優先するため",
+        "読み終わらない会員がいる",
+        "id:retired|当時は記録していなかった",
+    ]
+}
+
+test "a draft made without a review has neither a change nor a previous decision" {
+    let .Drafted(content) = question_of("heard")?.decision else { assert false; return }
+    assert content.change == .None
+    let open: maat.workspace.ProposedOrigin = .Open
+    assert content.origin == open
+}
