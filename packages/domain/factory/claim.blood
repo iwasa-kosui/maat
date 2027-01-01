@@ -47,6 +47,20 @@ pub struct MergeAssigned {
 }
 
 @derive(std.Eq, std.Show)
+pub enum Brief {
+    Execute(Handover),
+    Review(ReviewHandover),
+    Merge(MergeHandover),
+}
+
+@derive(std.Eq, std.Show)
+pub struct Holding {
+    pub task: maat.plan.TaskId
+    pub occupancy: Occupancy
+    pub brief: Brief
+}
+
+@derive(std.Eq, std.Show)
 pub enum Assignment {
     Merge(maat.plan.TaskId),
     Review(maat.plan.TaskId),
@@ -66,13 +80,10 @@ pub fn Ledger.claim_new(
     at: maat.core.Timestamp,
 ) -> Started fails { Refusal, maat.plan.PlanViolation } {
     require_accepting(ledger)?
+    require_unused(ledger, claimant.occupancy)?
     let repository = startable(ledger, plan, decisions, settings, task, today)?
     require_capacity(ledger, settings)?
-    let handover = Handover {
-        repository: repository.clone(),
-        work: work_of(ledger, task, repository),
-        feedback: ledger.reasons(task),
-    }
+    let handover = execution_handover(ledger, task, repository)
     let running = Running.claim(move run, task.clone(), move repository, move claimant, at)
     let started = settled(with_started_run(move ledger, task.clone(), .Running(running)), move plan, task)?
     Started { ledger: started.ledger.clone(), plan: started.plan.clone(), handover }
@@ -87,16 +98,12 @@ pub fn Ledger.claim_rerun(
     at: maat.core.Timestamp,
 ) -> Assigned fails { Refusal } {
     require_accepting(ledger)?
+    require_unused(ledger, claimant.occupancy)?
     let .Some(run) = ledger.latest(task) else { fail Refusal.NotAwaitingRerun }
     let .AwaitingRerun(state) = run else { fail Refusal.NotAwaitingRerun }
     require_planned(plan, task)?
     require_capacity(ledger, settings)?
-    let repository = run.repository().to_owned()
-    let handover = Handover {
-        repository: repository.clone(),
-        work: work_of(ledger, task, repository),
-        feedback: ledger.reasons(task),
-    }
+    let handover = execution_handover(ledger, task, run.repository())
     let running = state.clone().rerun(move claimant, at)
     Assigned { ledger: with_run(move ledger, task, .Running(running)), handover }
 }
@@ -110,17 +117,14 @@ pub fn Ledger.claim_review(
     at: maat.core.Timestamp,
 ) -> ReviewAssigned fails { Refusal } {
     require_accepting(ledger)?
+    require_unused(ledger, claimant.occupancy)?
     let .Some(run) = ledger.latest(task) else { fail Refusal.NotAwaitingReview }
     let .AwaitingReview(state) = run else { fail Refusal.NotAwaitingReview }
     let .Some(found) = ledger.task_runs(task) else { fail Refusal.NotAwaitingReview }
     let reviewing = state.clone().review(move claimant, found.runs().to_owned(), at)?
     require_planned(plan, task)?
     require_capacity(ledger, settings)?
-    let handover = ReviewHandover {
-        repository: run.repository().to_owned(),
-        submission: state.submission().to_owned(),
-        setback: ledger.review_setback(task),
-    }
+    let handover = review_handover(ledger, task, run.repository(), state.submission())
     ReviewAssigned { ledger: with_run(move ledger, task, .Reviewing(reviewing)), handover }
 }
 
@@ -133,6 +137,7 @@ pub fn Ledger.claim_merge(
     at: maat.core.Timestamp,
 ) -> MergeAssigned fails { Refusal } {
     require_accepting(ledger)?
+    require_unused(ledger, claimant.occupancy)?
     let .Some(run) = ledger.latest(task) else { fail Refusal.NotAwaitingMerge }
     let .AwaitingMerge(waiting) = run else { fail Refusal.NotAwaitingMerge }
     let .Unattended(state) = waiting else { fail Refusal.NotAwaitingMerge }
@@ -140,11 +145,7 @@ pub fn Ledger.claim_merge(
     let merging = state.clone().claim(move claimant, found.runs().to_owned(), at)?
     require_planned(plan, task)?
     require_capacity(ledger, settings)?
-    let handover = MergeHandover {
-        repository: run.repository().to_owned(),
-        acceptance: state.acceptance().to_owned(),
-        setback: ledger.review_setback(task),
-    }
+    let handover = merge_handover(ledger, task, run.repository(), state.acceptance())
     MergeAssigned { ledger: with_run(move ledger, task, .AwaitingMerge(.Merging(merging))), handover }
 }
 
@@ -181,6 +182,70 @@ pub fn Ledger.next_assignment(
         if (try startable(ledger, plan, decisions, settings, task, today)).is_ok() { return .Some(.Start(task.clone())) }
     }
     .None
+}
+
+pub fn Ledger.holding(ledger: Ledger, session: SessionId, at: maat.core.Timestamp) -> Option<Holding> {
+    for found in ledger.tasks() {
+        let .Some(run) = latest_of(found) else { continue }
+        let .Some(occupancy) = run.occupancy() else { continue }
+        if occupancy.session() != session || occupancy.lease(at) != .Held { continue }
+        let task = found.task().to_owned()
+        let .Some(brief) = brief_of(ledger, task, run) else { continue }
+        return .Some(Holding { task, occupancy, brief })
+    }
+    .None
+}
+
+priv fn brief_of(ledger: Ledger, task: maat.plan.TaskId, run: Run) -> Option<Brief> {
+    match run {
+        .Running(_) => .Some(.Execute(execution_handover(ledger, task, run.repository()))),
+        .Reviewing(state) => .Some(.Review(review_handover(ledger, task, run.repository(), state.submission()))),
+        .AwaitingMerge(.Merging(state)) => .Some(.Merge(merge_handover(ledger, task, run.repository(), state.acceptance()))),
+        .AwaitingMerge(.Unattended(_)) | .AwaitingReview(_) | .AwaitingRerun(_) | .HumanWaiting(_) | .Stopped(_) | .Done(_) | .Ended(_) => .None,
+    }
+}
+
+priv fn execution_handover(ledger: Ledger, task: maat.plan.TaskId, repository: RepositoryUrl) -> Handover {
+    Handover {
+        repository: repository.clone(),
+        work: work_of(ledger, task, repository),
+        feedback: ledger.reasons(task),
+    }
+}
+
+priv fn review_handover(
+    ledger: Ledger,
+    task: maat.plan.TaskId,
+    repository: RepositoryUrl,
+    submission: Submission,
+) -> ReviewHandover {
+    ReviewHandover {
+        repository: repository.clone(),
+        submission: submission.clone(),
+        setback: ledger.review_setback(task),
+    }
+}
+
+priv fn merge_handover(
+    ledger: Ledger,
+    task: maat.plan.TaskId,
+    repository: RepositoryUrl,
+    acceptance: Acceptance,
+) -> MergeHandover {
+    MergeHandover {
+        repository: repository.clone(),
+        acceptance: acceptance.clone(),
+        setback: ledger.review_setback(task),
+    }
+}
+
+priv fn require_unused(ledger: Ledger, id: OccupancyId) fails { Refusal } {
+    for found in ledger.tasks() {
+        for run in found.runs() {
+            if run.occupancy() is .Some(held) && held.id() == id { fail Refusal.DuplicateOccupancy }
+            if run.history().any({ past => past.occupancy().id() == id }) { fail Refusal.DuplicateOccupancy }
+        }
+    }
 }
 
 priv fn startable(

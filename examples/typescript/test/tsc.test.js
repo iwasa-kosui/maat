@@ -36,6 +36,7 @@ const cases = [
     [
       "test/fixtures/references/model.maat:11:10 TS2339",
       "test/fixtures/references/model.maat:16:29 TS2339",
+      "test/fixtures/references/model.maat:21:14 TS2339",
       "test/fixtures/references/model.maat:3:15 TS2339",
       "test/fixtures/references/model.maat:7:9 TS2339",
     ],

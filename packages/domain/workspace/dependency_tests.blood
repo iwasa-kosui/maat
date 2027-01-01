@@ -1,0 +1,79 @@
+namespace maat.spec.workspace
+
+priv fn library() -> maat.workspace.Workspace fails { maat.workspace.SourceFault } {
+    workspace_of("requirement r \"延長の扱い\" {}\nquestion scope \"予約がある本の延長を認めるか\" {\n  requirement r\n  option reject \"認めない\"\n  option allow \"認める\"\n}\ndecision scope decided {\n  adopt reject\n  reason \"待つ人を優先する\"\n  accept \"延長できない\"\n}\nquestion fee \"延滞料を取るか\" {\n  requirement r\n}\nquestion notice \"延滞をどう通知するか\" {\n  requirement r\n}\n")?
+}
+
+priv fn asking(raw: str) -> maat.core.QuestionId fails { maat.core.InvalidId } { maat.core.QuestionId.parse(raw)? }
+
+priv fn waiting(question: str, on: str) -> maat.workspace.Operation fails { maat.core.InvalidId } {
+    .AddDependency { question: asking(question)?, on: asking(on)? }
+}
+
+priv fn dependencies_of(workspace: maat.workspace.Workspace, question: str) -> Vec<maat.core.Dependency> fails { maat.core.InvalidId } {
+    let wanted = asking(question)?
+    for entry in workspace.decisions().entries() {
+        if entry.question().id() == wanted { return entry.question().dependencies().to_owned() }
+    }
+    []
+}
+
+priv fn confirmed(on: str, by: maat.core.Actor) -> maat.core.Dependency fails { maat.core.InvalidId } {
+    maat.core.Dependency.new(asking(on)?, .Some(maat.core.Attribution.new(by.clone(), at())))
+}
+
+test "an added dependency records who confirmed it and leaves the decision decided" {
+    let before = library()?
+    let (next, records) = before.apply(change([waiting("scope", "fee")?])?, .Person, at())?
+    assert records.is_empty()
+    assert dependencies_of(next, "scope")? == [confirmed("fee", .Person)?]
+    let .Some(decision) = next.decisions().decision(asking("scope")?) else { assert false; return }
+    assert decision.status() == .Decided
+    let session = maat.core.AgentSession.parse("session-1")?
+    for by in [maat.core.Actor.Agent(.None), .Agent(.Some(session))] {
+        let (proposed, _) = before.propose(change([waiting("scope", "fee")?])?, by, at())?
+        assert dependencies_of(proposed, "scope")? == [confirmed("fee", by)?]
+    }
+    let removed = applied(next, [.RemoveDependency { question: asking("scope")?, on: asking("fee")? }])?
+    assert removed == before
+}
+
+test "a dependency that is self, repeated, unknown or circular is refused" {
+    let before = library()?
+    assert refusal(before, [waiting("scope", "scope")?])?.fault == .Decisions(.SelfDependency(asking("scope")?))
+    assert refusal(before, [waiting("scope", "ghost")?])?.fault == .Decisions(.Unknown(.Question(asking("ghost")?)))
+    assert refusal(before, [waiting("ghost", "scope")?])?.fault == .Decisions(.Unknown(.Question(asking("ghost")?)))
+    assert refusal(before, [waiting("scope", "fee")?, waiting("scope", "fee")?])?.fault ==
+        .Decisions(.Duplicate(.Dependency(asking("fee")?)))
+    assert refusal(before, [.RemoveDependency { question: asking("scope")?, on: asking("fee")? }])?.fault ==
+        .Decisions(.Unknown(.Dependency(asking("fee")?)))
+    let circular = refusal(before, [waiting("scope", "fee")?, waiting("fee", "notice")?, waiting("notice", "scope")?])?
+    assert circular.operation.to_u64() == 3
+    assert circular.fault ==
+        .Decisions(.DependencyCycle([asking("notice")?, asking("scope")?, asking("fee")?, asking("notice")?]))
+}
+
+test "editing a question keeps its dependencies" {
+    let before = applied(library()?, [waiting("scope", "fee")?])?
+    let added = alternative("later", "後で認める", [])?
+    let renamed = alternative("later", "翌週に認める", [])?
+    let next = applied(before, [
+        .ReviseQuestion { question: asking("scope")?, title: label("延長を認めるか")?, requirement: maat.core.RequirementId.parse("r")? },
+        .AddAlternative { question: asking("scope")?, alternative: added },
+        .ReplaceAlternative { question: asking("scope")?, alternative: renamed },
+        .RemoveAlternative { question: asking("scope")?, alternative: option("later")? },
+        .AddCriterion { question: asking("scope")?, criterion: maat.core.Criterion.new(maat.core.CriterionId.parse("fairness")?, label("公平さ")?) },
+        .SetPhase { question: asking("scope")?, phase: .Some(.Design) },
+    ])?
+    assert dependencies_of(next, "scope")? == dependencies_of(before, "scope")?
+}
+
+test "a dependency on a withdrawn question is kept and listed from both sides" {
+    let before = applied(library()?, [waiting("scope", "fee")?])?
+    let (next, _) = before.withdraw(asking("fee")?, prose("対象外")?, at())?
+    assert dependencies_of(next, "scope")?.len() == 1
+    let scope = maat.core.Slug.parse("scope")?
+    let fee = maat.core.Slug.parse("fee")?
+    assert next.ties(scope).contains(maat.workspace.Tie { to: .Question(asking("fee")?), bond: .Prerequisite })
+    assert next.ties(fee).contains(maat.workspace.Tie { to: .Question(asking("scope")?), bond: .Dependent })
+}

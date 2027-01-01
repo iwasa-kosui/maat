@@ -1,7 +1,7 @@
 namespace maat.web
 
 priv const PLAN_JS: str = r##"import { h, icon, render } from "./dom.js";
-import { alignToday, captionOf, crowded, day, isoOf, missing, Narrowing, NoticeList, Outline, OUTSIDE, Pending, Period, placed, positionOf, PRIORITY, range, restorePosition, roadmap, Scale, short, spotOf, STATUS, stateMark } from "./roadmap.js";
+import { alignToday, captionOf, crowded, day, isoOf, missing, Narrowing, NoticeList, Outline, OUTSIDE, Pending, Period, placed, positionOf, PRIORITY, range, restorePosition, revealMilestone, roadmap, Scale, short, Spotlight, spotOf, STATUS, stateMark } from "./roadmap.js";
 import { Backlog, backlog, backlogPosition, restoreBacklog } from "./backlog.js";
 import { Drafts } from "./detail.js";
 import { createDrawer, Drawer } from "./drawer.js";
@@ -105,7 +105,7 @@ function taskList(plan, ui, actions) {
   const rows = plan.tasks.filter((task) =>
     (!epic || task.epic?.id === epic) && (!question || task.basis.some((basis) => basis.id === question)) && (!attention || task.attentions.length));
   if (!rows.length) {
-    return h("div", { class: "empty" }, plan.tasks.length ? "該当するタスクはありません" : "タスクはありません。チャットで追加できます。");
+    return h("div", { class: "empty" }, plan.tasks.length ? "該当するタスクはありません" : "タスクはありません。会話で追加できます。");
   }
   return h("ul", { class: "tasks" }, rows.map((task) => taskRow(task, plan, ui, actions)));
 }
@@ -437,6 +437,7 @@ let mounts = 0;
 function renderBeside(container, state, plan, ui, actions, pane) {
   ui.items = Drafts.loaded(ui.items, plan.version, (entry) => Boolean(itemOf(plan, entry)));
   if (ui.detail.target && !itemOf(plan, ui.detail.target)) ui.detail = Drawer.closed;
+  ui.view = Spotlight.loaded(ui.view, plan.milestones);
   if (ui.delivery.halted) ui.items = Drafts.halted(ui.items, HALTED);
   const held = pane.position(container);
   const room = roomOf(container.closest("main"));
@@ -456,7 +457,7 @@ const roadmapPane = (plan, ui, actions) => ({
   position: positionOf,
   restore: restorePosition,
   busy: () => false,
-  signature: (room) => ["roadmap", plan, ui.narrowing, ui.outline, ui.scale, room, ui.periods, ui.detail.target],
+  signature: (room) => ["roadmap", plan, ui.narrowing, ui.outline, ui.scale, room, ui.periods, ui.detail.target, ui.view.milestone],
   build: (room) => roadmap(plan, ui, actions, room),
 });
 
@@ -861,6 +862,9 @@ function periodActions({ ui, paint, operate, planned, announce, dismiss, inspect
       if (event.button === 0 && (current().changes.length || Drafts.pending(ui.items))) pressed = Object.freeze({});
     },
     freeStage: free,
+    releaseStage() {
+      pressed = null;
+    },
     pressPeriod(event, kind, id) {
       cancelled = dragged = false;
       if (event.button !== 0 || drag?.live || event.pointerType !== "mouse") return;
@@ -1154,10 +1158,17 @@ export function planActions({ ui, show, paint, operate, content, latest, planned
   const openEpic = (id) => open({ screen: "epic", id, from: origin() });
   const items = itemActions({ ui, paint, operate, planned, dismiss, reload, hold: (on) => drawer.hold(on) });
   const drawer = createDrawer({ read: () => ui.detail, write: (next) => { ui.detail = next; }, paint, fallback: content, closed: items.commitItems });
-  const inspectTask = (id, from) => drawer.open({ kind: "task", id }, from);
-  const inspectEpic = (id, from) => drawer.open({ kind: "epic", id }, from);
+  const inspect = (target, from) => {
+    ui.menu = null;
+    ui.view = Spotlight.off(ui.view);
+    drawer.open(target, from);
+  };
+  const inspectTask = (id, from) => inspect({ kind: "task", id }, from);
+  const inspectEpic = (id, from) => inspect({ kind: "epic", id }, from);
+  const periods = periodActions({ ui, paint, operate, planned, announce, dismiss, inspect: inspectEpic, reload, report });
   return {
-    ...periodActions({ ui, paint, operate, planned, announce, dismiss, inspect: inspectEpic, reload, report }),
+    ...periods,
+    captured: origin,
     ...items,
     drawer,
     inspectTask,
@@ -1168,6 +1179,7 @@ export function planActions({ ui, show, paint, operate, content, latest, planned
     showRoadmap: roadmapScreen,
     showBacklog: () => open({ screen: "backlog" }),
     fold(section) {
+      ui.menu = null;
       ui.backlog = Backlog.toggled(ui.backlog, section);
       paint();
     },
@@ -1187,7 +1199,9 @@ export function planActions({ ui, show, paint, operate, content, latest, planned
       }, 0);
     },
     openAdd(section) {
+      ui.menu = null;
       ui.backlog = Backlog.opened(ui.backlog, section);
+      periods.releaseStage();
       paint();
       focus("add-input");
     },
@@ -1213,12 +1227,23 @@ export function planActions({ ui, show, paint, operate, content, latest, planned
       paint();
       while (ui.working && !ui.delivery.halted) await new Promise((done) => setTimeout(done, WORKING_DELAY));
       let refusal = null;
+      let added = "";
       const body = { name, ...(adding.section ? { sprint: adding.section } : {}) };
-      const done = !ui.delivery.halted && await operate("/api/task/add", body, false, (error) => { refusal = error; });
-      ui.backlog = done ? Backlog.added(ui.backlog) : Backlog.failed(ui.backlog, refusal ? refusal.message : HALTED);
+      const done = !ui.delivery.halted && await operate("/api/task/add", body, false, (error) => { refusal = error; }, undefined, { answered: ({ id }) => { added = id; } });
+      ui.backlog = done ? Backlog.added(ui.backlog, added) : Backlog.failed(ui.backlog, refusal ? refusal.message : HALTED);
       paint();
       if (done) announce(`「${name}」を追加しました`);
       else if (refusal && !ui.delivery.halted && document.querySelector('[data-key="add-input"]')) dismiss(refusal);
+    },
+    showMilestone(id) {
+      if (ui.detail.target) drawer.close();
+      const narrowing = Narrowing.revealing(ui.narrowing, planned(), id);
+      if (narrowing !== ui.narrowing) {
+        ui.narrowing = narrowing;
+        ui.outline = Outline.released(ui.outline);
+      }
+      open({ screen: "roadmap", milestone: id });
+      revealMilestone(document.querySelector("#stage"), id);
     },
     narrowRoadmap(scope) {
       ui.narrowing = Narrowing.linked(scope);
