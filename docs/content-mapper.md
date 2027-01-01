@@ -62,6 +62,15 @@ export const status: (typeof decisions)["extension-scope"]["status"] = "decided"
 - `RequirementId`・`QuestionId`・`DecisionId`
 - `CriterionId`・`OptionId`・`AssumptionId`・`EvidenceId`
 
+要求の型は、要求元の要素を `sources` に持ちます。`source` を書いた要求の型は、出典を `citations` に持ちます。出典は文書名を持ち、指定した場合は節と URL も持ちます。`goal` を書いた要求の型は、上位の目的の識別子を `goal` に持ちます。content mapper は、要求の説明を公開しません。
+
+```ts
+import type { requirements } from "./library.maat";
+
+export const upper: (typeof requirements)["extend-online"]["goal"] = "reduce-overdue";
+export const cited: (typeof requirements)["extend-online"]["citations"][0]["document"] = "窓口の記録";
+```
+
 選択肢の型は、評価がある基準の識別子を `assessed` に持ちます。content mapper は、識別子を論点の基準の順に並べます。content mapper は、評価の文章を公開しません。
 
 ```ts
@@ -130,8 +139,9 @@ export const voice: (typeof figures)["extension-voices"]["items"]["waiter"]["id"
 content mapper は、次の3つを `.maat` の型エラーにします。
 
 - content mapper は `assess` の基準の識別子を同じ論点の評価基準への参照として出力します。論点にない基準は、型エラーになります。エディターはこの参照を定義ジャンプ・参照の検索・改名の対象にします。
-- content mapper は DSL が拒否する重複を2つ目の記述の位置の型エラー TS2344 にします。対象は識別子・決定・参照・関連・属性・値・操作・評価の重複です。content mapper は重複した2つ目の定義を公開する一覧に含めません。
+- content mapper は DSL が拒否する重複を2つ目の記述の位置の型エラー TS2344 にします。対象は識別子・決定・参照・関連・属性・値・操作・評価・要求の出典の重複です。content mapper は重複した2つ目の定義を公開する一覧に含めません。
 - content mapper は、次の参照を同じファイルの定義への参照として出力します。対象は保留事項の `taken` の論点と図の中の項目です。定義がない識別子は、型エラーになります。
+- content mapper は要求の `goal` を同じファイルの要求への参照として出力します。定義がない識別子は、型エラーになります。エディターはこの参照も定義ジャンプ・参照の検索・改名の対象にします。
 - content mapper は論点の `depends-on` を同じファイルの論点への参照として出力します。定義がない識別子は、型エラーになります。エディターはこの参照も定義ジャンプ・参照の検索・改名の対象にします。
 - content mapper は計画の DSL の `theme`・`epic`・`milestone`・`sprint`・`after` を同じファイルの定義への参照として出力します。定義がない識別子は、型エラーになります。エディターはこの参照も定義ジャンプ・参照の検索・改名の対象にします。
 - content mapper は計画の DSL の `goal-target task` と `goal-target epic` を同じファイルの定義への参照として出力します。定義がない識別子は、型エラーになります。`goal-target question` は、`based-on` と同じく別のファイルの論点を指すので、検査と改名の対象にしません。
@@ -159,6 +169,7 @@ maat は、`cause changed` の対象や以前の採用案を削除したファ�
 - content mapper は、論点と決定の DSL から手法のファイルの要素への参照を検査しません。改名もこの参照に反映されません
 - content mapper は計画の DSL から別のファイルの論点・要求・要素への参照を検査しません。改名もこの参照に反映されません
 - content mapper は先行関係の循環・開始日と期限の前後・エピックとタスクの論点の重複を検出しません
+- content mapper は、要求自身を指す `goal` と `goal` の循環を検出しません
 - content mapper は、RDRA の DSL の定義のない参照をエラーにしません
 - content mapper は、種類の合わない要素への参照のような DSL の意味の誤りを検出しません。重複だけは型エラーになります
 - content mapper は、`cause removed` の対象と `cause changed element` の対象を検査しません。改名もこの対象に反映されません
