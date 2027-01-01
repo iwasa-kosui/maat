@@ -86,6 +86,7 @@ Worker は Cloudflare Access の検証済みのクレームから、操作の主
 - プロジェクトの一覧の取得
 - `POST /p/<ID>/mcp` による MCP の接続
 - `GET /p/<ID>/api/sources` による `.maat` の書き出し
+- [Software Factory の API](#software-factory-の-api) によるタスクの割り当てと結果の記録
 
 Worker は、サービスによる次の操作を 403 で拒否します。
 
@@ -95,13 +96,32 @@ Worker は、サービスによる次の操作を 403 で拒否します。
 - 出典の確認
 - 適用外の判断
 - そのほかの画面の編集
+- Software Factory のリポジトリの対応と並列数の上限の設定
 - `PUT /p/<ID>/api/sources` による `.maat` の取り込み
 
 MCP に接続したサービスは、`propose_changes` で要件の変更と決定案の作成を実行できます。サービスは、決定を確定できません。
 
-MCP の接続と書き出しには、引き続きサービストークンを使えます。利用者は、`CF-Access-Client-Id` と `CF-Access-Client-Secret` のヘッダーにサービストークンの値を指定します。
+MCP の接続と書き出しと Software Factory の API には、サービストークンを使えます。[`maatctl`](../cli/README.md) はサービストークンに対応していません。利用者は、`CF-Access-Client-Id` と `CF-Access-Client-Secret` のヘッダーにサービストークンの値を指定します。
 
 認証を通った全員は、すべてのプロジェクトとその会話履歴を共有します。maat は、決定した人を区別する情報を記録しません。
+
+## Software Factory の API
+
+エージェントは、この API でタスクの割り当てを受け取り、結果を記録します。経路は全て `/p/<ID>/api/factory/` の下です。
+
+| 経路 | 内容 |
+| --- | --- |
+| `GET runs` | タスクごとの最新の実行と設定の取得 |
+| `POST claim` | タスクの割り当て |
+| `POST extend` | 占有の期限の延長 |
+| `POST submit` | 実行の結果の記録 |
+| `POST send-back` | 検収の差し戻し |
+| `POST accept` | 検収の合格の記録 |
+| `POST complete` | merge 後の完了の記録 |
+| `POST fail` | 失敗の報告 |
+| `POST settings` | リポジトリの対応と並列数の上限の設定 |
+
+操作の手順は、[`maatctl` の説明](../cli/README.md)に記載します。設計は、[Software Factory の設計](../docs/factory.md)に記載します。
 
 ## プロジェクトの内容の取り込みと書き出し
 
