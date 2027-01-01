@@ -208,3 +208,53 @@ test "resuming a run whose result was sent back starts the task over" {
         assert attempts(open, "extend-api")? == 0
     }
 }
+
+priv fn accepted_controls(world: World, plan: maat.plan.Plan) -> Vec<maat.factory.UserControl> fails {
+    maat.core.BlankText,
+    maat.plan.InvalidDate,
+    maat.plan.InvalidPlanId,
+} {
+    let name = task("extend-api")?
+    let at = minutes(14)
+    let found: Vec<maat.factory.UserControl> = []
+    if (try world.ledger.clone().stop(name, at)).is_ok() { found.push(.Stop) }
+    let resumed: Option<maat.factory.Settled> = try world.ledger.clone().resume(plan.clone(), name, at)
+    if resumed.is_some() { found.push(.Resume) }
+    let finished: Option<maat.factory.Settled> = try world.ledger.clone().complete_by_user(plan.clone(), name.clone(), today()?, at)
+    if finished.is_some() { found.push(.Complete) }
+    let dropped: Option<maat.factory.Settled> = try world.ledger.clone().cancel_by_user(plan.clone(), name.clone(), prose("不要")?, at)
+    if dropped.is_some() { found.push(.Cancel) }
+    found
+}
+
+test "the controls of every state are the ones the transitions accept, in and outside the plan" {
+    let stopped_review = stopped(reviewing()?, minutes(4))?
+    let first = broken(running()?, "exec-1", "起動に失敗しました", minutes(1))?
+    let second = broken(claimed(first, "extend-api", "exec-2", "second", minutes(2))?, "exec-2", "起動に失敗しました", minutes(3))?
+    let exhausted = broken(claimed(second, "extend-api", "exec-3", "third", minutes(4))?, "exec-3", "起動に失敗しました", minutes(5))?
+    let cases: Vec<(World, Option<maat.factory.ResumePoint>)> = [
+        (running()?, .None),
+        (waiting()?, .None),
+        (reviewing()?, .None),
+        (accepted()?, .None),
+        (unattended()?, .None),
+        (returned(reviewing()?, "extend-api", "review-1", minutes(3))?, .None),
+        (exhausted, .Some(.Start)),
+        (judged(reviewing()?, "extend-api", "review-1", .Missing, .Decided, minutes(3))?, .Some(.Review)),
+        (merge_failed(accepted()?, "review-1", minutes(4))?, .Some(.Merge)),
+        (stopped(running()?, minutes(1))?, .Some(.Start)),
+        (stopped_review, .Some(.Review)),
+        (stopped(accepted()?, minutes(4))?, .Some(.Merge)),
+        (merged(accepted()?, "review-1", minutes(4))?, .None),
+        (reclaimed(running()?, minutes(10))?, .None),
+    ]
+    let elsewhere = plan_of("plan\ntask notify \"延長の結果を会員に案内する\"\n")?
+    let outside: Option<maat.plan.Plan> = .Some(elsewhere.clone())
+    for (world, point) in cases {
+        let run = latest(world, "extend-api")?
+        let planned: Option<maat.plan.Plan> = .Some(world.plan.clone())
+        assert run.controls(planned, minutes(14)) == accepted_controls(world, world.plan.clone())?
+        assert run.resume_point(minutes(14)) == point
+        assert run.controls(outside, minutes(14)) == accepted_controls(world, elsewhere)?
+    }
+}
