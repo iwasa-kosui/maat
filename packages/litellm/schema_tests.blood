@@ -38,6 +38,7 @@ priv fn sample(tag: OperationTag) -> str {
         .AddRequirement => requirement,
         .ReplaceRequirement => whole_requirement,
         .RemoveRequirement => r#""id":"extend""#,
+        .SetDelivery => r#""requirement_id":"extend","delivery":{"status":"partial","remaining":"電話での受付","delivered_on":null},"said":"電話の受付はまだです""#,
         .AddQuestion => question,
         .ReviseQuestion => r#""question_id":"scope","title":"延長","requirement_id":"extend""#,
         .AddCriterion => criterion.clone(),
@@ -123,7 +124,7 @@ priv fn sample(tag: OperationTag) -> str {
 test "every operation is offered in the schema and decoded back to the same operation" {
     let schema = tools_json(maat.app.ToolKind.all())
     let _ = std.json.format_pretty(schema)?
-    assert tags().len() == 86
+    assert tags().len() == 87
     for tag in tags() {
         let arguments = "{\"reason\":\"整理\",\"operations\":[${sample(tag)}]}"
         for member in members(tag) { assert sample(tag).contains("\"${member.name}\":") }
@@ -542,4 +543,67 @@ test "a replacement of a requirement requires the section and the url of every c
     assert operations[0] == .ReplaceRequirement(expected)
     assert operation_schema(.ReplaceRequirement).contains(r#""required":["document","section","url"]"#)
     assert operation_schema(.AddRequirement).contains(r#""required":["document"]"#)
+}
+
+priv fn delivery_arguments(fields: str) -> str {
+    "{\"reason\":\"r\",\"operations\":[{\"op\":\"set_delivery\",\"requirement_id\":\"extend\"$fields}]}"
+}
+
+test "every delivery is decoded, and null removes the record" {
+    let cases: Vec<(str, Option<maat.core.Delivery>)> = [
+        (r#"{"status":"undelivered"}"#, .Some(maat.core.Delivery.undelivered())),
+        (r#"{"status":"partial","remaining":"電話での受付"}"#, .Some(maat.core.Delivery.partial(maat.core.Prose.parse("電話での受付")?))),
+        (r#"{"status":"delivered"}"#, .Some(maat.core.Delivery.delivered(.None))),
+        (
+            r#"{"status":"delivered","delivered_on":"2026-12-16"}"#,
+            .Some(maat.core.Delivery.delivered(.Some(maat.core.DeliveryDate.parse("2026-12-16")?))),
+        ),
+        ("null", .None),
+    ]
+    for case in cases {
+        let decoded = request_of("propose_changes", delivery_arguments(",\"delivery\":${case.0},\"said\":\"使えるようになりました\""))
+        let .Propose { operations, .. } = decoded else {
+            dbg(decoded)
+            assert false
+            return
+        }
+        let expected: maat.workspace.Operation = .SetDelivery {
+            requirement: maat.core.RequirementId.parse("extend")?,
+            delivery: case.1.clone(),
+            said: maat.core.Prose.parse("使えるようになりました")?,
+        }
+        assert operations[0] == expected
+    }
+}
+
+test "a delivery without the words of the user, the delivery itself or a valid value is refused" {
+    let said = r#","said":"使えるようになりました""#
+    let cases: Vec<(str, str)> = [
+        (r#","delivery":{"status":"undelivered"}"#, "said"),
+        (r#","delivery":{"status":"undelivered"},"said":null"#, "said"),
+        (r#","delivery":{"status":"undelivered"},"said":" ""#, "said"),
+        (said.clone(), "不足する項目: delivery"),
+        (",\"delivery\":{\"status\":\"shipped\"}$said", "status"),
+        (",\"delivery\":{\"status\":\"partial\"}$said", "remaining"),
+        (",\"delivery\":{\"status\":\"partial\",\"remaining\":\" \"}$said", "remaining"),
+        (",\"delivery\":{\"status\":\"delivered\",\"delivered_on\":\"2026-1-5\"}$said", "delivered_on"),
+        (",\"delivery\":{\"status\":\"delivered\",\"delivered_on\":\"2026-02-30\"}$said", "delivered_on"),
+    ]
+    for case in cases {
+        let decoded = request_of("propose_changes", delivery_arguments(case.0))
+        let .Unreadable { detail, .. } = decoded else {
+            dbg(decoded)
+            assert false
+            return
+        }
+        assert detail.contains(case.1)
+    }
+}
+
+test "only set_delivery takes a delivery, with the words of the user described as for a draft" {
+    assert !operation_schema(.AddRequirement).contains("delivery")
+    assert !operation_schema(.ReplaceRequirement).contains("delivery")
+    assert operation_schema(.SetDelivery).contains(r#""required":["op","requirement_id","delivery","said"]"#)
+    assert operation_schema(.SetDelivery).contains(said_schema())
+    assert operation_schema(.DraftDecision).contains(said_schema())
 }

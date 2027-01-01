@@ -1,0 +1,258 @@
+namespace maat.web
+
+priv const EXECUTOR_LINES: str = "{\"task\":\"choose-days\",\"occupancy\":\"exec-1\",\"stream\":1000,\"entries\":[{\"seq\":1,\"at\":2000,\"kind\":\"message\",\"text\":\"開館日を確認します\"},{\"seq\":2,\"at\":3000,\"kind\":\"command\",\"text\":\"node --test\"}],\"omitted\":2}"
+
+priv const REVIEWER_LINES: str = "{\"task\":\"choose-days\",\"occupancy\":\"review-1\",\"stream\":4000,\"entries\":[{\"seq\":1,\"at\":5000,\"kind\":\"report\",\"text\":\"曜日の案を確認しました\"}],\"omitted\":1}"
+
+priv const LATE_LINES: str = "{\"task\":\"choose-days\",\"occupancy\":\"exec-1\",\"stream\":1000,\"entries\":[{\"seq\":3,\"at\":6000,\"kind\":\"output\",\"text\":\"成功しました\"}],\"omitted\":0}"
+
+priv const SECOND_RUN_LINES: str = "{\"task\":\"choose-days\",\"occupancy\":\"exec-2\",\"stream\":7000,\"entries\":[{\"seq\":1,\"at\":8000,\"kind\":\"edit\",\"text\":\"src/days.js\"}],\"omitted\":0}"
+
+priv fn appended_as(body: str) -> str needs { http.Exchange } {
+    let (status, found) = answered(posted("/api/factory/log", body))
+    assert status == 200
+    found.clone()
+}
+
+priv fn logs_listed() -> Vec<WireLogSummary> needs { http.Exchange } fails { std.json.Bad } {
+    let (status, found) = answered(fetched("/api/factory/logs"))
+    assert status == 200
+    std.json.decode<WireLogList>(found)?.logs.clone()
+}
+
+priv fn log_read(query: str) -> WireLogPage needs { http.Exchange } fails { std.json.Bad } {
+    let (status, found) = answered(fetched("/api/factory/log?$query"))
+    assert status == 200
+    std.json.decode<WireLogPage>(found)?
+}
+
+priv fn log_notices() -> Vec<str> needs { Mailbag } {
+    ["${frame.event} ${frame.data}" for frame in Mailbag.collect() if frame.event == "log"]
+}
+
+priv fn check_log_round_trip() needs { http.Exchange, Mailbag } fails { std.json.Bad } {
+    let _ = holding_of("executor", "exec-1")?
+    assert logs_listed()?.is_empty()
+    assert appended_as(EXECUTOR_LINES) == "{\"run\":\"run-exec-1\",\"accepted\":2}"
+    assert log_notices() == ["log {\"run\":\"run-exec-1\",\"next\":2}"]
+    assert appended_as(EXECUTOR_LINES) == "{\"run\":\"run-exec-1\",\"accepted\":0}"
+    assert log_notices().is_empty()
+    let listed = logs_listed()?
+    assert listed.len() == 1
+    assert listed[0].run == "run-exec-1"
+    assert listed[0].task == "choose-days"
+    assert listed[0].name == "分館へ本を運ぶ曜日を決める"
+    assert listed[0].state == "running"
+    assert listed[0].entries == 2
+    assert listed[0].updated_at > 0
+    assert !listed[0].trimmed
+
+    assert recorded_result("/api/factory/submit", SUBMITTED)?.state == "awaiting-review"
+    let _ = holding_of("reviewer", "review-1")?
+    assert appended_as(REVIEWER_LINES) == "{\"run\":\"run-exec-1\",\"accepted\":1}"
+    assert appended_as(LATE_LINES) == "{\"run\":\"run-exec-1\",\"accepted\":1}"
+    assert log_notices() == ["log {\"run\":\"run-exec-1\",\"next\":3}", "log {\"run\":\"run-exec-1\",\"next\":4}"]
+
+    let latest = log_read("run=run-exec-1")?
+    assert latest.run == "run-exec-1"
+    assert latest.first == 1
+    assert latest.next == 4
+    assert !latest.trimmed
+    assert latest.omitted == 3
+    assert ["${line.occupancy} ${line.role} ${line.at} ${line.kind} ${line.text}" for line in latest.entries] == [
+        "exec-1 executor 2000 message 開館日を確認します",
+        "exec-1 executor 3000 command node --test",
+        "review-1 reviewer 5000 report 曜日の案を確認しました",
+        "exec-1 executor 6000 output 成功しました",
+    ]
+    let earlier = log_read("run=run-exec-1&before=2")?
+    assert earlier.first == 1
+    assert earlier.next == 2
+    assert earlier.entries.len() == 2
+    assert earlier.omitted == 2
+    let later = log_read("after=2&run=run-exec-1")?
+    assert later.first == 3
+    assert later.next == 4
+    assert later.entries.len() == 1
+    assert later.omitted == 0
+    assert log_read("run=run-exec-1&after=3")?.entries.is_empty()
+}
+
+priv fn check_state_of_each_run(root: str) needs { http.Exchange, std.sys.Fs } fails { std.json.Bad, std.sys.IoError } {
+    let _ = holding_of("executor", "exec-1")?
+    let _ = appended_as(EXECUTOR_LINES)
+    assert recorded_result("/api/factory/stop", CHOSEN)?.state == "stopped"
+    assert logs_listed()?[0].state == "stopped"
+    assert recorded_result("/api/factory/resume", CHOSEN)?.state == "ended"
+    let _ = holding_of("another", "exec-2")?
+    let _ = appended_as(SECOND_RUN_LINES)
+    let listed = logs_listed()?
+    assert ["${found.run} ${found.state}" for found in listed] == ["run-exec-2 running", "run-exec-1 ended"]
+    std.sys.write_text("$root/plan.maat", "plan\n")?
+    let removed = logs_listed()?
+    assert removed.len() == 2
+    assert removed[0].name == ""
+    assert removed[1].name == ""
+}
+
+priv fn one_line_of(occupancy: str, kind: str, text: str) -> str {
+    "{\"task\":\"choose-days\",\"occupancy\":\"$occupancy\",\"stream\":1,\"entries\":[{\"seq\":1,\"at\":2,\"kind\":\"$kind\",\"text\":\"$text\"}],\"omitted\":0}"
+}
+
+priv fn refused_log(body: str, status: u32, code: str) -> bool needs { http.Exchange } {
+    let (found, reply) = answered(posted("/api/factory/log", body))
+    found == status && reply.contains("\"code\":\"$code\"")
+}
+
+priv fn refused_query(query: str, status: u32, code: str) -> bool needs { http.Exchange } {
+    let (found, reply) = answered(fetched("/api/factory/log?$query"))
+    found == status && reply.contains("\"code\":\"$code\"")
+}
+
+priv fn check_log_refusals() needs { http.Exchange, Mailbag } fails { std.json.Bad } {
+    let _ = holding_of("executor", "exec-1")?
+    let _ = Mailbag.collect()
+    assert refused_log(one_line_of("exec-1", "thought", "確認します"), 422, "invalid")
+    assert refused_log(one_line_of("exec-1", "message", "a".repeat(4097)), 422, "invalid")
+    assert refused_log(one_line_of("exec-9", "message", "確認します"), 422, "refused")
+    let reversed = "{\"task\":\"choose-days\",\"occupancy\":\"exec-1\",\"stream\":1,\"entries\":[{\"seq\":2,\"at\":2,\"kind\":\"message\",\"text\":\"二\"},{\"seq\":1,\"at\":2,\"kind\":\"message\",\"text\":\"一\"}],\"omitted\":0}"
+    assert refused_log(reversed, 422, "refused")
+    assert refused_log("{\"task\":\"choose-days\"}", 400, "malformed")
+    assert log_notices().is_empty()
+    assert logs_listed()?.is_empty()
+    assert appended_as(one_line_of("exec-1", "message", "a".repeat(4096))) == "{\"run\":\"run-exec-1\",\"accepted\":1}"
+    for query in [
+        "", "run=", "run=run-exec-1&before=2&after=1", "run=run-exec-1&limit=1", "run=run-exec-1&before=",
+        "run=run-exec-1&before=-1", "run=run-exec-1&after=+1", "run=run-exec-1&after=18446744073709551616",
+        "run=run-exec-1&after",
+    ] {
+        assert refused_query(query, 400, "invalid-log")
+    }
+    assert refused_query("run=run-absent", 404, "not-found")
+}
+
+priv fn check_service_log() needs { http.Exchange } fails { std.json.Bad } {
+    let _ = holding_of("executor", "exec-1")?
+    assert appended_as(EXECUTOR_LINES) == "{\"run\":\"run-exec-1\",\"accepted\":2}"
+    assert logs_listed()?.len() == 1
+    assert log_read("run=run-exec-1")?.entries.len() == 2
+    let foreign = http.TestReq.post("/api/factory/log")
+        .host("127.0.0.1:4700")
+        .header("content-type", "application/json")
+        .body_bytes(std.bytes.of_str(EXECUTOR_LINES))
+    assert status_of(foreign) == 403
+}
+
+test "the log of a run is appended, listed and read, and announced only when something is accepted" {
+    provide { std.sys.Host } {
+        let temp = std.r#test.TempDir.with_prefix("maat-web-factory-log")?
+        let root = temp.path()
+        defer std.r#test.TempDir.close_quiet(move temp)
+        seed(root, LIBRARY_DECISIONS, LIBRARY_RDRA)?
+        std.sys.write_text("$root/plan.maat", SHELVING)?
+        provide { maat.storage.Directory(root) } {
+            provide { maat.storage.SystemTime, maat.storage.RandomIds, maat.storage.TurnLog(root), maat.storage.ShortPause } {
+                provide {
+                    maat.app.AgentDesk.Live,
+                    maat.app.HostedAgent.None(.Disabled),
+                    maat.app.HostedTurns.Live,
+                    LiveChatDesk,
+                    Outbox,
+                    HubFeed,
+                    MaatExchange(site_of(false))
+                } {
+                    assert status_of(posted("/api/factory/settings", LINK_TASK)) == 200
+                    check_log_round_trip()?
+                }
+            }
+        }
+    }
+}
+
+test "the list of logs shows the state of each run" {
+    provide { std.sys.Host } {
+        let temp = std.r#test.TempDir.with_prefix("maat-web-factory-log-state")?
+        let root = temp.path()
+        defer std.r#test.TempDir.close_quiet(move temp)
+        seed(root, LIBRARY_DECISIONS, LIBRARY_RDRA)?
+        std.sys.write_text("$root/plan.maat", SHELVING)?
+        provide { maat.storage.Directory(root) } {
+            provide { maat.storage.SystemTime, maat.storage.RandomIds, maat.storage.TurnLog(root), maat.storage.ShortPause } {
+                provide {
+                    maat.app.AgentDesk.Live,
+                    maat.app.HostedAgent.None(.Disabled),
+                    maat.app.HostedTurns.Live,
+                    LiveChatDesk,
+                    Outbox,
+                    HubFeed,
+                    MaatExchange(site_of(false))
+                } {
+                    assert status_of(posted("/api/factory/settings", LINK_TASK)) == 200
+                    check_state_of_each_run(root)?
+                }
+            }
+        }
+    }
+}
+
+test "a log request that cannot be accepted is refused and not announced" {
+    provide { std.sys.Host } {
+        let temp = std.r#test.TempDir.with_prefix("maat-web-factory-log-refused")?
+        let root = temp.path()
+        defer std.r#test.TempDir.close_quiet(move temp)
+        seed(root, LIBRARY_DECISIONS, LIBRARY_RDRA)?
+        std.sys.write_text("$root/plan.maat", SHELVING)?
+        provide { maat.storage.Directory(root) } {
+            provide { maat.storage.SystemTime, maat.storage.RandomIds, maat.storage.TurnLog(root), maat.storage.ShortPause } {
+                provide {
+                    maat.app.AgentDesk.Live,
+                    maat.app.HostedAgent.None(.Disabled),
+                    maat.app.HostedTurns.Live,
+                    LiveChatDesk,
+                    Outbox,
+                    HubFeed,
+                    MaatExchange(site_of(false))
+                } {
+                    assert status_of(posted("/api/factory/settings", LINK_TASK)) == 200
+                    check_log_refusals()?
+                }
+            }
+        }
+    }
+}
+
+test "a service sends and reads logs" {
+    provide { std.sys.Host } {
+        let temp = std.r#test.TempDir.with_prefix("maat-web-factory-log-service")?
+        let root = temp.path()
+        defer std.r#test.TempDir.close_quiet(move temp)
+        seed(root, LIBRARY_DECISIONS, LIBRARY_RDRA)?
+        std.sys.write_text("$root/plan.maat", SHELVING)?
+        provide { maat.storage.Directory(root) } {
+            provide { maat.storage.SystemTime, maat.storage.RandomIds, maat.storage.TurnLog(root), maat.storage.ShortPause } {
+                provide {
+                    maat.app.AgentDesk.Live,
+                    maat.app.HostedAgent.None(.Disabled),
+                    maat.app.HostedTurns.Live,
+                    LiveChatDesk,
+                    Outbox,
+                    HubFeed,
+                    MaatExchange(site_of(false))
+                } {
+                    assert status_of(posted("/api/factory/settings", LINK_TASK)) == 200
+                }
+                provide {
+                    maat.app.AgentDesk.Live,
+                    maat.app.HostedAgent.None(.Disabled),
+                    maat.app.HostedTurns.Live,
+                    LiveChatDesk,
+                    Outbox,
+                    HubFeed,
+                    MaatExchange(site_of(false).serving(.Service))
+                } {
+                    check_service_log()?
+                }
+            }
+        }
+    }
+}
