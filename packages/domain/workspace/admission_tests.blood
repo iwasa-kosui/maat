@@ -1,0 +1,539 @@
+namespace maat.spec.workspace
+
+priv fn partly_judged(verification: str, level: str, tail: str) -> str {
+    "requirement r \"要求\" {\n}\n\nconstraint any-port \"任意のポートを許可する\" {\n  kind standard\n  source \"RFC 8252\" section \"7.3\"\n  level $level\n  $verification\n}\n\nquestion port \"ポート\" {\n  requirement r\n  constraint any-port\n  option exact \"完全一致\" { violates any-port \"拒否する\" }\n  option any \"任意\" { satisfies any-port }\n  option listed \"一覧\"\n}\n$tail"
+}
+
+priv fn drafted_as(option: str) -> str {
+    partly_judged("verified", "must", "\ndecision port drafted {\n  adopt $option\n  reason \"理由\"\n  said \"発言\"\n}\n")
+}
+
+priv fn draft_for(raw: str, reason: str) -> maat.workspace.Operation fails { maat.core.InvalidId, maat.core.BlankText } {
+    .DraftDecision { question: port()?, proposal: maat.core.Proposal.new(option(raw)?, prose(reason)?, .Unheard, prose("発言")?) }
+}
+
+priv fn judged_as_fitting(raw: str) -> maat.workspace.Operation fails { maat.core.InvalidId } {
+    .SetCompliance { question: port()?, alternative: option(raw)?, compliance: maat.core.Compliance.new(rule()?, .Satisfies(.None)) }
+}
+
+priv fn admitted(before: maat.workspace.Workspace, operations: Vec<maat.workspace.Operation>) -> maat.workspace.Workspace fails {
+    maat.core.BlankText,
+    maat.workspace.ChangeSetRefusal,
+    maat.workspace.ApplyRefusal,
+} {
+    let (next, _) = before.clone().propose(change(operations)?, at())?
+    next
+}
+
+priv fn blocked(before: maat.workspace.Workspace, operations: Vec<maat.workspace.Operation>) -> maat.workspace.ApplyRefusal fails {
+    maat.core.BlankText,
+    maat.workspace.ChangeSetRefusal,
+    NotFound,
+} {
+    let .Some(found) = (try before.clone().propose(change(operations)?, at())).err() else { fail NotFound {} }
+    found.clone()
+}
+
+priv fn unjudged_listed(before: maat.workspace.Workspace) -> maat.workspace.OperationFault fails { maat.core.InvalidId } {
+    .Decisions(.ConstraintUnjudged(maat.core.UnjudgedDraft {
+        question: port()?,
+        option: option("listed")?,
+        constraints: before.decisions().constraints().to_owned(),
+    }))
+}
+
+test "a new draft is refused while a verified binding constraint of its option is unjudged" {
+    for level in ["must", "must-not"] {
+        let before = workspace_of(partly_judged("verified", level, ""))?
+        let found = blocked(before, [draft_for("listed", "理由")?])?
+        assert found.operation == maat.workspace.OperationNumber.from_u64(1)
+        assert found.fault == unjudged_listed(before)?
+        let _ = admitted(before, [draft_for("any", "理由")?])?
+    }
+}
+
+test "a judgement placed before the draft lets it through and one placed after does not" {
+    let before = workspace_of(partly_judged("verified", "must", ""))?
+    let _ = admitted(before, [judged_as_fitting("listed")?, draft_for("listed", "理由")?])?
+    let found = blocked(before, [draft_for("listed", "理由")?, judged_as_fitting("listed")?])?
+    assert found.operation == maat.workspace.OperationNumber.from_u64(1)
+    assert found.fault == unjudged_listed(before)?
+}
+
+test "a draft of a question added in the same change set is checked" {
+    let before = workspace_of(partly_judged("verified", "must", ""))?
+    let added = maat.core.QuestionId.parse("listen")?
+    let single = maat.core.Alternative.new(option("open")?, label("開放")?, [], [])?
+    let question = maat.core.Question.new(added.clone(), label("待ち受け")?, maat.core.RequirementId.parse("r")?, [], [single], [], [])?
+        .under([rule()?], [])?
+    let proposal = maat.core.Proposal.new(option("open")?, prose("理由")?, .Unheard, prose("発言")?)
+    let found = blocked(before, [.AddQuestion(question), .DraftDecision { question: added, proposal }])?
+    assert found.operation == maat.workspace.OperationNumber.from_u64(2)
+    assert found.fault is .Decisions(.ConstraintUnjudged(_))
+}
+
+test "unverified and recommended constraints let a draft through and are reported" {
+    let cases = [("unverified", "must"), ("unverified", "must-not"), ("verified", "should"), ("unverified", "should-not")]
+    for (verification, level) in cases {
+        let before = workspace_of(partly_judged(verification, level, ""))?
+        let (next, records) = before.clone().propose(change([draft_for("listed", "理由")?])?, at())?
+        let reported = next.decisions().unjudged_drafts(records)
+        assert reported.len() == 1
+        assert reported[0].option == option("listed")?
+        assert reported[0].constraints == before.decisions().constraints().to_owned()
+    }
+    for (level, choice) in [("may", "listed"), ("unspecified", "listed"), ("must", "any")] {
+        let before = workspace_of(partly_judged("verified", level, ""))?
+        let (next, records) = before.clone().propose(change([draft_for(choice, "理由")?])?, at())?
+        assert next.decisions().unjudged_drafts(records).is_empty()
+    }
+}
+
+test "only a new adopted option is checked on an existing draft" {
+    let open = workspace_of(drafted_as("listed"))?
+    let _ = admitted(open, [draft_for("listed", "別の理由")?])?
+    let _ = admitted(open, [.ReviseQuestion { question: port()?, title: label("待ち受けるポート")?, requirement: maat.core.RequirementId.parse("r")? }])?
+    let fitting = workspace_of(drafted_as("any"))?
+    let found = blocked(fitting, [draft_for("listed", "理由")?])?
+    assert found.fault == unjudged_listed(fitting)?
+    let added = maat.core.Alternative.new(option("range")?, label("範囲")?, [], [])?
+    let _ = admitted(fitting, [.AddAlternative { question: port()?, alternative: added }])?
+}
+
+test "people and loaded files keep an unjudged draft" {
+    let before = workspace_of(drafted_as("listed"))?
+    let (_, record) = before.clone().discard_draft(port()?, at())?
+    assert record.to() == .Considering
+    let (next, _) = before.clone().apply(change([draft_for("listed", "別の理由")?])?, at())?
+    assert next.decisions().drafts().len() == 1
+    let unverified = workspace_of(partly_judged("unverified", "must", ""))?
+    let drafted = admitted(unverified, [draft_for("listed", "理由")?])?
+    let (verified, _) = drafted.verify_constraint(rule()?, at())?
+    assert verified.decisions().drafts().len() == 1
+}
+
+priv fn actor(id: str, name: str) -> maat.rdra.Element fails { maat.core.InvalidId, maat.core.BlankText } {
+    maat.rdra.Element.new(element(id)?, label(name)?, .None, .Actor)
+}
+
+priv fn member_taken() -> maat.workspace.Occupant fails { maat.core.InvalidId, maat.core.BlankText } {
+    .Element { id: element("member")?, kind: .Actor, name: label("会員")? }
+}
+
+priv fn requirement_of(id: str, statement: str) -> maat.core.Requirement fails {
+    maat.core.InvalidId,
+    maat.core.BlankText,
+    maat.core.Violation,
+} {
+    maat.core.Requirement.new(maat.core.RequirementId.parse(id)?, prose(statement)?, [])?
+}
+
+priv fn constraint_of(id: str, statement: str) -> maat.core.ConstraintContent fails {
+    maat.core.InvalidId,
+    maat.core.BlankText,
+    maat.core.Violation,
+} {
+    let citation = maat.core.Citation.new(label("架空の条例")?, label("第1条")?, .None)
+    maat.core.ConstraintContent.new(maat.core.ConstraintId.parse(id)?, prose(statement)?, .Law, citation, .Must, [], [requirement()?])?
+}
+
+priv fn question_of(id: str, title: str) -> maat.core.Question fails { maat.core.InvalidId, maat.core.BlankText, maat.core.Violation } {
+    maat.core.Question.new(maat.core.QuestionId.parse(id)?, label(title)?, requirement()?, [], [], [], [])?
+}
+
+priv fn figure_of(id: str, title: str) -> maat.figure.Figure fails {
+    maat.core.BlankText,
+    maat.figure.FigureViolation,
+    maat.figure.InvalidFigureId,
+} {
+    let condition = maat.figure.TableCondition {
+        id: maat.figure.FigureItemId.parse("reserved")?,
+        name: label("予約")?,
+        values: [label("あり")?, label("なし")?],
+    }
+    maat.figure.Figure.new(
+        maat.figure.FigureId.parse(id)?,
+        label(title)?,
+        [],
+        [],
+        [],
+        .Table(maat.figure.DecisionTable { conditions: [condition] }),
+    )?
+}
+
+priv fn task_of(id: str, name: str) -> maat.plan.TaskContent fails { maat.plan.InvalidPlanId, maat.core.BlankText } {
+    maat.plan.TaskContent { id: maat.plan.TaskId.parse(id)?, name: label(name)? }
+}
+
+test "names are compared without width, case or spaces" {
+    let key = maat.workspace.NameKey.of_name(label("abc1一覧")?)
+    for written in ["ABC1一覧", "Ａｂｃ１一覧", "a b　c 1 一覧"] {
+        assert maat.workspace.NameKey.of_name(label(written)?) == key
+        assert maat.workspace.NameKey.of_statement(prose(written)?) == key
+    }
+    assert maat.workspace.NameKey.of_name(label("abc2一覧")?) != key
+}
+
+test "an added item is refused when an item of the same kind has the name" {
+    let before = decided()?
+    assert blocked(before, [.AddElement(actor("patron", "会 員")?)])?.fault == .NameTaken(member_taken()?)
+    let statement = "会員は、来館せずに　貸出を延長したい"
+    assert blocked(before, [.AddRequirement(requirement_of("again", statement)?)])?.fault is .NameTaken(.Requirement { .. })
+    let titled = blocked(before, [.AddQuestion(question_of("again", "予約が入っている本の延長を認めるか ")?)])?
+    assert titled.fault is .NameTaken(.Question { .. })
+}
+
+test "items added twice in one change set are refused at the second" {
+    let before = decided()?
+    let batches: Vec<Vec<maat.workspace.Operation>> = [
+        [.AddElement(actor("one", "司書ABC")?), .AddElement(actor("two", "司書ａｂｃ")?)],
+        [.AddRequirement(requirement_of("one", "返却したい")?), .AddRequirement(requirement_of("two", "返却 したい")?)],
+        [.AddConstraint(constraint_of("one", "記録を保存する")?), .AddConstraint(constraint_of("two", "記録を保存する")?)],
+        [.AddQuestion(question_of("one", "上限を何冊にするか")?), .AddQuestion(question_of("two", "上限を何冊にするか")?)],
+        [.AddFigure(figure_of("one", "延長の条件")?), .AddFigure(figure_of("two", "延長の 条件")?)],
+    ]
+    for operations in batches {
+        let found = blocked(before, operations.clone())?
+        assert found.operation == maat.workspace.OperationNumber.from_u64(2)
+        assert found.fault is .NameTaken(_)
+    }
+}
+
+test "other kinds, tasks, replacements and re-added names are let through" {
+    let before = decided()?
+    let _ = admitted(before, [.AddElement(maat.rdra.Element.new(element("record")?, label("会員")?, .None, .Information(maat.rdra.Attributes.empty()))),])?
+    let _ = admitted(before, [.AddTask(task_of("one", "確認する")?), .AddTask(task_of("two", "確認する")?)])?
+    let titled = admitted(before, [.AddFigure(figure_of("rules", "延長の条件")?)])?
+    let _ = admitted(titled, [
+        .ReplaceElement(actor("member", "会員")?),
+        .ReplaceElement(actor("member", "会 員")?),
+        .ReviseQuestion { question: maat.spec.question_id()?, title: label("予約が入っている本の延長を認めるか")?, requirement: requirement()? },
+        .ReplaceFigure(figure_of("rules", "延長の条件")?),
+    ])?
+    let _ = admitted(before, [.RemoveElement(element("member")?), .AddElement(actor("patron", "会員")?)])?
+}
+
+test "people and loaded files may keep the same name twice" {
+    let (next, _) = decided()?.apply(change([.AddElement(actor("patron", "会員")?)])?, at())?
+    let earlier = decided()?
+    assert next.elements().nodes().len() == earlier.elements().nodes().len() + 1
+    let sources = maat.history.Sources.new(
+        maat.dsl.lexer.Source.from_str(maat.spec.example()),
+        maat.dsl.lexer.Source.from_str("${elements_text()}actor patron \"会員\"\n"),
+        maat.dsl.lexer.Source.from_str(""),
+        maat.dsl.lexer.Source.from_str(""),
+    )
+    let _ = maat.workspace.Manuscript.read(sources)?
+}
+
+test "a repeated identifier names the item that holds it" {
+    let before = admitted(decided()?, [
+        .AddConstraint(constraint_of("keep", "記録を保存する")?),
+        .AddTask(task_of("check", "確認する")?),
+        .AddFigure(figure_of("rules", "延長の条件")?),
+    ])?
+    assert blocked(before, [.AddElement(actor("member", "利用者")?)])?.occupant == .Some(member_taken()?)
+    let taken = blocked(before, [.AddRequirement(requirement_of("extend-online", "別の要求")?)])?
+    assert taken.occupant is .Some(.Requirement { .. })
+    let twice = blocked(before, [.AddConstraint(constraint_of("keep", "別の制約")?)])?
+    assert twice.occupant is .Some(.Constraint { .. })
+    let asked = blocked(before, [.AddQuestion(question_of("extension-scope", "別の論点")?)])?
+    assert asked.occupant is .Some(.Question { .. })
+    let choice = alternative("reject", "別の案", [])?
+    let offered_twice = blocked(before, [.AddAlternative { question: maat.spec.question_id()?, alternative: choice }])?
+    assert offered_twice.occupant is .Some(.Alternative { .. })
+    let again = maat.core.Assumption.new(assumption()?, prose("重複")?, .Unverified)
+    let assumed = blocked(before, [.AddAssumption { question: maat.spec.question_id()?, assumption: again }])?
+    assert assumed.occupant is .Some(.Assumption { .. })
+    assert blocked(before, [.AddTask(task_of("check", "別の作業")?)])?.occupant is .Some(.Task { .. })
+    assert blocked(before, [.AddFigure(figure_of("rules", "別の図")?)])?.occupant is .Some(.Figure { .. })
+}
+
+priv fn of_kind(id: str, kind: maat.rdra.ElementKind, name: str) -> maat.workspace.Operation fails {
+    maat.core.InvalidId,
+    maat.core.BlankText,
+} {
+    .AddElement(maat.rdra.Element.new(element(id)?, label(name)?, .None, maat.rdra.Body.empty(kind)))
+}
+
+priv fn containing(parent: str, kind: maat.rdra.ElementKind, child: str) -> maat.workspace.Operation fails { maat.core.InvalidId } {
+    .AddRelation(maat.rdra.Relation.new(element(parent)?, .Contain { kind, child: element(child)? }))
+}
+
+priv fn parented() -> Vec<(maat.rdra.ElementKind, maat.rdra.ElementKind)> {
+    [
+        (.Business, .Buc),
+        (.Buc, .Activity),
+        (.Buc, .Scene),
+        (.Context, .Information),
+        (.Context, .StateModel),
+        (.Context, .Condition),
+        (.Context, .Variation),
+        (.StateModel, .State),
+    ]
+}
+
+priv fn twins(parent: maat.rdra.ElementKind, kind: maat.rdra.ElementKind) -> Vec<maat.workspace.Operation> fails {
+    maat.core.InvalidId,
+    maat.core.BlankText,
+} {
+    [
+        of_kind("left", parent, "左")?,
+        of_kind("right", parent, "右")?,
+        of_kind("first", kind, "完了")?,
+        containing("left", kind, "first")?,
+        of_kind("second", kind, "完了")?,
+    ]
+}
+
+test "every element kind states where its name has to be unique" {
+    let children = [child for (_, child) in parented()]
+    for kind in maat.rdra.dsl.kinds() {
+        let expected: maat.rdra.NameScope = if children.contains(kind) { .Parent } else { .Model }
+        assert kind.name_scope() == expected
+    }
+    assert maat.rdra.dsl.kinds().len() == 18
+}
+
+test "a kind without a scoping parent refuses the same name anywhere" {
+    let before = decided()?
+    for kind in maat.rdra.dsl.kinds() {
+        if kind.name_scope() != .Model { continue }
+        let found = blocked(before, [of_kind("first", kind, "予約一覧")?, of_kind("second", kind, "予約 一覧")?])?
+        assert found.operation == maat.workspace.OperationNumber.from_u64(2)
+        assert found.fault is .NameTaken(.Element { .. })
+    }
+}
+
+test "the same name is let through under another parent and refused under the same one" {
+    let before = decided()?
+    for (parent, kind) in parented() {
+        let apart = twins(parent, kind)?
+        apart.push(containing("right", kind, "second")?)
+        let _ = admitted(before, apart)?
+        let together = twins(parent, kind)?
+        together.push(containing("left", kind, "second")?)
+        let found = blocked(before, together)?
+        assert found.operation == maat.workspace.OperationNumber.from_u64(6)
+        assert found.fault is .NameTaken(.Element { .. })
+    }
+}
+
+test "a parent declared before the element is checked when the element is added" {
+    let before = decided()?
+    for (parent, kind) in parented() {
+        let operations: Vec<maat.workspace.Operation> = [
+            of_kind("left", parent, "左")?,
+            of_kind("first", kind, "完了")?,
+            containing("left", kind, "first")?,
+            containing("left", kind, "second")?,
+            of_kind("second", kind, "完了")?,
+        ]
+        let found = blocked(before, operations)?
+        assert found.operation == maat.workspace.OperationNumber.from_u64(5)
+        assert found.fault is .NameTaken(.Element { .. })
+    }
+}
+
+test "an element is not compared with itself and one without a parent is not compared" {
+    let before = decided()?
+    for (parent, kind) in parented() {
+        let orphans: Vec<maat.workspace.Operation> = [
+            of_kind("first", kind, "申請中")?,
+            of_kind("second", kind, "申請中")?,
+        ]
+        let _ = admitted(before, orphans)?
+        let moved: Vec<maat.workspace.Operation> = [
+            of_kind("left", parent, "左")?,
+            of_kind("first", kind, "申請中")?,
+            containing("left", kind, "first")?,
+            .RemoveRelation {
+                source: element("left")?,
+                key: maat.rdra.Link.key(.Contain { kind, child: element("first")? }),
+            },
+            containing("left", kind, "first")?,
+        ]
+        let _ = admitted(before, moved)?
+    }
+}
+
+test "the same values may belong to different variations" {
+    let values = maat.rdra.Values.new([maat.rdra.VariationValue.parse("一般")?])?
+    let _ = admitted(decided()?, [
+        .AddElement(maat.rdra.Element.new(element("loan-type")?, label("貸出の区分")?, .None, .Variation(values.clone()))),
+        .AddElement(maat.rdra.Element.new(element("member-type")?, label("会員の区分")?, .None, .Variation(values))),
+    ])?
+}
+
+priv fn unapplied(option_lines: str, adopted: str) -> str {
+    "requirement r \"要求\" {\n}\n\nconstraint any-port \"任意のポートを許可する\" {\n  kind standard\n  source \"RFC 8252\" section \"7.3\"\n  level must\n  verified\n}\n\nquestion port \"ポート\" {\n  requirement r\n$option_lines}\n\ndecision port drafted {\n  adopt $adopted\n  reason \"理由\"\n  said \"発言\"\n}\n"
+}
+
+priv fn withheld(raw: str) -> maat.workspace.Operation fails { maat.core.InvalidId } {
+    .RemoveCompliance { question: port()?, alternative: option(raw)?, constraint: rule()? }
+}
+
+priv fn restated(raw: str, name: str) -> maat.workspace.Operation fails {
+    maat.core.InvalidId,
+    maat.core.BlankText,
+    maat.core.Violation,
+} {
+    .ReplaceAlternative { question: port()?, alternative: alternative(raw, name, [])? }
+}
+
+test "a change cannot take away a judgement of the option a draft adopts" {
+    let before = workspace_of(drafted_as("any"))?
+    let cases: Vec<Vec<maat.workspace.Operation>> = [
+        [withheld("any")?],
+        [restated("any", "任意")?],
+        [.ClearDraft(port()?), withheld("any")?, draft_for("any", "理由")?],
+        [.ClearDraft(port()?), restated("any", "任意")?, draft_for("any", "理由")?],
+    ]
+    for operations in cases {
+        let found = blocked(before, operations)?
+        assert found.operation == maat.workspace.OperationNumber.from_u64(operations.len())
+        assert found.fault is .Decisions(.JudgementDropped(_))
+        assert found.others.is_empty()
+    }
+}
+
+test "a judgement of a constraint that applies only through it cannot be taken away" {
+    let before = workspace_of(unapplied("  option any \"任意\" { satisfies any-port }\n", "any"))?
+    assert blocked(before, [withheld("any")?])?.fault is .Decisions(.JudgementDropped(_))
+}
+
+test "a constraint newly applied to a drafted option has to be judged in the same change set" {
+    let before = workspace_of(unapplied("  option any \"任意\"\n", "any"))?
+    let applying: maat.workspace.Operation = .ApplyConstraint { question: port()?, constraint: rule()? }
+    assert (try before.clone().propose(change([applying.clone()])?, at())).err().is_some()
+    let _ = admitted(before, [applying.clone(), judged_as_fitting("any")?])?
+    let _ = admitted(before, [judged_as_fitting("any")?, applying])?
+}
+
+test "a judgement recorded again in the same change set keeps the draft" {
+    let before = workspace_of(drafted_as("any"))?
+    let _ = admitted(before, [restated("any", "任意")?, judged_as_fitting("any")?])?
+    let _ = admitted(before, [.ClearDraft(port()?), draft_for("any", "別の理由")?])?
+}
+
+test "the title of a withdrawn question may be used again" {
+    let open = workspace_of(partly_judged("unverified", "must", ""))?
+    let again = maat.core.Question.new(
+        maat.core.QuestionId.parse("port-again")?,
+        label("ポート")?,
+        maat.core.RequirementId.parse("r")?,
+        [],
+        [],
+        [],
+        [],
+    )?
+    assert (try open.clone().propose(change([.AddQuestion(again.clone())])?, at())).err().is_some()
+    let (withdrawn, _) = open.withdraw(port()?, prose("中止")?, at())?
+    let _ = admitted(withdrawn, [.AddQuestion(again)])?
+}
+
+test "repeated relations are collected and a later fault is left for the next try" {
+    let before = decided()?
+    let related = admitted(before, [
+        of_kind("sales", .ActorGroup, "販売")?,
+        containing("sales", .Actor, "member")?,
+    ])?
+    let found = blocked(related, [
+        containing("sales", .Actor, "member")?,
+        .RemoveElement(element("nobody")?),
+        containing("sales", .Actor, "member")?,
+    ])?
+    assert found.fault is .Elements(.DuplicateRelation { .. })
+    assert found.others.len() == 1
+    assert found.others[0].operation == maat.workspace.OperationNumber.from_u64(3)
+    let alone = blocked(before, [
+        of_kind("patron", .Actor, "会員")?,
+        .RemoveElement(element("nobody")?),
+        of_kind("guest", .Actor, "会員")?,
+    ])?
+    assert alone.fault is .NameTaken(_)
+    assert alone.others.len() == 1
+    assert alone.others[0].fault is .Elements(.UnknownElement(_))
+}
+
+priv fn fitting_alternative(raw: str) -> maat.core.Alternative fails {
+    maat.core.InvalidId,
+    maat.core.BlankText,
+    maat.core.Violation,
+} {
+    alternative(raw, "再登録", [])?.complying([maat.core.Compliance.new(rule()?, .Satisfies(.None))])?
+}
+
+priv fn offered_again(raw: str) -> maat.workspace.Operation fails {
+    maat.core.InvalidId,
+    maat.core.BlankText,
+    maat.core.Violation,
+} {
+    .AddAlternative { question: port()?, alternative: fitting_alternative(raw)? }
+}
+
+priv fn asked_again(raw: str) -> maat.workspace.Operation fails {
+    maat.core.InvalidId,
+    maat.core.BlankText,
+    maat.core.Violation,
+} {
+    let id = maat.core.RequirementId.parse("r")?
+    .AddQuestion(maat.core.Question.new(port()?, label("待ち受け")?, id, [], [fitting_alternative(raw)?], [], [])?)
+}
+
+test "an unjudged draft resting on a skipped addition is not reported" {
+    let before = workspace_of(partly_judged("verified", "must", ""))?
+    for again in [offered_again("listed")?, asked_again("listed")?] {
+        let cases: Vec<Vec<maat.workspace.Operation>> = [
+            [again.clone(), draft_for("listed", "理由")?],
+            [draft_for("listed", "理由")?, again.clone()],
+        ]
+        for operations in cases {
+            let found = blocked(before, operations)?
+            assert found.fault is .Decisions(.Duplicate(_))
+            assert found.others.is_empty()
+        }
+    }
+}
+
+test "a dropped judgement resting on a skipped addition is not reported" {
+    let before = workspace_of(drafted_as("any"))?
+    for again in [offered_again("any")?, asked_again("any")?] {
+        let found = blocked(before, [again.clone(), withheld("any")?])?
+        assert found.fault is .Decisions(.Duplicate(_))
+        assert found.others.is_empty()
+    }
+}
+
+test "judgements that do not rest on a skipped addition are reported with the duplicate" {
+    let open = workspace_of(partly_judged("verified", "must", ""))?
+    let found = blocked(open, [offered_again("exact")?, draft_for("listed", "理由")?])?
+    assert found.fault is .Decisions(.Duplicate(_))
+    assert found.others.len() == 1
+    assert found.others[0].operation == maat.workspace.OperationNumber.from_u64(2)
+    assert found.others[0].fault == unjudged_listed(open)?
+    let fitting = workspace_of(drafted_as("any"))?
+    let dropped = blocked(fitting, [offered_again("exact")?, withheld("any")?])?
+    assert dropped.others.len() == 1
+    assert dropped.others[0].fault is .Decisions(.JudgementDropped(_))
+}
+
+test "a constraint applied again is not reported as a taken identifier" {
+    let applied = workspace_of(partly_judged("verified", "must", ""))?
+    let again = blocked(applied, [.ApplyConstraint { question: port()?, constraint: rule()? }])?
+    assert again.fault is .Decisions(.Duplicate(.Constraint(_)))
+    assert again.occupant == .None
+}
+
+test "a task listed twice to wait for is not reported as a taken identifier" {
+    let planned = admitted(decided()?, [.AddTask(task_of("check", "確認する")?)])?
+    let checked = maat.plan.TaskId.parse("check")?
+    let waiting = maat.plan.TaskContent {
+        id: maat.plan.TaskId.parse("report")?,
+        name: label("報告する")?,
+        after: [checked.clone(), checked],
+    }
+    let listed = blocked(planned, [.AddTask(waiting)])?
+    assert listed.fault is .Plan(.Duplicate(.Task(_)))
+    assert listed.occupant == .None
+}

@@ -130,7 +130,7 @@ test("プロジェクトの画面と資源は、接頭辞の下で返す", async
   for (const [, asset] of html.matchAll(/(?:href|src)="(assets\/[^"]+)"/g)) {
     assert.equal((await worker.get(`/p/paytiv/${asset}`)).status, 200, asset);
   }
-  assert.equal(html.match(/(?:href|src)="assets\//g).length, 3);
+  assert.equal(html.match(/(?:href|src)="assets\//g).length, 4);
   assert.doesNotMatch(html, /(?:href|src)="\/assets/);
 });
 
@@ -231,9 +231,10 @@ async function openHome(answer) {
   document.activeElement = document.body;
   document.createElement = node;
   document.getElementById = (id) => nodes.get(id) ?? nodes.set(id, node("div")).get(id);
-  const page = { asked, document, answer };
+  const moved = [];
+  const page = { asked, moved, document, answer };
   const request = async (path, options) => { asked.push([path, options]); return page.answer(path, options); };
-  new Function("document", "fetch", script)(document, request);
+  new Function("document", "fetch", "location", script)(document, request, { assign: (url) => moved.push(url) });
   return page;
 }
 
@@ -257,6 +258,7 @@ test("一覧の画面は、一覧を表示して、作成を要求する", async
   assert.equal($("alert").textContent, "同じIDのプロジェクトがあります");
   assert.equal($("submit").disabled, false);
   assert.equal($("name").value, "Paytiv");
+  assert.deepEqual(page.moved, []);
 });
 
 async function renaming(...names) {
@@ -385,6 +387,11 @@ test("初回の一覧が作成後の取得より遅れて届いても、作成�
     assert.equal($("alert").textContent, "");
     assert.equal($("submit").disabled, false);
   }
+});
+
+test("作成後に、作成したプロジェクトのテーマの画面へ移動する", async () => {
+  const { page } = await creating(listOf());
+  assert.deepEqual(page.moved, ["/p/paytiv/#charter"]);
 });
 
 test("作成後の取得だけが失敗しても、作成したプロジェクトを表示して理由を示す", async () => {
