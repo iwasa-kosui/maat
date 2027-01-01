@@ -40,6 +40,7 @@ pub enum Breach {
     AttemptsOverLimit,
     WrongRole,
     DependentReviewer,
+    MissingExecution,
     OverTimeLimit,
     ForeignPullRequest,
     OccupiedWhileHalted,
@@ -79,20 +80,26 @@ priv fn breach_of(found: TaskRuns, intake: Intake) -> Option<Breach> {
         if found.runs[at].open().is_some() { return .Some(.UnfinishedBeforeLast) }
     }
     if latest.open().is_some() && found.progress.status() != .InProgress { return .Some(.ProgressOfUnfinished) }
-    if over_limit(found.attempts) { return .Some(.AttemptsOverLimit) }
+    let exceeded = if latest is .HumanWaiting(_) { over_spent_limit(found.attempts) } else { over_limit(found.attempts) }
+    if exceeded { return .Some(.AttemptsOverLimit) }
     if latest.occupancy() is .Some(held) {
         let expected: Role = if latest is .Running(_) { .Executor } else { .Reviewer }
         if held.role() != expected { return .Some(.WrongRole) }
-        if expected == .Reviewer && (try require_independent(log_of(latest), found.runs, held.session().to_owned())).is_err() {
+        if expected == .Reviewer && dependent(latest, found.runs, held.session().to_owned()) {
             return .Some(.DependentReviewer)
         }
-        if over_time_limit(held) { return .Some(.OverTimeLimit) }
+        if over_time_limit(held) || overflows_time_limit(held) { return .Some(.OverTimeLimit) }
+    }
+    if submission_of(latest).is_some() && !has_submitted_execution(latest) { return .Some(.MissingExecution) }
+    if acceptance_of(latest) is .Some(acceptance) && dependent(latest, found.runs, acceptance.reviewer().to_owned()) {
+        return .Some(.DependentReviewer)
     }
     for run in found.runs {
         if run.history().any({ past => over_time_limit(past.occupancy().to_owned()) }) { return .Some(.OverTimeLimit) }
     }
     for run in found.runs {
-        if pull_request_of(run) is .Some(url) && (try run.repository().require_contains(url)).is_err() {
+        if submission_of(run) is .Some(submission)
+            && (try run.repository().require_contains(submission.pull_request)).is_err() {
             return .Some(.ForeignPullRequest)
         }
     }
@@ -105,22 +112,46 @@ priv fn breach_of(found: TaskRuns, intake: Intake) -> Option<Breach> {
     .None
 }
 
-priv fn pull_request_of(run: Run) -> Option<PullRequestUrl> {
+priv fn dependent(run: Run, runs: Vec<Run>, session: SessionId) -> bool {
+    (try require_independent(log_of(run), runs, session)).is_err()
+}
+
+priv fn has_submitted_execution(run: Run) -> bool {
+    run.history().any({ past => past.occupancy().role() == .Executor && past.outcome() is .Submitted(_) })
+}
+
+priv fn submission_of(run: Run) -> Option<Submission> {
     match run {
-        .AwaitingReview(state) => .Some(state.submission.pull_request.clone()),
-        .Reviewing(state) => .Some(state.submission.pull_request.clone()),
-        .AwaitingMerge(waiting) => .Some(waiting.acceptance().submission().pull_request.clone()),
-        .HumanWaiting(state) => staged_pull_request(state.stage),
-        .Stopped(state) => staged_pull_request(state.stage),
+        .AwaitingReview(state) => .Some(state.submission.clone()),
+        .Reviewing(state) => .Some(state.submission.clone()),
+        .AwaitingMerge(waiting) => .Some(waiting.acceptance().submission().to_owned()),
+        .HumanWaiting(state) => staged_submission(state.stage),
+        .Stopped(state) => staged_submission(state.stage),
         .Running(_) | .AwaitingRerun(_) | .Done(_) | .Ended(_) => .None,
     }
 }
 
-priv fn staged_pull_request(stage: Stage) -> Option<PullRequestUrl> {
+priv fn staged_submission(stage: Stage) -> Option<Submission> {
     match stage {
         .Start => .None,
-        .Review(submission) => .Some(submission.pull_request.clone()),
-        .Merge(acceptance) => .Some(acceptance.submission().pull_request.clone()),
+        .Review(submission) => .Some(submission.clone()),
+        .Merge(acceptance) => .Some(acceptance.submission().to_owned()),
+    }
+}
+
+priv fn acceptance_of(run: Run) -> Option<Acceptance> {
+    match run {
+        .AwaitingMerge(waiting) => .Some(waiting.acceptance().to_owned()),
+        .HumanWaiting(state) => staged_acceptance(state.stage),
+        .Stopped(state) => staged_acceptance(state.stage),
+        .Running(_) | .AwaitingReview(_) | .Reviewing(_) | .AwaitingRerun(_) | .Done(_) | .Ended(_) => .None,
+    }
+}
+
+priv fn staged_acceptance(stage: Stage) -> Option<Acceptance> {
+    match stage {
+        .Merge(acceptance) => .Some(acceptance.clone()),
+        .Start | .Review(_) => .None,
     }
 }
 
