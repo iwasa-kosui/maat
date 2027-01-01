@@ -270,6 +270,7 @@ test "a repeat points at its second appearance, not at a later reference" {
         ("plan\ntask b \"B\"\ntask a \"A\" { after b,\n b }\ntask c \"C\" { after b }\n", 4),
         ("plan\ntask a \"A\" { touches x,\n x }\ntask c \"C\" { touches x }\n", 3),
         ("plan\nepic e \"E\"\nepic e \"F\"\nepic e \"G\"\n", 3),
+        ("plan\ntask a \"A\" { based-on q,\n q }\ntask c \"C\" { based-on q }\n", 3),
     ] {
         let found = rejected(source)?
         assert found.violation is .Duplicate(_)
@@ -304,4 +305,106 @@ test "a task based on a drafted decision draws the same attention as an undecide
     let plan = load(source)?
     assert plan.attentions(drafted, date("2027-01-20")?) == [.BasisConsidering { task: task("a")?, question: question()? }]
     assert plan.ready(drafted).is_empty()
+}
+
+priv fn withdrawn() -> maat.core.DecisionModel fails { maat.dsl.lexer.SyntaxError, maat.dsl.assembler.Rejection } {
+    maat.spec.model("${maat.spec.undecided()}\ndecision extension-scope withdrawn {\n  reason \"r\"\n}\n")?
+}
+
+test "an unsettled basis draws attention to the epic itself" {
+    let plan = load("plan\nepic e \"E\" { based-on extension-scope }\ntask a \"A\" { epic e }\n")?
+    let today = date("2027-01-20")?
+    let owned = maat.plan.EpicId.parse("e")?
+    let considering: Vec<maat.plan.Attention> = [
+        .BasisConsidering { task: task("a")?, question: question()? },
+        .EpicBasisConsidering { epic: owned.clone(), question: question()? },
+    ]
+    assert plan.attentions(maat.spec.model(maat.spec.undecided())?, today) == considering
+    let drafted = maat.spec.model("${maat.spec.undecided()}\ndecision extension-scope drafted {\n  adopt reject\n  reason \"r\"\n  said \"s\"\n}\n")?
+    assert plan.attentions(drafted, today) == considering
+    assert plan.attentions(withdrawn()?, today) == [
+        .BasisWithdrawn { task: task("a")?, question: question()? },
+        .EpicBasisWithdrawn { epic: owned.clone(), question: question()? },
+    ]
+    assert plan.attentions(maat.spec.stale(decisions()?)?, today) == [
+        .BasisNeedsReview { task: task("a")?, question: question()? },
+        .EpicNeedsReview { epic: owned.clone(), question: question()? },
+    ]
+    assert plan.attentions(decisions()?, today).is_empty()
+}
+
+test "an epic whose work is over draws no attention for an undecided or withdrawn basis" {
+    let today = date("2027-01-20")?
+    let owned = maat.plan.EpicId.parse("e")?
+    let undecided = maat.spec.model(maat.spec.undecided())?
+    let finished = load("plan\nepic e \"E\" { based-on extension-scope }\ntask a \"A\" done 2027-01-08 { epic e }\ntask b \"B\" cancelled \"不要\" { epic e }\n")?
+    let dropped = load("plan\nepic e \"E\" { based-on extension-scope }\ntask a \"A\" cancelled \"不要\" { epic e }\n")?
+    for plan in [finished.clone(), dropped] {
+        assert plan.attentions(undecided, today).is_empty()
+        assert plan.attentions(withdrawn()?, today).is_empty()
+    }
+    assert finished.attentions(maat.spec.stale(decisions()?)?, today).contains(.EpicNeedsReview { epic: owned.clone(), question: question()? })
+    let hollow = load("plan\nepic e \"E\" { based-on extension-scope }\n")?
+    assert hollow.attentions(undecided, today) == [.EpicBasisConsidering { epic: owned.clone(), question: question()? }]
+    assert hollow.attentions(withdrawn()?, today) == [.EpicBasisWithdrawn { epic: owned.clone(), question: question()? }]
+}
+
+test "the tally counts each epic with an unsettled basis and each overdue task once" {
+    let two = maat.spec.model("${maat.spec.undecided()}\nquestion pickup-hours \"受け取りの時間を延ばすか\" {\n  requirement extend-online\n  option yes \"延ばす\"\n}\n")?
+    let plan = load("plan\nepic e \"E\" { based-on extension-scope, pickup-hours }\ntask a \"A\" {\n  epic e\n  due 2027-01-10\n}\ntask b \"B\" {\n  due 2027-01-09\n}\n")?
+    let found = plan.attentions(two, date("2027-01-10")?)
+    assert [a.clone() for a in found if a is .EpicBasisConsidering { .. }].len() == 2
+    let due_today = maat.plan.AttentionTally.of(found)
+    assert due_today.unsettled_epics.to_u64() == 1
+    assert due_today.overdue_tasks.to_u64() == 1
+    assert maat.plan.AttentionTally.of(plan.attentions(two, date("2027-01-11")?)).overdue_tasks.to_u64() == 2
+
+    let reviewed = maat.plan.AttentionTally.of(load(text())?.attentions(maat.spec.stale(decisions()?)?, date("2027-01-01")?))
+    assert reviewed.unsettled_epics.to_u64() == 1
+    let planless = load("plan\nepic e \"E\" { based-on extension-scope }\n")?
+    assert maat.plan.AttentionTally.of(planless.attentions(decisions()?, date("2027-01-01")?)).unsettled_epics.to_u64() == 0
+    let overdue: maat.plan.Attention = .Overdue { task: task("a")?, due: date("2027-01-10")? }
+    assert maat.plan.AttentionTally.of([overdue.clone(), overdue]).overdue_tasks.to_u64() == 1
+}
+
+priv fn two_questions(second_decision: str) -> maat.core.DecisionModel fails { maat.dsl.lexer.SyntaxError, maat.dsl.assembler.Rejection } {
+    maat.spec.model("${maat.spec.example()}\nquestion reservation-limit \"予約の上限を設けるか\" {\n  requirement extend-online\n  option unlimited \"上限を設けない\"\n  option capped \"上限を設ける\"\n}\n$second_decision")?
+}
+
+test "a task with two bases can be started only when both are decided" {
+    let plan = load("plan\ntask a \"A\" { based-on extension-scope, reservation-limit }\n")?
+    let half = two_questions("")?
+    assert plan.ready(half).is_empty()
+    let settled = two_questions("\ndecision reservation-limit decided {\n  adopt capped\n  reason \"r\"\n  accept \"a\"\n}\n")?
+    assert plan.ready(settled) == [task("a")?]
+    let second = maat.core.QuestionId.parse("reservation-limit")?
+    assert plan.tasks_of_question(second).len() == 1
+    assert !plan.attentions(settled, date("2027-01-20")?).contains(.DecisionWithoutWork(second))
+}
+
+test "a repeated or unknown basis of a task is refused by name" {
+    let twice = rejected("plan\ntask a \"A\" {\n  based-on q,\n    q\n}\n")?
+    assert twice.violation == .Duplicate(.Question(maat.core.QuestionId.parse("q")?))
+    assert twice.span.line.to_u64() == 4
+
+    let tree = maat.dsl.parser.parse_plan(maat.dsl.lexer.Source.from_str("plan\ntask a \"A\" {\n  based-on extension-scope,\n    missing\n}\n"))?
+    let plan = maat.dsl.assembler.assemble_plan(tree)?.model().to_owned()
+    let outcome = try maat.dsl.assembler.require_known_references(tree, plan, decisions()?)
+    let .Some(unknown) = outcome.err() else { assert false; return }
+    assert unknown.violation == .Unknown(.Question(maat.core.QuestionId.parse("missing")?))
+    assert unknown.span.line.to_u64() == 4
+
+    let shared = rejected("plan\nepic e \"E\" { based-on q }\ntask a \"A\" {\n  epic e\n  based-on p,\n    q\n}\n")?
+    assert shared.violation == .RedundantBasis { task: task("a")?, question: maat.core.QuestionId.parse("q")? }
+    assert shared.span.line.to_u64() == 6
+}
+
+test "one and two bases of a task are read and written unchanged" {
+    for source in [
+        "plan\n\ntask a \"A\" {\n  based-on extension-scope\n}\n",
+        "plan\n\ntask a \"A\" {\n  based-on extension-scope, reservation-limit\n}\n",
+        "plan\n\ntask a \"A\"\n",
+    ] {
+        assert normalized(source)? == source
+    }
 }

@@ -1,0 +1,193 @@
+namespace maat.web
+
+@derive(std.Json)
+priv struct WireDetail {
+    kind: str
+    id: str
+    @std.Json(rename: "type")
+    typeCode: str
+    typeLabel: str
+    name: str
+    description: Option<str>
+    attributes: Vec<str>
+    questions: Vec<WireDetailProgress>
+    related: Vec<WireDetailGroup>
+    requirements: Vec<WireDetailNamed>
+    constraints: Vec<WireDetailNamed>
+    tasks: Vec<WireDetailProgress>
+}
+
+@derive(std.Json)
+priv struct WireDetailProgress {
+    id: str
+    title: str
+    status: str
+}
+
+@derive(std.Json)
+priv struct WireDetailNamed {
+    id: str
+    name: str
+}
+
+@derive(std.Json)
+priv struct WireDetailGroup {
+    @std.Json(rename: "type")
+    typeCode: str
+    label: str
+    items: Vec<WireDetailElement>
+}
+
+@derive(std.Json)
+priv struct WireDetailElement {
+    id: str
+    name: str
+    missing: bool
+}
+
+priv fn detail_reply(query: str) -> http.Response
+    needs { maat.app.ModelStore, maat.app.HistoryStore, maat.app.Timekeeper, std.sys.Clock }
+    fails { Refusal }
+{
+    let reference = detail_reference(query)?
+    let loaded = try current()
+    match move loaded {
+        .Ok(snapshot) => json_reply(200, std.json.encode(wire_detail(snapshot.workspace().to_owned(), reference)?)),
+        .Err(error) => fail app_refusal(error),
+    }
+}
+
+priv fn detail_reference(query: str) -> maat.workspace.RecordRef fails { Refusal } {
+    let kind = ""
+    let id = ""
+    for pair in query.split("&") {
+        if pair.is_empty() { continue }
+        let parts = pair.split("=")
+        if parts.len() != 2 { fail bad_detail() }
+        if parts[0] == "kind" {
+            kind = parts[1].clone()
+        } else if parts[0] == "id" {
+            id = parts[1].clone()
+        } else {
+            fail bad_detail()
+        }
+    }
+    let reference: maat.workspace.RecordRef = if kind == "element" {
+        .Element(maat.core.ElementRef.parse(id) catch { _invalid => fail bad_detail() })
+    } else if kind == "requirement" {
+        .Requirement(maat.core.RequirementId.parse(id) catch { _invalid => fail bad_detail() })
+    } else if kind == "constraint" {
+        .Constraint(maat.core.ConstraintId.parse(id) catch { _invalid => fail bad_detail() })
+    } else {
+        fail bad_detail()
+    }
+    reference
+}
+
+priv fn bad_detail() -> Refusal { refusal(400, "invalid-detail", "詳細の指定が正しくありません") }
+
+priv fn detail_refusal(failure: maat.workspace.DetailFailure) -> Refusal {
+    match failure {
+        .Unsupported(_) => bad_detail(),
+        .Missing(_) => refusal(404, "not-found", "該当する内容がありません"),
+    }
+}
+
+priv fn wire_detail(workspace: maat.workspace.Workspace, reference: maat.workspace.RecordRef) -> WireDetail fails { Refusal } {
+    let sought = try workspace.record_detail(reference)
+    let found = match move sought {
+        .Ok(detail) => detail,
+        .Err(failure) => fail detail_refusal(failure),
+    }
+    let (kind, id, type_code, type_label) = detail_heading(found)?
+    WireDetail {
+        kind: kind.clone(),
+        id: id.clone(),
+        typeCode: type_code.clone(),
+        typeLabel: type_label.clone(),
+        name: detail_name(found.title),
+        description: detail_description(found.description),
+        attributes: [detail_attribute(a) for a in found.attributes],
+        questions: [
+            WireDetailProgress { id: q.id.as_str().to_owned(), title: q.title.as_str().to_owned(), status: status_code(q.status) }
+            for q in found.questions
+        ],
+        related: [detail_group(g) for g in found.related],
+        requirements: [
+            WireDetailNamed { id: r.id.as_str().to_owned(), name: r.statement.as_str().to_owned() }
+            for r in found.requirements
+        ],
+        constraints: [
+            WireDetailNamed { id: c.id.as_str().to_owned(), name: c.statement.as_str().to_owned() }
+            for c in found.constraints
+        ],
+        tasks: [
+            WireDetailProgress { id: t.id.as_str().to_owned(), title: t.name.as_str().to_owned(), status: task_status_code(t.status) }
+            for t in found.tasks
+        ],
+    }
+}
+
+priv fn detail_heading(found: maat.workspace.RecordDetail) -> (str, str, str, str) fails { Refusal } {
+    match found.reference {
+        .Element(id) => {
+            let .Element(element_kind) = found.kind else { fail bad_detail() }
+            ("element", id.as_str().to_owned(), kind_code(element_kind), kind_label(element_kind))
+        },
+        .Requirement(id) => ("requirement", id.as_str().to_owned(), "requirement", "要求"),
+        .Constraint(id) => ("constraint", id.as_str().to_owned(), "constraint", "制約"),
+        .Question(_) | .Parked(_) | .Figure(_) | .Theme(_) | .Epic(_) | .Milestone(_) | .Sprint(_) | .Task(_) =>
+            fail bad_detail(),
+    }
+}
+
+priv fn detail_name(title: maat.workspace.Title) -> str {
+    match title {
+        .Name(name) => name.as_str().to_owned(),
+        .Statement(statement) => statement.as_str().to_owned(),
+    }
+}
+
+priv fn detail_description(description: maat.workspace.DetailDescription) -> Option<str> {
+    match description {
+        .Unrecorded => .None,
+        .Text(text) => .Some(text.as_str().to_owned()),
+        .Constraint { kind, citation, strength, verification } => {
+            let category = maat.views.constraint_kind_label(kind)
+            let source = maat.views.source_label(citation)
+            let level = maat.views.strength_label(strength)
+            let state = maat.views.verification_label(verification)
+            .Some("${category}「${source}」による${level}の制約（${state}）")
+        },
+    }
+}
+
+priv fn detail_attribute(attribute: maat.workspace.DetailAttribute) -> str {
+    match attribute {
+        .Data(name) => name.as_str().to_owned(),
+        .Value(value) => value.as_str().to_owned(),
+        .Initial => "開始",
+        .Final => "終了",
+    }
+}
+
+priv fn detail_group(group: maat.workspace.DetailElementGroup) -> WireDetailGroup {
+    match group {
+        .Defined { kind, elements } => WireDetailGroup {
+            typeCode: kind_code(kind),
+            label: kind_label(kind),
+            items: [
+                WireDetailElement { id: e.id.as_str().to_owned(), name: e.name.as_str().to_owned(), missing: false }
+                for e in elements
+            ],
+        },
+        .Undefined(ids) => WireDetailGroup {
+            typeCode: "undefined",
+            label: "定義のない要素",
+            items: [
+                WireDetailElement { id: id.as_str().to_owned(), name: id.as_str().to_owned(), missing: true }
+                for id in ids
+            ],
+        },
+    }
+}
