@@ -142,6 +142,7 @@ assert.equal(t.presented(drawing, unset, records), "");
 assert.equal(t.presented({ ...drawing, content: { ...drawing.content, option: "c" } }, unset, lending), "");
 assert.equal(t.presented({ ...drawing, content: { ...drawing.content, kind: "scenario" } }, { query: lending, option: "a" }, lending), "a");
 assert.deepEqual([t.linkable(undefined, "c"), t.linkable(options, "a"), t.linkable(options, "c")], [true, true, false]);
+assert.deepEqual([t.offeredAt(undefined, 1), t.offeredAt({ version: 1, options }, 1), t.offeredAt({ version: 1, options }, 2)], [undefined, options, undefined]);
 assert.deepEqual([t.emphasized("b", "b"), t.emphasized("a", "b")], ["b", ""]);
 
 const outside = { owner: "q1", said: "延長の説明", question: "延長を認めますか" };
@@ -180,6 +181,16 @@ const served = globalThis.fetch;
 const answered = (status, data) => ({ ok: status < 400, status, json: async () => data });
 globalThis.fetch = async (url, options) => {
   if (server.failingOption && url.includes("&option=" + server.failingOption + "&")) return answered(503, { error: "図を取得できません" });
+  if (server.failingView && url.includes(server.failingView)) return answered(503, { error: "図を取得できません" });
+  if (server.growing && url.startsWith("/api/view?view=figure&id=lending")) {
+    const options = (server.version > 1 ? ["a", "b", "c"] : ["a", "b"]).map((id) => ({ id, label: "案" + id }));
+    return answered(200, { kind: "drawing", title: "図", svg: "<svg/>", option: new URLSearchParams(url.split("?")[1]).get("option") || "a", options });
+  }
+  if (server.decided && url.startsWith("/api/workspace")) {
+    const response = await served(url, options);
+    const snapshot = await response.json();
+    return answered(response.status, { ...snapshot, ...server.decided });
+  }
   if (!url.startsWith("/api/view?view=impact")) return served(url, options);
   server.requested.push(url);
   return answered(200, { kind: "drawing", title: "影響範囲", svg: "<svg/>", further: url.includes("limit=3") ? 0 : 3 });
@@ -419,6 +430,7 @@ const scenarios = {
     const total = (list) => list.reduce((sum, height) => sum + height, 0);
     Object.defineProperty(main, "clientWidth", { get: width });
     Object.defineProperty(now, "offsetTop", { get: () => total(heights()) });
+    Object.defineProperty(main, "scrollHeight", { get: () => now.offsetTop + main.clientHeight });
     let scrolled = 0;
     const clamped = () => Math.max(0, Math.min(scrolled, now.offsetTop));
     Object.defineProperty(main, "scrollTop", { get: () => (scrolled = clamped()), set: (top) => { scrolled = top; scrolled = clamped(); } });
@@ -440,7 +452,7 @@ const scenarios = {
     await emit("done", { conversation: "main" });
     await resized();
     check("the current question is at the top", beside() && main.scrollTop === now.offsetTop);
-    for (const back of [150, 400, 900]) {
+    for (const back of [210, 400, 900]) {
       main.scrollTop = now.offsetTop - back;
       main.fire("scroll");
       const at = first();
@@ -470,15 +482,15 @@ const scenarios = {
     await press(closeKeyOf(LENDING));
     await press(closeKeyOf(RECORDS));
     check("the current question stays at the top after closing", main.scrollTop === now.offsetTop);
-    const { anchorAmong, readingPast, restoredTop } = await import("./focus.js");
+    const { anchorAmong, restoredTop } = await import("./focus.js");
     const view = { top: 100, bottom: 700 };
     const box = (at, top, bottom) => ({ at, top, bottom });
     const anchored = (...boxes) => JSON.stringify(anchorAmong(boxes, view));
-    check("the first element that starts in view is the anchor", anchored(box(0, 10, 90), box(1, 95, 400), box(2, 120, 200), box(3, 400, 500)) === '{"at":2,"offset":20}');
-    check("the innermost element around the view is the anchor", anchored(box(0, -300, 900), box(1, -200, 800), box(2, 300, 300)) === '{"at":1,"offset":-300}');
+    check("the element that starts nearest to the edge is the anchor", anchored(box(0, 10, 90), box(1, -300, 400), box(2, 120, 200), box(3, 400, 500)) === '{"at":2,"ratio":0,"offset":20}');
+    check("an element entered from above keeps its share above the edge", anchored(box(0, 0, 400), box(1, 450, 500)) === '{"at":0,"ratio":0.25,"offset":0}');
+    check("the innermost of the elements that start together is the anchor", anchored(box(0, 120, 600), box(1, 120, 200), box(2, 300, 300)) === '{"at":1,"ratio":0,"offset":20}');
     check("nothing in view gives no anchor", anchorAmong([box(0, 10, 90), box(1, 800, 900)], view) === null);
     check("the anchor returns to its offset", restoredTop(1000, 250, 100, 20) === 1130);
-    check("only a position above the current question is a reading of the past", readingPast(350, 500) && !readingPast(500, 500) && !readingPast(620, 500));
   },
   async tabsCrossing() {
     const main = $("main");
@@ -489,7 +501,8 @@ const scenarios = {
     Object.defineProperty(main, "clientWidth", { get: () => screen.width });
     Object.defineProperty(main, "clientHeight", { get: () => screen.height - 200 });
     Object.defineProperty(now, "offsetTop", { get: () => total(heights()) });
-    const bottom = () => now.offsetTop + Math.max(parseFloat(now.style.minHeight) || 0, 100) - main.clientHeight;
+    Object.defineProperty(main, "scrollHeight", { get: () => now.offsetTop + Math.max(parseFloat(now.style.minHeight) || 0, 100) });
+    const bottom = () => main.scrollHeight - main.clientHeight;
     let scrolled = 0;
     const clamped = () => Math.max(0, Math.min(scrolled, bottom()));
     Object.defineProperty(main, "scrollTop", { get: () => (scrolled = clamped()), set: (top) => { scrolled = top; scrolled = clamped(); } });
@@ -542,6 +555,277 @@ const scenarios = {
     }
     const { keptPlacement } = await import("./focus.js");
     check("only a reading of the past keeps the placement across a new layout", keptPlacement("key", { at: 0 }) === "key" && keptPlacement("key", null) === "");
+  },
+  async tabsSlow() {
+    await show();
+    const shows = () => $("figure-view").textContent;
+    const first = gate();
+    server.drawing = first.wait;
+    await press(tabKeyOf(LENDING));
+    check("the chosen tab is selected before its figure arrives", active() === "貸出の流れ" && byKey(tabKeyOf(LENDING)).getAttribute("tabindex") === "0");
+    check("the view tells that the figure is loading", shows() === "図を読み込み中" && !drawn());
+    first.open();
+    await flush();
+    check("the figure arrives in the chosen tab", drawn() === LENDING);
+    const second = gate();
+    server.drawing = second.wait;
+    server.version = 2;
+    emit("applied");
+    await flush();
+    await keyOn(byKey(tabKeyOf(LENDING)), "ArrowRight");
+    check("an arrow moves the selection at once", active() === "貸出の記録" && document.activeElement === byKey(tabKeyOf(RECORDS)));
+    await keyOn(byKey(tabKeyOf(RECORDS)), "ArrowRight");
+    check("the next arrow moves on", active() === "貸出の流れ" && document.activeElement === byKey(tabKeyOf(LENDING)));
+    await press(closeKeyOf(LENDING));
+    check("a tab closes before the next figure arrives", tabs() === "貸出の記録" && document.activeElement === byKey(tabKeyOf(RECORDS)));
+    await press("talk:r1:figure");
+    check("a card opens its tab before the figure arrives", tabs() === "貸出の記録,貸出の流れ" && active() === "貸出の流れ");
+    second.open();
+    await flush();
+    const late = gate();
+    server.drawing = late.wait;
+    server.version = 3;
+    await press(tabKeyOf(RECORDS));
+    const early = gate();
+    server.drawing = early.wait;
+    emit("shown", { query: "view=system-context" });
+    await flush();
+    early.open();
+    await flush();
+    late.open();
+    await flush();
+    check("a late figure does not replace the one chosen later", active() === "システムコンテキスト" && drawn() === "view=system-context");
+    server.drawing = null;
+    server.failingView = "id=records";
+    server.version = 4;
+    await emit("applied");
+    await press(tabKeyOf(RECORDS));
+    check("a failed figure keeps the chosen tab and says so", active() === "貸出の記録" && shows().includes("図を取得できません"));
+  },
+  async coveredSlow() {
+    await show();
+    const held = gate();
+    server.drawing = held.wait;
+    await press("talk:r1:figure");
+    check("the card covers the chat before the figure arrives", !$("figures").hidden && $("main").inert === true && document.activeElement === byKey(tabKeyOf(LENDING)) && $("figure-view").textContent === "図を読み込み中");
+    await press("figure-back");
+    check("the button returns to the chat before the figure arrives", $("figures").hidden && !$("main").inert && document.activeElement === byKey("talk:r1:figure"));
+    held.open();
+    await flush();
+  },
+  async coveredNotices() {
+    const reachable = (node) => { for (let at = node; at; at = at.parentElement) if (at.inert) return false; return true; };
+    await show();
+    await press("figure-card");
+    const within = () => [$("announce"), $("alert")].every((node) => $("figures").contains(node) && reachable(node));
+    check("the announcements and the errors stay reachable over the chat", within());
+    server.asked = chatAsked("r2", "返却期限を決めますか");
+    await emit("applied");
+    check("a new question is announced", within() && $("announce").textContent.includes("返却期限を決めますか"));
+    server.broken = { code: "store-busy", error: "読み取れません" };
+    await emit("applied");
+    check("an error is shown over the figure", within() && !$("alert").hidden && $("alert").textContent.includes("読み取れません"));
+    check("the chat behind stays inert", $("main").inert === true && $("composer").inert === true);
+    await press("figure-back");
+    check("the announcements and the errors return to the page", $("announce").parentElement === $("app") && $("alert").parentElement === $("app") && reachable($("alert")) && reachable($("announce")));
+  },
+  async tabsEscape() {
+    await show();
+    const expanded = () => $("figure-tabs").querySelector(".figure-add").getAttribute("aria-expanded");
+    const shown = () => Boolean($("project").querySelector(".menu-list"));
+    await press("figure-add");
+    await press("project");
+    check("the list and the menu of the project are open", expanded() === "true" && shown());
+    await onDocument("Escape");
+    check("Escape closes the menu of the project first", expanded() === "true" && !shown());
+    await onDocument("Escape");
+    check("the next Escape closes the list", expanded() === "false");
+  },
+  async coveredGap() {
+    server.asked = chatAsked("r1", "延長を認めますか", { topic: "extension", figure: LENDING, choices: [draftChoice("1回だけ認める", "a"), draftChoice("認めない", "b")] });
+    await emit("applied");
+    byKey("choice:1").fire("focus");
+    await flush();
+    const held = () => $("figure").style.minHeight;
+    check("focusing a choice holds the room of the cards", held() === "100px");
+    await emit("applied");
+    check("the same question keeps the room", held() === "100px");
+    server.asked = chatAsked("r2", "返却期限を決めますか", { figure: LENDING });
+    await emit("applied");
+    check("the next question gives the room back", !held());
+    byKey("choice:0")?.fire("focus");
+    server.asked = asking("r3", LENDING);
+    await emit("applied");
+    byKey("choice:1").fire("focus");
+    await flush();
+    $("main").clientWidth = 500;
+    await emit("applied");
+    check("a new width gives the room back", !held());
+  },
+  async tabsImpact() {
+    server.decided = { elements: [{ id: "buc-lend", kind: "buc", name: "本を貸し出す" }] };
+    globalThis.DOMParser = class {
+      parseFromString() {
+        const root = document.createElement("svg");
+        const node = document.createElement("g");
+        node.setAttribute("class", "mt-node");
+        node.setAttribute("data-id", "buc-lend");
+        root.setAttribute("viewBox", "0 0 100 100");
+        root.append(node);
+        return { documentElement: root };
+      }
+    };
+    const main = $("main");
+    const now = $("now");
+    const heights = () => $("past").elements.map((node, at) => 60 + (at % 3) * 40);
+    const total = (list) => list.reduce((sum, height) => sum + height, 0);
+    Object.defineProperty(now, "offsetTop", { get: () => ($("focus").hidden ? 0 : total(heights())) });
+    Object.defineProperty(main, "scrollHeight", { get: () => now.offsetTop + 600 });
+    let scrolled = 0;
+    const clamped = () => Math.max(0, Math.min(scrolled, now.offsetTop));
+    Object.defineProperty(main, "scrollTop", { get: () => (scrolled = clamped()), set: (top) => { scrolled = top; scrolled = clamped(); } });
+    Object.getPrototypeOf(main).getBoundingClientRect = function () {
+      if (this === main) return { top: 100, bottom: 700 };
+      if (this.parentElement !== $("past")) return { top: 0, bottom: 0 };
+      const at = $("past").elements.indexOf(this);
+      const top = 100 + total(heights().slice(0, at)) - main.scrollTop;
+      return { top, bottom: top + heights()[at] };
+    };
+    server.conversation = exchange(
+      ...Array.from({ length: 20 }, (_, i) => ["貸出の相談" + i, "a" + i, "確認します。" + i]),
+      ["流れを見直したい", "r1", "確認します。"]);
+    await emit("done", { conversation: "main" });
+    await emit("shown", { query: "view=system-context" });
+    const topOf = () => $("past").elements[4].getBoundingClientRect().top;
+    main.scrollTop += topOf() - 110;
+    main.fire("scroll");
+    const top = topOf();
+    await press("node:buc-lend");
+    main.fire("scroll");
+    check("the focus moves to the heading of the impact", !$("screen").hidden && document.activeElement === $("title"));
+    $("return").fire("click");
+    await flush();
+    check("the chat returns to the message being read", $("screen").hidden && top === 110 && Math.abs(topOf() - top) < 1);
+    main.scrollTop = now.offsetTop;
+    main.fire("scroll");
+    await press("node:buc-lend");
+    main.fire("scroll");
+    $("return").fire("click");
+    await flush();
+    check("the chat that followed the latest exchange returns to it", main.scrollTop === now.offsetTop);
+  },
+  async coveredOrganize() {
+    server.questions = [{ id: "q", title: "延長の範囲", status: "decided" }];
+    server.plan = { notices: [], tasks: [], epics: [], work: [{ question: "q", epics: [], tasks: [], unfinished: [], done: 0, total: 0 }] };
+    await show();
+    await press("figure-card");
+    server.decided = { question: { id: "q", title: "延長の範囲", status: "decided", assumptions: [], options: [], origins: [], omitted: 0, draft: null, resolution: { option: "a", label: "案A", reason: "理由", accepted: "代償" } } };
+    await emit("applied");
+    const visit = async () => {
+      await goTo("plan", "questions");
+      await press("question:q");
+    };
+    await visit();
+    await press("organize");
+    check("a request for tasks shows the input over no figure", $("figures").hidden && !$("message").inert && !$("composer").inert && document.activeElement === $("message") && $("message").value.includes("延長の範囲"));
+  },
+  async tabsGrown() {
+    server.growing = true;
+    await show();
+    await press(tabKeyOf(LENDING));
+    await press(tabKeyOf(RECORDS));
+    server.version = 2;
+    await threeChoices();
+    await press("choice:2");
+    check("the figure of the new version takes the new option", active() === "貸出の流れ" && pressedOption() === "option:c");
+  },
+  async tabsLatest() {
+    const main = $("main");
+    const now = $("now");
+    const screen = { width: 1440, height: 900 };
+    let long = -1;
+    const scaled = (height) => Math.round((height * 900) / screen.width);
+    const past = () => $("past").elements.map((node, at) => scaled(60 + (at % 3) * 40));
+    const said = () => $("talk").querySelector(".said-agent")?.elements || [];
+    const paragraphs = () => said().map((node, at) => scaled(at === long ? 1500 : 80 + (at % 3) * 40));
+    const total = (list) => list.reduce((sum, height) => sum + height, 0);
+    const content = () => 8 + scaled(40) + total(paragraphs());
+    Object.defineProperty(main, "clientWidth", { get: () => screen.width });
+    Object.defineProperty(main, "clientHeight", { get: () => screen.height - 200 });
+    Object.defineProperty(now, "offsetTop", { get: () => total(past()) });
+    Object.defineProperty(main, "scrollHeight", { get: () => now.offsetTop + Math.max(parseFloat(now.style.minHeight) || 0, content()) });
+    const end = () => main.scrollHeight - main.clientHeight;
+    let scrolled = 0;
+    const clamped = () => Math.max(0, Math.min(scrolled, end()));
+    Object.defineProperty(main, "scrollTop", { get: () => (scrolled = clamped()), set: (top) => { scrolled = top; scrolled = clamped(); } });
+    const box = (above, height) => ({ top: 100 + above - main.scrollTop, bottom: 100 + above + height - main.scrollTop });
+    Object.getPrototypeOf(main).getBoundingClientRect = function () {
+      if (this === main) return { top: 100, bottom: 100 + main.clientHeight };
+      if (this.parentElement === $("past")) {
+        const at = $("past").elements.indexOf(this);
+        return box(total(past().slice(0, at)), past()[at]);
+      }
+      const person = now.offsetTop + 8;
+      const reply = person + scaled(40);
+      if (this.classList.contains("said-person") && this.parentElement === $("talk")) return box(person, scaled(40));
+      if (this.classList.contains("said-agent") && this.parentElement === $("talk")) return box(reply, total(paragraphs()));
+      if (this.parentElement?.classList.contains("said-agent") && $("talk").contains(this)) {
+        const at = said().indexOf(this);
+        return box(reply + total(paragraphs().slice(0, at)), paragraphs()[at]);
+      }
+      return { top: 0, bottom: 0 };
+    };
+    const resizedTo = async (width, height) => {
+      const before = scrolled;
+      Object.assign(screen, { width, height });
+      if (main.scrollTop !== before) main.fire("scroll");
+      const matches = width <= 760 || height < 700;
+      if (matches !== inline.matches) {
+        inline.matches = matches;
+        for (const run of inline.listeners) run();
+        await flush();
+      }
+      await resized();
+    };
+    const scroll = (top) => { main.scrollTop = top; main.fire("scroll"); };
+    const edge = (node) => node.getBoundingClientRect().top - 100;
+    server.conversation = exchange(
+      ...Array.from({ length: 30 }, (_, i) => ["貸出の相談" + i, "a" + i, "確認します。" + i]),
+      ["長い説明をしてください", "r1", Array.from({ length: 30 }, (_, i) => "段落" + i).join("\n\n")]);
+    await resizedTo(1280, 900);
+    await emit("done", { conversation: "main" });
+    await resized();
+    const start = () => edge($("talk").querySelector(".said-person"));
+    check("a new reply is shown from its start", main.scrollTop === now.offsetTop && start() === 8);
+    await resizedTo(1440, 900);
+    check("widening keeps the start of the reply", Math.abs(start() - 8) < 1);
+    for (const [from, to] of [[[1440, 900], [390, 844]], [[761, 900], [760, 900]], [[900, 900], [390, 844]], [[1440, 900], [1440, 690]], [[1440, 900], [1280, 900]], [[1440, 900], [346, 900]]]) {
+      const label = from.join("x") + " and " + to.join("x");
+      await resizedTo(...from);
+      scroll(main.scrollTop + edge(said()[14]) - 10);
+      for (const size of [to, from, to, from]) {
+        await resizedTo(...size);
+        check(label + " keeps the paragraph being read at " + size.join("x"), Math.abs(edge(said()[14]) - 10) < 1);
+      }
+    }
+    long = 5;
+    await resizedTo(1440, 900);
+    const share = () => -edge(said()[5]) / paragraphs()[5];
+    scroll(main.scrollTop + edge(said()[5]) + 400);
+    const read = share();
+    for (const size of [[390, 844], [1440, 900]]) {
+      await resizedTo(...size);
+      check("the middle of a long paragraph stays at the edge at " + size.join("x"), Math.abs(share() - read) * paragraphs()[5] < 1);
+    }
+    long = -1;
+    await resizedTo(1440, 900);
+    scroll(main.scrollHeight);
+    for (const size of [[1280, 900], [390, 844], [1440, 690], [1440, 900]]) {
+      await resizedTo(...size);
+      check("the end of the reply stays in view at " + size.join("x"), main.scrollTop === end());
+    }
+    const { showsEnd } = await import("./focus.js");
+    check("only a position that shows the last line follows the end", showsEnd(400, 600, 1000) && !showsEnd(398, 600, 1000));
   },
   async coveredTabShown() {
     const zero = { top: 0, bottom: 0, left: 0, right: 0, width: 0, height: 0 };
@@ -710,7 +994,7 @@ const scenarios = {
 if (NAME === "tabsBroken") stored.set("maat.figureTabs:p1:main", "{");
 const inline = { matches: false, listeners: [], addEventListener(name, listener) { this.listeners.push(listener); } };
 const matched = window.matchMedia;
-if (NAME === "tabsCrossing") window.matchMedia = (query) => (query.includes("max-height") ? inline : matched(query));
+if (NAME === "tabsCrossing" || NAME === "tabsLatest") window.matchMedia = (query) => (query.includes("max-height") ? inline : matched(query));
 const page = await import("./main.js");
 await flush();
 await scenarios[NAME]();
@@ -774,6 +1058,38 @@ test "the chat keeps the message being read across the boundary of the card plac
     provide { std.sys.Host } { figure_scenarios_pass(["tabsCrossing"])? }
 }
 
+test "the panel answers an operation before the figure arrives" {
+    provide { std.sys.Host } { figure_scenarios_pass(["tabsSlow", "coveredSlow"])? }
+}
+
+test "the covering panel keeps the announcements and the errors reachable" {
+    provide { std.sys.Host } { figure_scenarios_pass(["coveredNotices"])? }
+}
+
+test "Escape closes a menu before the list of the figures" {
+    provide { std.sys.Host } { figure_scenarios_pass(["tabsEscape"])? }
+}
+
+test "the room held for the cards ends with the question or the layout" {
+    provide { std.sys.Host } { figure_scenarios_pass(["coveredGap"])? }
+}
+
+test "an impact opened from a figure keeps the focus and the message being read" {
+    provide { std.sys.Host } { figure_scenarios_pass(["tabsImpact"])? }
+}
+
+test "a request for tasks leaves the covering panel" {
+    provide { std.sys.Host } { figure_scenarios_pass(["coveredOrganize"])? }
+}
+
+test "a figure that gained an option takes the choice of it" {
+    provide { std.sys.Host } { figure_scenarios_pass(["tabsGrown"])? }
+}
+
+test "the chat keeps the line being read within the latest reply" {
+    provide { std.sys.Host } { figure_scenarios_pass(["tabsLatest"])? }
+}
+
 test "a panel that opens reveals the selected tab" {
     provide { std.sys.Host } { figure_scenarios_pass(["coveredTabShown"])? }
 }
@@ -800,9 +1116,9 @@ test "a closed tab of an outside question stays closed after the answer" {
 
 test "the page holds the panel of the figures and serves its assets" {
     assert PAGE_HTML.contains("<link rel=\"stylesheet\" href=\"assets/panel.css\">")
-    assert PAGE_HTML.contains("role=\"separator\" tabindex=\"0\" aria-orientation=\"vertical\" aria-label=\"チャットと図のパネルの幅\" hidden")
+    assert PAGE_HTML.contains("role=\"separator\" tabindex=\"0\" aria-orientation=\"vertical\" aria-label=\"会話と図のパネルの幅\" hidden")
     assert PAGE_HTML.contains("<aside class=\"figure-panel\" id=\"figures\" aria-label=\"図のパネル\" hidden>")
-    assert PAGE_HTML.contains("id=\"figure-back\" data-key=\"figure-back\">チャットに戻る</button>")
+    assert PAGE_HTML.contains("id=\"figure-back\" data-key=\"figure-back\">会話に戻る</button>")
     assert PAGE_HTML.contains("<div class=\"figure-view\" id=\"figure-view\" tabindex=\"0\"></div>")
     for name in ["panel.css", "panel.js", "tabs.js"] {
         assert (try asset_of(name)).is_ok()

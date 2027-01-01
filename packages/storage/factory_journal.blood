@@ -1,0 +1,111 @@
+namespace maat.storage
+
+priv const FIRST_PREVIOUS_CHECK: str = "0000000000000000000000000000000000000000000000000000000000000000"
+
+pub fn factory_of(lines: Vec<Vec<u8>>) -> maat.app.Factory fails { maat.app.StoreError } {
+    let previous: str = FIRST_PREVIOUS_CHECK.clone()
+    let intake: maat.factory.Intake = .Accepting
+    let tasks: Vec<maat.factory.StoredTask> = []
+    let written: Vec<u64> = []
+    let settings = maat.factory.Settings.standard()
+    let number: u64 = 0
+    for bytes in lines {
+        number += 1
+        let wire = factory_line_of(bytes, number)?
+        let recorded = std.mem.take(mut wire.check)
+        if check_value(previous, wire) != recorded { fail maat.app.StoreError.CorruptFactory { line: number } }
+        let entry = decode_factory_entry(wire) catch {
+            _unreadable => fail maat.app.StoreError.CorruptFactory { line: number },
+        }
+        match entry {
+            .Ledger { intake: latest, tasks: changed } => {
+                intake = latest
+                for task in changed {
+                    let at = put_task(mut tasks, task.clone())
+                    if at == written.len() { written.push(number) } else { written[at] = number }
+                }
+            },
+            .Settings(latest) => settings = latest.clone(),
+        }
+        previous = recorded
+    }
+    let ledger = maat.factory.Ledger.restore(tasks.clone(), intake) catch {
+        broken => {
+            let line = written[tasks.find_index { found => found.task == broken.task } ?? 0]
+            fail maat.app.StoreError.InconsistentFactory { line, task: broken.task.clone(), breach: broken.breach }
+        },
+    }
+    maat.app.Factory.of(move ledger, move settings, maat.app.FactoryRevision.of(move previous))
+}
+
+pub fn next_factory_line(
+    current: maat.app.Factory,
+    change: maat.app.FactoryChange,
+    next_number: u64,
+) -> Option<str> fails { maat.app.StoreError } {
+    let line: WireFactoryLine = match change {
+        .Ledger(next) => {
+            let before = stored_tasks(current.ledger())
+            let changed: Vec<maat.factory.StoredTask> = []
+            for task in stored_tasks(next) {
+                if !before.contains(task) { changed.push(task.clone()) }
+            }
+            if changed.is_empty() && next.intake() == current.ledger().intake() { return .None }
+            require_restorable(move before, changed, next.intake(), next_number)?
+            ledger_line(next.intake(), changed)
+        },
+        .Settings(next) => {
+            if next == current.settings() { return .None }
+            settings_line(next)
+        },
+    }
+    line.check = check_value(current.revision().as_str(), line)
+    .Some(std.json.encode(line))
+}
+
+priv fn factory_line_of(bytes: Vec<u8>, number: u64) -> WireFactoryLine fails { maat.app.StoreError } {
+    let format = format_of(bytes) catch {
+        _unreadable => fail maat.app.StoreError.CorruptFactory { line: number },
+    }
+    if format != FACTORY_FORMAT { fail maat.app.StoreError.UnsupportedFormat { line: number, format } }
+    let text = std.bytes.to_str(bytes) catch {
+        _malformed => fail maat.app.StoreError.CorruptFactory { line: number },
+    }
+    std.json.decode<WireFactoryLine>(text) catch {
+        _bad => fail maat.app.StoreError.CorruptFactory { line: number },
+    }
+}
+
+priv fn check_value(previous: str, unchecked: WireFactoryLine) -> str {
+    let body = std.json.encode(unchecked)
+    std.enc.hex_32(std.crypto.sha256(std.bytes.of_str("$previous\n$body")))
+}
+
+priv fn stored_tasks(ledger: maat.factory.Ledger) -> Vec<maat.factory.StoredTask> {
+    [found.stored() for found in ledger.tasks()]
+}
+
+priv fn put_task(mut tasks: Vec<maat.factory.StoredTask>, move task: maat.factory.StoredTask) -> u64 {
+    if (tasks.find_index { found => found.task == task.task }) is .Some(at) {
+        tasks[at] = task
+        return at
+    }
+    tasks.push(task)
+    tasks.len() - 1
+}
+
+priv fn require_restorable(
+    move tasks: Vec<maat.factory.StoredTask>,
+    changed: Vec<maat.factory.StoredTask>,
+    intake: maat.factory.Intake,
+    number: u64,
+) fails { maat.app.StoreError } {
+    for task in changed { let _ = put_task(mut tasks, task.clone()) }
+    let _ = maat.factory.Ledger.restore(move tasks, intake) catch {
+        broken => fail maat.app.StoreError.InconsistentFactory {
+            line: number,
+            task: broken.task.clone(),
+            breach: broken.breach,
+        },
+    }
+}

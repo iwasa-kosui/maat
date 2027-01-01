@@ -1,0 +1,631 @@
+namespace maat.storage
+
+priv const FACTORY_FORMAT: u64 = 1
+
+@derive(std.Json)
+priv struct WireFactoryLine {
+    format: u64
+    check: str
+    kind: str
+    @std.Json(omit_empty) ledger: Option<WireLedger>
+    @std.Json(omit_empty) settings: Option<WireSettings>
+}
+
+@derive(std.Json)
+priv struct WireLedger {
+    intake: str
+    tasks: Vec<WireStoredTask>
+}
+
+@derive(std.Json)
+priv struct WireStoredTask {
+    task: str
+    runs: Vec<WireRun>
+    attempts: u64
+    progress: WireStoredProgress
+    @std.Json(omit_empty) work: Option<WireRepositoryWork>
+}
+
+@derive(std.Json)
+priv struct WireStoredProgress {
+    status: str
+    @std.Json(omit_empty) on: Option<str>
+    @std.Json(omit_empty) reason: Option<str>
+}
+
+@derive(std.Json)
+priv struct WireRun {
+    id: str
+    repository: str
+    past: Vec<WirePast>
+    state: str
+    @std.Json(omit_empty) occupancy: Option<WireOccupancy>
+    @std.Json(omit_empty) stage: Option<str>
+    @std.Json(omit_empty) submission: Option<WireSubmission>
+    @std.Json(omit_empty) acceptance: Option<WireAcceptance>
+    @std.Json(omit_empty) cause: Option<str>
+    @std.Json(omit_empty) at: Option<u64>
+    @std.Json(omit_empty) on: Option<str>
+    @std.Json(omit_empty) ending: Option<str>
+}
+
+@derive(std.Json)
+priv struct WireOccupancy {
+    id: str
+    role: str
+    session: str
+    environment: str
+    acquired_at: u64
+    expires_at: u64
+}
+
+@derive(std.Json)
+priv struct WirePast {
+    occupancy: WireOccupancy
+    ended_at: u64
+    outcome: str
+    @std.Json(omit_empty) submission: Option<WireSubmission>
+    @std.Json(omit_empty) reason: Option<str>
+}
+
+@derive(std.Json)
+priv struct WireSubmission {
+    branch: str
+    pull_request: str
+    verification: str
+}
+
+@derive(std.Json)
+priv struct WireAcceptance {
+    submission: WireSubmission
+    head: str
+    reviewer: str
+    at: u64
+}
+
+@derive(std.Json)
+priv struct WireRepositoryWork {
+    repository: str
+    branch: str
+    @std.Json(omit_empty) pull_request: Option<str>
+}
+
+@derive(std.Json)
+priv struct WireSettings {
+    limit: u64
+    epics: Vec<WireEpicRepository>
+    tasks: Vec<WireTaskDesignation>
+}
+
+@derive(std.Json)
+priv struct WireEpicRepository {
+    epic: str
+    repository: str
+}
+
+@derive(std.Json)
+priv struct WireTaskDesignation {
+    task: str
+    designation: str
+    @std.Json(omit_empty) repository: Option<str>
+}
+
+priv enum FactoryEntry {
+    Ledger { intake: maat.factory.Intake, tasks: Vec<maat.factory.StoredTask> },
+    Settings(maat.factory.Settings),
+}
+
+priv fn ledger_line(intake: maat.factory.Intake, tasks: Vec<maat.factory.StoredTask>) -> WireFactoryLine {
+    let word = match intake {
+        .Accepting => "accepting",
+        .Halted => "halted",
+    }
+    let ledger = WireLedger { intake: word.clone(), tasks: [wire_stored_task(task) for task in tasks] }
+    WireFactoryLine { format: FACTORY_FORMAT, check: "", kind: "ledger", ledger: .Some(ledger), settings: .None }
+}
+
+priv fn settings_line(settings: maat.factory.Settings) -> WireFactoryLine {
+    WireFactoryLine {
+        format: FACTORY_FORMAT,
+        check: "",
+        kind: "settings",
+        ledger: .None,
+        settings: .Some(wire_settings(settings)),
+    }
+}
+
+priv fn decode_factory_entry(line: WireFactoryLine) -> FactoryEntry fails { Unreadable } {
+    if line.kind == "ledger" {
+        if line.settings.is_some() { fail Unreadable {} }
+        let .Some(ledger) = line.ledger else { fail Unreadable {} }
+        let intake: maat.factory.Intake = if ledger.intake == "accepting" {
+            .Accepting
+        } else if ledger.intake == "halted" {
+            .Halted
+        } else {
+            fail Unreadable {}
+        }
+        let tasks: Vec<maat.factory.StoredTask> = []
+        for task in ledger.tasks { tasks.push(decode_stored_task(task)?) }
+        .Ledger { intake, tasks }
+    } else if line.kind == "settings" {
+        if line.ledger.is_some() { fail Unreadable {} }
+        let .Some(settings) = line.settings else { fail Unreadable {} }
+        .Settings(decode_settings(settings)?)
+    } else {
+        fail Unreadable {}
+    }
+}
+
+priv fn wire_stored_task(stored: maat.factory.StoredTask) -> WireStoredTask {
+    let work: Option<WireRepositoryWork> = .None
+    if stored.work is .Some(kept) { work = .Some(wire_repository_work(kept)) }
+    let progress = wire_progress(stored.progress)
+    WireStoredTask {
+        task: stored.task.as_str().to_owned(),
+        runs: [wire_run(run) for run in stored.runs],
+        attempts: stored.attempts.to_u64(),
+        progress: WireStoredProgress {
+            status: progress.status.clone(),
+            on: progress.on.clone(),
+            reason: progress.reason.clone(),
+        },
+        work,
+    }
+}
+
+priv fn decode_stored_task(wire: WireStoredTask) -> maat.factory.StoredTask fails { Unreadable } {
+    let task = maat.plan.TaskId.parse(wire.task) catch { _invalid => fail Unreadable {} }
+    let runs: Vec<maat.factory.StoredRun> = []
+    for run in wire.runs { runs.push(decode_run(run)?) }
+    let progress = decode_progress(WireProgress {
+        status: wire.progress.status.clone(),
+        on: wire.progress.on.clone(),
+        reason: wire.progress.reason.clone(),
+    })?
+    let written = wire_progress(progress)
+    if written.on.is_some() != wire.progress.on.is_some() || written.reason.is_some() != wire.progress.reason.is_some() {
+        fail Unreadable {}
+    }
+    let work: Option<maat.factory.RepositoryWork> = .None
+    if wire.work is .Some(kept) { work = .Some(decode_repository_work(kept)?) }
+    maat.factory.StoredTask {
+        task,
+        runs,
+        attempts: maat.factory.Attempts.from_u64(wire.attempts),
+        progress,
+        work,
+    }
+}
+
+priv fn wire_run(run: maat.factory.StoredRun) -> WireRun {
+    let wire = WireRun {
+        id: run.id.as_str().to_owned(),
+        repository: run.repository.as_str().to_owned(),
+        past: [wire_past(past) for past in run.past],
+        state: "",
+        occupancy: .None,
+        stage: .None,
+        submission: .None,
+        acceptance: .None,
+        cause: .None,
+        at: .None,
+        on: .None,
+        ending: .None,
+    }
+    match run.state {
+        .Running(occupancy) => {
+            wire.state = "running"
+            wire.occupancy = .Some(wire_occupancy(occupancy))
+        },
+        .AwaitingReview(submission) => {
+            wire.state = "awaiting-review"
+            wire.submission = .Some(wire_submission(submission))
+        },
+        .Reviewing { occupancy, submission } => {
+            wire.state = "reviewing"
+            wire.occupancy = .Some(wire_occupancy(occupancy))
+            wire.submission = .Some(wire_submission(submission))
+        },
+        .Merging { occupancy, acceptance } => {
+            wire.state = "merging"
+            wire.occupancy = .Some(wire_occupancy(occupancy))
+            wire.acceptance = .Some(wire_acceptance(acceptance))
+        },
+        .Unattended(acceptance) => {
+            wire.state = "unattended"
+            wire.acceptance = .Some(wire_acceptance(acceptance))
+        },
+        .AwaitingRerun => wire.state = "awaiting-rerun",
+        .HumanWaiting { cause, stage } => {
+            wire.state = "human-waiting"
+            wire.cause = .Some(cause_word(cause))
+            write_stage(mut wire, stage)
+        },
+        .Stopped(stage) => {
+            wire.state = "stopped"
+            write_stage(mut wire, stage)
+        },
+        .Done { at, on } => {
+            wire.state = "done"
+            wire.at = .Some(at.to_millis())
+            wire.on = .Some(on.as_str().to_owned())
+        },
+        .Ended { at, ending } => {
+            wire.state = "ended"
+            wire.at = .Some(at.to_millis())
+            let word = match ending {
+                .Requeued => "requeued",
+                .Dropped => "dropped",
+            }
+            wire.ending = .Some(word.clone())
+        },
+    }
+    wire
+}
+
+priv fn write_stage(mut wire: WireRun, stage: maat.factory.Stage) {
+    match stage {
+        .Start => wire.stage = .Some("start"),
+        .Review(submission) => {
+            wire.stage = .Some("review")
+            wire.submission = .Some(wire_submission(submission))
+        },
+        .Merge(acceptance) => {
+            wire.stage = .Some("merge")
+            wire.acceptance = .Some(wire_acceptance(acceptance))
+        },
+    }
+}
+
+priv fn decode_run(wire: WireRun) -> maat.factory.StoredRun fails { Unreadable } {
+    let id = maat.factory.RunId.parse(wire.id) catch { _invalid => fail Unreadable {} }
+    let past: Vec<maat.factory.PastOccupancy> = []
+    for item in wire.past { past.push(decode_past(item)?) }
+    let stored = maat.factory.StoredRun {
+        id,
+        repository: decode_repository(wire.repository)?,
+        past,
+        state: decode_state(wire)?,
+    }
+    if run_fields(wire_run(stored)) != run_fields(wire) { fail Unreadable {} }
+    stored
+}
+
+priv fn run_fields(wire: WireRun) -> Vec<bool> {
+    [
+        wire.occupancy.is_some(),
+        wire.stage.is_some(),
+        wire.submission.is_some(),
+        wire.acceptance.is_some(),
+        wire.cause.is_some(),
+        wire.at.is_some(),
+        wire.on.is_some(),
+        wire.ending.is_some(),
+    ]
+}
+
+priv fn decode_state(wire: WireRun) -> maat.factory.StoredState fails { Unreadable } {
+    if wire.state == "running" {
+        .Running(decode_occupancy_field(wire)?)
+    } else if wire.state == "awaiting-review" {
+        .AwaitingReview(decode_submission_field(wire.submission)?)
+    } else if wire.state == "reviewing" {
+        .Reviewing { occupancy: decode_occupancy_field(wire)?, submission: decode_submission_field(wire.submission)? }
+    } else if wire.state == "merging" {
+        .Merging { occupancy: decode_occupancy_field(wire)?, acceptance: decode_acceptance_field(wire)? }
+    } else if wire.state == "unattended" {
+        .Unattended(decode_acceptance_field(wire)?)
+    } else if wire.state == "awaiting-rerun" {
+        .AwaitingRerun
+    } else if wire.state == "human-waiting" {
+        let .Some(cause) = wire.cause else { fail Unreadable {} }
+        .HumanWaiting { cause: decode_cause(cause)?, stage: decode_stage(wire)? }
+    } else if wire.state == "stopped" {
+        .Stopped(decode_stage(wire)?)
+    } else if wire.state == "done" {
+        let .Some(at) = wire.at else { fail Unreadable {} }
+        let .Some(raw) = wire.on else { fail Unreadable {} }
+        let on = maat.plan.Date.parse(raw) catch { _invalid => fail Unreadable {} }
+        .Done { at: maat.core.Timestamp.from_millis(at), on }
+    } else if wire.state == "ended" {
+        let .Some(at) = wire.at else { fail Unreadable {} }
+        let .Some(word) = wire.ending else { fail Unreadable {} }
+        let ending: maat.factory.Ending = if word == "requeued" {
+            .Requeued
+        } else if word == "dropped" {
+            .Dropped
+        } else {
+            fail Unreadable {}
+        }
+        .Ended { at: maat.core.Timestamp.from_millis(at), ending }
+    } else {
+        fail Unreadable {}
+    }
+}
+
+priv fn decode_stage(wire: WireRun) -> maat.factory.Stage fails { Unreadable } {
+    let .Some(word) = wire.stage else { fail Unreadable {} }
+    if word == "start" {
+        .Start
+    } else if word == "review" {
+        .Review(decode_submission_field(wire.submission)?)
+    } else if word == "merge" {
+        .Merge(decode_acceptance_field(wire)?)
+    } else {
+        fail Unreadable {}
+    }
+}
+
+priv fn cause_word(cause: maat.factory.Cause) -> str {
+    let word = match cause {
+        .TimeLimit => "time-limit",
+        .AttemptLimit => "attempt-limit",
+        .BasisUndecided => "basis-undecided",
+        .MergeFailed => "merge-failed",
+        .ChecksMissing => "checks-missing",
+    }
+    word.clone()
+}
+
+priv fn decode_cause(word: str) -> maat.factory.Cause fails { Unreadable } {
+    if word == "time-limit" {
+        .TimeLimit
+    } else if word == "attempt-limit" {
+        .AttemptLimit
+    } else if word == "basis-undecided" {
+        .BasisUndecided
+    } else if word == "merge-failed" {
+        .MergeFailed
+    } else if word == "checks-missing" {
+        .ChecksMissing
+    } else {
+        fail Unreadable {}
+    }
+}
+
+priv fn wire_occupancy(occupancy: maat.factory.Occupancy) -> WireOccupancy {
+    let role = match occupancy.role() {
+        .Executor => "executor",
+        .Reviewer => "reviewer",
+    }
+    let environment = match occupancy.environment() {
+        .Local => "local",
+        .Cloudflare => "cloudflare",
+    }
+    WireOccupancy {
+        id: occupancy.id().as_str().to_owned(),
+        role: role.clone(),
+        session: occupancy.session().as_str().to_owned(),
+        environment: environment.clone(),
+        acquired_at: occupancy.acquired_at().to_millis(),
+        expires_at: occupancy.expires_at().to_millis(),
+    }
+}
+
+priv fn decode_occupancy_field(wire: WireRun) -> maat.factory.Occupancy fails { Unreadable } {
+    let .Some(found) = wire.occupancy else { fail Unreadable {} }
+    decode_occupancy(found)?
+}
+
+priv fn decode_occupancy(wire: WireOccupancy) -> maat.factory.Occupancy fails { Unreadable } {
+    let id = maat.factory.OccupancyId.parse(wire.id) catch { _invalid => fail Unreadable {} }
+    let role: maat.factory.Role = if wire.role == "executor" {
+        .Executor
+    } else if wire.role == "reviewer" {
+        .Reviewer
+    } else {
+        fail Unreadable {}
+    }
+    let environment: maat.factory.Environment = if wire.environment == "local" {
+        .Local
+    } else if wire.environment == "cloudflare" {
+        .Cloudflare
+    } else {
+        fail Unreadable {}
+    }
+    maat.factory.Occupancy.restore(
+        move id,
+        role,
+        decode_session(wire.session)?,
+        environment,
+        maat.core.Timestamp.from_millis(wire.acquired_at),
+        maat.core.Timestamp.from_millis(wire.expires_at),
+    )
+}
+
+priv fn wire_past(past: maat.factory.PastOccupancy) -> WirePast {
+    let (outcome, submission, reason): (str, Option<WireSubmission>, Option<str>) = match past.outcome() {
+        .Submitted(found) => ("submitted", .Some(wire_submission(found)), .None),
+        .Returned(text) => ("returned", .None, .Some(text.as_str().to_owned())),
+        .Conflicted(text) => ("conflicted", .None, .Some(text.as_str().to_owned())),
+        .Completed => ("completed", .None, .None),
+        .BasisUndecided => ("basis-undecided", .None, .None),
+        .ChecksMissing => ("checks-missing", .None, .None),
+        .MergeFailed(text) => ("merge-failed", .None, .Some(text.as_str().to_owned())),
+        .Failed(text) => ("failed", .None, .Some(text.as_str().to_owned())),
+        .TimedOut => ("timed-out", .None, .None),
+        .Expired => ("expired", .None, .None),
+        .Stopped => ("stopped", .None, .None),
+        .UserCompleted => ("user-completed", .None, .None),
+        .UserCancelled => ("user-cancelled", .None, .None),
+        .Removed => ("removed", .None, .None),
+    }
+    WirePast {
+        occupancy: wire_occupancy(past.occupancy()),
+        ended_at: past.ended_at().to_millis(),
+        outcome,
+        submission,
+        reason,
+    }
+}
+
+priv fn decode_past(wire: WirePast) -> maat.factory.PastOccupancy fails { Unreadable } {
+    let past = maat.factory.PastOccupancy.of(
+        decode_occupancy(wire.occupancy)?,
+        maat.core.Timestamp.from_millis(wire.ended_at),
+        decode_outcome_of_occupancy(wire)?,
+    )
+    let written = wire_past(past)
+    if written.submission.is_some() != wire.submission.is_some() || written.reason.is_some() != wire.reason.is_some() {
+        fail Unreadable {}
+    }
+    past
+}
+
+priv fn decode_outcome_of_occupancy(wire: WirePast) -> maat.factory.Outcome fails { Unreadable } {
+    if wire.outcome == "submitted" {
+        .Submitted(decode_submission_field(wire.submission)?)
+    } else if wire.outcome == "returned" {
+        .Returned(decode_reason(wire.reason)?)
+    } else if wire.outcome == "conflicted" {
+        .Conflicted(decode_reason(wire.reason)?)
+    } else if wire.outcome == "completed" {
+        .Completed
+    } else if wire.outcome == "basis-undecided" {
+        .BasisUndecided
+    } else if wire.outcome == "checks-missing" {
+        .ChecksMissing
+    } else if wire.outcome == "merge-failed" {
+        .MergeFailed(decode_reason(wire.reason)?)
+    } else if wire.outcome == "failed" {
+        .Failed(decode_reason(wire.reason)?)
+    } else if wire.outcome == "timed-out" {
+        .TimedOut
+    } else if wire.outcome == "expired" {
+        .Expired
+    } else if wire.outcome == "stopped" {
+        .Stopped
+    } else if wire.outcome == "user-completed" {
+        .UserCompleted
+    } else if wire.outcome == "user-cancelled" {
+        .UserCancelled
+    } else if wire.outcome == "removed" {
+        .Removed
+    } else {
+        fail Unreadable {}
+    }
+}
+
+priv fn decode_reason(reason: Option<str>) -> maat.core.Prose fails { Unreadable } {
+    let .Some(text) = reason else { fail Unreadable {} }
+    prose(text)?
+}
+
+priv fn wire_submission(submission: maat.factory.Submission) -> WireSubmission {
+    WireSubmission {
+        branch: submission.branch.as_str().to_owned(),
+        pull_request: submission.pull_request.as_str().to_owned(),
+        verification: submission.verification.as_str().to_owned(),
+    }
+}
+
+priv fn decode_submission_field(wire: Option<WireSubmission>) -> maat.factory.Submission fails { Unreadable } {
+    let .Some(found) = wire else { fail Unreadable {} }
+    decode_submission(found)?
+}
+
+priv fn decode_submission(wire: WireSubmission) -> maat.factory.Submission fails { Unreadable } {
+    maat.factory.Submission {
+        branch: decode_branch(wire.branch)?,
+        pull_request: decode_pull_request(wire.pull_request)?,
+        verification: prose(wire.verification)?,
+    }
+}
+
+priv fn wire_acceptance(acceptance: maat.factory.Acceptance) -> WireAcceptance {
+    WireAcceptance {
+        submission: wire_submission(acceptance.submission()),
+        head: acceptance.head().as_str().to_owned(),
+        reviewer: acceptance.reviewer().as_str().to_owned(),
+        at: acceptance.at().to_millis(),
+    }
+}
+
+priv fn decode_acceptance_field(wire: WireRun) -> maat.factory.Acceptance fails { Unreadable } {
+    let .Some(found) = wire.acceptance else { fail Unreadable {} }
+    let head = maat.factory.CommitSha.parse(found.head) catch { _invalid => fail Unreadable {} }
+    maat.factory.Acceptance.by(
+        decode_submission(found.submission)?,
+        move head,
+        decode_session(found.reviewer)?,
+        maat.core.Timestamp.from_millis(found.at),
+    )
+}
+
+priv fn wire_repository_work(kept: maat.factory.RepositoryWork) -> WireRepositoryWork {
+    let pull_request: Option<str> = .None
+    if kept.work.pull_request is .Some(url) { pull_request = .Some(url.as_str().to_owned()) }
+    WireRepositoryWork {
+        repository: kept.repository.as_str().to_owned(),
+        branch: kept.work.branch.as_str().to_owned(),
+        pull_request,
+    }
+}
+
+priv fn decode_repository_work(wire: WireRepositoryWork) -> maat.factory.RepositoryWork fails { Unreadable } {
+    let pull_request: Option<maat.factory.PullRequestUrl> = .None
+    if wire.pull_request is .Some(url) { pull_request = .Some(decode_pull_request(url)?) }
+    maat.factory.RepositoryWork {
+        repository: decode_repository(wire.repository)?,
+        work: maat.factory.Work { branch: decode_branch(wire.branch)?, pull_request },
+    }
+}
+
+priv fn wire_settings(settings: maat.factory.Settings) -> WireSettings {
+    let tasks: Vec<WireTaskDesignation> = []
+    for found in settings.tasks() {
+        let (designation, repository): (str, Option<str>) = match found.designation {
+            .Repository(url) => ("repository", .Some(url.as_str().to_owned())),
+            .Excluded => ("excluded", .None),
+        }
+        tasks.push(WireTaskDesignation { task: found.task.as_str().to_owned(), designation, repository })
+    }
+    WireSettings {
+        limit: settings.limit().to_u64(),
+        epics: [
+            WireEpicRepository { epic: link.epic.as_str().to_owned(), repository: link.repository.as_str().to_owned() }
+            for link in settings.epics()
+        ],
+        tasks,
+    }
+}
+
+priv fn decode_settings(wire: WireSettings) -> maat.factory.Settings fails { Unreadable } {
+    let limit = maat.factory.ParallelLimit.from_u64(wire.limit) catch { _invalid => fail Unreadable {} }
+    let settings = maat.factory.Settings.standard().limited(limit)
+    for link in wire.epics {
+        let epic = maat.plan.EpicId.parse(link.epic) catch { _invalid => fail Unreadable {} }
+        settings = settings.link_epic(maat.factory.EpicRepository { epic, repository: decode_repository(link.repository)? })
+    }
+    for found in wire.tasks {
+        let task = maat.plan.TaskId.parse(found.task) catch { _invalid => fail Unreadable {} }
+        let designation: maat.factory.Designation = if found.designation == "repository" {
+            let .Some(url) = found.repository else { fail Unreadable {} }
+            .Repository(decode_repository(url)?)
+        } else if found.designation == "excluded" {
+            if found.repository.is_some() { fail Unreadable {} }
+            .Excluded
+        } else {
+            fail Unreadable {}
+        }
+        settings = settings.designate_task(maat.factory.TaskDesignation { task, designation })
+    }
+    settings
+}
+
+priv fn decode_session(raw: str) -> maat.factory.SessionId fails { Unreadable } {
+    maat.factory.SessionId.parse(raw) catch { _invalid => fail Unreadable {} }
+}
+
+priv fn decode_repository(raw: str) -> maat.factory.RepositoryUrl fails { Unreadable } {
+    maat.factory.RepositoryUrl.parse(raw) catch { _invalid => fail Unreadable {} }
+}
+
+priv fn decode_branch(raw: str) -> maat.factory.BranchName fails { Unreadable } {
+    maat.factory.BranchName.parse(raw) catch { _invalid => fail Unreadable {} }
+}
+
+priv fn decode_pull_request(raw: str) -> maat.factory.PullRequestUrl fails { Unreadable } {
+    maat.factory.PullRequestUrl.parse(raw) catch { _invalid => fail Unreadable {} }
+}
