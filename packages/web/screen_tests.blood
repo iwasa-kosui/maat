@@ -133,7 +133,7 @@ class Element {
   }
   querySelector(selector) { return this.querySelectorAll(selector)[0] || null; }
   getBoundingClientRect() { return { top: 0, bottom: 0, left: 0, right: 0, width: 0, height: 0 }; }
-  focus() { focused = this; }
+  focus() { if (!this.disabled) focused = this; }
   scrollIntoView() { revealed = this; }
   scrollBy() {}
   setSelectionRange() {}
@@ -370,6 +370,7 @@ globalThis.fetch = async (url, options) => {
     const found = server.details[new URLSearchParams(path.split("?")[1]).get("id")];
     const answer = server.answers[route]?.shift();
     if (answer?.wait) await answer.wait;
+    if (answer?.status) return respond(answer.status, answer.data);
     return found ? respond(200, found) : respond(404, { code: "not-found", error: "該当する内容がありません" });
   }
   if (route === "/api/decisions") {
@@ -1055,6 +1056,33 @@ const scenarios = {
     check("the priority is saved with the value that was seen", bodies("/api/task/edit") === JSON.stringify([{ version: 1, id: "simulate-extension", priority: { seen: "high", next: "low" } }]));
     await pickPriority("extension-screen", "");
     check("choosing the saved value sends nothing", posted("/api/task/edit").length === 1);
+  },
+  async backlogSaving() {
+    await openBacklog();
+    const own = "row-status:simulate-extension";
+    const move = "row-move:simulate-extension:done";
+    const saving = async (answered) => {
+      const held = gate();
+      answer("/api/task/status", { ...answered, wait: held.wait });
+      await press(own);
+      byKey(move).focus();
+      await press(move);
+      return async () => {
+        held.open();
+        await flush();
+      };
+    };
+    let release = await saving(accepted(2));
+    check("the button of the row is disabled while its status is saved", byKey(own).disabled);
+    check("the buttons of the other rows stay enabled", !byKey("row-status:extension-screen").disabled && !byKey("row-priority:simulate-extension").disabled);
+    await release();
+    check("the button stays disabled until the plan is read again", byKey(own).disabled);
+    revise(2, () => {});
+    await emit("applied");
+    check("the focus returns to the button after the plan is read", !byKey(own).disabled && focusedOn(own));
+    release = await saving(refusedWith(422, "refused", "完了にできません"));
+    await release();
+    check("a failure enables the button again with the focus", !byKey(own).disabled && focusedOn(own));
   },
   async backlogCancel() {
     await openBacklog();
@@ -1837,6 +1865,70 @@ const scenarios = {
     await goTo("plan", "roadmap");
     check("an answer after leaving the screen does not change the panel", detailName() === "延長の3案を過去の予約記録で試算する");
   },
+  async roadmapPanelFocus() {
+    const renewal = "予約が入っている本の延長を認めるか";
+    const pinned = detailedQuestion("renewal", renewal, { pin: { reason: "窓口の相談が多い" } });
+    server.details = { renewal: detailedQuestion("renewal", renewal) };
+    await openRoadmap();
+    await press("notice-list");
+    await press("concern:task:simulate-extension");
+    for (const name of ["assignee", "priority", "description"]) {
+      const field = fieldKey("task", name, "simulate-extension");
+      const late = gate();
+      answer("/api/question/detail", { wait: late.wait });
+      byKey("basis:renewal").focus();
+      await press("basis:renewal");
+      byKey(field).focus();
+      late.open();
+      await flush();
+      check(name + ": an answer is discarded after the focus moved to a field of the panel", detailName() === "延長の3案を過去の予約記録で試算する" && focusedOn(field));
+    }
+    await press("basis:renewal");
+    const saving = async (button, route, detail) => {
+      const held = gate();
+      answer(route, { status: 200, data: {}, wait: held.wait });
+      server.details = { renewal: detail };
+      await press(button);
+      return async () => {
+        held.open();
+        await flush();
+      };
+    };
+    const typeReason = async () => {
+      await press("question-pin");
+      byKey("question-pin-reason").value = "窓口の相談が多い";
+      byKey("question-pin-reason").fire("input");
+    };
+    await typeReason();
+    let release = await saving("question-pin-submit", "/api/question/pin", pinned);
+    $("main").focus();
+    await release();
+    check("saving returns the focus to the button when the main area has it", focusedOn("question-pin"));
+    release = await saving("question-pin", "/api/question/unpin", detailedQuestion("renewal", renewal));
+    byKey("notice-list").focus();
+    await release();
+    check("saving returns the focus to the button when the opener of the panel has it", focusedOn("question-pin"));
+    const notice = () => detail().querySelector('[role="alert"]');
+    const unread = () => answer("/api/question/detail", refusedWith(503, "store-busy", "読み取れません"));
+    await typeReason();
+    server.details = { renewal: pinned };
+    unread();
+    await press("question-pin-submit");
+    check("a failure of reading after saving is said with its reason", notice()?.textContent === "保存しました。最新の内容を取得できませんでした。読み取れません");
+    check("the previous content stays with the notice", panelTitle() === renewal && byKey("question-pin").textContent === "上位に固定");
+    check("the notice is at the head of the panel", detail().querySelector(".plan-detail-head").nextElementSibling === notice());
+    unread();
+    revise(2, () => {});
+    await emit("applied");
+    check("the notice stays while the reading fails", Boolean(notice()));
+    revise(3, () => {});
+    await emit("applied");
+    check("the next loading of the plan removes the notice", !notice() && byKey("question-pin").textContent === "固定を解除");
+    unread();
+    revise(4, () => {});
+    await emit("applied");
+    check("a failure of reading without a save says nothing", !notice() && byKey("question-pin").textContent === "固定を解除");
+  },
   async roadmapRecordRefresh() {
     await openRoadmap();
     await press("notice-list");
@@ -1870,6 +1962,12 @@ const scenarios = {
     revise(3, () => {});
     await emit("applied");
     check("a removed item gives way to the previous content", recordName() === "個人情報の扱い" && focusedOn(member));
+    await press(member);
+    answer("/api/info/detail", missing());
+    body.focus();
+    revise(5, () => {});
+    await emit("applied");
+    check("going back from a removed item focuses its row when the body has the focus", recordName() === "個人情報の扱い" && focusedOn(member));
     await press(member);
     revise(4, () => {});
     await emit("applied");
@@ -5332,6 +5430,59 @@ const scenarios = {
     await press("retry:status:simulate-extension");
     check("the same value is sent again", posted("/api/task/status").length === 2 && !taskFaults("simulate-extension") && focusedOn("status:simulate-extension"));
   },
+  async taskListSaving() {
+    await openTaskList();
+    const own = "status:simulate-extension";
+    const move = "move:simulate-extension:done";
+    const saving = async (answered, start) => {
+      const held = gate();
+      answer("/api/task/status", { ...answered, wait: held.wait });
+      await start();
+      return async () => {
+        held.open();
+        await flush();
+      };
+    };
+    const choose = async () => {
+      await press(own);
+      byKey(move).focus();
+      await press(move);
+    };
+    let release = await saving(accepted(2), choose);
+    check("the button of the row is disabled while its status is saved", byKey(own).disabled);
+    check("the buttons of the other rows stay enabled", !byKey("status:extension-screen").disabled);
+    await release();
+    check("the button stays disabled until the plan is read again", byKey(own).disabled);
+    revise(2, () => {});
+    await emit("applied");
+    check("the focus returns to the button after the plan is read", !byKey(own).disabled && focusedOn(own));
+    release = await saving(refusedWith(422, "refused", "完了にできません"), choose);
+    await release();
+    check("a failure enables the button again with the focus", !byKey(own).disabled && focusedOn(own));
+    const retry = "retry:status:simulate-extension";
+    release = await saving(accepted(2), async () => {
+      byKey(retry).focus();
+      await press(retry);
+    });
+    check("the button is disabled while the value is sent again", byKey(own).disabled);
+    await release();
+    check("the focus moves to the button after sending again", !byKey(own).disabled && focusedOn(own));
+    release = await saving(accepted(2), choose);
+    byKey("epic-filter").focus();
+    await release();
+    check("the focus stays on the field the user moved to", !byKey(own).disabled && focusedOn("epic-filter"));
+    const other = "status:extension-screen";
+    const reason = "reason:field:task:status:extension-screen";
+    await press(other);
+    await press("move:extension-screen:cancelled");
+    byKey(reason).value = "案を絞り込んだため";
+    byKey(reason).fire("input");
+    release = await saving({ status: 200, data: {} }, () => press("cancel:field:task:status:extension-screen"));
+    await press("detail-close");
+    check("the panel closes while the row is disabled", !shownDetail() && byKey(other).disabled);
+    await release();
+    check("the focus returns to the opener once it is enabled", !byKey(other).disabled && focusedOn(other));
+  },
   async taskListNotices() {
     await openTaskList();
     check("the button counts the items and nothing is above the list", noticeToggle().textContent === "要注意4" && noticeExpanded() === "false" && $("review").textContent === "" && !shownDetail());
@@ -5549,11 +5700,11 @@ const PRESETS = {
   },
   roadmapNotices: () => { server.plan = noticedPlan(4); },
   ...Object.fromEntries(["roadmapAttentionPanel", "roadmapAttentionUpdate", "roadmapAttentionNarrow", "roadmapAttentionLeave", "roadmapRecordDetail", "roadmapRecordRefresh"].map((name) => [name, () => { server.plan = concernedPlan(); }])),
-  roadmapQuestionPanel: () => {
+  ...Object.fromEntries(["roadmapQuestionPanel", "roadmapPanelFocus"].map((name) => [name, () => {
     server.plan = concernedPlan();
     server.plan.notices.push({ target: "question", id: "renewal", name: "予約が入っている本の延長を認めるか", message: "要見直しです" });
     taskIn(server.plan, "simulate-extension").basis = [{ id: "renewal", title: "予約が入っている本の延長を認めるか", status: "considering" }];
-  },
+  }])),
   roadmapMilestoneTiers: () => { server.plan = milestonesPlan(1, ...APART); },
   roadmapMilestoneCancelled: () => {
     const plan = libraryPlan();
@@ -5632,8 +5783,8 @@ const PRESETS = {
     epicIn(server.plan, "online-extension").tasks = ["count-refusals", "extension-screen"];
     taskIn(server.plan, "extension-screen").milestone = { id: "online-release", name: "オンラインの手続きの公開" };
   },
-  ...Object.fromEntries(["backlogEntry", "backlogMenuCloses", "backlogAddHidden", "backlogAddWhileSaving", "backlogSections", "backlogStatus", "backlogCancel", "backlogClash", "backlogRefused", "backlogAdd", "backlogAddRefused", "backlogComposingRepaint", "backlogNarrowing", "backlogPanel"].map((name) => [name, () => { server.plan = backlogPlan(); }])),
-  ...Object.fromEntries(["taskListPanel", "taskListEdit", "taskListStatus", "taskListFailure", "taskListScroll", "taskListNarrow"].map((name) => [name, () => { server.plan = backlogPlan(); }])),
+  ...Object.fromEntries(["backlogEntry", "backlogMenuCloses", "backlogAddHidden", "backlogAddWhileSaving", "backlogSections", "backlogStatus", "backlogSaving", "backlogCancel", "backlogClash", "backlogRefused", "backlogAdd", "backlogAddRefused", "backlogComposingRepaint", "backlogNarrowing", "backlogPanel"].map((name) => [name, () => { server.plan = backlogPlan(); }])),
+  ...Object.fromEntries(["taskListPanel", "taskListEdit", "taskListStatus", "taskListFailure", "taskListSaving", "taskListScroll", "taskListNarrow"].map((name) => [name, () => { server.plan = backlogPlan(); }])),
   ...Object.fromEntries(["taskListNotices", "taskListFilter"].map((name) => [name, () => { server.plan = concernedPlan(); }])),
   backlogAttention: () => {
     server.plan = backlogPlan();
@@ -5867,7 +6018,7 @@ test "the screen shows the roadmap as rows of epics that open to their tasks" {
         let root = temp.path()
         defer std.r#test.TempDir.close_quiet(move temp)
         write_screen(root)?
-        for scenario in ["roadmapOutline", "roadmapToggles", "roadmapNarrowing", "roadmapSought", "roadmapLinked", "roadmapScale", "roadmapReturn", "roadmapNotices", "roadmapFar", "roadmapAttentions", "roadmapAttentionPanel", "roadmapAttentionUpdate", "roadmapAttentionNarrow", "roadmapAttentionLeave", "roadmapRecordDetail", "roadmapRecordRefresh", "roadmapQuestionPanel", "roadmapWarningPanel", "roadmapMilestonePanel", "roadmapMilestoneTiers", "roadmapMilestoneCancelled", "roadmapUndated", "roadmapLarge", "roadmapEmpty"] {
+        for scenario in ["roadmapOutline", "roadmapToggles", "roadmapNarrowing", "roadmapSought", "roadmapLinked", "roadmapScale", "roadmapReturn", "roadmapNotices", "roadmapFar", "roadmapAttentions", "roadmapAttentionPanel", "roadmapAttentionUpdate", "roadmapAttentionNarrow", "roadmapAttentionLeave", "roadmapRecordDetail", "roadmapPanelFocus", "roadmapRecordRefresh", "roadmapQuestionPanel", "roadmapWarningPanel", "roadmapMilestonePanel", "roadmapMilestoneTiers", "roadmapMilestoneCancelled", "roadmapUndated", "roadmapLarge", "roadmapEmpty"] {
             assert screen_output(root, scenario)? == "$scenario: passed\n"
         }
     }
@@ -5925,7 +6076,7 @@ test "the screen opens the tasks of the task list in a side panel" {
         write_screen(root)?
         assert PLAN_CSS.contains(".task.selected { background: var(--wash); }")
         assert PLAN_CSS.contains("@container stage (max-width: 700px) {\n  .tl-scroll { flex: none; min-height: 0; overflow: visible; }")
-        for scenario in ["taskListPanel", "taskListEdit", "taskListStatus", "taskListFailure", "taskListNotices", "taskListFilter", "taskListScroll", "taskListNarrow"] {
+        for scenario in ["taskListPanel", "taskListEdit", "taskListStatus", "taskListFailure", "taskListSaving", "taskListNotices", "taskListFilter", "taskListScroll", "taskListNarrow"] {
             assert screen_output(root, scenario)? == "$scenario: passed\n"
         }
     }
@@ -5937,7 +6088,7 @@ test "the screen lists the backlog by sprint and changes and adds tasks in it" {
         let root = temp.path()
         defer std.r#test.TempDir.close_quiet(move temp)
         write_screen(root)?
-        for scenario in ["backlogEntry", "backlogMenuCloses", "backlogAddHidden", "backlogAddWhileSaving", "backlogSections", "backlogAttention", "backlogUndated", "backlogEmpty", "backlogStatus", "backlogCancel", "backlogClash", "backlogRefused", "backlogAdd", "backlogAddRefused", "backlogComposingRepaint", "backlogNarrowing", "backlogPanel", "backlogWarningPanel"] {
+        for scenario in ["backlogEntry", "backlogMenuCloses", "backlogAddHidden", "backlogAddWhileSaving", "backlogSections", "backlogAttention", "backlogUndated", "backlogEmpty", "backlogStatus", "backlogSaving", "backlogCancel", "backlogClash", "backlogRefused", "backlogAdd", "backlogAddRefused", "backlogComposingRepaint", "backlogNarrowing", "backlogPanel", "backlogWarningPanel"] {
             assert screen_output(root, scenario)? == "$scenario: passed\n"
         }
     }
