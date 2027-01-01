@@ -40,6 +40,88 @@ pub struct Outlook {
     pub tally: Tally
 }
 
+@derive(Copy, std.Eq, std.Show)
+pub enum Disclosure {
+    Listed,
+    Settled,
+    Excluded,
+}
+
+pub fn TaskStatus.disclosure(status: TaskStatus) -> Disclosure {
+    match status {
+        .NotStarted | .InProgress => .Listed,
+        .Done => .Settled,
+        .Cancelled => .Excluded,
+    }
+}
+
+@derive(Copy, std.Eq, std.Show)
+pub enum Provenance {
+    Planned,
+    Derived,
+}
+
+pub fn Epic.provenance(epic: Epic) -> Provenance { provenance_of(epic.start, epic.due) }
+
+pub fn TaskContent.provenance(content: TaskContent) -> Provenance { provenance_of(content.start, content.due) }
+
+@derive(Copy, std.Eq, std.Show)
+pub enum Containment {
+    Within,
+    Exceeded,
+}
+
+pub fn Plan.epic_containment(plan: Plan, epic: EpicId) -> Containment {
+    let .Some(found) = plan.epic(epic) else { return .Within }
+    let exceeded = plan.tasks_of_epic(epic).any({ t => unfinished(t.status()) && outside_period(t.content().to_owned(), found) })
+    if exceeded { .Exceeded } else { .Within }
+}
+
+@derive(std.Eq, std.Show)
+pub struct Portion {
+    pub themes: Vec<ThemeId>
+    pub epics: Vec<EpicId>
+    pub tasks: Vec<TaskId>
+    pub milestones: Vec<MilestoneId>
+}
+
+pub fn Plan.theme_portion(plan: Plan, theme: ThemeId) -> Portion {
+    let portion = Portion { themes: [theme.clone()], epics: [], tasks: [], milestones: [] }
+    let reached: Vec<MilestoneId> = []
+    for epic in plan.epics() {
+        if epic.theme != .Some(theme.clone()) { continue }
+        portion.epics.push(epic.id.clone())
+        if epic.milestone is .Some(found) { reached.push(found.clone()) }
+    }
+    for task in plan.tasks() {
+        let content = task.content().to_owned()
+        let .Some(owner) = content.epic else { continue }
+        if !portion.epics.contains(owner) { continue }
+        portion.tasks.push(content.id.clone())
+        if plan.milestone_of(content) is .Some(found) { reached.push(found.clone()) }
+    }
+    for milestone in plan.milestones() {
+        if reached.contains(milestone.id) { portion.milestones.push(milestone.id.clone()) }
+    }
+    portion
+}
+
+pub fn Plan.milestone_portion(plan: Plan, milestone: MilestoneId) -> Portion {
+    let portion = Portion { themes: [], epics: [], tasks: [], milestones: [] }
+    let tasks = plan.tasks_of_milestone(milestone)
+    for task in tasks { portion.tasks.push(task.content().id.clone()) }
+    for epic in plan.epics() {
+        let holds = tasks.any({ t => t.content().epic == .Some(epic.id.clone()) })
+        if holds || epic.milestone == .Some(milestone.clone()) { portion.epics.push(epic.id.clone()) }
+    }
+    for theme in plan.themes() {
+        let holds = plan.epics().any({ e => e.theme == .Some(theme.id.clone()) && portion.epics.contains(e.id) })
+        if holds { portion.themes.push(theme.id.clone()) }
+    }
+    if plan.milestone(milestone) is .Some(found) { portion.milestones.push(found.id.clone()) }
+    portion
+}
+
 pub fn Plan.basis(plan: Plan, content: TaskContent) -> Vec<maat.core.QuestionId> {
     let basis: Vec<maat.core.QuestionId> = []
     if content.epic is .Some(id) && plan.epic(id) is .Some(epic) {
@@ -102,12 +184,47 @@ pub fn Plan.milestone_tallies(plan: Plan) -> Vec<MilestoneTally> {
     ]
 }
 
-pub fn Plan.epic_outlook(plan: Plan, epic: EpicId) -> Outlook { outlook_of(plan.tasks_of_epic(epic)) }
+pub fn Plan.epic_outlook(plan: Plan, epic: EpicId) -> Outlook { outlook_of(plan, plan.tasks_of_epic(epic)) }
 
 @derive(std.Eq, std.Show)
 pub struct Period {
     pub start: Boundary
     pub due: Boundary
+}
+
+pub fn Plan.task_period(plan: Plan, content: TaskContent) -> Period {
+    let start = content.start.clone()
+    let due = content.due.clone()
+    if content.sprint is .Some(id) && plan.sprint(id) is .Some(sprint) {
+        let term = sprint.content().to_owned()
+        if content.start is .None && !(content.due is .Some(own) && own < term.start) { start = .Some(term.start.clone()) }
+        if content.due is .None && !(content.start is .Some(own) && own > term.end) { due = .Some(term.end.clone()) }
+    }
+    Period { start: firm(start), due: firm(due) }
+}
+
+@derive(std.Eq, std.Show)
+pub enum Timespan {
+    Unscheduled,
+    StartOnly(Date),
+    DueOnly(Date),
+    Tentative { from: Date, to: Date },
+    Firm { from: Date, to: Date },
+}
+
+pub fn Period.timespan(period: Period) -> Timespan {
+    let start = boundary_date(period.start)
+    let due = boundary_date(period.due)
+    let .Some(from) = start else {
+        let .Some(to) = due else { return .Unscheduled }
+        return .DueOnly(to.clone())
+    }
+    let .Some(to) = due else { return .StartOnly(from.clone()) }
+    if from > to { return .Tentative { from: to.clone(), to: from.clone() } }
+    if period.start == .Firm(from.clone()) && period.due == .Firm(to.clone()) {
+        return .Firm { from: from.clone(), to: to.clone() }
+    }
+    .Tentative { from: from.clone(), to: to.clone() }
 }
 
 pub fn Plan.epic_period(plan: Plan, epic: EpicId) -> Period {
@@ -153,7 +270,7 @@ pub fn Plan.theme_outlook(plan: Plan, theme: ThemeId) -> Outlook {
         standings.push(standing_of(owned))
         for task in owned { tasks.push(task.clone()) }
     }
-    let outlook = outlook_of(tasks)
+    let outlook = outlook_of(plan, tasks)
     let unplanned = standings.contains(.NoTasks)
     Outlook {
         standing: combined(standings),
@@ -273,6 +390,10 @@ priv fn task_attentions(
     }
 }
 
+priv fn provenance_of(start: Option<Date>, due: Option<Date>) -> Provenance {
+    if start.is_some() && due.is_some() { .Planned } else { .Derived }
+}
+
 priv fn outside_period(content: TaskContent, epic: Epic) -> bool {
     for date in [content.start.clone(), content.due.clone()] {
         let .Some(found) = date else { continue }
@@ -322,13 +443,19 @@ priv fn combined(standings: Vec<Standing>) -> Standing {
     .InProgress
 }
 
-priv fn outlook_of(tasks: Vec<Task>) -> Outlook {
+priv fn firm(date: Option<Date>) -> Boundary {
+    let .Some(found) = date else { return .Unset }
+    .Firm(found.clone())
+}
+
+priv fn outlook_of(plan: Plan, tasks: Vec<Task>) -> Outlook {
     let starts: Vec<Option<Date>> = []
     let dues: Vec<Option<Date>> = []
     for task in tasks {
         if task.status() == .Cancelled { continue }
-        starts.push(task.content().start.clone())
-        dues.push(task.content().due.clone())
+        let period = plan.task_period(task.content().to_owned())
+        starts.push(boundary_date(period.start))
+        dues.push(boundary_date(period.due))
     }
     Outlook {
         standing: standing_of(tasks),
