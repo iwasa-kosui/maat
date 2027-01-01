@@ -1,0 +1,122 @@
+import { parseArgs } from "node:util";
+import { Failure, Message } from "./domain/failure.ts";
+import { ProjectId } from "./domain/project-id.ts";
+import type { PullMode } from "./domain/pull.ts";
+import type { Consent } from "./domain/push.ts";
+import { Result } from "./domain/result.ts";
+
+export type Command =
+  | Readonly<{ name: "help" }>
+  | Readonly<{ name: "version" }>
+  | Readonly<{ name: "login"; url: string | undefined }>
+  | Readonly<{ name: "projects"; url: string | undefined; json: boolean }>
+  | Readonly<{ name: "projects-create"; url: string | undefined; json: boolean; id: ProjectId; title: string }>
+  | Readonly<{ name: "pull"; url: string | undefined; project: ProjectId; directory: string; mode: PullMode }>
+  | Readonly<{ name: "diff"; url: string | undefined; directory: string }>
+  | Readonly<{ name: "push"; url: string | undefined; directory: string; consent: Consent }>
+  | Readonly<{ name: "questions"; url: string | undefined; json: boolean; project: ProjectId; question: string | undefined }>
+  | Readonly<{ name: "tasks"; url: string | undefined; json: boolean; project: ProjectId }>;
+
+export const HELP = `maatctl は maat をコマンドラインから操作するツールです。
+
+使い方:
+  maatctl login
+  maatctl projects [--json]
+  maatctl projects create <id> <名称> [--json]
+  maatctl pull <プロジェクト> [ディレクトリ] [--force]
+  maatctl diff [ディレクトリ]
+  maatctl push [ディレクトリ] [--yes]
+  maatctl questions <プロジェクト> [論点ID] [--json]
+  maatctl tasks <プロジェクト> [--json]
+
+共通のオプション:
+  --url <URL>   接続先。指定がなければディレクトリの記録か環境変数 MAAT_URL を使います
+  --help        使い方を表示します
+  --version     版を表示します
+
+終了コード:
+  0 成功  1 失敗  2 使い方の誤り  3 ログインが必要  4 競合
+`;
+
+const OPTIONS = {
+  url: { type: "string" },
+  json: { type: "boolean" },
+  force: { type: "boolean" },
+  yes: { type: "boolean" },
+  help: { type: "boolean" },
+  version: { type: "boolean" },
+} as const;
+
+const PARSE_ERRORS: Readonly<Record<string, string>> = {
+  ERR_PARSE_ARGS_UNKNOWN_OPTION: "指定できないオプションがあります",
+  ERR_PARSE_ARGS_INVALID_OPTION_VALUE: "オプションの値の指定が正しくありません",
+};
+
+const usage = (text: string) => Result.err(Failure.of("usage", Message.of(`${text}。maatctl --help で使い方を確認してください`)));
+
+function tokenize(argv: readonly string[]) {
+  return parseArgs({ args: [...argv], options: OPTIONS, allowPositionals: true, strict: true });
+}
+
+export function parseCommand(argv: readonly string[]): Result<Command, Failure> {
+  let parsed: ReturnType<typeof tokenize>;
+  try {
+    parsed = tokenize(argv);
+  } catch (error) {
+    const code = error instanceof Error && "code" in error ? String(error.code) : "";
+    return usage(PARSE_ERRORS[code] ?? "引数を解釈できません");
+  }
+  const { values, positionals } = parsed;
+  if (values.help) return Result.ok({ name: "help" });
+  if (values.version) return Result.ok({ name: "version" });
+
+  const [first, ...rest] = positionals;
+  const { url } = values;
+  const json = values.json === true;
+  const allows = (...names: readonly string[]) =>
+    Object.keys(values).every((key) => key === "url" || names.includes(key));
+  const between = (min: number, max: number) => rest.length >= min && rest.length <= max;
+  const wrong = () => usage(`${first} の引数かオプションが正しくありません`);
+  const withProject = (build: (project: ProjectId) => Command): Result<Command, Failure> => {
+    const project = ProjectId.parse(rest[0]);
+    return project.ok
+      ? Result.ok(build(project.value))
+      : usage("プロジェクトの ID は英小文字で始まる40文字以内の英小文字・数字・ハイフンで指定してください");
+  };
+
+  switch (first) {
+    case undefined:
+      return usage("コマンドを指定してください");
+    case "login":
+      return allows() && between(0, 0) ? Result.ok({ name: "login", url }) : wrong();
+    case "projects": {
+      if (!allows("json")) return wrong();
+      if (between(0, 0)) return Result.ok({ name: "projects", url, json });
+      const [action, id, title] = rest;
+      if (action !== "create" || title === undefined || !between(3, 3)) return wrong();
+      const parsedId = ProjectId.parse(id);
+      if (!parsedId.ok) return usage("プロジェクトの ID は英小文字で始まる40文字以内の英小文字・数字・ハイフンで指定してください");
+      return Result.ok({ name: "projects-create", url, json, id: parsedId.value, title });
+    }
+    case "pull": {
+      if (!allows("force") || !between(1, 2) || rest[1] === "") return wrong();
+      const mode = values.force ? "force" : "protect";
+      return withProject((project) => ({ name: "pull", url, project, directory: rest[1] ?? `./${project}`, mode }));
+    }
+    case "diff":
+      return allows() && between(0, 1) && rest[0] !== "" ? Result.ok({ name: "diff", url, directory: rest[0] ?? "." }) : wrong();
+    case "push": {
+      if (!allows("yes") || !between(0, 1) || rest[0] === "") return wrong();
+      const consent = values.yes ? "confirmed" : "preview";
+      return Result.ok({ name: "push", url, directory: rest[0] ?? ".", consent });
+    }
+    case "questions":
+      if (!allows("json") || !between(1, 2) || rest[1] === "") return wrong();
+      return withProject((project) => ({ name: "questions", url, json, project, question: rest[1] }));
+    case "tasks":
+      if (!allows("json") || !between(1, 1)) return wrong();
+      return withProject((project) => ({ name: "tasks", url, json, project }));
+    default:
+      return usage("指定されたコマンドはありません");
+  }
+}
