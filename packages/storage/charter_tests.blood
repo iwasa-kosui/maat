@@ -1,0 +1,88 @@
+namespace maat.storage.spec
+
+priv fn charter_goal(raw: str) -> Option<maat.core.CharterPurpose> fails { maat.core.BlankText, maat.core.CharterViolation } {
+    .Some(maat.core.CharterPurpose.new(prose(raw)?)?)
+}
+
+priv fn charter_items(raw: [str]) -> Vec<maat.core.ScopeItem> fails { maat.core.BlankText, maat.core.CharterViolation } {
+    let items: Vec<maat.core.ScopeItem> = []
+    for word in raw { items.push(maat.core.ScopeItem.new(prose(word)?)?) }
+    items
+}
+
+priv fn charter_scope(seen: [str], next: [str]) -> maat.core.CharterRevision fails { maat.core.BlankText, maat.core.CharterViolation } {
+    maat.core.CharterRevision { in_scope: .Some(maat.core.Revision { seen: charter_items(seen)?, next: charter_items(next)? }) }
+}
+
+test "a change of the charter is recorded with its reason, kept across a restart and undone" {
+    provide { std.sys.Host } {
+        let dir = std.r#test.TempDir.with_prefix("maat-storage")?
+        defer dir.close()?
+        let root = dir.path()
+        seed(root)?
+        let before = text_of("$root/decisions.maat")?
+        assert !before.contains("charter")
+        let purpose = maat.core.CharterRevision {
+            purpose: .Some(maat.core.Revision { seen: .None, next: charter_goal("手作業の連絡を減らす")? }),
+        }
+        provide { maat.storage.Directory(root), maat.storage.SystemTime } {
+            assert maat.app.edit_charter(purpose, .None)?.version() == at_version(3)
+            assert maat.app.edit_charter(purpose, .None)?.version() == at_version(3)
+            assert maat.app.edit_charter(charter_scope([], ["延長"])?, .None)?.version() == at_version(4)
+            let refused = try maat.app.edit_charter(charter_scope(["延長"], ["予約"])?, .None)
+            assert refused.err() == .Some(.CharterRefused(.Unexplained))
+            let stale = try maat.app.edit_charter(charter_scope([], ["督促"])?, .Some(prose("見直し")?))
+            assert stale.err() == .Some(.CharterRefused(.Clash([.InScope])))
+            let explained = maat.app.edit_charter(charter_scope(["延長"], ["予約"])?, .Some(prose("対象を見直した")?))?
+            assert explained.version() == at_version(5)
+        }
+        let records = records(root)?
+        assert records[2].action() == .CharterEdit { reason: .None }
+        assert records[4].action() == .CharterEdit { reason: .Some(prose("対象を見直した")?) }
+        assert records[4].transitions().is_empty()
+        assert text_of("$root/history.jsonl")?.contains("\"action\":\"charter-edit\"")
+        let reopened = reopen(root)?
+        assert reopened.workspace().decisions().charter().in_scope() == charter_items(["予約"])?
+        provide { maat.storage.Directory(root), maat.storage.SystemTime } {
+            let undone = maat.app.undo(at_version(5), at_version(5))?
+            assert undone.workspace().decisions().charter().in_scope() == charter_items(["延長"])?
+            let _ = maat.app.undo(at_version(6), at_version(4))?
+            let _ = maat.app.undo(at_version(7), at_version(3))?
+        }
+        assert text_of("$root/decisions.maat")? == before
+    }
+}
+
+test "a charter written by hand is recorded as a manual edit and blocks undoing the earlier change" {
+    provide { std.sys.Host } {
+        let dir = std.r#test.TempDir.with_prefix("maat-storage")?
+        defer dir.close()?
+        let root = dir.path()
+        seed(root)?
+        provide { maat.storage.Directory(root), maat.storage.SystemTime } {
+            let _ = maat.app.edit_charter(charter_scope([], ["延長"])?, .None)?
+        }
+        let written = text_of("$root/decisions.maat")?.replace("in-scope \"延長\"", "in-scope \"予約\"")
+        put("$root/decisions.maat", written)?
+        let snapshot = reopen(root)?
+        assert snapshot.workspace().decisions().charter().in_scope() == charter_items(["予約"])?
+        assert snapshot.version() == at_version(4)
+        assert records(root)?[3].action() == .ManualEdit
+        let trail = history(root)?
+        let refused = try trail.undo_destination(at_version(3))
+        assert refused.err() == .Some(.ManualEditBetween(at_version(4)))
+    }
+}
+
+test "records written before the charter are read with no charter" {
+    provide { std.sys.Host } {
+        let dir = std.r#test.TempDir.with_prefix("maat-storage")?
+        defer dir.close()?
+        let root = dir.path()
+        put("$root/history.jsonl", "${old_line()}\n")?
+        let record = records(root)?[0].clone()
+        assert record.action() == .HumanDecision
+        let manuscript = maat.workspace.Manuscript.read(record.after().to_owned())?
+        assert manuscript.workspace().decisions().charter() == maat.core.Charter.empty()
+    }
+}

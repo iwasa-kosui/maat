@@ -1,0 +1,146 @@
+namespace maat.spec.dsl
+
+priv fn charter_canonical() -> str {
+    "# 対象を決めた記録\ncharter {\n  background \"窓口の作業を見直す\\n\\\"2027年春\\\"に入れ替える\" # 経緯\n  purpose \"手作業の連絡を減らす\"\n  in-scope \"延長\"\n  # 会員の操作\n  in-scope \"予約\"\n  out-of-scope \"読書記録\"\n}\n\nrequirement r \"要求\" {\n}\n"
+}
+
+priv fn charter_rejection(text: str) -> maat.dsl.assembler.Rejection fails { maat.dsl.lexer.SyntaxError, NotFound } {
+    let tree = maat.dsl.parser.parse(maat.dsl.lexer.Source.from_str(text))?
+    let .Some(failure) = (try maat.dsl.assembler.assemble(tree)).err() else { fail NotFound {} }
+    failure.clone()
+}
+
+priv fn charter_violation_at(text: str) -> (u64, maat.core.CharterViolation) fails { maat.dsl.lexer.SyntaxError, NotFound } {
+    let failure = charter_rejection(text)?
+    let .Charter(violation) = failure.violation else { fail NotFound {} }
+    (failure.span.line.to_u64(), violation.clone())
+}
+
+priv fn charter_syntax_at(text: str) -> (u64, maat.dsl.lexer.Expectation) fails { NotFound } {
+    let parsed = try maat.dsl.parser.parse(maat.dsl.lexer.Source.from_str(text))
+    let .Some(error) = parsed.err() else { fail NotFound {} }
+    (error.span.line.to_u64(), error.expected.clone())
+}
+
+priv fn charter_listed(word: str, count: u64) -> str {
+    let text = "charter {\n"
+    for index in 0..count { text.push("  $word \"項目$index\"\n") }
+    text.push("}\n")
+    text
+}
+
+test "a charter with comments and escapes survives reading and writing" {
+    assert stable(charter_canonical())? == charter_canonical()
+    let model = maat.spec.model(charter_canonical())?
+    let charter = model.charter().to_owned()
+    assert charter.in_scope().len() == 2
+    assert charter.out_of_scope().len() == 1
+}
+
+test "a charter written after other blocks moves to the head, and a partial one is accepted" {
+    let loose = "requirement r \"要求\" {}\ncharter{purpose \"目的だけ\"}"
+    assert stable(loose)? == "charter {\n  purpose \"目的だけ\"\n}\n\nrequirement r \"要求\" {\n}\n"
+    assert stable("charter {\n}\nrequirement r \"要求\" {\n}\n")? == "requirement r \"要求\" {\n}\n"
+    let only = "charter {\n  out-of-scope \"対象外\"\n}\n"
+    assert stable(only)? == only
+}
+
+test "a model without a charter is written as before" {
+    let model = maat.spec.model(maat.spec.example())?
+    assert model.charter() == maat.core.Charter.empty()
+    assert stable(maat.spec.example())? == maat.spec.example()
+}
+
+test "the limits of the charter are counted in characters and reported with the line" {
+    let background_limit = std.text.repeat("背", 400)
+    let purpose_limit = std.text.repeat("目", 200)
+    let item_limit = std.text.repeat("項", 80)
+    let longest = "charter {\n  background \"$background_limit\"\n  purpose \"$purpose_limit\"\n  in-scope \"$item_limit\"\n}\n"
+    assert stable(longest)? == longest
+    assert stable(charter_listed("in-scope", 10))? == charter_listed("in-scope", 10)
+    assert stable(charter_listed("out-of-scope", 10))? == charter_listed("out-of-scope", 10)
+    let background = charter_violation_at("charter {\n\n  background \"${background_limit}背\"\n}\n")?
+    assert background.0 == 3
+    assert background.1 is .TooLong { field: .Background, .. }
+    let purpose = charter_violation_at("charter {\n  purpose \"${purpose_limit}目\"\n}\n")?
+    assert purpose.0 == 2
+    assert purpose.1 is .TooLong { field: .Purpose, .. }
+    let item = charter_violation_at("charter {\n  in-scope \"短い\"\n  out-of-scope \"${item_limit}項\"\n}\n")?
+    assert item.0 == 3
+    assert item.1 is .ItemTooLong { .. }
+    let in_scope = charter_violation_at(charter_listed("in-scope", 11))?
+    assert in_scope.0 == 12
+    assert in_scope.1 is .TooManyItems { field: .InScope, .. }
+    let out_of_scope = charter_violation_at(charter_listed("out-of-scope", 11))?
+    assert out_of_scope.0 == 12
+    assert out_of_scope.1 is .TooManyItems { field: .OutOfScope, .. }
+}
+
+test "broken, repeated and contradicting items and a second block are refused with the line" {
+    let broken = charter_violation_at("charter {\n  in-scope \"延長\\n予約\"\n}\n")?
+    assert broken.0 == 2
+    assert broken.1 is .ItemBroken(_)
+    let repeated = charter_violation_at("charter {\n  in-scope \"延長\"\n  in-scope \"予約\"\n  in-scope \"延長\"\n}\n")?
+    assert repeated.0 == 4
+    assert repeated.1 is .Repeated { field: .InScope, .. }
+    let excluded = charter_violation_at("charter {\n  out-of-scope \"延長\"\n  out-of-scope \"延長\"\n}\n")?
+    assert excluded.0 == 3
+    assert excluded.1 is .Repeated { field: .OutOfScope, .. }
+    let contradicted = charter_violation_at("charter {\n  in-scope \"延長\"\n  out-of-scope \"延長\"\n}\n")?
+    assert contradicted.0 == 3
+    assert contradicted.1 is .Contradicted(_)
+    let second = charter_violation_at("charter {\n}\n\ncharter {\n}\n")?
+    assert second.0 == 4
+    assert second.1 == .RepeatedBlock
+}
+
+test "blank items, unknown and repeated lines are syntax errors with the line" {
+    for line in ["  in-scope \" \"", "  out-of-scope \"\"", "  background \"　\""] {
+        let found = charter_syntax_at("charter {\n$line\n}\n")?
+        assert found.0 == 2
+        assert found.1 == .NonBlankText
+    }
+    let words: Vec<maat.dsl.lexer.Lexeme> = [maat.dsl.lexer.Lexeme.from_str(w) for w in ["background", "purpose", "in-scope", "out-of-scope", "}"]]
+    for text in [
+        "charter {\n  goal \"x\"\n}\n",
+        "charter {\n  background \"a\" background \"b\"\n}\n",
+        "charter {\n  purpose \"a\" purpose \"b\"\n}\n",
+    ] {
+        assert charter_syntax_at(text)?.1 == .OneOf(words.clone())
+    }
+}
+
+test "a fragment of constraints does not take a charter" {
+    let found = try maat.dsl.assembler.constraint_fragment(maat.dsl.lexer.Source.from_str("charter {\n  purpose \"目的\"\n}\n"))
+    let .Some(fault) = found.err() else { assert false; return }
+    assert fault is .NotOnlyConstraints(_)
+}
+
+test "surrounding spaces are ignored when items are compared and are not written back" {
+    let loose = "charter {\n  background \"　背景 \"\n  purpose \"\\n目的\\t\"\n  in-scope \" 延長\" # 会員の操作\n  out-of-scope \"宅配　\"\n}\n"
+    assert stable(loose)? == "charter {\n  background \"背景\"\n  purpose \"目的\"\n  in-scope \"延長\" # 会員の操作\n  out-of-scope \"宅配\"\n}\n"
+    let repeated = charter_violation_at("charter {\n  in-scope \"延長\"\n  in-scope \"　延長 \"\n}\n")?
+    assert repeated.0 == 3
+    assert repeated.1 is .Repeated { field: .InScope, .. }
+    let contradicted = charter_violation_at("charter {\n  in-scope \" 延長\"\n  out-of-scope \"延長　\"\n}\n")?
+    assert contradicted.0 == 3
+    assert contradicted.1 is .Contradicted(_)
+    let longest = std.text.repeat("項", 80)
+    let padded = "　$longest "
+    let model = maat.spec.model("charter {\n  in-scope \"$padded\"\n}\n")?
+    assert model.charter().in_scope().len() == 1
+}
+
+test "every repetition in the charter is collected for the editor" {
+    let text = "charter {\n  out-of-scope \"延長\"\n  in-scope \"延長\"\n  in-scope \"　延長 \"\n  out-of-scope \"宅配\"\n  out-of-scope \"宅配 \"\n}\ncharter {\n}\ncharter {\n}\n"
+    let tree = maat.dsl.parser.parse(maat.dsl.lexer.Source.from_str(text))?
+    let found = maat.dsl.assembler.repeats(tree)
+    let lines = [span.line.to_u64() for span in found]
+    assert found.len() == 5
+    for line in [2u64, 4, 6, 8, 10] { assert lines.contains(line) }
+    for span in found {
+        let from = span.offset.to_u64()
+        let written = text[from..from + span.length.to_u64()]
+        assert written == "延長" || written == "　延長 " || written == "宅配 " || written == "charter"
+    }
+}
