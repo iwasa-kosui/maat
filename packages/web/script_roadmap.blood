@@ -32,11 +32,6 @@ export const Outline = Object.freeze({
   limited: (outline, unfinishedOnly) => Object.freeze({ ...outline, unfinishedOnly }),
 });
 
-export const NoticeList = Object.freeze({
-  initial: Object.freeze({ open: false }),
-  toggled: (list) => Object.freeze({ ...list, open: !list.open }),
-});
-
 export const Spotlight = Object.freeze({
   off: (view) => (view.milestone ? Object.freeze({ ...view, milestone: "" }) : view),
   loaded: (view, milestones) => (milestones.some((found) => found.id === view.milestone) ? view : Spotlight.off(view)),
@@ -214,7 +209,7 @@ function axisOf(plan, unit, room) {
   };
 }
 
-function scale(plan, axis, milestones, marked) {
+function scale(plan, axis, milestones, ui, actions) {
   const { unit, px } = axis;
   const marks = [];
   const lines = [];
@@ -256,8 +251,12 @@ function scale(plan, axis, milestones, marked) {
     const room = next ? Math.max(0, axis.x(next.due) - axis.x(milestone.due) - (unit === "quarter" ? 24 : 56)) : 220;
     const left = axis.x(milestone.due) + px / 2;
     const label = `${milestone.name} ${short(plan, milestone.due)}`;
-    const on = milestone.id === marked;
-    marks.push(h("span", { class: "rm-milestone" + (on ? " on" : ""), role: "img", "aria-label": label, "aria-current": current(on), title: label, style: `left:${left}px` },
+    const on = milestone.id === ui.view.milestone || picked(ui, "milestone", milestone.id);
+    const key = "milestone:" + milestone.id;
+    marks.push(h("button", {
+      type: "button", class: "rm-milestone" + (on ? " on" : ""), "data-key": key, "aria-label": label, "aria-current": current(on), title: label, style: `left:${left}px`,
+      onclick: () => actions.inspectMilestone(milestone.id, key),
+    },
       h("i", {}),
       h("span", { class: "rm-milestone-name", style: `max-width:${room}px` }, milestone.name),
       unit === "quarter" ? null : h("span", {}, short(plan, milestone.due))));
@@ -334,10 +333,10 @@ function lane(plan, axis, item, bar, draw) {
 export const placed = ({ left, width }) => `left:${left}px;width:${width}px`;
 export const crowded = (spot) => spot.width < SHORT_BAR_PX;
 
-export function warning(messages) {
+export function warning(messages, key, onclick) {
   if (!messages.length) return null;
   const caption = messages.join("\n");
-  return h("span", { class: "rm-warn", role: "img", "aria-label": caption, title: caption }, icon("alert", 14));
+  return h("button", { type: "button", class: "rm-warn", "data-key": key, "aria-label": caption, title: caption, onclick }, icon("alert", 14));
 }
 
 const nameButton = (key, name, onclick, attributes) => h("button", { type: "button", class: "rm-name", "data-key": key, onclick, ...attributes }, name);
@@ -355,6 +354,7 @@ function taskRow(task, plan, axis, ui, actions) {
   const open = (from) => () => actions.inspectTask(task.id, from);
   const selected = picked(ui, "task", task.id);
   const mark = selected ? " selected" : "";
+  const warn = "warn:task:" + task.id;
   const derived = task.span.origin === "derived";
   const bar = (spot) => {
     const label = `${task.name} ${range(plan, task.span.from, task.span.to)}${derived ? "（スプリントから導出）" : ""}`;
@@ -364,7 +364,7 @@ function taskRow(task, plan, axis, ui, actions) {
     });
   };
   return h("li", {}, h("div", { class: "rm-row rm-task" + mark },
-    h("div", { class: "rm-label" }, stateMark(task.status, 14), nameButton("task:" + task.id, task.name, open("task:" + task.id), { "aria-current": current(selected) }), warning(task.attentions)),
+    h("div", { class: "rm-label" }, stateMark(task.status, 14), nameButton("task:" + task.id, task.name, open("task:" + task.id), { "aria-current": current(selected) }), warning(task.attentions, warn, () => actions.inspectTaskConcerns(task.id, warn))),
     lane(plan, axis, task, bar)));
 }
 
@@ -392,16 +392,28 @@ function epicBar(epic, plan, axis, spot, selected, actions) {
     handle("to", "終了日", to));
 }
 
+const unfolded = (found, opened, id) => found.expandable.includes(id) && opened.includes(id);
+
+const concernsOf = (epic, rows, open) => [
+  ...[...epic.attentions, ...(epic.containment === "exceeded" ? [OUTSIDE] : [])].map((message) => ({ target: "epic", id: epic.id, name: epic.name, message })),
+  ...(open ? [] : rows.flatMap((task) => task.attentions.map((message) => ({ target: "task", id: task.id, name: task.name, message })))),
+];
+
+export function epicConcerns(plan, narrowing, outline, id) {
+  const epic = plan.epics.find((one) => one.id === id);
+  const found = epic && select(plan, narrowing, outline);
+  if (!found) return [];
+  const opened = Outline.opened(outline, plan.epics.map((one) => one.id), found.matched);
+  return concernsOf(epic, rowsOf(found.tasks, id, outline), unfolded(found, opened, id));
+}
+
 function epicRows(epic, found, plan, axis, opened, ui, actions) {
   const toggles = found.expandable.includes(epic.id);
-  const open = toggles && opened.includes(epic.id);
+  const open = unfolded(found, opened, epic.id);
   const list = "rm-tasks-" + epic.id;
   const rows = rowsOf(found.tasks, epic.id, ui.outline);
-  const messages = [
-    ...epic.attentions,
-    ...(epic.containment === "exceeded" ? [OUTSIDE] : []),
-    ...(open ? [] : rows.flatMap((task) => task.attentions.map((message) => `${task.name}: ${message}`))),
-  ];
+  const messages = concernsOf(epic, rows, open).map(({ target, name, message }) => (target === "task" ? `${name}: ${message}` : message));
+  const warn = "warn:epic:" + epic.id;
   const unset = !dated(epic);
   const selected = picked(ui, "epic", epic.id);
   return h("li", {},
@@ -415,7 +427,7 @@ function epicRows(epic, found, plan, axis, opened, ui, actions) {
         epic.total
           ? h("span", { class: "rm-count", role: "img", "aria-label": `${epic.total}件中${epic.done}件完了` }, `${epic.done}/${epic.total}`)
           : h("span", { class: "rm-count" }, "タスクなし"),
-        warning(messages)),
+        warning(messages, warn, () => actions.inspectEpicConcerns(epic.id, warn))),
       lane(plan, axis, epic, (spot) => epicBar(epic, plan, axis, spot, selected, actions), (event) => actions.pressPeriod(event, "draw", epic.id))),
     open ? h("ul", { id: list, "aria-label": `「${epic.name}」のタスク` },
       rows.map((task) => taskRow(task, plan, axis, ui, actions))) : null);
@@ -475,7 +487,7 @@ export function roadmap(saved, ui, actions, room) {
   if (!found) return missing();
   const axis = axisOf(plan, ui.scale.unit, room);
   const opened = Outline.opened(ui.outline, plan.epics.map((epic) => epic.id), found.matched);
-  const { head, lines } = scale(plan, axis, found.milestones, ui.view.milestone);
+  const { head, lines } = scale(plan, axis, found.milestones, ui, actions);
   const section = (name, epics) => group(axis, name, extent(epics), epics.map((epic) => epicRows(epic, found, plan, axis, opened, ui, actions)));
   const themeless = found.epics.filter((epic) => !epic.theme);
   const loose = rowsOf(found.tasks, "", ui.outline);
