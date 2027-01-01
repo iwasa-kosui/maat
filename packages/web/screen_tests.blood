@@ -211,6 +211,7 @@ const server = {
   posts: [],
   views: [],
   answers: {},
+  decisions: {},
   held: [],
   holding: false,
   posed: null,
@@ -283,6 +284,11 @@ const OUTLINE = { sections: [
   { id: "others", label: "", items: [outlined("figures", "図表一覧"), outlined("inconsistencies", "不整合", null, 1), outlined("changes", "変更履歴")] },
 ] };
 
+const DECISION_PHASES = [
+  ["planning", "企画"], ["analysis", "要求分析"], ["definition", "要件定義"], ["design", "設計"], ["roadmap", "開発計画"], ["testing", "テスト"], ["operation", "運用"],
+].map(([code, label]) => ({ code, label }));
+const DECISION_EMPTY = { questions: "論点と決定はありません", decided: "決定事項はありません", drafted: "決定案はありません", held: "保留事項はありません" };
+
 globalThis.fetch = async (url, options) => {
   if (server.down) throw new TypeError("offline");
   server.requested.push(url);
@@ -322,6 +328,16 @@ globalThis.fetch = async (url, options) => {
   if (route === "/api/charter") return respond(200, structuredClone(server.charter));
   if (route === "/api/info/outline") return respond(200, OUTLINE);
   if (route === "/api/info/detail") return respond(200, DETAILS[new URLSearchParams(path.split("?")[1]).get("id")]);
+  if (route === "/api/decisions") {
+    const asked = new URLSearchParams(path.split("?")[1]);
+    const view = asked.get("view");
+    const phase = asked.get("phase");
+    const groups = server.decisions[phase ? `${view}:${phase}` : view] || [];
+    const listed = { view, groups, empty: (phase ? "この工程の" : "") + DECISION_EMPTY[view], phases: DECISION_PHASES };
+    const answer = server.answers[route]?.shift();
+    if (answer?.wait) await answer.wait;
+    return respond(answer?.status || 200, answer?.data || listed);
+  }
   if (route === "/api/info/list") {
     const view = new URLSearchParams(path.split("?")[1]).get("view");
     return respond(200, { view, groups: LISTS[view] });
@@ -2889,6 +2905,7 @@ const scenarios = {
   async movedWhileSelecting() {
     addChat();
     server.questions = [{ id: "scope", title: "延長の範囲", status: "considering", phase: "analysis" }];
+    server.decisions = { questions: [decisionGroup("undecided", "未決の論点", listedQuestion("scope", "延長の範囲", "considering"))] };
     await emit("applied");
     await goTo("plan", "questions");
     server.broken = { code: "question-not-found", error: "指定された論点が見つかりません" };
@@ -3135,6 +3152,113 @@ const scenarios = {
     await press("side:conditions");
     const text = $("stage").textContent;
     check("the side opens the conditions and variations with the values", $("title").textContent === "条件と区分" && text.includes("資料の区分") && text.includes("一般書、児童書、視聴覚資料"));
+  },
+  async decisionLists() {
+    const side = () => byKey("side:questions").closest("ul");
+    const title = () => $("title").textContent;
+    const current = () => $("side-groups").querySelectorAll('[aria-current="page"]').map((node) => node.getAttribute("data-key")).join();
+    const headings = () => $("stage").querySelectorAll("h2").map((node) => node.textContent).join();
+    server.questions = [{ id: "overdue-suspension", title: "返却が遅れた会員の新しい貸出を止めるか", status: "needs-review", phase: "definition" }];
+    server.decisions = libraryDecisions();
+    await emit("applied");
+    await goTo("plan", "questions");
+    const items = side().querySelectorAll(".side-label").map((node) => node.textContent).join();
+    check("the side lists the four lists", items === "論点一覧,決定事項,決定案,保留事項");
+    const counts = side().querySelectorAll(".count").map((node) => node.getAttribute("aria-label")).join();
+    check("only the list of questions counts the reviews", counts === "要見直しの論点1件");
+    check("the list of questions has its title", title() === "論点一覧" && current() === "side:questions");
+    check("the groups keep the order and headings of the API", headings() === "未決の論点,決定案,決定事項,保留事項");
+    const row = byKey("question:reservation-limit");
+    check("a row shows the mark of its status", row.querySelector(".mark").getAttribute("aria-label") === "決定済み");
+    check("a row shows its title, adopted option and phase", row.querySelector("b").textContent === "予約できる冊数の上限を何冊にするか" && row.querySelector("small").textContent === "10冊にする" && row.querySelector(".badge").textContent === "要件定義");
+    check("a row without an adopted option shows none", !byKey("question:overdue-suspension").querySelector("small"));
+    const parked = $("stage").querySelector(".row.still");
+    check("a held item shows its content and phase", parked.textContent === "入荷した本の検索結果に、受け取れる館も表示したい設計");
+    check("a held item cannot be pressed", parked.tag === "div" && !parked.listeners.click && !parked.querySelector("button"));
+    for (const [list, name, key] of [["decided", "決定事項", "question:reservation-limit"], ["drafted", "決定案", "question:home-delivery"], ["held", "保留事項", ""]]) {
+      await press("side:" + list);
+      check(`${name} has its title`, title() === name && current() === "side:" + list);
+      check(`${name} has its rows without a group heading`, headings() === "" && $("stage").querySelectorAll(".row").length === 1 && (!key || Boolean(byKey(key))));
+      check(`${name} is asked for by its view`, decisionsAsked().at(-1) === "/api/decisions?view=" + list);
+    }
+  },
+  async decisionPhase() {
+    server.decisions = libraryDecisions();
+    await goTo("plan", "questions");
+    const label = $("tabs").querySelector(".phase-filter");
+    const options = byKey("phase-filter").querySelectorAll("option").map((node) => node.textContent).join();
+    check("the filter is labelled", label.children[0] === "工程");
+    check("the filter offers all and the phases of the API", options === "すべて,企画,要求分析,要件定義,設計,開発計画,テスト,運用");
+    await filterBy("definition");
+    check("the chosen phase is asked for", decisionsAsked().at(-1) === "/api/decisions?view=questions&phase=definition");
+    check("rows of a chosen phase have no badge", $("stage").querySelectorAll(".row").length === 2 && !$("stage").querySelector(".badge"));
+    await press("side:decided");
+    check("another list keeps the phase", decisionsAsked().at(-1) === "/api/decisions?view=decided&phase=definition" && byKey("phase-filter").value === "definition");
+    await filterBy("");
+    check("all phases are asked for without a phase", decisionsAsked().at(-1) === "/api/decisions?view=decided" && $("stage").querySelector(".badge")?.textContent === "要件定義");
+  },
+  async decisionEmpty() {
+    await goTo("plan", "questions");
+    const empty = () => $("stage").querySelector(".empty")?.textContent;
+    check("a project without tasks opens the list", $("title").textContent === "論点一覧" && empty() === "論点と決定はありません");
+    await filterBy("design");
+    check("an empty phase shows the words of the API", empty() === "この工程の論点と決定はありません");
+    await press("side:held");
+    check("another list shows its own words", empty() === "この工程の保留事項はありません");
+  },
+  async decisionReturn() {
+    server.decisions = libraryDecisions();
+    await goTo("plan", "decided");
+    await filterBy("definition");
+    await press("question:reservation-limit");
+    check("a row opens its question", server.loads.at(-1).includes("question=reservation-limit") && !byKey("phase-filter"));
+    check("the list stays current on its question", byKey("side:decided").getAttribute("aria-current") === "page" && !byKey("side:questions").getAttribute("aria-current"));
+    check("the way back names the list", byKey("back")?.textContent === "決定事項に戻る");
+    await press("back");
+    check("going back returns to the list", $("title").textContent === "決定事項" && Boolean(byKey("question:reservation-limit")));
+    check("going back keeps the phase", byKey("phase-filter").value === "definition" && decisionsAsked().at(-1) === "/api/decisions?view=decided&phase=definition");
+  },
+  async decisionReload() {
+    server.decisions = libraryDecisions();
+    await goTo("plan", "questions");
+    const text = () => $("stage").textContent;
+    const retitle = (title) => {
+      server.decisions = { questions: [decisionGroup("undecided", "未決の論点", listedQuestion("overdue-suspension", title, "needs-review"))] };
+    };
+    retitle("返却が遅れた会員の貸出を一時的に止めるか");
+    await emit("applied");
+    check("a change notice fetches the list again", text().includes("一時的に"));
+    const slow = gate();
+    server.answers["/api/decisions"] = [{ wait: slow.wait }];
+    notify("applied");
+    await flush();
+    retitle("延滞した会員の貸出を止めるか");
+    await emit("applied");
+    slow.open();
+    await flush();
+    check("an older response that arrives later is discarded", text().includes("延滞した会員") && !text().includes("一時的に"));
+    const left = gate();
+    server.answers["/api/decisions"] = [{ wait: left.wait }];
+    notify("applied");
+    await flush();
+    await press("side:tasks");
+    left.open();
+    await flush();
+    check("a response after leaving the list is discarded", $("title").textContent === "タスク一覧" && !text().includes("延滞した会員"));
+  },
+  async decisionFailure() {
+    server.decisions = libraryDecisions();
+    const slow = gate();
+    server.answers["/api/decisions"] = [{ wait: slow.wait }];
+    await goTo("plan", "questions");
+    check("nothing shows while the list is fetched", $("stage").textContent === "");
+    slow.open();
+    await flush();
+    server.answers["/api/decisions"] = [refusedWith(503, "store-busy", "読み取れません")];
+    await press("side:decided");
+    check("a failure shows its reason", $("stage").querySelector(".empty")?.textContent === "読み取れません" && !$("stage").querySelector(".row"));
+    await emit("applied");
+    check("the next change notice fetches the list again", Boolean(byKey("question:reservation-limit")));
   },
   async sideInconsistencies() {
     await press("section:info");
@@ -4361,6 +4485,34 @@ async function repliedAfterShownFigure(views) {
 }
 
 const person = (id, text) => ({ id, speaker: "person", text, views: [] });
+const listedPhase = (code) => DECISION_PHASES.find((phase) => phase.code === code);
+const listedQuestion = (id, title, status, adopted = null, phase = null) => ({ kind: "question", id, title, status, adopted, phase });
+const listedParked = (id, title, phase = null) => ({ kind: "parked", id, title, status: null, adopted: null, phase });
+const decisionGroup = (id, label, ...items) => ({ id, label, items });
+const libraryDecisions = () => {
+  const overdue = (phase) => listedQuestion("overdue-suspension", "返却が遅れた会員の新しい貸出を止めるか", "needs-review", null, phase);
+  const delivery = (phase) => listedQuestion("home-delivery", "来館が難しい会員への宅配を始めるか", "drafted", "当面は代理の受け取りで対応する", phase);
+  const limit = (phase) => listedQuestion("reservation-limit", "予約できる冊数の上限を何冊にするか", "decided", "10冊にする", phase);
+  const pickup = (phase) => listedParked("show-pickup-branch", "入荷した本の検索結果に、受け取れる館も表示したい", phase);
+  const decided = (phase) => decisionGroup("decided", "決定事項", limit(phase));
+  const drafted = (phase) => decisionGroup("drafted", "決定案", delivery(phase));
+  const held = (phase) => decisionGroup("held", "保留事項", pickup(phase));
+  const undecided = (phase) => decisionGroup("undecided", "未決の論点", overdue(phase));
+  return {
+    questions: [undecided(listedPhase("definition")), drafted(listedPhase("planning")), decided(listedPhase("definition")), held(listedPhase("design"))],
+    decided: [decided(listedPhase("definition"))],
+    drafted: [drafted(listedPhase("planning"))],
+    held: [held(listedPhase("design"))],
+    "questions:definition": [undecided(null), decided(null)],
+    "decided:definition": [decided(null)],
+  };
+};
+const decisionsAsked = () => server.requested.filter((url) => url.startsWith("/api/decisions"));
+const filterBy = async (phase) => {
+  byKey("phase-filter").value = phase;
+  byKey("phase-filter").fire("change");
+  await flush();
+};
 const settled = async () => { await new Promise((done) => setTimeout(done, 150)); await flush(); };
 const chatRow = (id, extra = {}) => ({
   id, title: "題名" + id, created_at: 1000, updated_at: 2000, phase: "analysis", phase_label: "要求分析", topic: "", question: "", activity: "idle", unreadable: "", ...extra,
@@ -4453,6 +4605,7 @@ const PRESETS = {
   },
   backlogUndated: () => { server.plan = undatedPlan(); },
   backlogEmpty: () => { server.plan = emptyPlan(); },
+  decisionEmpty: () => { server.plan = emptyPlan(); },
 };
 PRESETS[process.argv[2]]?.();
 const page = await import("./main.js");
@@ -4477,6 +4630,7 @@ priv fn write_screen(root: str) needs { std.sys.Fs } fails { std.sys.IoError } {
     std.sys.write_text("$root/side-plan.js", SIDE_PLAN_JS)?
     std.sys.write_text("$root/side-info.js", SIDE_INFO_JS)?
     std.sys.write_text("$root/info-list.js", INFO_LIST_JS)?
+    std.sys.write_text("$root/decision-list.js", DECISION_LIST_JS)?
     std.sys.write_text("$root/info-detail.js", INFO_DETAIL_JS)?
     std.sys.write_text("$root/trail.js", TRAIL_JS)?
     std.sys.write_text("$root/info-problems.js", INFO_PROBLEMS_JS)?
@@ -4616,6 +4770,18 @@ test "the screen opens the detail of an item from the information list and goes 
         defer std.r#test.TempDir.close_quiet(move temp)
         write_screen(root)?
         for scenario in ["infoDetail"] {
+            assert screen_output(root, scenario)? == "$scenario: passed\n"
+        }
+    }
+}
+
+test "the screen lists the questions and decisions from the sidebar and narrows them by phase" {
+    provide { std.sys.Host } {
+        let temp = std.r#test.TempDir.with_prefix("maat-screen-decisions")?
+        let root = temp.path()
+        defer std.r#test.TempDir.close_quiet(move temp)
+        write_screen(root)?
+        for scenario in ["decisionLists", "decisionPhase", "decisionEmpty", "decisionReturn", "decisionReload", "decisionFailure"] {
             assert screen_output(root, scenario)? == "$scenario: passed\n"
         }
     }
