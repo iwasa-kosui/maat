@@ -4,6 +4,7 @@ import { ProjectId } from "./domain/project-id.ts";
 import type { PullMode } from "./domain/pull.ts";
 import type { Consent } from "./domain/push.ts";
 import { Result } from "./domain/result.ts";
+import { FACTORY_HELP, parseFactory, type FactoryCommand } from "./factory-args.ts";
 
 export type Command =
   | Readonly<{ name: "help" }>
@@ -15,7 +16,8 @@ export type Command =
   | Readonly<{ name: "diff"; url: string | undefined; directory: string }>
   | Readonly<{ name: "push"; url: string | undefined; directory: string; consent: Consent }>
   | Readonly<{ name: "questions"; url: string | undefined; json: boolean; project: ProjectId; question: string | undefined }>
-  | Readonly<{ name: "tasks"; url: string | undefined; json: boolean; project: ProjectId; ready: boolean }>;
+  | Readonly<{ name: "tasks"; url: string | undefined; json: boolean; project: ProjectId; ready: boolean }>
+  | FactoryCommand;
 
 export const HELP = `maatctl は maat をコマンドラインから操作するツールです。
 
@@ -28,6 +30,7 @@ export const HELP = `maatctl は maat をコマンドラインから操作する
   maatctl push [ディレクトリ] [--yes]
   maatctl questions <プロジェクト> [論点ID] [--json]
   maatctl tasks <プロジェクト> [--ready] [--json]
+${FACTORY_HELP}
 
 共通のオプション:
   --url <URL>   接続先。指定がなければディレクトリの記録か環境変数 MAAT_URL を使います
@@ -47,6 +50,19 @@ const OPTIONS = {
   force: { type: "boolean" },
   yes: { type: "boolean" },
   ready: { type: "boolean" },
+  session: { type: "string" },
+  occupancy: { type: "string" },
+  keep: { type: "boolean" },
+  branch: { type: "string" },
+  "pull-request": { type: "string" },
+  verification: { type: "string" },
+  reason: { type: "string" },
+  head: { type: "string" },
+  checks: { type: "string" },
+  merged: { type: "string" },
+  epic: { type: "string" },
+  task: { type: "string" },
+  repository: { type: "string" },
   help: { type: "boolean" },
   version: { type: "boolean" },
 } as const;
@@ -120,6 +136,10 @@ export function parseCommand(argv: readonly string[]): Result<Command, Failure> 
     case "tasks":
       if (!allows("json", "ready") || !between(1, 1)) return wrong();
       return withProject((project) => ({ name: "tasks", url, json, project, ready: values.ready === true }));
+    case "factory": {
+      const parsed = parseFactory(values, rest);
+      return parsed.ok ? parsed : usage(parsed.error);
+    }
     default:
       return usage("指定されたコマンドはありません");
   }

@@ -1,6 +1,8 @@
+import { randomUUID } from "node:crypto";
 import { AccessToken } from "../domain/auth.ts";
 import { Catalog } from "../domain/catalog.ts";
-import { Failure, Message, type FailureCategory } from "../domain/failure.ts";
+import { Factory, type RunAction, type SessionId, type SettingsChange } from "../domain/factory.ts";
+import { Failure, Message, type Duration, type FailureCategory } from "../domain/failure.ts";
 import { Json, type Malformed } from "../domain/json.ts";
 import { ServerVersion, type Version } from "../domain/manifest.ts";
 import type { ProjectId } from "../domain/project-id.ts";
@@ -26,6 +28,7 @@ type Call = Readonly<{
   headers?: Readonly<Record<string, string>>;
   body?: string;
   notFound?: string;
+  unknownOutcome?: string;
 }>;
 
 const UNKNOWN_OUTCOME = {
@@ -34,18 +37,26 @@ const UNKNOWN_OUTCOME = {
   PUT: "取り込まれたかどうかは不明です。maatctl diff で確認してください",
 };
 
-const failure = (category: FailureCategory, text: string) => Failure.of(category, Message.of(text));
+const RERUN = "結果は不明です。同じコマンドを再実行してください";
+const NO_FACTORY = "プロジェクトがないか、サーバーが Software Factory に対応していない可能性があります";
 
-function transportFailure(error: unknown, method: Call["method"], origin: Origin) {
+const checkRuns = (project: ProjectId) => `結果は不明です。maatctl factory runs ${project} で確認してください`;
+const checkSettings = (project: ProjectId) => `結果は不明です。maatctl factory runs ${project} --json で確認してください`;
+
+const failure = (category: FailureCategory, text: string, duration?: Duration) =>
+  Failure.of(category, Message.of(text), duration);
+
+function transportFailure(error: unknown, spec: Call, origin: Origin) {
+  const { method, unknownOutcome = UNKNOWN_OUTCOME[method] } = spec;
   const timedOut = error instanceof Error && error.name === "TimeoutError";
   const cause = error instanceof Error && error.cause instanceof Error ? error.cause : undefined;
   const code = cause && "code" in cause && /^[A-Z0-9_]+$/.test(String(cause.code)) ? `（${cause.code}）` : "";
   const what = timedOut ? `${origin} から時間内に応答がありません` : `${origin} との通信に失敗しました${code}`;
-  return failure("failed", method === "GET" ? what : `${what}。${UNKNOWN_OUTCOME[method]}`);
+  return failure("failed", method === "GET" ? what : `${what}。${unknownOutcome}`, "temporary");
 }
 
 function refused(verdict: Exclude<Verdict, { kind: "accepted" }>, spec: Call, origin: Origin) {
-  const { method, notFound } = spec;
+  const { method, notFound, unknownOutcome = UNKNOWN_OUTCOME[method] } = spec;
   switch (verdict.kind) {
     case "login-required":
       return failure("login-required", `ログインが必要です。maatctl login --url ${origin} を実行してください`);
@@ -54,13 +65,14 @@ function refused(verdict: Exclude<Verdict, { kind: "accepted" }>, spec: Call, or
     case "redirected":
       return failure("failed", `想定外のリダイレクトを受け取りました（HTTP ${verdict.status}）。接続先の URL を確認してください`);
     case "conflict":
-      return failure("conflict", verdict.detail);
+      return failure("conflict", verdict.detail, "temporary");
     case "unreadable":
       return failure("failed", `サーバーが内容を読み取れませんでした。\n${verdict.detail}`);
     case "rejected": {
-      const note = verdict.outcome === "unknown" && method !== "GET" ? `\n${UNKNOWN_OUTCOME[method]}` : "";
+      const note = verdict.outcome === "unknown" && method !== "GET" ? `\n${unknownOutcome}` : "";
       const cause = verdict.status === 404 && notFound !== undefined ? `\n${notFound}` : "";
-      return failure("failed", `サーバーが要求を受け付けませんでした（HTTP ${verdict.status}）。${verdict.detail}${cause}${note}`);
+      const text = `サーバーが要求を受け付けませんでした（HTTP ${verdict.status}）。${verdict.detail}${cause}${note}`;
+      return failure("failed", text, verdict.outcome === "unknown" ? "temporary" : "lasting");
     }
   }
 }
@@ -97,7 +109,7 @@ export function createApi(options: ApiOptions) {
       if (spec.method === "PUT" && response.status === spec.expected) await response.body?.cancel().catch(() => {});
       else body = await response.text();
     } catch (error) {
-      return Result.err(transportFailure(error, spec.method, target.origin));
+      return Result.err(transportFailure(error, spec, target.origin));
     }
     const verdict = Verdict.of({
       target,
@@ -120,7 +132,33 @@ export function createApi(options: ApiOptions) {
     return parsed.ok ? parsed : unexpected(spec.path);
   }
 
+  const post = (project: ProjectId, path: string, body: unknown, unknownOutcome: string): Call => ({
+    method: "POST",
+    path: `/p/${project}/api/factory/${path}`,
+    expected: 200,
+    body: JSON.stringify(body),
+    notFound: NO_FACTORY,
+    unknownOutcome,
+  });
+
   return {
+    factoryRuns: (project: ProjectId) =>
+      read({ method: "GET", path: `/p/${project}/api/factory/runs`, expected: 200, notFound: NO_FACTORY }, Factory.runs),
+
+    claim: (project: ProjectId, session: SessionId) =>
+      read(
+        post(project, "claim", { session, environment: "local", run: randomUUID(), occupancy: randomUUID() }, RERUN),
+        Factory.claimed,
+      ),
+
+    record(project: ProjectId, action: RunAction | "extend", body: Readonly<Record<string, string>>) {
+      const rerunnable = action === "submit" || action === "complete";
+      return read(post(project, action, body, rerunnable ? RERUN : checkRuns(project)), Factory.written);
+    },
+
+    configure: (project: ProjectId, change: SettingsChange) =>
+      read(post(project, "settings", change, checkSettings(project)), Factory.configured),
+
     projects: () => read({ method: "GET", path: "/api/projects", expected: 200 }, Catalog.projects),
 
     createProject: (id: ProjectId, name: string) =>

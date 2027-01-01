@@ -1,0 +1,177 @@
+namespace maat.web
+
+priv const INFO_DETAIL_JS: str = r##"import { getInfoDetail } from "./api.js";
+import { fit } from "./center.js";
+import { createDrawer, Drawer } from "./drawer.js";
+import { h, icon, render } from "./dom.js";
+import { STATUS } from "./focus.js";
+import { renderInfoList } from "./info-list.js";
+import { stateMark } from "./roadmap.js";
+import { Trail } from "./trail.js";
+
+const visit = (found, trail) => Object.freeze({ found: found && Object.freeze(found), trail });
+
+export const Inspection = Object.freeze({
+  initial: visit(null, Trail.empty),
+  arrived: (inspection, drawer, view, found) => visit(found, drawer.target && !Drawer.shows(drawer, found.target.kind, found.target.id)
+    ? Trail.added(inspection.trail, { section: "info", view, target: drawer.target })
+    : inspection.trail),
+  returned: (inspection, found) => visit(found, Trail.back(inspection.trail).rest),
+  reread: (inspection, found) => visit(found, inspection.trail),
+});
+
+const link = (key, label, onclick, leading) =>
+  h("button", { type: "button", class: "link", "data-key": key, onclick }, leading, h("span", {}, label));
+
+const part = (title, ...content) => h("section", { class: "item-section" }, h("h2", {}, title), ...content);
+
+const none = (text) => h("p", { class: "muted" }, text);
+
+const listed = (items) => (items.length ? h("ul", {}, items.map((item) => h("li", {}, item))) : none("ありません"));
+
+const decisionMark = (status) =>
+  h("span", { class: "mark " + status, role: "img", "aria-label": STATUS[status], title: STATUS[status] }, icon(status));
+
+function placeOf(view) {
+  if (view.kind === "info-list") return "info-list:" + view.list;
+  if (view.kind === "custom") return view.query.replace(/&limit=\d+/, "");
+  return view.kind === "constraints" ? view.kind : "";
+}
+
+function detailBody(detail, { choose, openQuestion, openTask, showImpact }) {
+  const linked = (kind, item) => link(`info-link:${kind}:${item.id}`, item.name, () => choose({ kind, id: item.id }));
+  const among = (title, kind, items) => (items.length ? part(title, listed(items.map((item) => linked(kind, item)))) : null);
+  return h("div", { class: "info-detail" },
+    h("h2", { class: "info-name", tabindex: "-1", "data-key": "info-name" }, detail.name),
+    detail.kind === "element" ? h("button", { type: "button", class: "button info-impact", "data-key": "info-impact", onclick: () => showImpact(detail.id) }, "影響範囲を表示") : null,
+    part("説明",
+      detail.description ? h("p", {}, detail.description) : !detail.attributes.length && none("登録されていません"),
+      detail.attributes.length ? h("ul", { class: "info-attributes", "aria-label": "属性" }, detail.attributes.map((attribute) => h("li", {}, attribute))) : null),
+    part("根拠になった論点と決定", listed(detail.questions.map((question) =>
+      link("info-question:" + question.id, question.title, () => openQuestion(question.id), decisionMark(question.status))))),
+    part("関係する要素", ...(detail.related.length
+      ? detail.related.flatMap((group) => [
+        h("h3", { class: "muted" }, group.label),
+        listed(group.items.map((item) => (item.missing ? h("span", {}, item.id) : linked("element", item)))),
+      ])
+      : [none("ありません")])),
+    among("関係する要求", "requirement", detail.requirements),
+    among("関係する制約", "constraint", detail.constraints),
+    part("関係するタスク", listed(detail.tasks.map((task) =>
+      link("info-task:" + task.id, task.title, () => openTask(task.id), stateMark(task.status))))));
+}
+
+async function read(target) {
+  try {
+    return { target, detail: await getInfoDetail(target.kind, target.id) };
+  } catch (error) {
+    return { target, failure: error.message };
+  }
+}
+
+export function createInfoDetail({ view, paint, fallback, openQuestion, openTask, showImpact }) {
+  let shown = Drawer.closed;
+  let inspection = Inspection.initial;
+  let place = "";
+  let marked = "";
+  let choices = 0;
+  const area = h("div", { class: "info-area" });
+  const hosted = h("div", { class: "hosted-area" });
+  const drawer = createDrawer({
+    name: "info",
+    read: () => shown,
+    write: (next) => { shown = next; },
+    paint,
+    fallback,
+    closed: () => {
+      choices += 1;
+      inspection = Inspection.initial;
+    },
+  });
+
+  const choose = async (target, from) => {
+    const choice = ++choices;
+    const found = await read(target);
+    if (choice !== choices) return;
+    inspection = Inspection.arrived(inspection, shown, view(), found);
+    drawer.open(target, from);
+  };
+
+  const pressed = (id) => ({ suffix: "。詳細を表示", run: (event) => choose({ kind: "element", id }, event.currentTarget.getAttribute("data-key")) });
+
+  const mark = () => {
+    const id = shown.target?.kind === "element" ? shown.target.id : "";
+    const boxes = [...hosted.querySelectorAll("[data-id]")].filter((box) => box.getAttribute("role") === "button");
+    const lit = boxes.filter((box) => box.getAttribute("data-id") === id);
+    for (const box of boxes) box.setAttribute("aria-pressed", String(lit.includes(box)));
+    if (id !== marked) (lit.find((box) => box.getAttribute("data-key") === shown.opener) || lit[0])?.scrollIntoView({ block: "nearest", inline: "nearest" });
+    marked = id;
+  };
+
+  const goBack = async () => {
+    const back = Trail.back(inspection.trail);
+    const choice = ++choices;
+    const found = await read(back.entry.target);
+    if (choice !== choices) return;
+    inspection = Inspection.returned(inspection, found);
+    drawer.open(found.target);
+  };
+
+  const drawn = () => {
+    const { found, trail } = inspection;
+    if (!shown.target || !found) return null;
+    const { detail, failure } = found;
+    return {
+      label: detail ? detail.typeLabel + "の詳細" : "詳細",
+      focus: "info-name",
+      back: trail.length ? goBack : undefined,
+      signature: found,
+      content: () => (detail
+        ? { path: detail.typeLabel, body: [detailBody(detail, { choose, openQuestion, openTask, showImpact })] }
+        : { path: "詳細", body: [h("p", { class: "empty" }, failure)] }),
+    };
+  };
+
+  return Object.freeze({
+    render(container, content) {
+      const opened = Boolean(shown.target);
+      render(container, ["info-list", opened], () => {
+        container.classList.add("drawer-host");
+        return opened ? [area, drawer.element] : [area];
+      });
+      renderInfoList(area, content, shown, choose);
+      drawer.draw(drawn());
+    },
+    open: choose,
+    host(container, draw) {
+      const opened = Boolean(shown.target);
+      const resized = container.classList.contains("drawer-host") !== opened;
+      const attached = render(container, ["info-hosted"], () => [hosted, drawer.element]);
+      container.classList.toggle("drawer-host", opened);
+      draw(hosted, pressed);
+      drawer.draw(drawn());
+      if (attached || resized) fit(hosted);
+      mark();
+    },
+    follow(next) {
+      const entered = placeOf(next);
+      if (entered === place) return;
+      place = entered;
+      choices += 1;
+      inspection = Inspection.initial;
+      shown = Drawer.closed;
+      drawer.draw(null);
+    },
+    async reload() {
+      const { target } = shown;
+      if (!target) return;
+      const choice = choices;
+      const found = await read(target);
+      if (choice !== choices || !Drawer.shows(shown, target.kind, target.id)) return;
+      inspection = Inspection.reread(inspection, found);
+      paint();
+    },
+    escape: (event) => drawer.escape(event),
+  });
+}
+"##

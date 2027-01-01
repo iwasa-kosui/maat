@@ -1,0 +1,380 @@
+namespace maat.web
+
+priv const ROUTE_FACTORY_RUNS: u32 = 60
+priv const ROUTE_FACTORY_CLAIM: u32 = 61
+priv const ROUTE_FACTORY_EXTEND: u32 = 62
+priv const ROUTE_FACTORY_SUBMIT: u32 = 63
+priv const ROUTE_FACTORY_SEND_BACK: u32 = 64
+priv const ROUTE_FACTORY_ACCEPT: u32 = 65
+priv const ROUTE_FACTORY_COMPLETE: u32 = 66
+priv const ROUTE_FACTORY_FAIL: u32 = 67
+priv const ROUTE_FACTORY_SETTINGS: u32 = 68
+
+priv fn add_factory_routes(mut b: http.RouterBuilder) fails { http.RouteConflict } {
+    add_get(mut b, "/api/factory/runs", ROUTE_FACTORY_RUNS)?
+    add_post(mut b, "/api/factory/claim", ROUTE_FACTORY_CLAIM)?
+    add_post(mut b, "/api/factory/extend", ROUTE_FACTORY_EXTEND)?
+    add_post(mut b, "/api/factory/submit", ROUTE_FACTORY_SUBMIT)?
+    add_post(mut b, "/api/factory/send-back", ROUTE_FACTORY_SEND_BACK)?
+    add_post(mut b, "/api/factory/accept", ROUTE_FACTORY_ACCEPT)?
+    add_post(mut b, "/api/factory/complete", ROUTE_FACTORY_COMPLETE)?
+    add_post(mut b, "/api/factory/fail", ROUTE_FACTORY_FAIL)?
+    add_post(mut b, "/api/factory/settings", ROUTE_FACTORY_SETTINGS)?
+}
+
+@derive(std.Json)
+priv struct WireClaim {
+    session: str
+    environment: str
+    run: str
+    occupancy: str
+}
+
+@derive(std.Json)
+priv struct WireExtend {
+    task: str
+    occupancy: str
+}
+
+@derive(std.Json)
+priv struct WireSubmit {
+    task: str
+    occupancy: str
+    branch: str
+    pull_request: str
+    verification: str
+}
+
+@derive(std.Json)
+priv struct WireReason {
+    task: str
+    occupancy: str
+    reason: str
+}
+
+@derive(std.Json)
+priv struct WireAccept {
+    task: str
+    occupancy: str
+    head: str
+    checks: str
+}
+
+@derive(std.Json)
+priv struct WireComplete {
+    task: str
+    occupancy: str
+    merged: str
+}
+
+@derive(std.Json)
+priv struct WireSettingsEdit {
+    kind: str
+    epic: Option<str>
+    task: Option<str>
+    repository: Option<str>
+    limit: Option<u64>
+}
+
+priv enum FactoryAction {
+    Extend,
+    Submit(maat.factory.Submission),
+    SendBack(maat.core.Prose),
+    Accept { head: maat.factory.CommitSha, checks: maat.factory.Checks },
+    Complete(maat.factory.CommitSha),
+    Fail(maat.core.Prose),
+}
+
+priv struct FactoryRecord {
+    task: maat.plan.TaskId
+    occupancy: maat.factory.OccupancyId
+    action: FactoryAction
+}
+
+priv fn factory_reply(route: u32, req: http.Request) -> http.Response
+    needs { maat.app.ModelStore, maat.app.HistoryStore, maat.app.Timekeeper, std.sys.Clock }
+    fails { Refusal }
+{
+    if route == ROUTE_FACTORY_RUNS { return runs_reply()? }
+    let body = body_text(req)?
+    if route == ROUTE_FACTORY_CLAIM { return claim_reply(body)? }
+    if route == ROUTE_FACTORY_SETTINGS { return settings_reply(body)? }
+    let record = factory_record(route, body)?
+    let done = try record_result(record)
+    if (move done) is .Err(error) { fail app_refusal(error) }
+    run_reply(record.task)?
+}
+
+priv fn runs_reply() -> http.Response
+    needs { maat.app.ModelStore, maat.app.HistoryStore, maat.app.Timekeeper, std.sys.Clock }
+    fails { Refusal }
+{
+    let loaded = try current()
+    let snapshot = match move loaded {
+        .Ok(found) => found,
+        .Err(error) => fail app_refusal(error),
+    }
+    let found = try synchronized_factory()
+    let factory = match move found {
+        .Ok(factory) => factory,
+        .Err(error) => fail app_refusal(error),
+    }
+    let plan: Option<maat.plan.Plan> = .Some(snapshot.workspace().plan().to_owned())
+    json_reply(200, std.json.encode(wire_runs(factory, plan, maat.app.Timekeeper.now())))
+}
+
+priv fn claim_reply(body: str) -> http.Response
+    needs { maat.app.ModelStore, maat.app.HistoryStore, maat.app.Timekeeper, std.sys.Clock }
+    fails { Refusal }
+{
+    let wire = decode<WireClaim>(body)?
+    let claimant = maat.factory.Claimant {
+        occupancy: occupancy_id(wire.occupancy)?,
+        session: maat.factory.SessionId.parse(wire.session) catch {
+            _invalid => fail bad_input("セッションの ID の形式が正しくありません")
+        },
+        environment: environment_of(wire.environment)?,
+    }
+    let run = maat.factory.RunId.parse(wire.run) catch { _invalid => fail bad_input("実行の ID の形式が正しくありません") }
+    let claimed = try claim_assignment(claimant, run)
+    let holding = match move claimed {
+        .Ok(found) => found,
+        .Err(error) => fail app_refusal(error),
+    }
+    let .Some(held) = holding else { return json_reply(200, std.json.encode(WireClaimed { holding: .None })) }
+    let loaded = try current()
+    match move loaded {
+        .Ok(snapshot) => json_reply(200, std.json.encode(WireClaimed { holding: .Some(wire_holding(held, snapshot.workspace().to_owned())) })),
+        .Err(error) => fail app_refusal(error),
+    }
+}
+
+priv fn settings_reply(body: str) -> http.Response
+    needs { maat.app.HistoryStore, std.sys.Clock }
+    fails { Refusal }
+{
+    let edit = settings_edit(decode<WireSettingsEdit>(body)?)?
+    let configured = try configure_settings(edit)
+    match move configured {
+        .Ok(settings) => json_reply(200, std.json.encode(wire_settings(settings))),
+        .Err(error) => fail app_refusal(error),
+    }
+}
+
+priv fn run_reply(task: maat.plan.TaskId) -> http.Response
+    needs { maat.app.ModelStore, maat.app.HistoryStore, maat.app.Timekeeper, std.sys.Clock }
+    fails { Refusal }
+{
+    let loaded = try current()
+    let plan: Option<maat.plan.Plan> = match move loaded {
+        .Ok(snapshot) => .Some(snapshot.workspace().plan().to_owned()),
+        .Err(_) => .None,
+    }
+    let found = try kept_factory()
+    let factory = match move found {
+        .Ok(factory) => factory,
+        .Err(error) => fail app_refusal(error),
+    }
+    let .Some(run) = wire_run(factory.ledger(), plan, task, maat.app.Timekeeper.now()) else {
+        fail refusal(500, "storage", "実行の記録を読み込めません")
+    }
+    json_reply(200, std.json.encode(WireRunReply { run }))
+}
+
+priv fn pause_while_busy(move error: maat.app.AppError, waited: u64) needs { std.sys.Clock } fails { maat.app.AppError } {
+    if error != .Store(.Busy) || waited >= BUSY_LIMIT { fail error }
+    std.sys.Clock.sleep(std.time.millis(10))
+}
+
+priv fn claim_assignment(
+    claimant: maat.factory.Claimant,
+    run: maat.factory.RunId,
+) -> Option<maat.factory.Holding>
+    needs { maat.app.ModelStore, maat.app.HistoryStore, maat.app.Timekeeper, std.sys.Clock }
+    fails { maat.app.AppError }
+{
+    loop (waited: u64 = 0) {
+        let found = try maat.app.claim_next(claimant, run)
+        match move found {
+            .Ok(holding) => break holding,
+            .Err(error) => {
+                pause_while_busy(move error, waited)?
+                continue(waited + 1)
+            },
+        }
+    }
+}
+
+priv fn apply_record(record: FactoryRecord)
+    needs { maat.app.ModelStore, maat.app.HistoryStore, maat.app.Timekeeper }
+    fails { maat.app.AppError }
+{
+    let task = record.task.clone()
+    let id = record.occupancy.clone()
+    match record.action {
+        .Extend => maat.app.extend_occupancy(task, id)?,
+        .Submit(submission) => maat.app.submit_result(task, id, submission)?,
+        .SendBack(reason) => maat.app.send_back_result(task, id, reason)?,
+        .Accept { head, checks } => maat.app.accept_result(task, id, head, checks)?,
+        .Complete(merged) => maat.app.complete_run(task, id, merged)?,
+        .Fail(reason) => maat.app.report_failure(task, id, reason)?,
+    }
+}
+
+priv fn record_result(record: FactoryRecord)
+    needs { maat.app.ModelStore, maat.app.HistoryStore, maat.app.Timekeeper, std.sys.Clock }
+    fails { maat.app.AppError }
+{
+    loop (waited: u64 = 0) {
+        let found = try apply_record(record)
+        match move found {
+            .Ok(_) => break,
+            .Err(error) => {
+                pause_while_busy(move error, waited)?
+                continue(waited + 1)
+            },
+        }
+    }
+}
+
+priv fn configure_settings(edit: maat.app.SettingsEdit) -> maat.factory.Settings
+    needs { maat.app.HistoryStore, std.sys.Clock }
+    fails { maat.app.AppError }
+{
+    loop (waited: u64 = 0) {
+        let found = try maat.app.configure_factory(edit)
+        match move found {
+            .Ok(settings) => break settings,
+            .Err(error) => {
+                pause_while_busy(move error, waited)?
+                continue(waited + 1)
+            },
+        }
+    }
+}
+
+priv fn synchronized_factory() -> maat.app.Factory
+    needs { maat.app.ModelStore, maat.app.HistoryStore, maat.app.Timekeeper, std.sys.Clock }
+    fails { maat.app.AppError }
+{
+    loop (waited: u64 = 0) {
+        let found = try maat.app.factory_state()
+        match move found {
+            .Ok(factory) => break factory,
+            .Err(error) => {
+                pause_while_busy(move error, waited)?
+                continue(waited + 1)
+            },
+        }
+    }
+}
+
+priv fn kept_factory() -> maat.app.Factory needs { maat.app.HistoryStore, std.sys.Clock } fails { maat.app.AppError } {
+    loop (waited: u64 = 0) {
+        let found = try maat.app.recorded_factory()
+        match move found {
+            .Ok(factory) => break factory,
+            .Err(error) => {
+                pause_while_busy(move error, waited)?
+                continue(waited + 1)
+            },
+        }
+    }
+}
+
+priv fn factory_record(route: u32, body: str) -> FactoryRecord fails { Refusal } {
+    if route == ROUTE_FACTORY_EXTEND {
+        let wire = decode<WireExtend>(body)?
+        FactoryRecord { task: task_of_run(wire.task)?, occupancy: occupancy_id(wire.occupancy)?, action: .Extend }
+    } else if route == ROUTE_FACTORY_SUBMIT {
+        let wire = decode<WireSubmit>(body)?
+        let submission = maat.factory.Submission {
+            branch: maat.factory.BranchName.parse(wire.branch) catch {
+                _invalid => fail bad_input("ブランチ名の形式が正しくありません")
+            },
+            pull_request: maat.factory.PullRequestUrl.parse(wire.pull_request) catch {
+                _invalid => fail bad_input("PR の URL の形式が正しくありません")
+            },
+            verification: prose(wire.verification, "検証の内容")?,
+        }
+        FactoryRecord { task: task_of_run(wire.task)?, occupancy: occupancy_id(wire.occupancy)?, action: .Submit(move submission) }
+    } else if route == ROUTE_FACTORY_ACCEPT {
+        let wire = decode<WireAccept>(body)?
+        let action: FactoryAction = .Accept { head: commit_sha(wire.head)?, checks: checks_of(wire.checks)? }
+        FactoryRecord { task: task_of_run(wire.task)?, occupancy: occupancy_id(wire.occupancy)?, action }
+    } else if route == ROUTE_FACTORY_COMPLETE {
+        let wire = decode<WireComplete>(body)?
+        let action: FactoryAction = .Complete(commit_sha(wire.merged)?)
+        FactoryRecord { task: task_of_run(wire.task)?, occupancy: occupancy_id(wire.occupancy)?, action }
+    } else {
+        let wire = decode<WireReason>(body)?
+        let action: FactoryAction = if route == ROUTE_FACTORY_SEND_BACK {
+            .SendBack(prose(wire.reason, "差し戻しの理由")?)
+        } else {
+            .Fail(prose(wire.reason, "失敗の理由")?)
+        }
+        FactoryRecord { task: task_of_run(wire.task)?, occupancy: occupancy_id(wire.occupancy)?, action }
+    }
+}
+
+priv fn settings_edit(wire: WireSettingsEdit) -> maat.app.SettingsEdit fails { Refusal } {
+    if wire.kind == "limit" {
+        let limit = maat.factory.ParallelLimit.from_u64(wire.limit ?? 0) catch {
+            _invalid => fail bad_input("並列数の上限には1以上の整数を指定してください")
+        }
+        .Limit(limit)
+    } else if wire.kind == "link-epic" {
+        .LinkEpic(maat.factory.EpicRepository {
+            epic: linked_epic(wire.epic.clone() ?? "")?,
+            repository: repository_url(wire.repository.clone() ?? "")?,
+        })
+    } else if wire.kind == "designate-task" {
+        let .Some(address) = wire.repository.clone() else { fail bad_repository() }
+        let designation: maat.factory.Designation = if address.is_empty() {
+            .Excluded
+        } else {
+            .Repository(repository_url(address)?)
+        }
+        .DesignateTask(maat.factory.TaskDesignation { task: task_of_run(wire.task.clone() ?? "")?, designation })
+    } else if wire.kind == "unlink-epic" {
+        .UnlinkEpic(linked_epic(wire.epic.clone() ?? "")?)
+    } else if wire.kind == "unlink-task" {
+        .UnlinkTask(task_of_run(wire.task.clone() ?? "")?)
+    } else {
+        fail bad_input("設定の種類の指定が正しくありません")
+    }
+}
+
+priv fn task_of_run(raw: str) -> maat.plan.TaskId fails { Refusal } {
+    maat.plan.TaskId.parse(raw) catch { _invalid => fail bad_input("タスクの指定が正しくありません") }
+}
+
+priv fn linked_epic(raw: str) -> maat.plan.EpicId fails { Refusal } {
+    maat.plan.EpicId.parse(raw) catch { _invalid => fail bad_input("エピックの指定が正しくありません") }
+}
+
+priv fn occupancy_id(raw: str) -> maat.factory.OccupancyId fails { Refusal } {
+    maat.factory.OccupancyId.parse(raw) catch { _invalid => fail bad_input("占有の ID の形式が正しくありません") }
+}
+
+priv fn commit_sha(raw: str) -> maat.factory.CommitSha fails { Refusal } {
+    maat.factory.CommitSha.parse(raw) catch { _invalid => fail bad_input("コミットの SHA の形式が正しくありません") }
+}
+
+priv fn repository_url(raw: str) -> maat.factory.RepositoryUrl fails { Refusal } {
+    maat.factory.RepositoryUrl.parse(raw) catch { _invalid => fail bad_repository() }
+}
+
+priv fn bad_repository() -> Refusal { bad_input("リポジトリの URL の形式が正しくありません") }
+
+priv fn environment_of(raw: str) -> maat.factory.Environment fails { Refusal } {
+    if raw == "local" { return .Local }
+    if raw == "cloudflare" { return .Cloudflare }
+    fail bad_input("実行環境の指定が正しくありません")
+}
+
+priv fn checks_of(raw: str) -> maat.factory.Checks fails { Refusal } {
+    if raw == "passed" { return .Passed }
+    if raw == "missing" { return .Missing }
+    fail bad_input("CI の検査の結果の指定が正しくありません")
+}
