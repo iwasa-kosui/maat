@@ -1,0 +1,465 @@
+namespace maat.spec.sight
+
+priv const SWEPT: str = """
+requirement extend "会員は延長したい" {
+  from member
+}
+
+question desk "窓口の時間を決めるか" {
+  requirement extend
+  option keep "今の時間を続ける"
+}
+
+question hall "閲覧室の席数を決めるか" {
+  requirement extend
+  option keep "今の席数を続ける"
+}
+
+question spare "返却箱の場所を決めるか" {
+  requirement extend
+  option keep "今の場所を続ける"
+}
+"""
+
+priv const DEPTH: u64 = 5
+
+@derive(Copy, std.Eq, std.Show)
+priv enum Topic {
+    Desk,
+    Hall,
+}
+
+@derive(Copy, std.Eq, std.Show)
+priv enum Step {
+    Read(Topic),
+    ReadRest(Topic),
+    Replace(Topic),
+    Append(Topic),
+    PersonChanges(Topic),
+    OtherChange,
+    ReachLimit,
+    Ask,
+}
+
+@derive(Copy, std.Eq, std.Show)
+priv enum Outcome {
+    Applied,
+    Refused,
+    ReadWithinLimit,
+    ReadBeyondLimit,
+    Quiet,
+}
+
+@derive(std.Eq, std.Show)
+priv struct Knowledge {
+    received: Vec<bool>
+    touched: bool
+    changed: bool
+    asked: bool
+    revision: u64
+    returned: u64
+}
+
+priv struct World {
+    model: maat.workspace.Workspace
+    sight: maat.workspace.Sight
+    gate: maat.workspace.Repair
+    limited: bool
+    desk: Knowledge
+    hall: Knowledge
+}
+
+priv fn steps() -> Vec<Step> {
+    [
+        .Read(.Desk),
+        .Read(.Hall),
+        .ReadRest(.Hall),
+        .Replace(.Desk),
+        .Replace(.Hall),
+        .Append(.Desk),
+        .Append(.Hall),
+        .PersonChanges(.Desk),
+        .PersonChanges(.Hall),
+        .OtherChange,
+        .ReachLimit,
+        .Ask,
+    ]
+}
+
+priv fn named(topic: Topic) -> str {
+    match topic {
+        .Desk => "desk",
+        .Hall => "hall",
+    }.clone()
+}
+
+priv fn body_of(model: maat.workspace.Workspace, id: str) -> str fails { maat.core.InvalidSlug, NotFound } {
+    selected(model, id)?[0].body.as_str().to_owned()
+}
+
+priv fn outside_agent(body: str) -> Vec<bool> {
+    let found: Vec<bool> = []
+    for line in body.split("\n") {
+        let written = line.starts_with("  criterion ")
+        for _ in line.chars() { found.push(!written) }
+        found.push(!written)
+    }
+    found
+}
+
+priv fn blank(body: str) -> Vec<bool> {
+    let marks = outside_agent(body)
+    let found: Vec<bool> = []
+    for at in 0..length_of(body) {
+        if marks[at] { found.push(false) }
+    }
+    found
+}
+
+priv fn filled(body: str) -> Vec<bool> { [true for _ in blank(body)] }
+
+priv fn through(knowledge: Knowledge) -> bool { knowledge.received.all({ b => b }) }
+
+priv fn unread_knowledge(body: str) -> Knowledge {
+    Knowledge { received: blank(body), touched: false, changed: false, asked: false, revision: 0, returned: 0 }
+}
+
+priv fn learned(knowledge: Knowledge, body: str, from: u64, to: u64, beyond: u64) -> Knowledge {
+    let marks = outside_agent(body)
+    let received = knowledge.received.clone()
+    let index: u64 = 0
+    for at in 0..length_of(body) {
+        if !marks[at] { continue }
+        if at >= from && at < to { received[index] = true }
+        index += 1
+    }
+    let complete = received.all({ b => b })
+    Knowledge {
+        received,
+        touched: knowledge.touched || to > from,
+        changed: knowledge.changed && !complete,
+        asked: knowledge.asked && !complete,
+        revision: knowledge.revision,
+        returned: knowledge.returned + beyond,
+    }
+}
+
+priv fn rewritten(knowledge: Knowledge, body: str) -> Knowledge {
+    Knowledge {
+        received: blank(body),
+        touched: knowledge.touched,
+        changed: knowledge.changed || knowledge.touched,
+        asked: knowledge.asked,
+        revision: knowledge.revision + 1,
+        returned: 0,
+    }
+}
+
+priv fn authored(knowledge: Knowledge, body: str) -> Knowledge {
+    Knowledge {
+        received: filled(body),
+        touched: true,
+        changed: false,
+        asked: false,
+        revision: knowledge.revision,
+        returned: knowledge.returned,
+    }
+}
+
+priv fn sought(knowledge: Knowledge) -> Knowledge {
+    Knowledge {
+        received: knowledge.received.clone(),
+        touched: knowledge.touched,
+        changed: knowledge.changed,
+        asked: true,
+        revision: knowledge.revision,
+        returned: knowledge.returned,
+    }
+}
+
+priv fn knowledge_of(world: World, topic: Topic) -> Knowledge {
+    match topic {
+        .Desk => world.desk.clone(),
+        .Hall => world.hall.clone(),
+    }
+}
+
+priv fn knowing(world: World, topic: Topic, move knowledge: Knowledge) -> World {
+    let desk = world.desk.clone()
+    let hall = world.hall.clone()
+    match topic {
+        .Desk => desk = knowledge,
+        .Hall => hall = knowledge,
+    }
+    World { model: world.model.clone(), sight: world.sight.clone(), gate: world.gate, limited: world.limited, desk, hall }
+}
+
+priv fn seeing(world: World, move sight: maat.workspace.Sight) -> World {
+    World { model: world.model.clone(), sight, gate: world.gate, limited: world.limited, desk: world.desk.clone(), hall: world.hall.clone() }
+}
+
+priv fn holding_model(world: World, move model: maat.workspace.Workspace) -> World {
+    World { model, sight: world.sight.clone(), gate: world.gate, limited: world.limited, desk: world.desk.clone(), hall: world.hall.clone() }
+}
+
+priv fn gated(world: World, gate: maat.workspace.Repair) -> World {
+    World { model: world.model.clone(), sight: world.sight.clone(), gate, limited: world.limited, desk: world.desk.clone(), hall: world.hall.clone() }
+}
+
+priv fn limiting(world: World) -> World {
+    World { model: world.model.clone(), sight: world.sight.clone(), gate: world.gate, limited: true, desk: world.desk.clone(), hall: world.hall.clone() }
+}
+
+priv fn swept_world() -> World fails { maat.workspace.SourceFault, maat.core.InvalidSlug, NotFound } {
+    let sources = maat.history.Sources.new(
+        maat.dsl.lexer.Source.from_str(SWEPT),
+        maat.dsl.lexer.Source.from_str(ELEMENTS),
+        maat.dsl.lexer.Source.from_str("plan\n"),
+        maat.dsl.lexer.Source.from_str("figures\n"),
+    )
+    let manuscript = maat.workspace.Manuscript.read(sources)?
+    let model = manuscript.workspace().to_owned()
+    let desk = unread_knowledge(body_of(model, "desk")?)
+    let hall = unread_knowledge(body_of(model, "hall")?)
+    World { model, sight: maat.workspace.Sight.tracking(), gate: maat.workspace.Repair.start(), limited: false, desk, hall }
+}
+
+priv fn window(model: maat.workspace.Workspace, id: str, from: u64, to: u64) -> maat.workspace.Excerpt fails {
+    maat.core.InvalidSlug,
+    NotFound,
+} {
+    let span = maat.workspace.TextSpan.between(maat.workspace.TextPosition.from_u64(from), maat.workspace.TextPosition.from_u64(to))
+    maat.workspace.Excerpt.of(maat.workspace.TextPosition.from_u64(0), selected(model, id)?, span)
+}
+
+priv fn position_of(model: maat.workspace.Workspace, id: str, piece: maat.workspace.Passage) -> u64 fails {
+    maat.core.InvalidSlug,
+    NotFound,
+} {
+    let size = length_of(piece.text().as_str().to_owned())
+    let wanted = maat.workspace.Excerpt.of_passages([piece.clone()])
+    let records = selected(model, id)?
+    let start = maat.workspace.TextPosition.from_u64(0)
+    for from in 0..length_of(records[0].body.as_str().to_owned()) {
+        let span = maat.workspace.TextSpan.between(
+            maat.workspace.TextPosition.from_u64(from),
+            maat.workspace.TextPosition.from_u64(from + size),
+        )
+        if maat.workspace.Excerpt.of(start, records.clone(), span) == wanted { return from }
+    }
+    fail NotFound {}
+}
+
+priv fn read_within(world: World, topic: Topic, from: u64, to: u64) -> World fails { maat.core.InvalidSlug, NotFound } {
+    let body = body_of(world.model, named(topic))?
+    let next = seeing(world, world.sight.receive(window(world.model, named(topic), from, to)?))
+    knowing(next, topic, learned(knowledge_of(world, topic), body, from, to, 0))
+}
+
+priv fn read_beyond(world: World, topic: Topic) -> (World, bool) fails { maat.core.InvalidSlug, NotFound } {
+    let id = named(topic)
+    let .Some(selection) = maat.workspace.Selection.of([maat.core.Slug.parse(id)?]) else { fail NotFound {} }
+    let admission = world.sight.admit(.Exhausted, world.model, selection)
+    let .Remainder(passages) = admission else { return (seeing(world, world.sight.clone()), false) }
+    let body = body_of(world.model, id)?
+    let room = (length_of(body) + 1) / 2
+    let sight = world.sight.clone()
+    let knowledge = knowledge_of(world, topic)
+    for passage in passages {
+        if room == 0 { break }
+        let size = length_of(passage.text().as_str().to_owned())
+        let taken = if size < room { size } else { room }
+        let piece = passage.cut(maat.workspace.TextPosition.from_u64(taken))
+        let from = position_of(world.model, id, piece)?
+        sight = sight.receive(maat.workspace.Excerpt.of_passages([piece]))
+        knowledge = learned(knowledge, body, from, from + taken, taken)
+        room -= taken
+    }
+    assert knowledge.returned <= length_of(body)
+    (knowing(seeing(world, sight), topic, knowledge), true)
+}
+
+priv fn reading_page(world: World, topic: Topic, second: bool) -> (World, Outcome) fails { maat.core.InvalidSlug, NotFound } {
+    if world.limited {
+        let (next, admitted) = read_beyond(world, topic)?
+        let outcome: Outcome = if admitted { .ReadBeyondLimit } else { .Quiet }
+        return (next, outcome)
+    }
+    let length = length_of(body_of(world.model, named(topic))?)
+    let half = (length + 1) / 2
+    let start: u64 = 0
+    let (from, to) = match topic {
+        .Desk => (start, length),
+        .Hall => if second { (half, length) } else { (start, half) },
+    }
+    let outcome: Outcome = .ReadWithinLimit
+    (read_within(world, topic, from, to)?, outcome)
+}
+
+priv fn topic_id(topic: Topic) -> maat.core.QuestionId fails { maat.core.InvalidId } { maat.core.QuestionId.parse(named(topic))? }
+
+priv fn retitled(id: maat.core.QuestionId, title: str) -> maat.workspace.Operation fails { maat.core.InvalidId, maat.core.BlankText } {
+    .ReviseQuestion {
+        question: id.clone(),
+        title: maat.core.DisplayName.parse(title)?,
+        requirement: maat.core.RequirementId.parse("extend")?,
+    }
+}
+
+priv fn appended(world: World, topic: Topic) -> maat.workspace.Operation fails {
+    maat.core.InvalidId,
+    maat.core.BlankText,
+    maat.core.InvalidSlug,
+    NotFound,
+} {
+    let count = body_of(world.model, named(topic))?.split("\n  criterion ").len()
+    let criterion = maat.core.Criterion.new(maat.core.CriterionId.parse("c$count")?, maat.core.DisplayName.parse("観点$count")?)
+    .AddCriterion { question: topic_id(topic)?, criterion }
+}
+
+priv fn proposing(world: World, operation: maat.workspace.Operation) -> (World, bool) fails {
+    maat.core.BlankText,
+    maat.workspace.ChangeSetRefusal,
+    maat.workspace.ApplyRefusal,
+} {
+    let permitted = try world.sight.permit(world.model, changing([operation.clone()])?, .Agent(.None), maat.core.Timestamp.from_millis(1))
+    if permitted.err() is .Some(blind) {
+        let next = seeing(world, world.sight.demand(blind))
+        return (gated(next, world.gate.after(.Withheld)), false)
+    }
+    let after = applied(world.model, [operation.clone()])?
+    let next = holding_model(seeing(world, world.sight.follow(world.model, after)), after.clone())
+    (gated(next, world.gate.after(.Settled)), true)
+}
+
+priv fn reads_to_end(limited: World, topic: Topic) -> World fails { maat.core.InvalidSlug, NotFound } {
+    let world = seeing(limited, limited.sight.clone())
+    for _ in 0..4 {
+        let (next, admitted) = read_beyond(world, topic)?
+        if !admitted { break }
+        world = next
+    }
+    assert through(knowledge_of(world, topic))
+    world
+}
+
+priv fn follows_guidance(refused: World, topic: Topic, operation: maat.workspace.Operation) fails {
+    maat.core.InvalidSlug,
+    NotFound,
+    maat.core.BlankText,
+    maat.workspace.ChangeSetRefusal,
+    maat.workspace.ApplyRefusal,
+} {
+    let world = seeing(refused, refused.sight.clone())
+    if world.limited {
+        world = reads_to_end(world, topic)?
+    } else {
+        let length = length_of(body_of(world.model, named(topic))?)
+        world = read_within(world, topic, 0, (length + 1) / 2)?
+        world = read_within(world, topic, (length + 1) / 2, length)?
+    }
+    assert through(knowledge_of(world, topic))
+    let (_, applies) = proposing(world, operation)?
+    assert applies
+}
+
+priv fn changing_topic(world: World, topic: Topic, operation: maat.workspace.Operation, replaces: bool) -> (World, Outcome) fails {
+    maat.core.InvalidSlug,
+    NotFound,
+    maat.core.BlankText,
+    maat.workspace.ChangeSetRefusal,
+    maat.workspace.ApplyRefusal,
+} {
+    let known = knowledge_of(world, topic)
+    let (next, applies) = proposing(world, operation)?
+    if !applies {
+        let pressed = knowing(next, topic, sought(knowledge_of(next, topic)))
+        follows_guidance(pressed, topic, operation)?
+        follows_guidance(limiting(pressed), topic, operation)?
+        let refused: Outcome = .Refused
+        return (pressed, refused)
+    }
+    assert !known.changed
+    let done: Outcome = .Applied
+    if !replaces { return (next, done) }
+    assert through(known)
+    let body = body_of(next.model, named(topic))?
+    (knowing(next, topic, authored(known, body)), done)
+}
+
+priv fn walked(world: World, step: Step) -> (World, Outcome) fails {
+    maat.core.InvalidId,
+    maat.core.InvalidSlug,
+    NotFound,
+    maat.core.BlankText,
+    maat.workspace.ChangeSetRefusal,
+    maat.workspace.ApplyRefusal,
+} {
+    let turn = gated(world, world.gate.responding())
+    let (next, outcome) = match step {
+        .Read(topic) => reading_page(turn, topic, false)?,
+        .ReadRest(topic) => reading_page(turn, topic, true)?,
+        .Replace(topic) => changing_topic(turn, topic, retitled(topic_id(topic)?, "エージェント案")?, true)?,
+        .Append(topic) => changing_topic(turn, topic, appended(turn, topic)?, false)?,
+        .PersonChanges(topic) => {
+            let known = knowledge_of(turn, topic)
+            let title = "利用者案${known.revision + 1}"
+            let after = applied(turn.model, [retitled(topic_id(topic)?, title)?])?
+            let body = body_of(after, named(topic))?
+            let quiet: Outcome = .Quiet
+            (knowing(holding_model(turn, after), topic, rewritten(known, body)), quiet)
+        },
+        .OtherChange => {
+            let phase: Option<maat.core.Phase> =
+                if body_of(turn.model, "spare")?.contains("phase ") { .None } else { .Some(.Design) }
+            let spare = maat.core.QuestionId.parse("spare")?
+            let (after, applies) = proposing(turn, .SetPhase { question: spare, phase })?
+            assert applies
+            let done: Outcome = .Applied
+            (after, done)
+        },
+        .ReachLimit => {
+            let quiet: Outcome = .Quiet
+            (limiting(turn), quiet)
+        },
+        .Ask => {
+            let quiet: Outcome = .Quiet
+            (gated(turn, turn.gate), quiet)
+        },
+    }
+    assert next.gate.since_latest() == .Permitted
+    assert next.gate.within_response() == .Permitted
+    let asked: Vec<Topic> = [.Desk, .Hall]
+    for topic in asked {
+        if knowledge_of(next, topic).asked { let _ = reads_to_end(limiting(next), topic)? }
+    }
+    (next, outcome)
+}
+
+priv fn fingerprint(world: World) -> str fails { maat.core.InvalidSlug, NotFound } {
+    let desk = body_of(world.model, "desk")?
+    let hall = body_of(world.model, "hall")?
+    let spare = body_of(world.model, "spare")?
+    "${world.limited}\n${world.desk}\n${world.hall}\n$desk$hall$spare${world.sight}"
+}
+
+test "every sequence of up to five readings and changes keeps unread and changed content safe" {
+    let frontier: Vec<World> = [swept_world()?]
+    let visited: Map<str, bool> = Map.new()
+    let outcomes: Vec<Outcome> = []
+    for _ in 0..DEPTH {
+        let reached: Vec<World> = []
+        for world in frontier {
+            for step in steps() {
+                let (next, outcome) = walked(world, step)?
+                if !outcomes.contains(outcome) { outcomes.push(outcome) }
+                let key = fingerprint(next)?
+                if visited.lookup(key).is_some() { continue }
+                visited.insert(key, true)
+                reached.push(next)
+            }
+        }
+        frontier = reached
+    }
+    assert outcomes.len() == 5
+}

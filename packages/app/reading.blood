@@ -5,9 +5,6 @@ priv const REPORT_LIMIT: u64 = 20_000
 // 版の案内と続きの案内を足しても上限を超えないように、一覧の本体は短くする
 priv const PAGE_LIMIT: u64 = 19_000
 priv const FIND_LIMIT: u64 = 30
-// claude の標準入力はツールの結果の上限を受けないので、モデルの全文が入る大きさにする
-priv const BRIEFING_LIMIT: u64 = 120_000
-priv const BRIEFING_PAGE_LIMIT: u64 = 119_000
 
 @derive(Copy)
 priv struct Room {
@@ -17,38 +14,37 @@ priv struct Room {
 
 priv fn tool_room() -> Room { Room { report: REPORT_LIMIT, page: PAGE_LIMIT } }
 
-// 版は、提案で版を指定するクライアントにだけ付ける
-pub fn read_report(snapshot: Snapshot, query: ReadQuery) -> str {
-    versioned(snapshot, read_body(snapshot, query, tool_room()))
+priv struct ReadPart {
+    text: str
+    excerpt: maat.workspace.Excerpt
 }
 
-pub fn model_report(snapshot: Snapshot, today: maat.plan.Date) -> str {
-    versioned(snapshot, model_body(snapshot, today, tool_room()))
+// 版は、提案で版を指定するクライアントにだけ付ける
+priv fn read_report(snapshot: Snapshot, query: ReadQuery, admission: maat.workspace.Admission) -> Option<ReadPart> {
+    let .Some(reading) = read_body(snapshot, query, admission, tool_room()) else { return .None }
+    .Some(ReadPart { text: versioned(snapshot, reading.text), excerpt: reading.excerpt.clone() })
 }
 
 pub fn briefing_report(snapshot: Snapshot, today: maat.plan.Date) -> str {
-    let room = Room { report: BRIEFING_LIMIT, page: BRIEFING_PAGE_LIMIT }
-    versioned(snapshot, model_body(snapshot, today, room))
+    addable(snapshot, opening_text(snapshot.workspace().decisions().charter().to_owned(), today))
+}
+
+pub fn opening_text(charter: maat.core.Charter, today: maat.plan.Date) -> str {
+    "今日の日付: ${today.as_str()}\n\n${charter_section(charter)}"
 }
 
 priv fn versioned(snapshot: Snapshot, body: str) -> str {
     "版: ${snapshot.version().to_u64()}\nこの結果の内容をもとに変更する場合は、propose_changes の version にこの版を指定してください。\n\n$body"
 }
 
-priv fn model_body(snapshot: Snapshot, today: maat.plan.Date, room: Room) -> str {
-    let full = describe_model(sources_of(snapshot), snapshot.workspace().inconsistencies(), attentions_of(snapshot, today), today)
-    if length_of_text(full) <= room.page { return full }
-    let entries = listed_entries(snapshot, today)
-    let (listed, next) = page(entries, 0, room, entries.len())
-    let out = "モデルの一覧です。内容は find_model で探し、read_model の ids に識別子を指定して読み込んでください。\n今日の日付: ${today.as_str()}\n\n$listed"
-    if next < entries.len() { out.push("\n残り ${entries.len() - next} 件です。find_model の query か kind で探してください。\n") }
-    out
+priv fn addable(snapshot: Snapshot, body: str) -> str {
+    "版: ${snapshot.version().to_u64()}\nこの版は、項目を追加するだけの変更に使えます。既存の項目を変更する場合は、read_model で読んだときの版を指定してください。\n\n$body"
 }
 
 priv fn find_report(snapshot: Snapshot, query: FindQuery, today: maat.plan.Date) -> str {
     let body = find_body(snapshot, query, today)
     if !unnarrowed(query.search) { return body }
-    "版: ${snapshot.version().to_u64()}\nこの版は、項目を追加するだけの変更に使えます。既存の項目を変更する場合は、read_model で読んだときの版を指定してください。\n\n$body"
+    addable(snapshot, body)
 }
 
 priv fn unnarrowed(search: maat.workspace.Search) -> bool {
@@ -65,11 +61,11 @@ priv fn find_body(snapshot: Snapshot, query: FindQuery, today: maat.plan.Date) -
         .Ok(hits) => hits,
         .Err(unknown) => return "次の識別子はモデルにありません: ${unknown.id.as_str()}。find_model の query で探してください。\n",
     }
-    let lines: Vec<Listed> = []
-    for hit in hits { lines.push(listed_entry("", hit_line(hit))) }
+    let lines: Vec<str> = []
+    for hit in hits { lines.push(hit_line(hit)) }
     if search.kind is .Some(.Notice(kind)) {
         for noted in snapshot.workspace().noted(search, noticed) {
-            lines.push(listed_entry("", notice_line(kind, noted)))
+            lines.push(notice_line(kind, noted))
         }
     }
     if lines.is_empty() {
@@ -99,9 +95,7 @@ priv fn tallies(snapshot: Snapshot, today: maat.plan.Date) -> str {
             kinds.push("- $word ${count}件\n")
         }
     }
-    let out = "今日の日付: ${today.as_str()}\n\n"
-    let charter = charter_lines(snapshot.workspace().decisions().charter().to_owned())
-    out.push(if charter.is_empty() { "プロジェクトのテーマ: 未設定\n" } else { "## プロジェクトのテーマ\n$charter" })
+    let out = opening_text(snapshot.workspace().decisions().charter().to_owned(), today)
     out.push("\n種類ごとの件数です。query、kind、linked_to を指定して探してください。\n")
     for line in kinds { out.push(line) }
     if !elements.is_empty() { out.push("要素の内訳: ${std.text.join(elements, "、")}\n") }
@@ -251,7 +245,51 @@ priv fn bond_word(bond: maat.workspace.Bond) -> str {
     }.clone()
 }
 
-priv fn read_body(snapshot: Snapshot, query: ReadQuery, room: Room) -> str {
+priv fn read_body(
+    snapshot: Snapshot,
+    query: ReadQuery,
+    admission: maat.workspace.Admission,
+    room: Room,
+) -> Option<ReadPart> {
+    match admission {
+        .Whole => .Some(read_selected(snapshot, query, room)),
+        .Remainder(passages) => .Some(read_remainder(passages, room)),
+        .Refused => .None,
+    }
+}
+
+priv fn read_remainder(passages: Vec<maat.workspace.Passage>, room: Room) -> ReadPart {
+    let out = "## まだ読んでいない部分の DSL\n"
+    let returned: Vec<maat.workspace.Passage> = []
+    let pending: Vec<str> = []
+    let used: u64 = 0
+    let left: u64 = 0
+    for passage in passages {
+        let body = passage.text().as_str().to_owned()
+        let size = length_of_text(body)
+        let taken: u64 = 0
+        if used < room.page {
+            let (part, count) = cut_at(body, 0, room.page - used)
+            if !out.ends_with("\n") { out.push("\n") }
+            out.push(part)
+            returned.push(passage.cut(maat.workspace.TextPosition.from_u64(count)))
+            taken = count
+            used += count
+        }
+        if taken < size {
+            used = room.page
+            left += size - taken
+            let word = reference_word(passage.reference())
+            if !pending.contains(word) { pending.push(word) }
+        }
+    }
+    if left > 0 {
+        out.push("\n残り $left 文字です。続きを読むには、ids に ${std.text.join(pending, "、")} だけを指定して read_model を呼んでください。\n")
+    }
+    ReadPart { text: out, excerpt: maat.workspace.Excerpt.of_passages(returned) }
+}
+
+priv fn read_selected(snapshot: Snapshot, query: ReadQuery, room: Room) -> ReadPart {
     let selected = snapshot.workspace().select(query.selection)
     let full = ""
     if !selected.missing.is_empty() {
@@ -259,16 +297,29 @@ priv fn read_body(snapshot: Snapshot, query: ReadQuery, room: Room) -> str {
         for id in selected.missing { missing.push(id.as_str().to_owned()) }
         full.push("次の識別子はモデルにありません: ${std.text.join(missing, "、")}。find_model の query で探してください。\n")
     }
-    if !selected.records.is_empty() {
-        full.push("## 指定した部分の DSL\n")
-        for record in selected.records { full.push(record.body.as_str()) }
-    }
-    sliced(full, query.offset, room.page)
+    if !selected.records.is_empty() { full.push("## 指定した部分の DSL\n") }
+    let start = maat.workspace.TextPosition.from_u64(length_of_text(full))
+    for record in selected.records { full.push(record.body.as_str()) }
+    let (text, taken) = sliced(full, query.offset, room.page)
+    let returned = maat.workspace.TextSpan.between(
+        maat.workspace.TextPosition.from_u64(query.offset),
+        maat.workspace.TextPosition.from_u64(query.offset + taken),
+    )
+    ReadPart { text, excerpt: maat.workspace.Excerpt.of(start, selected.records.clone(), returned) }
 }
 
-priv fn sliced(text: str, offset: u64, limit: u64) -> str {
+priv fn sliced(text: str, offset: u64, limit: u64) -> (str, u64) {
     let total = length_of_text(text)
-    if offset >= total { return "指定した位置に内容はありません。全体は $total 文字です。\n" }
+    if offset >= total { return ("指定した位置に内容はありません。全体は $total 文字です。\n", 0) }
+    let (out, taken) = cut_at(text, offset, limit)
+    let next = offset + taken
+    if next < total {
+        out.push("\n残り ${total - next} 文字です。続きを読むには、offset に $next を指定して read_model を呼んでください。ids は同じ指定にします。\n")
+    }
+    (out, taken)
+}
+
+priv fn cut_at(text: str, offset: u64, limit: u64) -> (str, u64) {
     let out = ""
     let at: u64 = 0
     let taken: u64 = 0
@@ -286,23 +337,10 @@ priv fn sliced(text: str, offset: u64, limit: u64) -> str {
         }
         at += 1
     }
-    if offset + taken >= total { return out }
-    if line_taken > 0 {
-        let lines: view str = out[0..line_bytes]
-        out = lines.to_owned()
-        taken = line_taken
-    }
-    let next = offset + taken
-    out.push("\n残り ${total - next} 文字です。続きを読むには、offset に $next を指定して read_model を呼んでください。ids は同じ指定にします。\n")
-    out
+    if offset + taken >= length_of_text(text) || line_taken == 0 { return (out, taken) }
+    let lines: view str = out[0..line_bytes]
+    (lines.to_owned(), line_taken)
 }
-
-priv struct Listed {
-    heading: str
-    text: str
-}
-
-priv fn listed_entry(heading: str, text: str) -> Listed { Listed { heading: heading.clone(), text: text.clone() } }
 
 priv fn charter_lines(charter: maat.core.Charter) -> str {
     let out = ""
@@ -313,84 +351,20 @@ priv fn charter_lines(charter: maat.core.Charter) -> str {
     out
 }
 
-priv fn listed_entries(snapshot: Snapshot, today: maat.plan.Date) -> Vec<Listed> {
-    let workspace = snapshot.workspace().to_owned()
-    let found: Vec<Listed> = []
-    let charter = charter_lines(workspace.decisions().charter().to_owned())
-    if !charter.is_empty() { found.push(listed_entry("## プロジェクトのテーマ", charter)) }
-    // 後の頁に回ると読まれないので、注意は先頭に置く
-    for attention in attentions_of(snapshot, today) {
-        found.push(listed_entry("## 注意が必要なタスクと決定", "- ${attention_text(attention)}\n"))
-    }
-    for requirement in workspace.decisions().requirements() {
-        found.push(listed_entry("## 要求", "- ${requirement.id().as_str()} ${abbreviated(requirement.statement().as_str())}\n"))
-    }
-    for constraint in workspace.decisions().constraints() {
-        let content = constraint.content().to_owned()
-        let line = "- ${content.id().as_str()} ${abbreviated(content.statement().as_str())}\n"
-        found.push(listed_entry("## 制約", line))
-    }
-    for entry in workspace.questions_by_rank() {
-        let question = entry.question()
-        found.push(listed_entry("## 論点", "- ${question.id().as_str()} ${abbreviated(question.title().as_str())}\n"))
-    }
-    for parked in workspace.decisions().parked() {
-        if !(parked is .Held(_)) { continue }
-        let topic = parked.topic().to_owned()
-        let line = "- ${topic.id.as_str()} ${phase_label(topic.phase)} ${abbreviated(topic.content.as_str())}\n"
-        found.push(listed_entry("## 保留中の事項", line))
-    }
-    for figure in workspace.figures().figures() {
-        let shape = maat.figure.dsl.figure_kind_word(figure.content().kind())
-        let line = "- ${figure.id().as_str()} ${shape.as_str()} ${abbreviated(figure.title().as_str())}\n"
-        found.push(listed_entry("## 図の内容", line))
-    }
-    let plan = workspace.plan()
-    for theme in plan.themes() {
-        found.push(listed_entry("## テーマ", "- ${theme.id.as_str()} ${abbreviated(theme.name.as_str())}\n"))
-    }
-    for epic in plan.epics() {
-        found.push(listed_entry("## エピック", "- ${epic.id.as_str()} ${abbreviated(epic.name.as_str())}\n"))
-    }
-    for milestone in plan.milestones() {
-        found.push(listed_entry("## マイルストーン", "- ${milestone.id.as_str()} ${abbreviated(milestone.name.as_str())}\n"))
-    }
-    for sprint in plan.sprints() {
-        let content = sprint.content().to_owned()
-        let line = "- ${content.id.as_str()} ${sprint_status_word(sprint.status())} ${abbreviated(content.name.as_str())}\n"
-        found.push(listed_entry("## スプリント", line))
-    }
-    for task in plan.tasks() {
-        let content = task.content().to_owned()
-        found.push(listed_entry("## タスク", "- ${content.id.as_str()} ${progress_word(task.status())} ${abbreviated(content.name.as_str())}\n"))
-    }
-    for node in workspace.elements().nodes() {
-        let element = node.element()
-        let word = maat.rdra.dsl.kind_word(element.kind())
-        found.push(listed_entry("## RDRA の要素", "- ${element.id().as_str()} ${word.as_str()} ${abbreviated(element.name().as_str())}\n"))
-    }
-    for inconsistency in snapshot.workspace().inconsistencies() {
-        found.push(listed_entry("## 不整合", "- ${inconsistency_text(inconsistency)}\n"))
-    }
-    found
+priv fn charter_section(charter: maat.core.Charter) -> str {
+    let lines = charter_lines(charter)
+    if lines.is_empty() { "プロジェクトのテーマ: 未設定\n" } else { "## プロジェクトのテーマ\n$lines" }
 }
 
-priv fn page(entries: Vec<Listed>, offset: u64, room: Room, most: u64) -> (str, u64) {
+priv fn page(entries: Vec<str>, offset: u64, room: Room, most: u64) -> (str, u64) {
     let out = ""
     let used: u64 = 0
-    let heading = ""
     let at = offset
     while at < entries.len() && at - offset < most {
-        let piece = if entries[at].heading == heading {
-            entries[at].text.clone()
-        } else {
-            "${entries[at].heading}\n${entries[at].text}"
-        }
-        let size = length_of_text(piece)
+        let size = length_of_text(entries[at])
         if used + size > room.page && at > offset { break }
-        out.push(if size > room.page { bounded_to(piece, room.report) } else { piece.clone() })
+        out.push(if size > room.page { bounded_to(entries[at], room.report) } else { entries[at].clone() })
         used += size
-        heading = entries[at].heading.clone()
         at += 1
     }
     (out, at)
@@ -453,10 +427,15 @@ priv fn applied_report(
         let already = old.any({ o => o.question().id() == id && o.decision().status() == .NeedsReview })
         if !already { reviews.push("${entry.question().title().as_str()}（${id.as_str()}）") }
     }
-    let found: Vec<str> = [inconsistency_text(i) for i in after.workspace().inconsistencies()]
-    let flagged: Vec<str> = [attention_text(a) for a in attentions_of(after, today)]
-    let checks = finding_lines(after.workspace().figures().findings())
-    "適用した変更: ${std.text.join(changes, "、")}\n見直しになった決定: ${listed_or_none(reviews)}\n不整合: ${listed_or_none(found)}\n注意が必要なタスクと決定: ${listed_or_none(flagged)}\n図の内容の検査: ${listed_or_none(checks)}"
+    let introduced = before.workspace().introduced(after.workspace().to_owned(), today)
+    let found: Vec<str> = [inconsistency_text(i) for i in introduced.inconsistencies]
+    let flagged: Vec<str> = [attention_text(a) for a in introduced.attentions]
+    let checks = finding_lines(introduced.findings)
+    let disturbed: Vec<str> = ["${q.title().as_str()}（${q.id().as_str()}）" for q in introduced.drafts]
+    let found_total = after.workspace().inconsistencies().len()
+    let flagged_total = attentions_of(after, today).len()
+    let checks_total = after.workspace().figures().findings().len()
+    "適用した変更: ${std.text.join(changes, "、")}\n見直しになった決定: ${listed_or_none(reviews)}\n前提が変わった決定案: ${listed_or_none(disturbed)}\n増えた不整合: ${listed_or_none(found)}（全体は${found_total}件）\n新しく注意が必要になったタスクと決定: ${listed_or_none(flagged)}（全体は${flagged_total}件）\n増えた図の内容の検査の指摘: ${listed_or_none(checks)}（全体は${checks_total}件）"
 }
 
 priv fn listed_or_none(items: Vec<str>) -> str {
