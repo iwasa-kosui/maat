@@ -1,0 +1,163 @@
+namespace maat.web
+
+priv const BACKLOG_JS: str = r##"import { h, icon } from "./dom.js";
+import { missing, narrowedTasks, Narrowing, PRIORITY, range, STATUS, visible, warning } from "./roadmap.js";
+
+const TALLIED = Object.freeze(["not-started", "in-progress", "done"]);
+const PRIORITIES = Object.freeze([...Object.entries(PRIORITY), ["", "なし"]].map((choice) => Object.freeze(choice)));
+const priorityName = (value) => PRIORITY[value] || "なし";
+
+const holding = (backlog, change) => Object.freeze({ ...backlog, ...change });
+const entering = (backlog, change) => (backlog.adding ? holding(backlog, { adding: Object.freeze({ ...backlog.adding, ...change }) }) : backlog);
+
+export const Backlog = Object.freeze({
+  initial: Object.freeze({ folded: Object.freeze([]), adding: null }),
+  toggled: (backlog, section) => holding(backlog, {
+    folded: Object.freeze(backlog.folded.includes(section) ? backlog.folded.filter((id) => id !== section) : [...backlog.folded, section]),
+  }),
+  opened: (backlog, section) => holding(backlog, { adding: Object.freeze({ section, name: "", phase: "typing", fault: "", composing: false }) }),
+  dismissed: (backlog) => holding(backlog, { adding: null }),
+  typed: (backlog, name) => entering(backlog, { name }),
+  composed: (backlog, composing) => entering(backlog, { composing }),
+  sent: (backlog) => entering(backlog, { phase: "sending", fault: "" }),
+  added: (backlog) => entering(backlog, { name: "", phase: "typing" }),
+  failed: (backlog, fault) => entering(backlog, { phase: "failed", fault }),
+  drawn: ({ folded, adding }) => [folded, adding && [adding.section, adding.phase, adding.fault]],
+  composing: (backlog) => Boolean(backlog.adding?.composing),
+});
+
+const sectionsOf = (plan) => [
+  ...plan.sprints.filter((sprint) => sprint.status === "active"),
+  ...plan.sprints.filter((sprint) => sprint.status === "planned").sort((a, b) => a.start.localeCompare(b.start)),
+  null,
+];
+
+function statusMenu(task, field, shown, ui, actions, parts) {
+  const key = "row-status:" + task.id;
+  const choose = (to) => (to === "cancelled" ? actions.cancelRow(field, key) : actions.chooseRow({ ...field, name: key }, to));
+  const open = ui.menu === key;
+  return h("div", { class: "state-control bl-status" },
+    h("button", {
+      type: "button", class: "state-button state " + shown, "data-key": key, "aria-expanded": String(open),
+      "aria-label": `状態: ${STATUS[shown]}。「${task.name}」の状態を変更`, title: STATUS[shown],
+      disabled: ui.delivery.halted || !task.moves.length, onclick: () => actions.toggleRowMenu(key),
+    }, icon(shown, 18)),
+    open && h("div", { class: "state-menu", role: "group", "aria-label": "状態の変更" }, task.moves.map((to) =>
+      h("button", { type: "button", "data-key": `row-move:${task.id}:${to}`, onclick: () => choose(to) },
+        h("span", { class: "state " + to }, icon(to)), h("span", {}, parts.moveLabel(task.status, to))))));
+}
+
+function priorityMenu(task, field, ui, actions) {
+  const key = "row-priority:" + task.id;
+  const open = ui.menu === key;
+  const label = "優先度: " + priorityName(field.shown);
+  return h("div", { class: "state-control bl-priority" },
+    h("button", {
+      type: "button", class: "bl-priority-button " + (field.shown || "none"), "data-key": key, "aria-expanded": String(open),
+      "aria-label": `${label}。「${task.name}」の優先度を変更`, title: label,
+      disabled: ui.delivery.halted, onclick: () => actions.toggleRowMenu(key),
+    }, icon("priority-" + (field.shown || "none"))),
+    open && h("div", { class: "state-menu", role: "group", "aria-label": "優先度の変更" }, PRIORITIES.map(([value, text]) =>
+      h("button", { type: "button", "data-key": `row-rank:${task.id}:${value}`, "aria-current": value === field.shown ? "true" : null, onclick: () => actions.chooseRow({ ...field, name: key }, value) },
+        h("span", { class: "bl-priority-mark " + (value || "none") }, icon("priority-" + (value || "none"))), h("span", {}, text)))));
+}
+
+function assigneeMark(task) {
+  const label = "担当: " + (task.assignee || "未定");
+  return h("span", { class: "bl-who" + (task.assignee ? " set" : ""), role: "img", "aria-label": label, title: label }, task.assignee ? [...task.assignee][0] : null);
+}
+
+function row(task, ui, actions, parts) {
+  const selected = ui.detail.target?.kind === "task" && ui.detail.target.id === task.id;
+  const status = parts.field(task, "status");
+  const priority = parts.field(task, "priority");
+  const shown = status.entry && status.entry.phase !== "editing" ? status.shown : status.saved;
+  const opener = "backlog-task:" + task.id;
+  return h("li", { class: "bl-row" + (selected ? " selected" : "") },
+    statusMenu(task, status, shown, ui, actions, parts),
+    h("button", { type: "button", class: "bl-name", "data-key": opener, "aria-current": selected ? "true" : null, onclick: () => actions.inspectTask(task.id, opener) }, task.name),
+    h("span", { class: "bl-epic" }, task.epic ? h("span", { class: "bl-chip", title: task.epic.name }, task.epic.name) : null),
+    priorityMenu(task, priority, ui, actions),
+    assigneeMark(task),
+    h("span", { class: "bl-warn" }, warning(task.attentions)),
+    parts.outcome({ ...status, name: "row-status:" + task.id }, (value) => STATUS[value]),
+    parts.outcome({ ...priority, name: "row-priority:" + task.id }, priorityName));
+}
+
+function adder(section, ui, actions) {
+  const adding = ui.backlog.adding;
+  const halted = ui.delivery.halted;
+  if (adding?.section !== section) {
+    return h("button", { type: "button", class: "bl-add", "data-key": "add-task:" + section, disabled: halted || adding?.phase === "sending", onclick: () => actions.openAdd(section) },
+      icon("plus", 14), h("span", {}, "タスクを追加"));
+  }
+  return h("div", { class: "bl-add-form" },
+    h("input", {
+      type: "text", "data-key": "add-input", "aria-label": "追加するタスクの名称", placeholder: "名称", value: adding.name,
+      readonly: adding.phase === "sending", disabled: halted,
+      oninput: (event) => actions.typeAdd(event.target.value),
+      oncompositionstart: () => actions.composeAdd(true),
+      oncompositionend: (event) => {
+        actions.typeAdd(event.target.value);
+        actions.composeAdd(false);
+      },
+      onkeydown: (event) => {
+        if ((event.key !== "Enter" && event.key !== "Escape") || event.isComposing || event.keyCode === 229) return;
+        event.preventDefault();
+        if (event.key === "Enter") actions.addTask();
+        else actions.closeAdd();
+      },
+    }),
+    adding.fault ? h("p", { role: "alert" }, adding.fault) : null);
+}
+
+function section(sprint, plan, all, shown, filtering, ui, actions, parts) {
+  const id = sprint?.id || "";
+  const name = sprint ? sprint.name : "バックログ";
+  const open = !ui.backlog.folded.includes(id);
+  const list = "bl-rows-" + (id || "unassigned");
+  const tally = (status) => {
+    const count = shown.filter((task) => task.status === status).length;
+    const label = `${STATUS[status]} ${count}件`;
+    return h("span", { class: "bl-tally " + status, role: "img", "aria-label": label, title: label }, icon(status, 12), String(count));
+  };
+  return h("section", { class: "bl-section", "aria-label": name, "data-key": "section:" + id },
+    h("header", { class: "bl-head" },
+      h("button", { type: "button", class: "bl-fold", "data-key": "fold:" + id, "aria-expanded": String(open), "aria-controls": open ? list : null, "aria-label": `「${name}」のタスク`, onclick: () => actions.fold(id) }, icon("down", 14)),
+      h("h2", {}, name),
+      sprint ? h("span", { class: "bl-period" }, range(plan, sprint.start, sprint.end)) : null,
+      h("span", { class: "bl-counts" },
+        h("span", { class: "bl-total" }, `${filtering ? `${shown.length}/${all.length}` : all.length}件`),
+        TALLIED.map(tally)),
+      sprint?.goal ? h("p", { class: "bl-goal" }, sprint.goal) : null),
+    open ? h("ul", { class: "bl-rows", id: list }, shown.length
+      ? shown.map((task) => row(task, ui, actions, parts))
+      : h("li", { class: "bl-none" }, filtering && all.length ? "該当するタスクはありません" : "タスクはありません")) : null,
+    open ? adder(id, ui, actions) : null);
+}
+
+export function backlog(plan, ui, actions, parts) {
+  const found = narrowedTasks(plan, ui.narrowing);
+  if (!found) return missing();
+  const filtering = Narrowing.active(ui.narrowing) || ui.outline.unfinishedOnly;
+  const matched = new Set(found.tasks.filter((task) => visible(task, ui.outline)).map((task) => task.id));
+  const sections = sectionsOf(plan).map((sprint) => {
+    const all = found.listed.filter((task) => task.sprint === (sprint?.id || ""));
+    return section(sprint, plan, all, all.filter((task) => matched.has(task.id)), filtering, ui, actions, parts);
+  });
+  return h("div", { class: "backlog" },
+    h("div", { class: "bl-tools" },
+      h("button", { type: "button", class: "button", "data-key": "unfinished-only", "aria-pressed": String(ui.outline.unfinishedOnly), onclick: actions.toggleUnfinished }, "未完了のみ")),
+    h("div", { class: "bl-scroll", role: "region", "aria-label": "バックログ", tabindex: "0", "data-key": "backlog-scroll" }, sections));
+}
+
+export function backlogPosition(container) {
+  const scroller = container.querySelector(".bl-scroll");
+  return scroller ? Object.freeze({ top: scroller.scrollTop }) : null;
+}
+
+export function restoreBacklog(container, position) {
+  const scroller = container.querySelector(".bl-scroll");
+  if (scroller && position) scroller.scrollTop = position.top;
+}
+"##
