@@ -152,7 +152,7 @@ class Element {
   }
   querySelector(selector) { return this.querySelectorAll(selector)[0] || null; }
   getBoundingClientRect() { return { top: 0, bottom: 0, left: 0, right: 0, width: 0, height: 0 }; }
-  focus() { focused = this; }
+  focus() { if (!this.disabled) focused = this; }
   scrollIntoView() { revealed = this; }
   scrollBy() {}
   setSelectionRange() {}
@@ -429,10 +429,14 @@ const FIGURE_ITEMS = [
   { key: "borrow/mood", detail: "extension-journey/borrow", tabbable: false },
   { key: "check-holds", detail: "extension-blueprint/check-holds", tabbable: true },
 ];
-const outlined = (kind, label, id = null, count = null) => ({ id: id ? `${kind}:${id}` : kind, label, open: { kind, id }, count, countLabel: null });
+const outlined = (kind, label, id = null, count = null) => ({ id: id ? `${kind}:${id}` : kind, label, open: { kind, id }, count, countLabel: null, items: [] });
+const headed = (id, label, items) => ({ id: "heading:" + id, label, open: null, count: null, countLabel: null, items });
 const OUTLINE = { sections: [
   { id: "theme", label: "プロジェクトのテーマ", items: [outlined("theme", "背景", "background"), outlined("theme", "目的", "purpose")] },
-  { id: "business", label: "業務", items: [outlined("businesses", "業務とBUC"), outlined("business-flow", "貸出を延長する", "extension-flow")] },
+  { id: "business", label: "業務", items: [
+    { ...outlined("businesses", "業務一覧"), items: [headed("business:lending-service", "貸出と返却", [outlined("business-flow", "貸出を延長する", "extension-flow")])] },
+    headed("figures:blueprint", "サービスブループリント", [outlined("figure", "いまの延長の流れ", "extension-blueprint")]),
+  ] },
   { id: "system", label: "システム", items: [outlined("usecases-screens", "ユースケースと画面"), outlined("external-systems", "外部システム")] },
   { id: "data", label: "データ", items: [outlined("conditions", "条件と区分")] },
   { id: "constraints", label: "制約", items: [outlined("constraints", "制約一覧", null, 2)] },
@@ -486,7 +490,10 @@ globalThis.fetch = async (url, options) => {
   if (route === "/api/view" && server.drawing) await server.drawing;
   if (route === "/api/plan") return respond(200, server.plan || { version: 1, today: "2027-01-20", notices: [], work: [], sprints: [], themes: [], epics: [], tasks: [], milestones: [], scopes: [] });
   if (route === "/api/agent") return respond(200, { partner: server.partner, label: "", destination: "", notice: "", hint: "" });
-  if (route === "/api/charter") return respond(200, structuredClone(server.charter));
+  if (route === "/api/charter") {
+    if (server.charterGate) await server.charterGate;
+    return respond(200, structuredClone(server.charter));
+  }
   if (route === "/api/info/outline") return respond(200, OUTLINE);
   if (route === "/api/info/requirements") return respond(200, structuredClone(REQUIREMENTS));
   if (route === "/api/info/requirement-figure") return respond(200, structuredClone(FIGURE));
@@ -499,6 +506,7 @@ globalThis.fetch = async (url, options) => {
     const found = server.details[new URLSearchParams(path.split("?")[1]).get("id")];
     const answer = server.answers[route]?.shift();
     if (answer?.wait) await answer.wait;
+    if (answer?.status) return respond(answer.status, answer.data);
     return found ? respond(200, found) : respond(404, { code: "not-found", error: "該当する内容がありません" });
   }
   if (route === "/api/decisions") {
@@ -852,7 +860,7 @@ const attendedPlan = () => {
   const attentions = {
     "count-refusals": ["決定事項「延長の範囲」は要見直しです"],
     "simulate-extension": ["期限の1月10日を超過しています", "先行タスク「延長の受付の画面を用意する」が完了していません"],
-    "build-migration": ["開始日か期限がエピック「図書館システムを入れ替える」の予定期間を外れています"],
+    "build-migration": ["開始日または期限がエピック「図書館システムを入れ替える」の予定期間外です"],
     "summarize-first-quarter": ["期限の1月10日を超過しています"],
   };
   return {
@@ -871,7 +879,7 @@ const concernedPlan = () => {
     notices: [
       taskNotice("simulate-extension", "期限の1月10日を超過しています"),
       taskNotice("simulate-extension", "先行タスク「延長の受付の画面を用意する」が完了していません"),
-      noticeOf("epic", "online-extension", EPIC_NAMES["online-extension"], "予定期間の外の日付のタスクがあります"),
+      noticeOf("epic", "online-extension", EPIC_NAMES["online-extension"], "予定期間外の日付のタスクがあります"),
       taskNotice("summarize-first-quarter", "期限の1月10日を超過しています"),
       noticeOf("constraint", "personal-data", "個人情報の扱い", "対応する要素がありません"),
     ],
@@ -1105,6 +1113,11 @@ const trialDrawer = async (name) => {
   return { drawer, open, redraw, opener, head: () => drawer.element.querySelector(".plan-detail-head") };
 };
 
+const releaseAll = async (reversed) => {
+  const held = server.held.splice(0);
+  for (const open of reversed ? held.reverse() : held) open();
+  await flush();
+};
 const window_popstate = () => windowListeners.fire("popstate", { state: history.state });
 const scenarios = {
   async routeScroll() {
@@ -1136,6 +1149,14 @@ const scenarios = {
     await press("question-detail-close");
     await goBack();
     check("back after closing a shared panel opens it again", shownDetail() && panelTitle() === "次の予約者を待たせる日数に上限を設けるか");
+    await press("question-detail-close");
+    const late = gate();
+    answer("/api/question/detail", { wait: late.wait });
+    await goBack();
+    byKey("phase-filter").focus();
+    late.open();
+    await flush();
+    check("a panel restored late leaves the focus on another field", shownDetail() && focusedOn("phase-filter"));
   },
   async routeSort() {
     await openBacklog();
@@ -1206,6 +1227,427 @@ const scenarios = {
     await goForward();
     check("and after closing and opening again", shownDetail() && width() === "468px" && localStorage.getItem("maat.detailWidth") === "468");
   },
+  async routeScrollPanel() {
+    await openRoadmap();
+    await press("expand:online-extension");
+    pane().scrollLeft = 120;
+    pane().scrollTop = 40;
+    $("main").scrollTop = 15;
+    await press("task:simulate-extension");
+    await goBack();
+    check("the position is kept before the panel opens", history.state.scroll?.pane?.left === 120 && history.state.scroll.page === 15);
+    check("back closes the panel without moving the screen under it", !shownDetail() && pane().scrollLeft === 120 && pane().scrollTop === 40 && $("main").scrollTop === 15);
+    pane().scrollLeft = 150;
+    $("main").scrollTop = 20;
+    await goForward();
+    check("forward opens the panel without moving the screen", shownDetail() && pane().scrollLeft === 150 && $("main").scrollTop === 20);
+    await press("detail-epic:online-extension");
+    pane().scrollLeft = 170;
+    await goBack();
+    check("moving between panels leaves the screen", detailName() === "延長の3案を過去の予約記録で試算する" && pane().scrollLeft === 170 && $("main").scrollTop === 20);
+  },
+  async routeScrollList() {
+    server.decisions = libraryDecisions();
+    server.details = { "reservation-limit": detailedQuestion("reservation-limit", "予約できる冊数の上限を何冊にするか") };
+    await goTo("plan", "questions");
+    $("main").scrollTop = 30;
+    await press("question:reservation-limit");
+    const reply = gate();
+    server.answers["/api/decisions"] = [{ status: 200, wait: reply.wait }];
+    await goBack();
+    check("the list under the panel is not loaded again from empty", Boolean(byKey("question:reservation-limit")));
+    reply.open();
+    await flush();
+    check("back closes the panel of the list without moving it", !shownDetail() && $("main").scrollTop === 30);
+    await goForward();
+    check("forward opens it without moving the list", shownDetail() && $("main").scrollTop === 30);
+  },
+  async routeScrollForward() {
+    await openRoadmap();
+    await goTo("plan", "backlog");
+    const list = () => $("stage").querySelector(".bl-scroll");
+    list().scrollTop = 70;
+    $("main").scrollTop = 25;
+    await goBack();
+    $("main").scrollTop = 5;
+    await goForward();
+    check("forward restores the screen left by back", list().scrollTop === 70 && $("main").scrollTop === 25);
+    await goBack();
+    check("each entry keeps its own position", title() === "ロードマップ" && $("main").scrollTop === 5);
+    await goTo("info", "changes");
+    $("main").scrollTop = 55;
+    await goBack();
+    $("main").scrollTop = 0;
+    await goForward();
+    check("a screen without a pane of its own is restored too", title() === "変更履歴" && $("main").scrollTop === 55);
+  },
+  async routeScrollLeftEarly() {
+    server.decisions = libraryDecisions();
+    await goTo("plan", "decided");
+    $("main").scrollTop = 40;
+    await goTo("plan", "roadmap");
+    const reply = gate();
+    server.answers["/api/decisions"] = [{ status: 200, wait: reply.wait }];
+    await goBack();
+    await goForward();
+    reply.open();
+    await flush();
+    await goBack();
+    check("a screen left before it was drawn keeps its earlier position", $("title").textContent === "決定事項" && $("main").scrollTop === 40);
+  },
+  async routeScrollSteered() {
+    server.decisions = libraryDecisions();
+    await goTo("plan", "decided");
+    $("main").scrollTop = 40;
+    await goTo("plan", "roadmap");
+    const reply = gate();
+    server.answers["/api/decisions"] = [{ status: 200, wait: reply.wait }];
+    await goBack();
+    $("main").scrollTop = 12;
+    reply.open();
+    await flush();
+    check("a scroll made while waiting is not overridden", $("title").textContent === "決定事項" && $("main").scrollTop === 12);
+  },
+  async routeScrollQuestion() {
+    $("main").scrollTop = 100;
+    await goTo("plan", "roadmap");
+    const drawing = gate();
+    server.drawing = drawing.wait;
+    await goBack();
+    check("the position of a question waits for its figure", $("title").textContent === "予約が入っている本の延長を認めるか" && $("main").scrollTop === 0);
+    server.drawing = null;
+    drawing.open();
+    await flush();
+    check("and is restored once the figure is drawn", $("main").scrollTop === 100);
+  },
+  async routeScrollCharter() {
+    check("the position of the theme waits for its text", $("stage").textContent === "読み込み中です" && $("main").scrollTop === 0);
+    charterReply.open();
+    await flush();
+    check("and is restored without moving to the chosen field", $("main").scrollTop === 120 && !focusedOn("charter-title:purpose"));
+  },
+  async routeScrollMilestone() {
+    const scroller = () => $("stage").querySelector(".rm-scroll");
+    await press("section:plan");
+    await press("side:milestone:online-release");
+    scroller().scrollLeft = 200;
+    await goTo("plan", "backlog");
+    await goBack();
+    check("the saved position comes before the marked milestone", address() === "?view=roadmap&milestone=online-release" && scroller().scrollLeft === 200);
+  },
+  async routeSharedMilestone() {
+    const scroller = () => $("stage").querySelector(".rm-scroll");
+    const line = () => $("stage").querySelector('[data-milestone="online-release"]');
+    check("a shared address still moves to its milestone", line().classList.contains("on") && scroller().scrollLeft === Number(line().getAttribute("data-x")) - scroller().clientWidth / 2);
+  },
+  async routeForgottenChat() {
+    check("a forgotten chat of the tab keeps the screen and the panel of the address", $("title").textContent === "ロードマップ" && shownDetail() && detailName() === "延長の3案を過去の予約記録で試算する" && address() === "?view=roadmap&detail=task:simulate-extension" && alerted() === "指定された会話が見つかりません");
+  },
+  async routeSideHierarchy() {
+    await press("section:info");
+    const figures = browser.pushes;
+    await press("side:business-flow:extension-flow");
+    const flow = "?view=figure&query=view=business-flow&id=extension-flow";
+    check("a business flow under its business has an address", address() === flow && browser.pushes === figures + 1);
+    await press("fold:heading:business:lending-service");
+    await press("fold:heading:business:lending-service");
+    check("folding a heading changes no address", address() === flow && browser.pushes === figures + 1);
+    await press("side:figure:extension-blueprint");
+    check("a figure under a small heading has an address", address() === "?view=figure&query=view=figure&id=extension-blueprint");
+    await goBack();
+    check("back returns to the business flow", address() === flow && byKey("side:business-flow:extension-flow").getAttribute("aria-current") === "page" && server.views.at(-1).includes("view=business-flow&id=extension-flow"));
+    await press("side:businesses");
+    check("the list above the flows has an address", address() === "?view=info-list&list=businesses");
+    await goBack();
+    await goBack();
+    check("back returns to the list of figures", address() === "?view=models");
+    await goForward();
+    check("forward opens the business flow again", address() === flow);
+  },
+  async routeSharedFlow() {
+    check("a shared address opens the business flow", server.views.some((url) => url.includes("view=business-flow&id=extension-flow")) && byKey("side:business-flow:extension-flow")?.getAttribute("aria-current") === "page" && address() === "?view=figure&query=view=business-flow&id=extension-flow" && server.posts.length === 0);
+  },
+  async routeReloadScroll() {
+    check("a reload restores the position kept when the page was left", $("title").textContent === "変更履歴" && $("main").scrollTop === 55);
+    $("main").scrollTop = 65;
+    windowListeners.fire("pagehide");
+    const kept = JSON.parse(stored.get("maat.positions") || "[]");
+    check("leaving the page keeps the position of the entry", kept.some(([id, found]) => id === history.state.id && found.scroll.page === 65));
+  },
+  async routeOverlapSameScreen() {
+    server.decisions = libraryDecisions();
+    server.details = { "reservation-limit": detailedQuestion("reservation-limit", "予約できる冊数の上限を何冊にするか") };
+    await goTo("plan", "decided");
+    $("main").scrollTop = 40;
+    await press("question:reservation-limit");
+    await goTo("plan", "roadmap");
+    server.holding = true;
+    await goBack();
+    await goBack();
+    server.holding = false;
+    await releaseAll();
+    check("two moves back onto one screen keep its restore", $("title").textContent === "決定事項" && $("main").scrollTop === 40);
+    await goTo("plan", "roadmap");
+    await goBack();
+    check("and leaving it does not overwrite the position with the top", $("main").scrollTop === 40);
+    await goForward();
+    await goBack();
+    server.holding = true;
+    await goForward();
+    await goBack();
+    server.holding = false;
+    await releaseAll();
+    check("forward and back before the answer keep the restore", $("title").textContent === "決定事項" && $("main").scrollTop === 40 && !shownDetail());
+  },
+  async routeOverlapOrder() {
+    server.decisions = libraryDecisions();
+    await goTo("plan", "decided");
+    $("main").scrollTop = 40;
+    await goTo("plan", "roadmap");
+    await goTo("info", "changes");
+    $("main").scrollTop = 60;
+    server.holding = true;
+    await goBack();
+    await goBack();
+    await goBack();
+    await goForward();
+    await goBack();
+    server.holding = false;
+    await releaseAll(true);
+    check("late answers in the reverse order end on the last address", address() === "?view=questions&list=decided" && $("title").textContent === "決定事項" && $("main").scrollTop === 40);
+    server.holding = true;
+    for (let i = 0; i < 2; i++) await goForward();
+    await goForward();
+    await goBack();
+    await goForward();
+    server.holding = false;
+    await releaseAll(true);
+    check("and the position of the last destination is used", address() === "?view=records" && $("title").textContent === "変更履歴" && $("main").scrollTop === 60);
+  },
+  async routeMissingQuestionPosition() {
+    $("now").offsetTop = 500;
+    await goTo("plan", "roadmap");
+    history.pushState(null, "", "/?view=question&id=ghost");
+    window_popstate();
+    await flush();
+    check("a missing question shows the current question of the conversation", $("screen").hidden && address() === "" && $("main").scrollTop === 500);
+  },
+  async routeMissingChatPosition() {
+    addChat();
+    server.listing = [chatRow("main"), chatRow("b")];
+    await emit("applied");
+    await settled();
+    $("now").offsetTop = 500;
+    await press("chat:b");
+    $("main").scrollTop = 460;
+    await press("chat:main");
+    delete server.chats.b;
+    await goBack();
+    await settled();
+    check("the position of a removed conversation is not used in the first one", address() === "" && $("screen").hidden && $("main").scrollTop === 500);
+  },
+  async routeOverlapInput() {
+    const reached = async (url) => {
+      history.pushState(null, "", url);
+      window_popstate();
+      await flush();
+    };
+    await reached("/?view=questions");
+    await reached("/?view=question&id=fee");
+    await reached("/?view=question&id=renewal");
+    await press("option:y");
+    byKey("reason").value = "待つ人を優先する";
+    byKey("reason").fire("input");
+    server.holding = true;
+    await goBack();
+    await goBack();
+    server.holding = false;
+    await releaseAll();
+    check("the list is shown", $("title").textContent === "論点一覧");
+    history.go(2);
+    await flush();
+    check("the input of a question survives two moves before an answer", $("title").textContent === "予約が入っている本の延長を認めるか" && byKey("reason")?.value === "待つ人を優先する" && byKey("option:y").getAttribute("aria-pressed") === "true");
+    server.holding = true;
+    await goBack();
+    await goForward();
+    server.holding = false;
+    await releaseAll(true);
+    check("and back and forward before an answer", byKey("reason")?.value === "待つ人を優先する");
+    byKey("reason").value = "";
+    byKey("reason").fire("input");
+    await press("option:y");
+    await goBack();
+    await goForward();
+    check("an input cleared by the user is not brought back", (byKey("reason")?.value || "") === "" && byKey("option:y").getAttribute("aria-pressed") === "false");
+    check("nothing is sent", server.posts.length === 0);
+  },
+  async routeAnchorBelow() {
+    $("now").offsetTop = 500;
+    server.asked = unposed(question("", "どちらを優先しますか"));
+    await emit("applied");
+    $("main").scrollTop = 540;
+    await goTo("plan", "roadmap");
+    await goBack();
+    check("a position below the top of the current question is restored", $("screen").hidden && $("main").scrollTop === 540);
+    await goTo("plan", "roadmap");
+    server.asked = { ...unposed(question("", "次はどうしますか")), key: "r2" };
+    await emit("applied");
+    await goBack();
+    check("it is not applied to another question", shown().includes("次はどうしますか") && $("main").scrollTop === 500);
+  },
+  async routeOverlapPanel() {
+    await press("section:info");
+    await press("side:changes");
+    $("main").scrollTop = 80;
+    await goTo("plan", "roadmap");
+    server.holding = true;
+    await goBack();
+    await press("change:2:0");
+    server.holding = false;
+    await releaseAll();
+    check("a panel opened before the answer keeps the restore of the screen under it", shownDetail() && $("main").scrollTop === 80);
+    await press("info-close");
+    check("and closing it does not move the screen", !shownDetail() && $("main").scrollTop === 80);
+  },
+  async routeCharterField() {
+    check("a shared address shows its field of the theme", $("main").scrollTop === 300 && focusedOn("charter-title:purpose"));
+    await goTo("plan", "roadmap");
+    history.pushState(null, "", "/?view=charter&field=in_scope");
+    window_popstate();
+    await flush();
+    check("and so does a move without a saved position", $("main").scrollTop === 300 && focusedOn("charter-title:in_scope"));
+  },
+  async routeRandom() {
+    const quick = async () => { for (let i = 0; i < 3; i++) await new Promise((done) => setTimeout(done, 0)); };
+    let seed = 20270102;
+    const random = (n) => {
+      seed = (seed * 48271) % 2147483647;
+      return seed % n;
+    };
+    const pages = ["/?view=roadmap", "/?view=questions&list=decided", "/?view=question&id=renewal", "/?view=records", "/?view=question&id=fee", "/?view=backlog"];
+    const titles = { roadmap: "ロードマップ", backlog: "バックログ", records: "変更履歴", models: "図表一覧", questions: "論点一覧", decided: "決定事項", renewal: "予約が入っている本の延長を認めるか", fee: "延滞の扱い" };
+    const saved = new Map();
+    const typed = { value: "" };
+    const log = [];
+    const counted = { moved: 0, restored: 0, kept: 0, late: 0, inputs: 0 };
+    const pressing = async (key) => {
+      const button = byKey(key);
+      if (!button || button.disabled) return false;
+      button.fire("click");
+      await quick();
+      return true;
+    };
+    const reach = async (page) => {
+      history.pushState(null, "", page);
+      window_popstate();
+      await quick();
+    };
+    const release = async () => {
+      server.holding = false;
+      if (server.held.length) counted.late++;
+      const held = server.held.splice(0);
+      if (random(2)) held.reverse();
+      for (const open of held) open();
+      await quick();
+      await quick();
+    };
+    const screen = () => {
+      const url = new URLSearchParams(location.search);
+      url.delete("detail");
+      return url.toString();
+    };
+    const scroll = () => { $("main").scrollTop = 1 + random(900); };
+    const moves = {
+      back: () => history.back(),
+      forward: () => history.forward(),
+      jumpBack: () => history.go(-2),
+      jumpForward: () => history.go(2),
+    };
+    const operations = {
+      hold: async () => { server.holding = true; },
+      release,
+      open: async () => { if (!await pressing("question:reservation-limit")) await pressing("epic:online-extension"); },
+      close: async () => { if (!await pressing("question-detail-close")) await pressing("detail-close"); },
+      leave: async () => {
+        await pressing("section:info");
+        await pressing("side:changes");
+        scroll();
+      },
+      reach: async () => { await reach(pages[random(pages.length)]); },
+      scroll: async () => {},
+      type: async () => {
+        const url = new URLSearchParams(location.search);
+        if (server.holding || url.get("id") !== "renewal" || url.get("tab") || !byKey("option:y")) return;
+        if (byKey("option:y").getAttribute("aria-pressed") !== "true") await pressing("option:y");
+        typed.value = "理由" + random(1000);
+        byKey("reason").value = typed.value;
+        byKey("reason").fire("input");
+        await quick();
+      },
+    };
+    const names = [
+      "back", "back", "back", "forward", "forward", "forward", "jumpBack", "jumpForward",
+      "hold", "hold", "release", "open", "close", "leave", "reach", "scroll", "type", "type",
+    ];
+    const overwritten = () => browser.entries.find(({ state }) => {
+      if (!state?.id) return false;
+      const page = state.scroll?.page;
+      if (page > 0) saved.set(state.id, page);
+      return page === 0 && saved.has(state.id);
+    });
+    const mismatch = () => {
+      const url = new URLSearchParams(location.search);
+      const view = url.get("view");
+      if (view === null) return $("screen").hidden ? "" : "a screen is shown for the conversation";
+      const expected = view === "question" ? titles[url.get("id")] : view === "questions" && url.get("list") ? titles[url.get("list")] : titles[view];
+      if (!expected) return "";
+      if ($("screen").hidden || $("title").textContent !== expected) return `the title is ${$("title").textContent} for ${address()}`;
+      if ((view === "roadmap" || view === "questions") && Boolean(url.get("detail")) !== shownDetail()) return `the panel does not follow ${address()}`;
+      return "";
+    };
+    for (let round = 0; round < 200 && !failures; round++) {
+      while (browser.entries.length < 6) await reach(pages[random(pages.length)]);
+      const steps = 2 + random(5);
+      for (let step = 0; step < steps && !failures; step++) {
+        const name = names[random(names.length)];
+        log.push(name);
+        if (moves[name]) {
+          const settledBefore = !server.holding;
+          const before = { screen: screen(), top: $("main").scrollTop, entry: history.state?.id };
+          moves[name]();
+          await quick();
+          if (settledBefore && history.state?.id !== before.entry && screen().includes("view=")) {
+            const page = history.state?.scroll?.page;
+            if (screen() === before.screen) {
+              counted.kept++;
+              if ($("main").scrollTop !== before.top) check(`a move on one screen scrolls it from ${before.top} to ${$("main").scrollTop} at ${address()}`, false);
+            } else if (page !== undefined) {
+              counted.restored++;
+              if ($("main").scrollTop !== page) check(`the position ${page} is shown as ${$("main").scrollTop} at ${address()}`, false);
+            }
+          }
+          counted.moved++;
+        } else {
+          await operations[name]();
+        }
+        const entry = overwritten();
+        if (entry) check("a saved position is overwritten with the top at " + entry.url, false);
+        if (!server.holding) scroll();
+      }
+      log.push("release");
+      await release();
+      const found = mismatch();
+      if (found) check(found, false);
+      const url = new URLSearchParams(location.search);
+      if (typed.value && url.get("view") === "question" && url.get("id") === "renewal" && !url.get("tab")) {
+        counted.inputs++;
+        if (byKey("reason")?.value !== typed.value) check(`the input is lost: ${byKey("reason")?.value} instead of ${typed.value}`, false);
+      }
+      if (failures) console.log(`round ${round}: ${log.slice(-30).join()}`);
+      scroll();
+    }
+    if (!failures) check(`the walk reaches every case: ${JSON.stringify(counted)}`, counted.moved > 300 && counted.restored > 100 && counted.kept > 20 && counted.late > 20 && counted.inputs > 5);
+  },
   async routeKinds() {
     const heading = () => ($("screen").hidden ? "" : $("title").textContent);
     const visited = async (url) => {
@@ -1227,7 +1669,7 @@ const scenarios = {
       ["view=question&id=renewal", "予約が入っている本の延長を認めるか"],
       ["view=questions&phase=design", "論点一覧"],
       ["view=charter&field=purpose", "プロジェクトのテーマ"],
-      ["view=info-list&list=businesses", "業務とBUC"],
+      ["view=info-list&list=businesses", "業務一覧"],
       ["view=constraints", "制約一覧"],
       ["view=models", "図表一覧"],
       ["view=records", "変更履歴"],
@@ -1476,6 +1918,29 @@ const scenarios = {
     check("closing returns to the list", browser.at === list && !shownDetail() && address() === "?view=info-list&list=businesses");
     await goForward();
     check("forward reopens the detail", shownDetail() && recordName() === "延長を申し出る");
+    await goBack();
+    const late = gate();
+    answer("/api/info/detail", { wait: late.wait });
+    await goForward();
+    byKey("side:businesses").focus();
+    late.open();
+    await flush();
+    check("a detail restored late leaves the focus on another control", shownDetail() && focusedOn("side:businesses"));
+  },
+  async routeLateRecord() {
+    await openRoadmap();
+    await press("notice-list");
+    await press("concern:constraint:personal-data");
+    await goBack();
+    await goBack();
+    await goForward();
+    const late = gate();
+    answer("/api/info/detail", { wait: late.wait });
+    await goForward();
+    byKey("timeline").focus();
+    late.open();
+    await flush();
+    check("a record restored late leaves the focus on the scrolled rows", recordName() === "個人情報の扱い" && focusedOn("timeline"));
   },
   async routeRequirements() {
     fillFigure();
@@ -1538,7 +2003,7 @@ const scenarios = {
     answer("/api/task/add", { status: 200, data: { version: 2, id: "task-new" } });
     revise(2, (plan) => plan.tasks.push(planned("task-new", "延長の受付の手順書を作る", null, { sprint: "s2", rank: 9 })));
     await enterName();
-    check("a task the narrowing hides is said to be added", !byKey("backlog-task:task-new") && byKey("section:s2").querySelector('[role="status"]')?.textContent === "追加しました。絞り込みの条件に合わないため、表示していません。");
+    check("a task the narrowing hides is said to be added", !byKey("backlog-task:task-new") && byKey("section:s2").querySelector('[role="status"]')?.textContent === "追加しました。絞り込みの条件に該当しないため、表示していません。");
   },
   async backlogAddWhileSaving() {
     await openBacklog();
@@ -1585,7 +2050,7 @@ const scenarios = {
   async backlogStatus() {
     await openBacklog();
     await press("row-status:simulate-extension");
-    check("the choices are the moves of the task", menuChoices() === "未着手に戻す,完了にする,中止する");
+    check("the choices are the moves of the task", menuChoices() === "未着手に変更,完了に変更,中止する");
     await onDocument("keydown", { key: "Escape" });
     check("Escape closes the choices and keeps the focus", !menuChoices() && document.activeElement === byKey("row-status:simulate-extension"));
     await press("row-status:simulate-extension");
@@ -1601,6 +2066,39 @@ const scenarios = {
     check("the priority is saved with the value that was seen", bodies("/api/task/edit") === JSON.stringify([{ version: 1, id: "simulate-extension", priority: { seen: "high", next: "low" } }]));
     await pickPriority("extension-screen", "");
     check("choosing the saved value sends nothing", posted("/api/task/edit").length === 1);
+  },
+  async backlogSaving() {
+    await openBacklog();
+    const own = "row-status:simulate-extension";
+    const move = "row-move:simulate-extension:done";
+    const saving = async (answered) => {
+      const held = gate();
+      answer("/api/task/status", { ...answered, wait: held.wait });
+      await press(own);
+      byKey(move).focus();
+      await press(move);
+      return async () => {
+        held.open();
+        await flush();
+      };
+    };
+    let release = await saving(accepted(2));
+    check("the button of the row is disabled while its status is saved", byKey(own).disabled);
+    check("the buttons of the other rows stay enabled", !byKey("row-status:extension-screen").disabled && !byKey("row-priority:simulate-extension").disabled);
+    await release();
+    check("the button stays disabled until the plan is read again", byKey(own).disabled);
+    revise(2, () => {});
+    await emit("applied");
+    check("the focus returns to the button after the plan is read", !byKey(own).disabled && focusedOn(own));
+    release = await saving(refusedWith(422, "refused", "完了にできません"));
+    await release();
+    check("a failure enables the button again with the focus", !byKey(own).disabled && focusedOn(own));
+    release = await saving(accepted(3));
+    byKey("backlog-scroll").focus();
+    await release();
+    revise(3, () => {});
+    await emit("applied");
+    check("the focus stays on the scrolled rows", !byKey(own).disabled && focusedOn("backlog-scroll"));
   },
   async backlogCancel() {
     await openBacklog();
@@ -2039,7 +2537,7 @@ const scenarios = {
   async roadmapAttentions() {
     await openRoadmap();
     check("a closed epic gathers the attentions of its tasks in one mark", marks("epic:online-extension").length === 1 && marked("epic:online-extension") === "延長を断った件数を窓口の記録から数える: 決定事項「延長の範囲」は要見直しです\n延長の3案を過去の予約記録で試算する: 期限の1月10日を超過しています\n延長の3案を過去の予約記録で試算する: 先行タスク「延長の受付の画面を用意する」が完了していません");
-    check("the dates outside the period share the mark", marks("epic:new-system").length === 1 && marked("epic:new-system") === "予定期間の外の日付のタスクがあります\nデータの移行プログラムを作る: 開始日か期限がエピック「図書館システムを入れ替える」の予定期間を外れています");
+    check("the dates outside the period share the mark", marks("epic:new-system").length === 1 && marked("epic:new-system") === "予定期間外の日付のタスクがあります\nデータの移行プログラムを作る: 開始日または期限がエピック「図書館システムを入れ替える」の予定期間外です");
     check("an epic with its own attention is marked", marked("epic:branch-pickup") === "決定事項を実行するタスクがありません");
     check("an epic without attentions is not marked", !marks("epic:self-loan").length);
     check("a task outside epics is marked", marked("task:summarize-first-quarter") === "期限の1月10日を超過しています");
@@ -2050,7 +2548,7 @@ const scenarios = {
     check("a hidden task is not gathered", !marked("epic:online-extension").includes("要見直し") && marked("epic:online-extension").includes("超過"));
     await press("unfinished-only");
     await press("expand-all");
-    check("an opened epic leaves the attentions to the rows of its tasks", !marks("epic:online-extension").length && marked("epic:new-system") === "予定期間の外の日付のタスクがあります");
+    check("an opened epic leaves the attentions to the rows of its tasks", !marks("epic:online-extension").length && marked("epic:new-system") === "予定期間外の日付のタスクがあります");
     check("the row of a task is marked", marked("task:simulate-extension") === "期限の1月10日を超過しています\n先行タスク「延長の受付の画面を用意する」が完了していません" && marked("task:count-refusals") === "決定事項「延長の範囲」は要見直しです" && !marks("task:extension-screen").length);
   },
   async roadmapAttentionHint() {
@@ -2464,7 +2962,7 @@ const scenarios = {
     await press("detail-close");
     check("closing returns to the mark", !shownDetail() && focusedOn(mark));
     await press("warn:epic:new-system");
-    check("the dates outside the period are listed with the tasks", panelKeys() === "concern:epic:new-system,concern:task:build-migration" && panelRows()[0].textContent.includes("予定期間の外の日付のタスクがあります"));
+    check("the dates outside the period are listed with the tasks", panelKeys() === "concern:epic:new-system,concern:task:build-migration" && panelRows()[0].textContent.includes("予定期間外の日付のタスクがあります"));
     await press("expand-all");
     check("an opened epic keeps its own content only", panelKeys() === "concern:epic:new-system");
     await press("warn:task:simulate-extension");
@@ -2629,6 +3127,79 @@ const scenarios = {
     await goTo("plan", "roadmap");
     check("an answer after leaving the screen does not change the panel", detailName() === "延長の3案を過去の予約記録で試算する");
   },
+  async roadmapPanelFocus() {
+    const renewal = "予約が入っている本の延長を認めるか";
+    const pinned = detailedQuestion("renewal", renewal, { pin: { reason: "窓口の相談が多い" } });
+    server.details = { renewal: detailedQuestion("renewal", renewal) };
+    await openRoadmap();
+    await press("notice-list");
+    await press("concern:task:simulate-extension");
+    for (const name of ["assignee", "priority", "description"]) {
+      const field = fieldKey("task", name, "simulate-extension");
+      const late = gate();
+      answer("/api/question/detail", { wait: late.wait });
+      byKey("basis:renewal").focus();
+      await press("basis:renewal");
+      byKey(field).focus();
+      late.open();
+      await flush();
+      check(name + ": an answer is discarded after the focus moved to a field of the panel", detailName() === "延長の3案を過去の予約記録で試算する" && focusedOn(field));
+    }
+    await press("basis:renewal");
+    const saving = async (button, route, detail) => {
+      const held = gate();
+      answer(route, { status: 200, data: {}, wait: held.wait });
+      server.details = { renewal: detail };
+      await press(button);
+      return async () => {
+        held.open();
+        await flush();
+      };
+    };
+    const typeReason = async () => {
+      await press("question-pin");
+      byKey("question-pin-reason").value = "窓口の相談が多い";
+      byKey("question-pin-reason").fire("input");
+    };
+    await typeReason();
+    let release = await saving("question-pin-submit", "/api/question/pin", pinned);
+    $("main").focus();
+    await release();
+    check("saving returns the focus to the button when the main area has it", focusedOn("question-pin"));
+    release = await saving("question-pin", "/api/question/unpin", detailedQuestion("renewal", renewal));
+    byKey("notice-list").focus();
+    await release();
+    check("saving returns the focus to the button when the opener of the panel has it", focusedOn("question-pin"));
+    for (const [name, key] of [["the scrolled rows", "timeline"], ["the grip of the width", "detail-resize"]]) {
+      await typeReason();
+      release = await saving("question-pin-submit", "/api/question/pin", pinned);
+      byKey(key).focus();
+      await release();
+      check("saving does not take the focus from " + name, byKey("question-pin").textContent === "固定を解除" && focusedOn(key));
+      release = await saving("question-pin", "/api/question/unpin", detailedQuestion("renewal", renewal));
+      await release();
+    }
+    const notice = () => detail().querySelector('[role="alert"]');
+    const unread = () => answer("/api/question/detail", refusedWith(503, "store-busy", "読み取れません"));
+    await typeReason();
+    server.details = { renewal: pinned };
+    unread();
+    await press("question-pin-submit");
+    check("a failure of reading after saving is said with its reason", notice()?.textContent === "保存しました。最新の内容を取得できませんでした。読み取れません");
+    check("the previous content stays with the notice", panelTitle() === renewal && byKey("question-pin").textContent === "上位に固定");
+    check("the notice is at the head of the panel", detail().querySelector(".plan-detail-head").nextElementSibling === notice());
+    unread();
+    revise(2, () => {});
+    await emit("applied");
+    check("the notice stays while the reading fails", Boolean(notice()));
+    revise(3, () => {});
+    await emit("applied");
+    check("the next loading of the plan removes the notice", !notice() && byKey("question-pin").textContent === "固定を解除");
+    unread();
+    revise(4, () => {});
+    await emit("applied");
+    check("a failure of reading without a save says nothing", !notice() && byKey("question-pin").textContent === "固定を解除");
+  },
   async roadmapRecordRefresh() {
     await openRoadmap();
     await press("notice-list");
@@ -2663,11 +3234,27 @@ const scenarios = {
     await emit("applied");
     check("a removed item gives way to the previous content", recordName() === "個人情報の扱い" && focusedOn(member));
     await press(member);
+    answer("/api/info/detail", missing());
+    body.focus();
+    revise(5, () => {});
+    await emit("applied");
+    check("going back from a removed item focuses its row when the body has the focus", recordName() === "個人情報の扱い" && focusedOn(member));
+    await press(member);
     revise(4, () => {});
     await emit("applied");
     answer("/api/info/detail", missing());
     await press("detail-back");
     check("a removed item is skipped on the way back", panelRows().length === 4 && focusedOn(row) && !byKey("detail-back"));
+    for (const key of ["timeline", "detail-resize"]) {
+      const slow = gate();
+      answer("/api/info/detail", { status: 200, wait: slow.wait });
+      await press(row);
+      byKey(key).focus();
+      slow.open();
+      await flush();
+      check("a late answer leaves the focus on " + key, recordName() === "個人情報の扱い" && focusedOn(key));
+      await press("detail-back");
+    }
     let late = gate();
     answer("/api/info/detail", { status: 200, wait: late.wait });
     await press(row);
@@ -4359,18 +4946,48 @@ const scenarios = {
     const headings = $("side-groups").querySelectorAll("h2").map((node) => node.textContent).join();
     const items = $("side-groups").querySelectorAll(".side-label").map((node) => node.textContent).join();
     check("the side shows the sections of the API", headings === "プロジェクトのテーマ,業務,システム,データ,制約");
-    check("the side shows the items of the API", items === "背景,目的,業務とBUC,貸出を延長する,ユースケースと画面,外部システム,条件と区分,制約一覧,図表一覧,不整合,変更履歴");
+    check("the side shows the items of the API", items === "背景,目的,業務一覧,貸出を延長する,いまの延長の流れ,ユースケースと画面,外部システム,条件と区分,制約一覧,図表一覧,不整合,変更履歴");
+    const subheadings = $("side-groups").querySelectorAll("h3").map((node) => node.textContent).join();
+    check("the detail pages are under the names of the businesses and the kinds of the figures", subheadings === "貸出と返却,サービスブループリント");
+    check("the businesses are nested under their list", byKey("fold:heading:business:lending-service").closest("ul").parentElement.firstElementChild.getAttribute("data-key") === "side:businesses");
+    check("a detail page is nested under its heading", byKey("side:business-flow:extension-flow").closest("ul").getAttribute("id") === "heading:business:lending-service-list");
+    check("a long name can be read from its title", byKey("side:business-flow:extension-flow").getAttribute("title") === "貸出を延長する");
     await press("side:business-flow:extension-flow");
     const drawn = server.views.some((view) => view.startsWith("/api/view?view=business-flow&id=extension-flow"));
     check("a business flow opens its figure in the center", drawn && $("stage").querySelector(".canvas") !== null && byKey("side:business-flow:extension-flow").getAttribute("aria-current") === "page");
     await press("side:usecases-screens");
     check("the usecases and screens open their figure", server.views.some((view) => view.startsWith("/api/view?view=usecase-screens")) && byKey("side:usecases-screens").getAttribute("aria-current") === "page");
   },
+  async sideFolding() {
+    const business = () => byKey("fold:heading:business:lending-service");
+    const section = () => byKey("fold:business");
+    const page = () => byKey("side:business-flow:extension-flow");
+    const marked = (heading) => heading().getAttribute("aria-current") === "true";
+    const shut = (heading) => heading().getAttribute("aria-expanded") === "false";
+    await press("section:info");
+    await press("side:business-flow:extension-flow");
+    check("the headings start open without a mark", !shut(business) && !shut(section) && !marked(business) && !marked(section));
+    await press("fold:heading:business:lending-service");
+    check("a folded subheading hides its pages", shut(business) && page().closest("ul").getAttribute("hidden") !== null);
+    check("the folded subheading tells that it holds the current page", marked(business) && !marked(section));
+    await press("fold:business");
+    check("the folded section tells that it holds the current page", shut(section) && marked(section));
+    await press("fold:business");
+    check("the subheading stays folded in the reopened section", !marked(section) && shut(business) && marked(business));
+    await press("side:usecases-screens");
+    check("the mark leaves with the current page", shut(business) && !marked(business));
+    await press("fold:heading:business:lending-service");
+    check("the subheading opens again", !shut(business) && page().closest("ul").getAttribute("hidden") === null);
+    await press("section:plan");
+    await press("side:questions");
+    await press("fold:decisions");
+    check("the headings of the plan keep no mark", byKey("fold:decisions").getAttribute("aria-current") === null && byKey("side:questions").getAttribute("title") === null);
+  },
   async sideBusinesses() {
     await press("section:info");
     await press("side:businesses");
     const names = (selector) => $("stage").querySelectorAll(selector).map((node) => node.firstElementChild.textContent).join();
-    check("the list of businesses has its title", $("title").textContent === "業務とBUC");
+    check("the list of businesses has its title", $("title").textContent === "業務一覧");
     check("the BUCs and activities are nested under the business", names(".tree-business") === "貸出と返却" && names(".tree-business > .tree > .tree-buc") === "貸出を延長する" && names(".tree-buc > .tree > .tree-step") === "延長を申し出る");
   },
   async infoDetail() {
@@ -4410,12 +5027,12 @@ const scenarios = {
     check("the conversation of the question opens", server.loads.at(-1).includes("conversation=b") && byKey("section:talk").getAttribute("aria-pressed") === "true");
     check("the keyboard moves to the conversation that opens", document.activeElement === $("main"));
     await press("section:info");
-    check("the information returns to the screen seen last", $("title").textContent === "業務とBUC");
+    check("the information returns to the screen seen last", $("title").textContent === "業務一覧");
     await press("row/all/lending-service/extension-flow/element:request-extension");
     await press("info-talk:renewal");
     check("the conversation already open is shown again", byKey("section:talk").getAttribute("aria-pressed") === "true");
     await press("section:info");
-    check("the information returns from the same conversation too", $("title").textContent === "業務とBUC");
+    check("the information returns from the same conversation too", $("title").textContent === "業務一覧");
   },
   async infoRequirementDetail() {
     const requirementDetail = (id, name, extra) => ({
@@ -6418,7 +7035,7 @@ const scenarios = {
   async taskListStatus() {
     await openTaskList();
     await press("status:simulate-extension");
-    check("the choices are the moves of the task", menuChoices() === "未着手に戻す,完了にする,中止する");
+    check("the choices are the moves of the task", menuChoices() === "未着手に変更,完了に変更,中止する");
     await press("move:simulate-extension:done");
     check("the status is saved as the panel does", bodies("/api/task/status") === JSON.stringify([{ version: 1, task: "simulate-extension", status: "done" }]) && !shownDetail() && focusedOn("status:simulate-extension"));
     await press("status:extension-screen");
@@ -6441,6 +7058,63 @@ const scenarios = {
     check("a failure is shown in the row only", taskFaults("simulate-extension") === "完了にできません" && !alerted());
     await press("retry:status:simulate-extension");
     check("the same value is sent again", posted("/api/task/status").length === 2 && !taskFaults("simulate-extension") && focusedOn("status:simulate-extension"));
+  },
+  async taskListSaving() {
+    await openTaskList();
+    const own = "status:simulate-extension";
+    const move = "move:simulate-extension:done";
+    const saving = async (answered, start) => {
+      const held = gate();
+      answer("/api/task/status", { ...answered, wait: held.wait });
+      await start();
+      return async () => {
+        held.open();
+        await flush();
+      };
+    };
+    const choose = async () => {
+      await press(own);
+      byKey(move).focus();
+      await press(move);
+    };
+    let release = await saving(accepted(2), choose);
+    check("the button of the row is disabled while its status is saved", byKey(own).disabled);
+    check("the buttons of the other rows stay enabled", !byKey("status:extension-screen").disabled);
+    await release();
+    check("the button stays disabled until the plan is read again", byKey(own).disabled);
+    revise(2, () => {});
+    await emit("applied");
+    check("the focus returns to the button after the plan is read", !byKey(own).disabled && focusedOn(own));
+    release = await saving(refusedWith(422, "refused", "完了にできません"), choose);
+    await release();
+    check("a failure enables the button again with the focus", !byKey(own).disabled && focusedOn(own));
+    const retry = "retry:status:simulate-extension";
+    release = await saving(accepted(2), async () => {
+      byKey(retry).focus();
+      await press(retry);
+    });
+    check("the button is disabled while the value is sent again", byKey(own).disabled);
+    await release();
+    check("the focus moves to the button after sending again", !byKey(own).disabled && focusedOn(own));
+    release = await saving(accepted(2), choose);
+    byKey("epic-filter").focus();
+    await release();
+    check("the focus stays on the field the user moved to", !byKey(own).disabled && focusedOn("epic-filter"));
+    release = await saving(accepted(2), choose);
+    byKey("task-list-scroll").focus();
+    await release();
+    check("the focus stays on the scrolled list", !byKey(own).disabled && focusedOn("task-list-scroll"));
+    const other = "status:extension-screen";
+    const reason = "reason:field:task:status:extension-screen";
+    await press(other);
+    await press("move:extension-screen:cancelled");
+    byKey(reason).value = "案を絞り込んだため";
+    byKey(reason).fire("input");
+    release = await saving({ status: 200, data: {} }, () => press("cancel:field:task:status:extension-screen"));
+    await press("detail-close");
+    check("the panel closes while the row is disabled", !shownDetail() && byKey(other).disabled);
+    await release();
+    check("the focus returns to the opener once it is enabled", !byKey(other).disabled && focusedOn(other));
   },
   async taskListNotices() {
     await openTaskList();
@@ -6475,6 +7149,12 @@ const scenarios = {
     check("the row is marked again", selectedTasks() === "extension-screen");
     await press("attention-filter");
     check("the list can be narrowed to the attentions", pressed("attention-filter") === "true" && listedTasks() === "count-refusals,simulate-extension,build-migration,summarize-first-quarter" && shownDetail());
+  },
+  async taskListWork() {
+    await goTo("talk", "history");
+    body.querySelector(".shown").fire("click");
+    await flush();
+    check("the list of a decision holds the tasks counted as its work", title() === "タスク一覧" && listedTasks() === "extension-screen");
   },
   async taskListScroll() {
     await openTaskList();
@@ -6649,6 +7329,7 @@ const openList = async (...listing) => {
   await press("toggle");
   await settled();
 };
+let charterReply = null;
 const PRESETS = {
   earlyPlan: () => { server.holding = true; server.plan = libraryPlan(); },
   earlyInfo: () => { server.holding = true; },
@@ -6672,12 +7353,12 @@ const PRESETS = {
     server.conversation = [{ id: "a1", speaker: "agent", text: "計画を表示します", views: [{ title: "ロードマップ", query: "view=roadmap&milestone=online-release" }], asked: "" }];
   },
   roadmapNotices: () => { server.plan = noticedPlan(4); },
-  ...Object.fromEntries(["roadmapAttentionPanel", "roadmapAttentionUpdate", "roadmapAttentionNarrow", "roadmapAttentionLeave", "roadmapRecordDetail", "roadmapRecordRefresh"].map((name) => [name, () => { server.plan = concernedPlan(); }])),
-  roadmapQuestionPanel: () => {
+  ...Object.fromEntries(["roadmapAttentionPanel", "roadmapAttentionUpdate", "roadmapAttentionNarrow", "roadmapAttentionLeave", "roadmapRecordDetail", "roadmapRecordRefresh", "routeLateRecord"].map((name) => [name, () => { server.plan = concernedPlan(); }])),
+  ...Object.fromEntries(["roadmapQuestionPanel", "roadmapPanelFocus"].map((name) => [name, () => {
     server.plan = concernedPlan();
     server.plan.notices.push({ target: "question", id: "renewal", name: "予約が入っている本の延長を認めるか", message: "要見直しです" });
     taskIn(server.plan, "simulate-extension").basis = [{ id: "renewal", title: "予約が入っている本の延長を認めるか", status: "considering" }];
-  },
+  }])),
   roadmapMilestoneTiers: () => { server.plan = milestonesPlan(1, ...APART); },
   roadmapMilestoneCancelled: () => {
     const plan = libraryPlan();
@@ -6790,6 +7471,48 @@ const PRESETS = {
   routeInvalidSort: () => { server.plan = sortPlan(); landAt("/?view=backlog&sort=priority.sideways"); },
   routeHint: () => { server.plan = attendedPlan(); },
   routeWidth: () => { server.plan = libraryPlan(); },
+  routeScrollPanel: () => { server.plan = libraryPlan(); },
+  routeScrollForward: () => { server.plan = backlogPlan(); },
+  routeScrollQuestion: () => { server.plan = libraryPlan(); server.records = questionRecords(); landAt("/?view=question&id=renewal"); },
+  routeScrollCharter: () => {
+    charterReply = gate();
+    server.charterGate = charterReply.wait;
+    landAt("/?view=charter&field=purpose", { maat: 1, id: "reloaded", base: "", detail: "", below: [], extras: {}, scroll: { pane: null, page: 120, anchor: null } });
+  },
+  routeScrollMilestone: () => { server.plan = libraryPlan(); },
+  routeSharedMilestone: () => { server.plan = libraryPlan(); landAt("/?view=roadmap&milestone=online-release"); },
+  routeForgottenChat: () => { server.plan = libraryPlan(); stored.set("maat.chat:p1", "gone"); landAt("/?view=roadmap&detail=task%3Asimulate-extension"); },
+  routeReloadScroll: () => {
+    const base = JSON.stringify(["main", "records", "", "", "", "", "", "", "", "system", null, "", "", ""]);
+    stored.set("maat.positions", JSON.stringify([["reloaded", { base, scroll: { pane: null, page: 55, anchor: null } }]]));
+    landAt("/?view=records", { maat: 1, id: "reloaded", base, detail: "", below: [], extras: {}, scroll: null });
+  },
+  routeOverlapSameScreen: () => { server.plan = libraryPlan(); },
+  routeOverlapOrder: () => { server.plan = libraryPlan(); },
+  routeOverlapInput: () => {
+    server.records = questionRecords();
+    server.decisions = libraryDecisions();
+  },
+  routeMissingQuestionPosition: () => { server.records = questionRecords(); },
+  routeMissingChatPosition: () => { server.plan = libraryPlan(); },
+  routeOverlapPanel: () => {
+    server.plan = libraryPlan();
+    server.changes = [{ version: 2, at: 0, origin: "", reason: "延長の受付を見直した", summary: "項目を1件変更", undoable: true, undone: false, items: [{ action: "changed", kind: "アクター", name: "会員", detail: "説明を追加", open: { kind: "element", id: "member" } }] }];
+  },
+  routeCharterField: () => {
+    Element.prototype.scrollIntoView = function () {
+      revealed = this;
+      if (this.classList.contains("charter-field")) $("main").scrollTop = 300;
+    };
+    landAt("/?view=charter&field=purpose");
+  },
+  routeRandom: () => {
+    server.plan = libraryPlan();
+    server.records = questionRecords();
+    server.decisions = libraryDecisions();
+    server.details = { "reservation-limit": detailedQuestion("reservation-limit", "予約できる冊数の上限を何冊にするか") };
+  },
+  routeSharedFlow: () => { landAt("/?view=figure&query=view%3Dbusiness-flow%26id%3Dextension-flow"); },
   routeKinds: () => { server.plan = libraryPlan(); server.records = questionRecords(); server.decisions = libraryDecisions(); },
   routeScroll: () => { server.plan = libraryPlan(); },
   routeReload: () => {
@@ -6820,9 +7543,13 @@ const PRESETS = {
     fillFigure();
     landAt("/?view=info-list&list=requirements&cond=delivery%3Dpartial&shape=table");
   },
-  ...Object.fromEntries(["backlogEntry", "backlogMenuCloses", "backlogAddHidden", "backlogAddWhileSaving", "backlogSections", "backlogStatus", "backlogCancel", "backlogClash", "backlogRefused", "backlogAdd", "backlogAddRefused", "backlogComposingRepaint", "backlogNarrowing", "backlogPanel"].map((name) => [name, () => { server.plan = backlogPlan(); }])),
-  ...Object.fromEntries(["taskListPanel", "taskListEdit", "taskListStatus", "taskListFailure", "taskListScroll", "taskListNarrow"].map((name) => [name, () => { server.plan = backlogPlan(); }])),
+  ...Object.fromEntries(["backlogEntry", "backlogMenuCloses", "backlogAddHidden", "backlogAddWhileSaving", "backlogSections", "backlogStatus", "backlogSaving", "backlogCancel", "backlogClash", "backlogRefused", "backlogAdd", "backlogAddRefused", "backlogComposingRepaint", "backlogNarrowing", "backlogPanel"].map((name) => [name, () => { server.plan = backlogPlan(); }])),
+  ...Object.fromEntries(["taskListPanel", "taskListEdit", "taskListStatus", "taskListFailure", "taskListSaving", "taskListScroll", "taskListNarrow"].map((name) => [name, () => { server.plan = backlogPlan(); }])),
   ...Object.fromEntries(["taskListNotices", "taskListFilter"].map((name) => [name, () => { server.plan = concernedPlan(); }])),
+  taskListWork: () => {
+    server.plan = { ...concernedPlan(), work: [{ question: "renewal", epics: [], tasks: ["extension-screen"], unfinished: ["extension-screen"], done: 0, total: 1 }] };
+    server.conversation = [{ id: "a1", speaker: "agent", text: "タスクを表示します", views: [{ title: "タスク一覧", query: "view=task-list&question=renewal" }], asked: "" }];
+  },
   backlogAttention: () => {
     server.plan = backlogPlan();
     taskIn(server.plan, "simulate-extension").attentions = ["期限の1月10日を超過しています"];
@@ -6846,6 +7573,7 @@ priv fn write_screen(root: str) needs { std.sys.Fs } fails { std.sys.IoError } {
     std.sys.write_text("$root/dom.js", DOM_JS)?
     std.sys.write_text("$root/main.js", MAIN_JS)?
     std.sys.write_text("$root/route.js", ROUTE_JS)?
+    std.sys.write_text("$root/journey.js", JOURNEY_JS)?
     std.sys.write_text("$root/delivery.js", DELIVERY_JS)?
     std.sys.write_text("$root/chats.js", CHATS_JS)?
     std.sys.write_text("$root/chatlist.js", CHATLIST_JS)?
@@ -6989,7 +7717,7 @@ test "the screen lists the items of the information on the sidebar and opens the
         let root = temp.path()
         defer std.r#test.TempDir.close_quiet(move temp)
         write_screen(root)?
-        for scenario in ["sideOutline", "sideBusinesses"] {
+        for scenario in ["sideOutline", "sideFolding", "sideBusinesses"] {
             assert screen_output(root, scenario)? == "$scenario: passed\n"
         }
     }
@@ -7073,7 +7801,7 @@ test "the screen shows the roadmap as rows of epics that open to their tasks" {
         let root = temp.path()
         defer std.r#test.TempDir.close_quiet(move temp)
         write_screen(root)?
-        for scenario in ["roadmapOutline", "roadmapToggles", "roadmapNarrowing", "roadmapSought", "roadmapLinked", "roadmapScale", "roadmapReturn", "roadmapNotices", "roadmapFar", "roadmapAttentions", "roadmapAttentionHint", "roadmapAttentionReturn", "roadmapAttentionPanel", "roadmapAttentionUpdate", "roadmapAttentionNarrow", "roadmapAttentionLeave", "roadmapRecordDetail", "roadmapRecordRefresh", "roadmapQuestionPanel", "roadmapWarningPanel", "roadmapMilestonePanel", "roadmapMilestoneTiers", "roadmapMilestoneCancelled", "roadmapUndated", "roadmapLarge", "roadmapEmpty"] {
+        for scenario in ["roadmapOutline", "roadmapToggles", "roadmapNarrowing", "roadmapSought", "roadmapLinked", "roadmapScale", "roadmapReturn", "roadmapNotices", "roadmapFar", "roadmapAttentions", "roadmapAttentionHint", "roadmapAttentionReturn", "roadmapAttentionPanel", "roadmapAttentionUpdate", "roadmapAttentionNarrow", "roadmapAttentionLeave", "roadmapRecordDetail", "roadmapPanelFocus", "roadmapRecordRefresh", "roadmapQuestionPanel", "roadmapWarningPanel", "roadmapMilestonePanel", "roadmapMilestoneTiers", "roadmapMilestoneCancelled", "roadmapUndated", "roadmapLarge", "roadmapEmpty"] {
             assert screen_output(root, scenario)? == "$scenario: passed\n"
         }
     }
@@ -7104,7 +7832,43 @@ test "the screen gives each place an address and restores it through the history
         let root = temp.path()
         defer std.r#test.TempDir.close_quiet(move temp)
         write_screen(root)?
-        for scenario in ["routeScreens", "routeReturn", "routeInAppBack", "routeFilters", "routeDetail", "routeShared", "routeEdit", "routeMenus", "routeInvalid", "routeMissingTask", "routeMissingQuestion", "routeMissingChat", "routeMissingDetail", "routeQuestionTab", "routeQuestionInput", "routeChats", "routeStoredChat", "routeNamedChat", "routeRace", "routeSort", "routeSharedSort", "routeInvalidSort", "routeHint", "routeWidth", "routeKinds", "routeSend", "routeScroll", "routeReload", "routeSharedRecord", "routeSharedQuestionPanel", "routeSharedPhase", "routeInfoDetail", "routeRequirements", "routeSharedRequirements"] {
+        for scenario in ["routeScreens", "routeReturn", "routeInAppBack", "routeFilters", "routeDetail", "routeShared", "routeEdit", "routeMenus", "routeInvalid", "routeMissingTask", "routeMissingQuestion", "routeMissingChat", "routeMissingDetail", "routeQuestionTab", "routeQuestionInput", "routeChats", "routeStoredChat", "routeNamedChat", "routeRace", "routeForgottenChat", "routeSideHierarchy", "routeSharedFlow", "routeSort", "routeSharedSort", "routeInvalidSort", "routeHint", "routeWidth", "routeKinds", "routeSend", "routeReload", "routeSharedRecord", "routeSharedQuestionPanel", "routeSharedPhase", "routeInfoDetail", "routeLateRecord", "routeRequirements", "routeSharedRequirements"] {
+            assert screen_output(root, scenario)? == "$scenario: passed\n"
+        }
+    }
+}
+
+test "the screen restores the position of each entry of the history" {
+    provide { std.sys.Host } {
+        let temp = std.r#test.TempDir.with_prefix("maat-screen-position")?
+        let root = temp.path()
+        defer std.r#test.TempDir.close_quiet(move temp)
+        write_screen(root)?
+        for scenario in ["routeScroll", "routeScrollPanel", "routeScrollList", "routeScrollForward", "routeScrollLeftEarly", "routeScrollSteered", "routeScrollQuestion", "routeScrollCharter", "routeScrollMilestone", "routeSharedMilestone", "routeReloadScroll"] {
+            assert screen_output(root, scenario)? == "$scenario: passed\n"
+        }
+    }
+}
+
+test "the screen keeps positions and inputs when moves through the history overlap" {
+    provide { std.sys.Host } {
+        let temp = std.r#test.TempDir.with_prefix("maat-screen-overlap")?
+        let root = temp.path()
+        defer std.r#test.TempDir.close_quiet(move temp)
+        write_screen(root)?
+        for scenario in ["routeOverlapSameScreen", "routeOverlapOrder", "routeOverlapInput", "routeMissingQuestionPosition", "routeMissingChatPosition", "routeAnchorBelow", "routeCharterField", "routeOverlapPanel"] {
+            assert screen_output(root, scenario)? == "$scenario: passed\n"
+        }
+    }
+}
+
+test "the screen stays consistent through a long random walk in the history" {
+    provide { std.sys.Host } {
+        let temp = std.r#test.TempDir.with_prefix("maat-screen-walk")?
+        let root = temp.path()
+        defer std.r#test.TempDir.close_quiet(move temp)
+        write_screen(root)?
+        for scenario in ["routeRandom"] {
             assert screen_output(root, scenario)? == "$scenario: passed\n"
         }
     }
@@ -7132,7 +7896,19 @@ test "the screen opens the epics and tasks of the roadmap in a side panel and sa
         assert PLAN_CSS.contains(".plan-detail:modal { position: fixed; inset: 0; width: 100%; height: 100dvh;")
         assert PLAN_CSS.contains("width: var(--detail-width, 420px);")
         assert PLAN_CSS.contains(".plan-detail:modal > .plan-resize { display: none; }")
-        for scenario in ["panelOpen", "panelMove", "panelEscape", "panelScroll", "panelUndated", "panelUnplan", "panelTask", "panelCancel", "panelClash", "panelRefused", "panelQueued", "panelHeld", "panelBar", "panelBandClash", "panelBandMoved", "panelPartialDate", "panelHiddenFailure", "panelReopen", "panelChoose", "panelBandAfterDate", "panelBandBeforeDate", "panelBandDuringRefusal", "panelBandAfterRefusal", "panelTyping", "panelTrim", "panelHalted", "panelOvertaken", "panelStalled", "panelDialog", "panelLabels", "panelBack", "panelFocus", "panelPair", "panelWidth", "panelWidthKept", "panelWidthInvalid", "panelWidthUnstored", "panelWidthShortcut"] {
+        for scenario in ["panelOpen", "panelMove", "panelEscape", "panelScroll", "panelUndated", "panelUnplan", "panelTask", "panelCancel", "panelClash", "panelRefused", "panelQueued", "panelHeld", "panelBar", "panelBandClash", "panelBandMoved", "panelPartialDate", "panelHiddenFailure", "panelReopen", "panelChoose"] {
+            assert screen_output(root, scenario)? == "$scenario: passed\n"
+        }
+    }
+}
+
+test "the screen keeps the focus, the width and the edits of the side panel of the roadmap" {
+    provide { std.sys.Host } {
+        let temp = std.r#test.TempDir.with_prefix("maat-screen-panel-rest")?
+        let root = temp.path()
+        defer std.r#test.TempDir.close_quiet(move temp)
+        write_screen(root)?
+        for scenario in ["panelBandAfterDate", "panelBandBeforeDate", "panelBandDuringRefusal", "panelBandAfterRefusal", "panelTyping", "panelTrim", "panelHalted", "panelOvertaken", "panelStalled", "panelDialog", "panelLabels", "panelBack", "panelFocus", "panelPair", "panelWidth", "panelWidthKept", "panelWidthInvalid", "panelWidthUnstored", "panelWidthShortcut"] {
             assert screen_output(root, scenario)? == "$scenario: passed\n"
         }
     }
@@ -7146,7 +7922,7 @@ test "the screen opens the tasks of the task list in a side panel" {
         write_screen(root)?
         assert PLAN_CSS.contains(".task.selected { background: var(--wash); }")
         assert PLAN_CSS.contains("@container stage (max-width: 700px) {\n  .tl-scroll { flex: none; min-height: 0; overflow: visible; }")
-        for scenario in ["taskListPanel", "taskListEdit", "taskListStatus", "taskListFailure", "taskListNotices", "taskListFilter", "taskListScroll", "taskListNarrow"] {
+        for scenario in ["taskListPanel", "taskListEdit", "taskListStatus", "taskListFailure", "taskListSaving", "taskListNotices", "taskListFilter", "taskListWork", "taskListScroll", "taskListNarrow"] {
             assert screen_output(root, scenario)? == "$scenario: passed\n"
         }
     }
@@ -7158,7 +7934,7 @@ test "the screen lists the backlog by sprint and changes and adds tasks in it" {
         let root = temp.path()
         defer std.r#test.TempDir.close_quiet(move temp)
         write_screen(root)?
-        for scenario in ["backlogEntry", "backlogMenuCloses", "backlogAddHidden", "backlogAddWhileSaving", "backlogSections", "backlogAttention", "backlogUndated", "backlogEmpty", "backlogStatus", "backlogCancel", "backlogClash", "backlogRefused", "backlogAdd", "backlogAddRefused", "backlogComposingRepaint", "backlogNarrowing", "backlogPanel", "backlogWarningPanel", "backlogSort"] {
+        for scenario in ["backlogEntry", "backlogMenuCloses", "backlogAddHidden", "backlogAddWhileSaving", "backlogSections", "backlogAttention", "backlogUndated", "backlogEmpty", "backlogStatus", "backlogSaving", "backlogCancel", "backlogClash", "backlogRefused", "backlogAdd", "backlogAddRefused", "backlogComposingRepaint", "backlogNarrowing", "backlogPanel", "backlogWarningPanel", "backlogSort"] {
             assert screen_output(root, scenario)? == "$scenario: passed\n"
         }
     }
