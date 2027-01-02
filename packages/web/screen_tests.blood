@@ -234,7 +234,44 @@ globalThis.ResizeObserver = class {
   constructor(run) { this.run = run; }
   observe(target) { sizeWatchers.push({ run: this.run, target }); }
 };
-globalThis.location = { pathname: NAME.startsWith("prefixed") ? "/p/library/" : "/", reload: () => { server.reloads++; } };
+globalThis.location = { pathname: NAME.startsWith("prefixed") ? "/p/library/" : "/", search: "", hash: "", reload: () => { server.reloads++; } };
+const browser = { entries: [{ url: globalThis.location.pathname, state: null }], at: 0, pushes: 0, replaces: 0 };
+const located = (url) => {
+  const found = new URL(url, "http://maat.test");
+  Object.assign(globalThis.location, { pathname: found.pathname, search: found.search, hash: found.hash });
+};
+const urlOf = () => globalThis.location.pathname + globalThis.location.search + globalThis.location.hash;
+globalThis.history = {
+  get state() { return browser.entries[browser.at].state; },
+  get length() { return browser.entries.length; },
+  replaceState(state, title, url) {
+    browser.replaces++;
+    browser.entries[browser.at] = { url, state: structuredClone(state) };
+    located(url);
+  },
+  pushState(state, title, url) {
+    browser.entries.splice(browser.at + 1, browser.entries.length, { url, state: structuredClone(state) });
+    browser.at++;
+    browser.pushes++;
+    located(url);
+  },
+  go(steps) {
+    queueMicrotask(() => {
+      const to = browser.at + steps;
+      if (to < 0 || to >= browser.entries.length) return;
+      browser.at = to;
+      located(browser.entries[to].url);
+      windowListeners.fire("popstate", { state: structuredClone(browser.entries[to].state) });
+    });
+  },
+  back() { this.go(-1); },
+  forward() { this.go(1); },
+};
+const landAt = (url, state = null) => {
+  browser.entries = [{ url, state }];
+  browser.at = 0;
+  located(url);
+};
 globalThis.CSS = { escape: (text) => text };
 globalThis.requestAnimationFrame = (run) => run();
 globalThis.cancelAnimationFrame = () => {};
@@ -435,6 +472,12 @@ globalThis.fetch = async (url, options) => {
     if (server.failing === id) return respond(503, { code: "store-busy", error: "読み取れません" });
     if (!chatOnServer(id)) return respond(404, { code: "conversation-not-found", error: "指定された会話が見つかりません" });
     const snapshot = workspace(id);
+    const asked = new URLSearchParams(path.split("?")[1]).get("question");
+    if (server.records) {
+      if (asked && !server.records[asked]) return respond(404, { code: "question-not-found", error: "指定された論点が見つかりません" });
+      snapshot.question = server.records[asked || Object.keys(server.records)[0]];
+      snapshot.questions = Object.values(server.records);
+    }
     if (server.holding) await new Promise((release) => server.held.push(release));
     return respond(200, snapshot);
   }
@@ -447,7 +490,10 @@ globalThis.fetch = async (url, options) => {
   if (route === "/api/view" && server.drawing) await server.drawing;
   if (route === "/api/plan") return respond(200, server.plan || { version: 1, today: "2027-01-20", notices: [], work: [], sprints: [], themes: [], epics: [], tasks: [], milestones: [], scopes: [] });
   if (route === "/api/agent") return respond(200, { partner: server.partner, label: "", destination: "", notice: "", hint: "" });
-  if (route === "/api/charter") return respond(200, structuredClone(server.charter));
+  if (route === "/api/charter") {
+    if (server.charterGate) await server.charterGate;
+    return respond(200, structuredClone(server.charter));
+  }
   if (route === "/api/info/outline") return respond(200, OUTLINE);
   if (route === "/api/info/requirements") return respond(200, structuredClone(REQUIREMENTS));
   if (route === "/api/info/requirement-figure") return respond(200, structuredClone(FIGURE));
@@ -1065,7 +1111,825 @@ const trialDrawer = async (name) => {
   return { drawer, open, redraw, opener, head: () => drawer.element.querySelector(".plan-detail-head") };
 };
 
+const releaseAll = async (reversed) => {
+  const held = server.held.splice(0);
+  for (const open of reversed ? held.reverse() : held) open();
+  await flush();
+};
+const window_popstate = () => windowListeners.fire("popstate", { state: history.state });
 const scenarios = {
+  async routeScroll() {
+    await openRoadmap();
+    await press("expand:online-extension");
+    pane().scrollLeft = 120;
+    pane().scrollTop = 40;
+    $("main").scrollTop = 15;
+    await goTo("plan", "backlog");
+    $("main").scrollTop = 0;
+    await goBack();
+    check("back restores the scroll positions", pane().scrollLeft === 120 && pane().scrollTop === 40 && $("main").scrollTop === 15);
+  },
+  async routeReload() {
+    check("a reload keeps what the history holds", byKey("back")?.textContent === "決定事項に戻る" && $("title").textContent === "予約が入っている本の延長を認めるか");
+    await press("back");
+    check("the way back of a reloaded entry rewinds to its list", address() === "?view=questions&list=decided" && browser.at === 0 && browser.pushes === 0);
+  },
+  async routeSharedRecord() {
+    check("a shared address opens a question in the panel of the plan", title() === "ロードマップ" && shownDetail() && panelTitle() === "次の予約者を待たせる日数に上限を設けるか");
+    check("restoring the panel sends nothing", server.posts.length === 0);
+  },
+  async routeSharedQuestionPanel() {
+    check("a shared address opens the panel of the list of questions", $("title").textContent === "決定事項" && shownDetail() && panelTitle() === "次の予約者を待たせる日数に上限を設けるか");
+    await press("question-detail-close");
+    await goBack();
+    check("back after closing a shared panel opens it again", shownDetail() && panelTitle() === "次の予約者を待たせる日数に上限を設けるか");
+  },
+  async routeSort() {
+    await openBacklog();
+    const pushed = browser.pushes;
+    const priority = () => byKey("sort::priority").getAttribute("aria-label");
+    await press("sort::priority");
+    check("sorting is written without an entry", address() === "?view=backlog&sort=priority.asc" && browser.pushes === pushed && inSection("") === "c,d,e,a,b");
+    await openRoadmap();
+    check("another screen does not write the sort", address() === "?view=roadmap");
+    await openBacklog();
+    await press("sort::priority");
+    check("the sidebar opens the backlog with its sort", address() === "?view=backlog&sort=priority.desc" && browser.pushes === pushed + 2);
+    await goBack();
+    await goBack();
+    check("back restores the sort of the entry", address() === "?view=backlog&sort=priority.asc" && priority() === "優先度（昇順）" && inSection("") === "c,d,e,a,b");
+    await goForward();
+    await goForward();
+    check("forward restores the later sort", address() === "?view=backlog&sort=priority.desc" && priority() === "優先度（降順）" && inSection("") === "a,e,d,c,b");
+    await press("sort::priority");
+    await goBack();
+    await goForward();
+    check("the order of the plan is restored as no parameter", address() === "?view=backlog" && priority() === "優先度で並べ替え" && inSection("") === "a,b,c,d,e");
+    check("sorting sends nothing", server.posts.length === 0);
+  },
+  async routeSharedSort() {
+    check("a reload or a shared address restores the sort", address() === "?view=backlog&sort=name.desc" && inSection("") === "a,e,c,d,b" && byKey("sort::name").getAttribute("aria-label") === "タスク（降順）" && browser.pushes === 0);
+  },
+  async routeInvalidSort() {
+    check("an unknown sort is the order of the plan", address() === "?view=backlog" && inSection("") === "a,b,c,d,e");
+  },
+  async routeHint() {
+    await openRoadmap();
+    const key = "warn:task:summarize-first-quarter";
+    const mark = () => byKey(key);
+    const bubble = () => body.querySelector(".rm-hint");
+    history.pushState(history.state, "", location.pathname + location.search);
+    const kept = mark();
+    mark().fire("pointerenter");
+    check("the reason is shown", Boolean(bubble()));
+    await goBack();
+    check("back closes the reason even where the mark stays", mark() === kept && !bubble());
+    mark().fire("pointerleave");
+    mark().fire("pointerenter");
+    await goForward();
+    check("forward closes the reason too", !bubble());
+    mark().fire("pointerleave");
+    await press(key);
+    mark().fire("pointerenter");
+    await goBack();
+    check("no reason stays after back closes the panel", !shownDetail() && !bubble());
+    mark().fire("pointerleave");
+    mark().fire("pointerenter");
+    await goForward();
+    check("nor after forward opens it again", shownDetail() && !bubble());
+  },
+  async routeWidth() {
+    $("stage").clientWidth = 1600;
+    await openRoadmap();
+    await press("epic:new-system");
+    const width = () => body.style["--detail-width"];
+    await arrow(byKey("detail-resize"), "Left");
+    check("changing the width changes no address", width() === "444px" && address() === "?view=roadmap&detail=epic:new-system" && browser.pushes === 2);
+    await goBack();
+    await goForward();
+    check("the width is kept through the history", shownDetail() && width() === "444px" && byKey("detail-resize").getAttribute("aria-valuenow") === "444");
+    await arrow(byKey("detail-resize"), "Left");
+    await press("detail-close");
+    await goForward();
+    check("and after closing and opening again", shownDetail() && width() === "468px" && localStorage.getItem("maat.detailWidth") === "468");
+  },
+  async routeScrollPanel() {
+    await openRoadmap();
+    await press("expand:online-extension");
+    pane().scrollLeft = 120;
+    pane().scrollTop = 40;
+    $("main").scrollTop = 15;
+    await press("task:simulate-extension");
+    await goBack();
+    check("the position is kept before the panel opens", history.state.scroll?.pane?.left === 120 && history.state.scroll.page === 15);
+    check("back closes the panel without moving the screen under it", !shownDetail() && pane().scrollLeft === 120 && pane().scrollTop === 40 && $("main").scrollTop === 15);
+    pane().scrollLeft = 150;
+    $("main").scrollTop = 20;
+    await goForward();
+    check("forward opens the panel without moving the screen", shownDetail() && pane().scrollLeft === 150 && $("main").scrollTop === 20);
+    await press("detail-epic:online-extension");
+    pane().scrollLeft = 170;
+    await goBack();
+    check("moving between panels leaves the screen", detailName() === "延長の3案を過去の予約記録で試算する" && pane().scrollLeft === 170 && $("main").scrollTop === 20);
+  },
+  async routeScrollList() {
+    server.decisions = libraryDecisions();
+    server.details = { "reservation-limit": detailedQuestion("reservation-limit", "予約できる冊数の上限を何冊にするか") };
+    await goTo("plan", "questions");
+    $("main").scrollTop = 30;
+    await press("question:reservation-limit");
+    const reply = gate();
+    server.answers["/api/decisions"] = [{ status: 200, wait: reply.wait }];
+    await goBack();
+    check("the list under the panel is not loaded again from empty", Boolean(byKey("question:reservation-limit")));
+    reply.open();
+    await flush();
+    check("back closes the panel of the list without moving it", !shownDetail() && $("main").scrollTop === 30);
+    await goForward();
+    check("forward opens it without moving the list", shownDetail() && $("main").scrollTop === 30);
+  },
+  async routeScrollForward() {
+    await openRoadmap();
+    await goTo("plan", "backlog");
+    const list = () => $("stage").querySelector(".bl-scroll");
+    list().scrollTop = 70;
+    $("main").scrollTop = 25;
+    await goBack();
+    $("main").scrollTop = 5;
+    await goForward();
+    check("forward restores the screen left by back", list().scrollTop === 70 && $("main").scrollTop === 25);
+    await goBack();
+    check("each entry keeps its own position", title() === "ロードマップ" && $("main").scrollTop === 5);
+    await goTo("info", "changes");
+    $("main").scrollTop = 55;
+    await goBack();
+    $("main").scrollTop = 0;
+    await goForward();
+    check("a screen without a pane of its own is restored too", title() === "変更履歴" && $("main").scrollTop === 55);
+  },
+  async routeScrollLeftEarly() {
+    server.decisions = libraryDecisions();
+    await goTo("plan", "decided");
+    $("main").scrollTop = 40;
+    await goTo("plan", "roadmap");
+    const reply = gate();
+    server.answers["/api/decisions"] = [{ status: 200, wait: reply.wait }];
+    await goBack();
+    await goForward();
+    reply.open();
+    await flush();
+    await goBack();
+    check("a screen left before it was drawn keeps its earlier position", $("title").textContent === "決定事項" && $("main").scrollTop === 40);
+  },
+  async routeScrollSteered() {
+    server.decisions = libraryDecisions();
+    await goTo("plan", "decided");
+    $("main").scrollTop = 40;
+    await goTo("plan", "roadmap");
+    const reply = gate();
+    server.answers["/api/decisions"] = [{ status: 200, wait: reply.wait }];
+    await goBack();
+    $("main").scrollTop = 12;
+    reply.open();
+    await flush();
+    check("a scroll made while waiting is not overridden", $("title").textContent === "決定事項" && $("main").scrollTop === 12);
+  },
+  async routeScrollQuestion() {
+    $("main").scrollTop = 100;
+    await goTo("plan", "roadmap");
+    const drawing = gate();
+    server.drawing = drawing.wait;
+    await goBack();
+    check("the position of a question waits for its figure", $("title").textContent === "予約が入っている本の延長を認めるか" && $("main").scrollTop === 0);
+    server.drawing = null;
+    drawing.open();
+    await flush();
+    check("and is restored once the figure is drawn", $("main").scrollTop === 100);
+  },
+  async routeScrollCharter() {
+    check("the position of the theme waits for its text", $("stage").textContent === "読み込み中です" && $("main").scrollTop === 0);
+    charterReply.open();
+    await flush();
+    check("and is restored without moving to the chosen field", $("main").scrollTop === 120 && !focusedOn("charter-title:purpose"));
+  },
+  async routeScrollMilestone() {
+    const scroller = () => $("stage").querySelector(".rm-scroll");
+    await press("section:plan");
+    await press("side:milestone:online-release");
+    scroller().scrollLeft = 200;
+    await goTo("plan", "backlog");
+    await goBack();
+    check("the saved position comes before the marked milestone", address() === "?view=roadmap&milestone=online-release" && scroller().scrollLeft === 200);
+  },
+  async routeSharedMilestone() {
+    const scroller = () => $("stage").querySelector(".rm-scroll");
+    const line = () => $("stage").querySelector('[data-milestone="online-release"]');
+    check("a shared address still moves to its milestone", line().classList.contains("on") && scroller().scrollLeft === Number(line().getAttribute("data-x")) - scroller().clientWidth / 2);
+  },
+  async routeForgottenChat() {
+    check("a forgotten chat of the tab keeps the screen and the panel of the address", $("title").textContent === "ロードマップ" && shownDetail() && detailName() === "延長の3案を過去の予約記録で試算する" && address() === "?view=roadmap&detail=task:simulate-extension" && alerted() === "指定された会話が見つかりません");
+  },
+  async routeSideHierarchy() {
+    await press("section:info");
+    const figures = browser.pushes;
+    await press("side:business-flow:extension-flow");
+    const flow = "?view=figure&query=view=business-flow&id=extension-flow";
+    check("a business flow under its business has an address", address() === flow && browser.pushes === figures + 1);
+    await press("fold:heading:business:lending-service");
+    await press("fold:heading:business:lending-service");
+    check("folding a heading changes no address", address() === flow && browser.pushes === figures + 1);
+    await press("side:figure:extension-blueprint");
+    check("a figure under a small heading has an address", address() === "?view=figure&query=view=figure&id=extension-blueprint");
+    await goBack();
+    check("back returns to the business flow", address() === flow && byKey("side:business-flow:extension-flow").getAttribute("aria-current") === "page" && server.views.at(-1).includes("view=business-flow&id=extension-flow"));
+    await press("side:businesses");
+    check("the list above the flows has an address", address() === "?view=info-list&list=businesses");
+    await goBack();
+    await goBack();
+    check("back returns to the list of figures", address() === "?view=models");
+    await goForward();
+    check("forward opens the business flow again", address() === flow);
+  },
+  async routeSharedFlow() {
+    check("a shared address opens the business flow", server.views.some((url) => url.includes("view=business-flow&id=extension-flow")) && byKey("side:business-flow:extension-flow")?.getAttribute("aria-current") === "page" && address() === "?view=figure&query=view=business-flow&id=extension-flow" && server.posts.length === 0);
+  },
+  async routeReloadScroll() {
+    check("a reload restores the position kept when the page was left", $("title").textContent === "変更履歴" && $("main").scrollTop === 55);
+    $("main").scrollTop = 65;
+    windowListeners.fire("pagehide");
+    const kept = JSON.parse(stored.get("maat.positions") || "[]");
+    check("leaving the page keeps the position of the entry", kept.some(([id, found]) => id === history.state.id && found.scroll.page === 65));
+  },
+  async routeOverlapSameScreen() {
+    server.decisions = libraryDecisions();
+    server.details = { "reservation-limit": detailedQuestion("reservation-limit", "予約できる冊数の上限を何冊にするか") };
+    await goTo("plan", "decided");
+    $("main").scrollTop = 40;
+    await press("question:reservation-limit");
+    await goTo("plan", "roadmap");
+    server.holding = true;
+    await goBack();
+    await goBack();
+    server.holding = false;
+    await releaseAll();
+    check("two moves back onto one screen keep its restore", $("title").textContent === "決定事項" && $("main").scrollTop === 40);
+    await goTo("plan", "roadmap");
+    await goBack();
+    check("and leaving it does not overwrite the position with the top", $("main").scrollTop === 40);
+    await goForward();
+    await goBack();
+    server.holding = true;
+    await goForward();
+    await goBack();
+    server.holding = false;
+    await releaseAll();
+    check("forward and back before the answer keep the restore", $("title").textContent === "決定事項" && $("main").scrollTop === 40 && !shownDetail());
+  },
+  async routeOverlapOrder() {
+    server.decisions = libraryDecisions();
+    await goTo("plan", "decided");
+    $("main").scrollTop = 40;
+    await goTo("plan", "roadmap");
+    await goTo("info", "changes");
+    $("main").scrollTop = 60;
+    server.holding = true;
+    await goBack();
+    await goBack();
+    await goBack();
+    await goForward();
+    await goBack();
+    server.holding = false;
+    await releaseAll(true);
+    check("late answers in the reverse order end on the last address", address() === "?view=questions&list=decided" && $("title").textContent === "決定事項" && $("main").scrollTop === 40);
+    server.holding = true;
+    for (let i = 0; i < 2; i++) await goForward();
+    await goForward();
+    await goBack();
+    await goForward();
+    server.holding = false;
+    await releaseAll(true);
+    check("and the position of the last destination is used", address() === "?view=records" && $("title").textContent === "変更履歴" && $("main").scrollTop === 60);
+  },
+  async routeMissingQuestionPosition() {
+    $("now").offsetTop = 500;
+    await goTo("plan", "roadmap");
+    history.pushState(null, "", "/?view=question&id=ghost");
+    window_popstate();
+    await flush();
+    check("a missing question shows the current question of the conversation", $("screen").hidden && address() === "" && $("main").scrollTop === 500);
+  },
+  async routeMissingChatPosition() {
+    addChat();
+    server.listing = [chatRow("main"), chatRow("b")];
+    await emit("applied");
+    await settled();
+    $("now").offsetTop = 500;
+    await press("chat:b");
+    $("main").scrollTop = 460;
+    await press("chat:main");
+    delete server.chats.b;
+    await goBack();
+    await settled();
+    check("the position of a removed conversation is not used in the first one", address() === "" && $("screen").hidden && $("main").scrollTop === 500);
+  },
+  async routeOverlapInput() {
+    const reached = async (url) => {
+      history.pushState(null, "", url);
+      window_popstate();
+      await flush();
+    };
+    await reached("/?view=questions");
+    await reached("/?view=question&id=fee");
+    await reached("/?view=question&id=renewal");
+    await press("option:y");
+    byKey("reason").value = "待つ人を優先する";
+    byKey("reason").fire("input");
+    server.holding = true;
+    await goBack();
+    await goBack();
+    server.holding = false;
+    await releaseAll();
+    check("the list is shown", $("title").textContent === "論点一覧");
+    history.go(2);
+    await flush();
+    check("the input of a question survives two moves before an answer", $("title").textContent === "予約が入っている本の延長を認めるか" && byKey("reason")?.value === "待つ人を優先する" && byKey("option:y").getAttribute("aria-pressed") === "true");
+    server.holding = true;
+    await goBack();
+    await goForward();
+    server.holding = false;
+    await releaseAll(true);
+    check("and back and forward before an answer", byKey("reason")?.value === "待つ人を優先する");
+    byKey("reason").value = "";
+    byKey("reason").fire("input");
+    await press("option:y");
+    await goBack();
+    await goForward();
+    check("an input cleared by the user is not brought back", (byKey("reason")?.value || "") === "" && byKey("option:y").getAttribute("aria-pressed") === "false");
+    check("nothing is sent", server.posts.length === 0);
+  },
+  async routeAnchorBelow() {
+    $("now").offsetTop = 500;
+    server.asked = unposed(question("", "どちらを優先しますか"));
+    await emit("applied");
+    $("main").scrollTop = 540;
+    await goTo("plan", "roadmap");
+    await goBack();
+    check("a position below the top of the current question is restored", $("screen").hidden && $("main").scrollTop === 540);
+    await goTo("plan", "roadmap");
+    server.asked = { ...unposed(question("", "次はどうしますか")), key: "r2" };
+    await emit("applied");
+    await goBack();
+    check("it is not applied to another question", shown().includes("次はどうしますか") && $("main").scrollTop === 500);
+  },
+  async routeOverlapPanel() {
+    await press("section:info");
+    await press("side:changes");
+    $("main").scrollTop = 80;
+    await goTo("plan", "roadmap");
+    server.holding = true;
+    await goBack();
+    await press("change:2:0");
+    server.holding = false;
+    await releaseAll();
+    check("a panel opened before the answer keeps the restore of the screen under it", shownDetail() && $("main").scrollTop === 80);
+    await press("info-close");
+    check("and closing it does not move the screen", !shownDetail() && $("main").scrollTop === 80);
+  },
+  async routeCharterField() {
+    check("a shared address shows its field of the theme", $("main").scrollTop === 300 && focusedOn("charter-title:purpose"));
+    await goTo("plan", "roadmap");
+    history.pushState(null, "", "/?view=charter&field=in_scope");
+    window_popstate();
+    await flush();
+    check("and so does a move without a saved position", $("main").scrollTop === 300 && focusedOn("charter-title:in_scope"));
+  },
+  async routeRandom() {
+    const quick = async () => { for (let i = 0; i < 3; i++) await new Promise((done) => setTimeout(done, 0)); };
+    let seed = 20270102;
+    const random = (n) => {
+      seed = (seed * 48271) % 2147483647;
+      return seed % n;
+    };
+    const pages = ["/?view=roadmap", "/?view=questions&list=decided", "/?view=question&id=renewal", "/?view=records", "/?view=question&id=fee", "/?view=backlog"];
+    const titles = { roadmap: "ロードマップ", backlog: "バックログ", records: "変更履歴", models: "図表一覧", questions: "論点一覧", decided: "決定事項", renewal: "予約が入っている本の延長を認めるか", fee: "延滞の扱い" };
+    const saved = new Map();
+    const typed = { value: "" };
+    const log = [];
+    const counted = { moved: 0, restored: 0, kept: 0, late: 0, inputs: 0 };
+    const pressing = async (key) => {
+      const button = byKey(key);
+      if (!button || button.disabled) return false;
+      button.fire("click");
+      await quick();
+      return true;
+    };
+    const reach = async (page) => {
+      history.pushState(null, "", page);
+      window_popstate();
+      await quick();
+    };
+    const release = async () => {
+      server.holding = false;
+      if (server.held.length) counted.late++;
+      const held = server.held.splice(0);
+      if (random(2)) held.reverse();
+      for (const open of held) open();
+      await quick();
+      await quick();
+    };
+    const screen = () => {
+      const url = new URLSearchParams(location.search);
+      url.delete("detail");
+      return url.toString();
+    };
+    const scroll = () => { $("main").scrollTop = 1 + random(900); };
+    const moves = {
+      back: () => history.back(),
+      forward: () => history.forward(),
+      jumpBack: () => history.go(-2),
+      jumpForward: () => history.go(2),
+    };
+    const operations = {
+      hold: async () => { server.holding = true; },
+      release,
+      open: async () => { if (!await pressing("question:reservation-limit")) await pressing("epic:online-extension"); },
+      close: async () => { if (!await pressing("question-detail-close")) await pressing("detail-close"); },
+      leave: async () => {
+        await pressing("section:info");
+        await pressing("side:changes");
+        scroll();
+      },
+      reach: async () => { await reach(pages[random(pages.length)]); },
+      scroll: async () => {},
+      type: async () => {
+        const url = new URLSearchParams(location.search);
+        if (server.holding || url.get("id") !== "renewal" || url.get("tab") || !byKey("option:y")) return;
+        if (byKey("option:y").getAttribute("aria-pressed") !== "true") await pressing("option:y");
+        typed.value = "理由" + random(1000);
+        byKey("reason").value = typed.value;
+        byKey("reason").fire("input");
+        await quick();
+      },
+    };
+    const names = [
+      "back", "back", "back", "forward", "forward", "forward", "jumpBack", "jumpForward",
+      "hold", "hold", "release", "open", "close", "leave", "reach", "scroll", "type", "type",
+    ];
+    const overwritten = () => browser.entries.find(({ state }) => {
+      if (!state?.id) return false;
+      const page = state.scroll?.page;
+      if (page > 0) saved.set(state.id, page);
+      return page === 0 && saved.has(state.id);
+    });
+    const mismatch = () => {
+      const url = new URLSearchParams(location.search);
+      const view = url.get("view");
+      if (view === null) return $("screen").hidden ? "" : "a screen is shown for the conversation";
+      const expected = view === "question" ? titles[url.get("id")] : view === "questions" && url.get("list") ? titles[url.get("list")] : titles[view];
+      if (!expected) return "";
+      if ($("screen").hidden || $("title").textContent !== expected) return `the title is ${$("title").textContent} for ${address()}`;
+      if ((view === "roadmap" || view === "questions") && Boolean(url.get("detail")) !== shownDetail()) return `the panel does not follow ${address()}`;
+      return "";
+    };
+    for (let round = 0; round < 200 && !failures; round++) {
+      while (browser.entries.length < 6) await reach(pages[random(pages.length)]);
+      const steps = 2 + random(5);
+      for (let step = 0; step < steps && !failures; step++) {
+        const name = names[random(names.length)];
+        log.push(name);
+        if (moves[name]) {
+          const settledBefore = !server.holding;
+          const before = { screen: screen(), top: $("main").scrollTop, entry: history.state?.id };
+          moves[name]();
+          await quick();
+          if (settledBefore && history.state?.id !== before.entry && screen().includes("view=")) {
+            const page = history.state?.scroll?.page;
+            if (screen() === before.screen) {
+              counted.kept++;
+              if ($("main").scrollTop !== before.top) check(`a move on one screen scrolls it from ${before.top} to ${$("main").scrollTop} at ${address()}`, false);
+            } else if (page !== undefined) {
+              counted.restored++;
+              if ($("main").scrollTop !== page) check(`the position ${page} is shown as ${$("main").scrollTop} at ${address()}`, false);
+            }
+          }
+          counted.moved++;
+        } else {
+          await operations[name]();
+        }
+        const entry = overwritten();
+        if (entry) check("a saved position is overwritten with the top at " + entry.url, false);
+        if (!server.holding) scroll();
+      }
+      log.push("release");
+      await release();
+      const found = mismatch();
+      if (found) check(found, false);
+      const url = new URLSearchParams(location.search);
+      if (typed.value && url.get("view") === "question" && url.get("id") === "renewal" && !url.get("tab")) {
+        counted.inputs++;
+        if (byKey("reason")?.value !== typed.value) check(`the input is lost: ${byKey("reason")?.value} instead of ${typed.value}`, false);
+      }
+      if (failures) console.log(`round ${round}: ${log.slice(-30).join()}`);
+      scroll();
+    }
+    if (!failures) check(`the walk reaches every case: ${JSON.stringify(counted)}`, counted.moved > 300 && counted.restored > 100 && counted.kept > 20 && counted.late > 20 && counted.inputs > 5);
+  },
+  async routeKinds() {
+    const heading = () => ($("screen").hidden ? "" : $("title").textContent);
+    const visited = async (url) => {
+      history.pushState(null, "", url);
+      window_popstate();
+      await flush();
+      const written = browser.replaces;
+      await emit("applied");
+      check("painting again writes nothing for " + url, browser.replaces === written);
+    };
+    for (const [query, title] of [
+      ["view=history", "会話履歴"],
+      ["view=roadmap", "ロードマップ"],
+      ["view=backlog", "バックログ"],
+      ["view=tasks", "タスク一覧"],
+      ["view=task&id=simulate-extension", "延長の3案を過去の予約記録で試算する"],
+      ["view=epic&id=online-extension", "貸出の延長をオンラインで受け付ける"],
+      ["view=questions&list=held", "保留事項"],
+      ["view=question&id=renewal", "予約が入っている本の延長を認めるか"],
+      ["view=phase&phase=design", ""],
+      ["view=charter&field=purpose", "プロジェクトのテーマ"],
+      ["view=info-list&list=businesses", "業務一覧"],
+      ["view=constraints", "制約一覧"],
+      ["view=models", "図表一覧"],
+      ["view=records", "変更履歴"],
+      ["view=figure&query=view%3Dinconsistencies", "不整合"],
+    ]) {
+      await visited("/?" + query);
+      check("the address opens its screen: " + query, location.search === "?" + query && (!title || heading() === title) && !$("screen").hidden);
+    }
+    await visited("/");
+    check("the address without a query is the conversation", $("screen").hidden && !$("focus").hidden);
+    check("opening addresses sends nothing", server.posts.length === 0);
+  },
+  async routeSend() {
+    await goTo("plan", "roadmap");
+    await type("こんにちは");
+    await submit();
+    check("speaking from a screen moves to the conversation with an entry", $("screen").hidden && address() === "" && browser.pushes === 2);
+    await goBack();
+    check("back returns to the screen and sends nothing again", address() === "?view=roadmap" && posted().length === 1);
+  },
+  async routeScreens() {
+    const title = () => $("title").textContent;
+    check("the first screen has no query", address() === "" && browser.pushes === 0);
+    await press("section:plan");
+    check("the roadmap has its address", address() === "?view=roadmap" && browser.pushes === 1);
+    await press("side:roadmap");
+    check("moving to the same address adds nothing", browser.pushes === 1);
+    await press("side:backlog");
+    await press("section:info");
+    await press("side:changes");
+    check("each screen adds one entry", address() === "?view=records" && browser.pushes === 4);
+    await goBack();
+    check("back returns to the list of figures", address() === "?view=models" && title() === "図表一覧");
+    await goBack();
+    check("back returns to the backlog", address() === "?view=backlog" && title() === "バックログ");
+    await goBack();
+    check("back returns to the roadmap", address() === "?view=roadmap" && title() === "ロードマップ");
+    await goBack();
+    check("back returns to the conversation", address() === "" && $("screen").hidden && !$("focus").hidden);
+    await goForward();
+    check("forward opens the roadmap again", address() === "?view=roadmap" && title() === "ロードマップ" && !$("screen").hidden);
+    check("the browser adds no entry of its own", browser.pushes === 4 && browser.entries.length === 5);
+    check("the address is restored without sending anything", server.posts.length === 0);
+  },
+  async routeReturn() {
+    server.decisions = libraryDecisions();
+    server.details = { "reservation-limit": detailedQuestion("reservation-limit", "予約できる冊数の上限を何冊にするか") };
+    await goTo("plan", "decided");
+    await filterBy("definition");
+    check("the phase narrows without a new entry", address() === "?view=questions&list=decided&phase=definition" && browser.pushes === 2);
+    await press("question:reservation-limit");
+    check("the panel of a question is in the address", address() === "?view=questions&list=decided&phase=definition&detail=question:reservation-limit" && browser.pushes === 3);
+    await press("question-screen");
+    check("the screen of the question is in the address", address() === "?view=question&id=reservation-limit" && browser.pushes === 4);
+    await goBack();
+    check("back opens the list with its panel", $("title").textContent === "決定事項" && shownDetail() && panelTitle() === "予約できる冊数の上限を何冊にするか");
+    await press("question-detail-close");
+    check("closing rewinds to the list", browser.at === 2 && browser.pushes === 4 && address() === "?view=questions&list=decided&phase=definition" && !shownDetail());
+    await goBack();
+    check("back after closing leaves the list once", browser.at === 1 && address() === "?view=roadmap");
+  },
+  async routeInAppBack() {
+    await goTo("plan", "roadmap");
+    $("return").fire("click");
+    await flush();
+    check("the way back to the chat rewinds the history", browser.at === 0 && browser.pushes === 1 && address() === "" && $("screen").hidden);
+    await goForward();
+    check("forward returns to the screen left by the button", address() === "?view=roadmap" && !$("screen").hidden);
+    await goTo("plan", "backlog");
+    $("return").fire("click");
+    await flush();
+    check("a way back that is not the previous entry is added", browser.pushes === 3 && address() === "" && $("screen").hidden);
+  },
+  async routeFilters() {
+    await openRoadmap();
+    const pushed = browser.pushes;
+    await press("expand:online-extension");
+    await search("延長");
+    await press("unfinished-only");
+    await press("zoom:week");
+    check("filters are written to the address without entries", address() === "?view=roadmap&q=延長&unfinished=1&unit=week" && browser.pushes === pushed);
+    await goTo("plan", "backlog");
+    check("the backlog keeps the filters in its address", address() === "?view=backlog&q=延長&unfinished=1");
+    await press("clear-narrowing");
+    await press("unfinished-only");
+    check("clearing replaces the address", address() === "?view=backlog" && browser.pushes === pushed + 1);
+    await goBack();
+    check("back restores the filters of the roadmap", address() === "?view=roadmap&q=延長&unfinished=1&unit=week" && byKey("narrow-text").value === "延長" && pressed("unfinished-only") === "true" && pressed("zoom:week") === "true");
+    await goForward();
+    check("forward restores the cleared filters", address() === "?view=backlog" && byKey("narrow-text").value === "" && pressed("unfinished-only") === "false");
+  },
+  async routeDetail() {
+    await openRoadmap();
+    await press("expand:online-extension");
+    const board = browser.at;
+    await press("task:simulate-extension");
+    check("the panel of a task adds an entry", address() === "?view=roadmap&detail=task:simulate-extension" && browser.at === board + 1);
+    await goBack();
+    check("back closes the panel", address() === "?view=roadmap" && !shownDetail() && browser.at === board);
+    await goForward();
+    check("forward opens the panel again", shownDetail() && detailName() === "延長の3案を過去の予約記録で試算する" && browser.at === board + 1);
+    await press("detail-close");
+    check("closing rewinds the history", !shownDetail() && browser.at === board && address() === "?view=roadmap");
+    await goBack();
+    check("back after closing stays in the app and does not repeat the roadmap", browser.at === board - 1 && address() === "");
+    await goForward();
+    await press("task:simulate-extension");
+    await press("detail-epic:online-extension");
+    check("following an item adds an entry", address() === "?view=roadmap&detail=epic:online-extension" && browser.at === board + 2);
+    await press("detail-back");
+    check("the way back of the panel rewinds one entry", browser.at === board + 1 && detailName() === "延長の3案を過去の予約記録で試算する" && address() === "?view=roadmap&detail=task:simulate-extension");
+    await goForward();
+    check("forward follows the item with its way back", detailName() === "貸出の延長をオンラインで受け付ける" && Boolean(byKey("detail-back")));
+    await press("detail-close");
+    check("closing a chain of panels returns to the screen under it", !shownDetail() && browser.at === board && address() === "?view=roadmap");
+  },
+  async routeShared() {
+    check("a shared address opens the panel", title() === "ロードマップ" && shownDetail() && detailName() === "延長の3案を過去の予約記録で試算する" && browser.pushes === 0);
+    await press("detail-close");
+    check("closing without an earlier entry adds one", !shownDetail() && address() === "?view=roadmap" && browser.pushes === 1);
+    await goBack();
+    check("back stays in the app and opens the panel", browser.at === 0 && shownDetail() && address() === "?view=roadmap&detail=task:simulate-extension");
+  },
+  async routeEdit() {
+    await openRoadmap();
+    await press("expand:online-extension");
+    await press("task:simulate-extension");
+    const field = byKey(fieldKey("task", "assignee", "simulate-extension"));
+    field.value = "佐藤";
+    field.fire("input");
+    await flush();
+    check("typing sends nothing", server.posts.length === 0);
+    await goBack();
+    const sent = posted("/api/task/edit");
+    check("closing by back saves the typed value as closing does", sent.length === 1 && sent[0].assignee.next === "佐藤");
+    await goForward();
+    await goBack();
+    check("restoring the panel sends nothing more", posted("/api/task/edit").length === 1);
+  },
+  async routeMenus() {
+    await goTo("plan", "roadmap");
+    await press("project");
+    $("zoom").open = true;
+    check("the menu is open", byKey("charter") !== null);
+    await goBack();
+    check("back closes the menu and the enlarged figure", !byKey("charter") && !$("zoom").open);
+  },
+  async routeInvalid() {
+    check("an unknown screen is the conversation", $("screen").hidden && !$("focus").hidden && address() === "" && alerted() === "");
+  },
+  async routeMissingTask() {
+    check("a missing task shows that it is gone", $("stage").textContent.includes("この項目は削除されました") && address() === "?view=task&id=ghost");
+  },
+  async routeMissingQuestion() {
+    check("a missing question returns to the conversation", $("screen").hidden && alerted() === "指定された論点が見つかりません" && address() === "");
+  },
+  async routeMissingChat() {
+    check("a missing chat keeps the screen in the first chat", title() === "ロードマップ" && address() === "?view=roadmap" && alerted() === "指定された会話が見つかりません");
+  },
+  async routeMissingDetail() {
+    check("a missing item opens no panel", title() === "ロードマップ" && !shownDetail() && address() === "?view=roadmap");
+  },
+  async routeQuestionTab() {
+    check("the tab of the address is kept on the first load", $("title").textContent === "延滞の扱い" && questionTitles() === "compare" && address() === "?view=question&id=fee&tab=compare");
+  },
+  async routeQuestionInput() {
+    server.records = questionRecords();
+    server.decisions = { questions: [decisionGroup("undecided", "未決の論点", listedQuestion("renewal", "予約が入っている本の延長を認めるか", "considering"), listedQuestion("fee", "延滞の扱い", "needs-review"))] };
+    server.details = { renewal: detailedQuestion("renewal", "予約が入っている本の延長を認めるか") };
+    await goTo("plan", "questions");
+    await press("question:renewal");
+    await press("question-screen");
+    await press("option:y");
+    byKey("reason").value = "待つ人を優先する";
+    byKey("reason").fire("input");
+    await press("tab:compare");
+    check("a tab adds an entry", address() === "?view=question&id=renewal&tab=compare");
+    await goBack();
+    check("back returns to the earlier tab", questionTitles() === "tree" && address() === "?view=question&id=renewal");
+    await goBack();
+    await goBack();
+    await goForward();
+    await goForward();
+    check("the typed input survives moving through the history", byKey("reason")?.value === "待つ人を優先する" && byKey("option:y").getAttribute("aria-pressed") === "true");
+    history.pushState(null, "", "/?view=question&id=fee&tab=history");
+    window_popstate();
+    await flush();
+    check("another question keeps the tab of the address", $("title").textContent === "延滞の扱い" && questionTitles() === "history");
+    await goBack();
+    check("the input of each question is kept apart", $("title").textContent === "予約が入っている本の延長を認めるか" && byKey("reason")?.value === "待つ人を優先する");
+    check("moving through the history decides nothing", server.posts.length === 0);
+  },
+  async routeChats() {
+    addChat();
+    server.listing = [chatRow("main"), chatRow("b")];
+    await emit("applied");
+    await settled();
+    await press("chat:b");
+    check("another chat adds an entry", address() === "?chat=b" && browser.pushes === 1);
+    await goBack();
+    check("back returns to the first chat", address() === "" && byKey("chat:main").getAttribute("aria-current") === "true");
+    await goForward();
+    check("forward returns to the other chat", address() === "?chat=b" && byKey("chat:b").getAttribute("aria-current") === "true");
+    await goTo("plan", "roadmap");
+    check("the screen keeps the chat in its address", address() === "?chat=b&view=roadmap");
+    await goBack();
+    await goBack();
+    await goForward();
+    await goForward();
+    check("the chat and the screen are restored together", address() === "?chat=b&view=roadmap" && title() === "ロードマップ");
+  },
+  async routeStoredChat() {
+    await settled();
+    check("an address without a chat reopens the chat of the tab", address() === "?chat=b" && browser.pushes === 0 && byKey("chat:b").getAttribute("aria-current") === "true");
+  },
+  async routeNamedChat() {
+    await settled();
+    check("an address that names the first chat stays there", address() === "" && byKey("chat:main").getAttribute("aria-current") === "true");
+  },
+  async routeRace() {
+    await goTo("plan", "roadmap");
+    await goTo("plan", "backlog");
+    await goTo("info", "changes");
+    server.holding = true;
+    for (let i = 0; i < 3; i++) {
+      history.back();
+      await flush();
+    }
+    server.holding = false;
+    server.held.splice(0).reverse().forEach((release) => release());
+    await flush();
+    check("the last address wins over late answers", address() === "?view=roadmap" && title() === "ロードマップ" && !byKey("add-task:"));
+  },
+  async routeInfoDetail() {
+    await press("section:info");
+    await press("side:businesses");
+    const list = browser.at;
+    await press("row/all/lending-service/extension-flow/element:request-extension");
+    check("the detail of a row is in the address", address() === "?view=info-list&list=businesses&detail=element:request-extension" && browser.at === list + 1);
+    await press("info-link:element:member");
+    await press("info-back");
+    check("the way back of the detail rewinds the history", browser.at === list + 1 && recordName() === "延長を申し出る");
+    await goForward();
+    check("forward shows the related element with its way back", recordName() === "会員" && Boolean(byKey("info-back")));
+    await press("info-close");
+    check("closing returns to the list", browser.at === list && !shownDetail() && address() === "?view=info-list&list=businesses");
+    await goForward();
+    check("forward reopens the detail", shownDetail() && recordName() === "延長を申し出る");
+  },
+  async routeRequirements() {
+    fillFigure();
+    OUTLINE.sections.unshift({ id: "requirements", label: "要求", items: [outlined("requirements", "要求一覧")] });
+    await emit("applied");
+    await goTo("info", "requirements");
+    const path = () => $("stage").querySelector(".rf-crumbs").textContent;
+    const top = browser.at;
+    await press("rf-node:residents");
+    check("choosing a node adds no entry", browser.at === top && address() === "?view=info-list&list=requirements&picked=residents");
+    await press("rf-enter");
+    check("a level of the figure adds an entry", browser.at === top + 1 && address().startsWith("?view=info-list&list=requirements&level=business&group=residents"));
+    await press("rf-delivery:partial");
+    check("the condition is one parameter", browser.at === top + 1 && new URLSearchParams(location.search).get("cond") === "delivery=partial");
+    await goBack();
+    check("back returns to the upper level", path() === "システム/業務/ユースケース" && !new URLSearchParams(location.search).has("cond"));
+    await goForward();
+    check("forward returns to the level with its condition", path() === "図書館/業務/利用する人" && $("stage").querySelector(".rf-filters").textContent.includes("要求 1件 / 6件"));
+    await press("rf-crumb:図書館");
+    check("the path of the figure rewinds the history", browser.at === top && path() === "システム/業務/ユースケース");
+    await press("shape:table");
+    check("the table is written without an entry", browser.at === top && new URLSearchParams(location.search).get("shape") === "table");
+  },
+  async routeSharedRequirements() {
+    check("a shared address restores the table and its conditions", Boolean($("stage").querySelector(".rt")) && $("stage").textContent.includes("1件") && new URLSearchParams(location.search).get("cond") === "delivery=partial");
+  },
   async earlyPlan() {
     await press("section:plan");
     for (const item of ["roadmap", "backlog", "tasks"]) await press("side:" + item);
@@ -6177,6 +7041,19 @@ const unsettledMark = (id) => byKey("chat:" + id)?.querySelector(".open-dot")?.g
 const click = async (node) => { node.fire("click"); await flush(); };
 const keyIn = async (node, key, extra = {}) => { node.fire("keydown", { key, ...extra }); await flush(); };
 const onDocument = async (name, event) => { documentListeners.fire(name, event); await flush(); };
+const address = () => decodeURIComponent(location.search);
+const goBack = async () => { history.back(); await flush(); };
+const goForward = async () => { history.forward(); await flush(); };
+const recordOf = (id, title, extra = {}) => ({
+  id, title, status: "considering", phase: "analysis", origins: [], omitted: 0, draft: null, assumptions: [], cause: "", withdrawn: "", resolution: null,
+  options: ["x", "y"].map((option) => ({ id: option, label: "案" + option, assessments: [], affects: [], evidence: [], decidable: true })),
+  can: { withdraw: true, reopen: false, reaffirm: false }, ...extra,
+});
+const questionRecords = () => ({
+  renewal: recordOf("renewal", "予約が入っている本の延長を認めるか"),
+  fee: recordOf("fee", "延滞の扱い", { status: "needs-review", cause: "前提が変わった", resolution: { option: "a", label: "案a", reason: "理由", accepted: "代償" } }),
+});
+const questionTitles = () => ["tree", "compare", "impact", "history"].filter((tab) => byKey("tab:" + tab)?.getAttribute("aria-pressed") === "true").join();
 const opened = () => $("app").classList.contains("listed");
 const titleField = (id) => byKey("title:" + id);
 const retype = async (id, value) => { titleField(id).value = value; titleField(id).fire("input"); await flush(); };
@@ -6187,6 +7064,7 @@ const openList = async (...listing) => {
   await press("toggle");
   await settled();
 };
+let charterReply = null;
 const PRESETS = {
   earlyPlan: () => { server.holding = true; server.plan = libraryPlan(); },
   earlyInfo: () => { server.holding = true; },
@@ -6309,6 +7187,93 @@ const PRESETS = {
     epicIn(server.plan, "online-extension").tasks = ["count-refusals", "extension-screen"];
     taskIn(server.plan, "extension-screen").milestone = { id: "online-release", name: "オンラインの手続きの公開" };
   },
+  routeDetail: () => { server.plan = libraryPlan(); },
+  routeFilters: () => { server.plan = libraryPlan(); },
+  routeEdit: () => { server.plan = libraryPlan(); },
+  routeShared: () => { server.plan = libraryPlan(); landAt("/?view=roadmap&detail=task%3Asimulate-extension"); },
+  routeInvalid: () => { landAt("/?view=bogus&chat=Not%20A%20Chat&tab=sideways&detail=task%3Ax"); },
+  routeMissingTask: () => { server.plan = libraryPlan(); landAt("/?view=task&id=ghost"); },
+  routeMissingQuestion: () => { server.records = questionRecords(); landAt("/?view=question&id=ghost"); },
+  routeMissingChat: () => { server.plan = libraryPlan(); landAt("/?chat=gone&view=roadmap"); },
+  routeMissingDetail: () => { server.plan = libraryPlan(); landAt("/?view=roadmap&detail=task%3Aghost"); },
+  routeQuestionTab: () => { server.records = questionRecords(); landAt("/?view=question&id=fee&tab=compare"); },
+  routeChats: () => { server.plan = libraryPlan(); },
+  routeStoredChat: () => { addChat(); server.listing = [chatRow("main"), chatRow("b")]; stored.set("maat.chat:p1", "b"); },
+  routeNamedChat: () => { addChat(); server.listing = [chatRow("main"), chatRow("b")]; stored.set("maat.chat:p1", "b"); landAt("/?chat=main"); },
+  routeRace: () => { server.plan = libraryPlan(); },
+  routeSort: () => { server.plan = sortPlan(); },
+  routeSharedSort: () => { server.plan = sortPlan(); landAt("/?view=backlog&sort=name.desc"); },
+  routeInvalidSort: () => { server.plan = sortPlan(); landAt("/?view=backlog&sort=priority.sideways"); },
+  routeHint: () => { server.plan = attendedPlan(); },
+  routeWidth: () => { server.plan = libraryPlan(); },
+  routeScrollPanel: () => { server.plan = libraryPlan(); },
+  routeScrollForward: () => { server.plan = backlogPlan(); },
+  routeScrollQuestion: () => { server.plan = libraryPlan(); server.records = questionRecords(); landAt("/?view=question&id=renewal"); },
+  routeScrollCharter: () => {
+    charterReply = gate();
+    server.charterGate = charterReply.wait;
+    landAt("/?view=charter&field=purpose", { maat: 1, id: "reloaded", base: "", detail: "", below: [], extras: {}, scroll: { pane: null, page: 120, anchor: null } });
+  },
+  routeScrollMilestone: () => { server.plan = libraryPlan(); },
+  routeSharedMilestone: () => { server.plan = libraryPlan(); landAt("/?view=roadmap&milestone=online-release"); },
+  routeForgottenChat: () => { server.plan = libraryPlan(); stored.set("maat.chat:p1", "gone"); landAt("/?view=roadmap&detail=task%3Asimulate-extension"); },
+  routeReloadScroll: () => {
+    const base = JSON.stringify(["main", "records", "", "", "", "", "", "", "", "system", null, "", "", ""]);
+    stored.set("maat.positions", JSON.stringify([["reloaded", { base, scroll: { pane: null, page: 55, anchor: null } }]]));
+    landAt("/?view=records", { maat: 1, id: "reloaded", base, detail: "", below: [], extras: {}, scroll: null });
+  },
+  routeOverlapSameScreen: () => { server.plan = libraryPlan(); },
+  routeOverlapOrder: () => { server.plan = libraryPlan(); },
+  routeOverlapInput: () => {
+    server.records = questionRecords();
+    server.decisions = libraryDecisions();
+  },
+  routeMissingQuestionPosition: () => { server.records = questionRecords(); },
+  routeMissingChatPosition: () => { server.plan = libraryPlan(); },
+  routeOverlapPanel: () => {
+    server.plan = libraryPlan();
+    server.changes = [{ version: 2, at: 0, origin: "", reason: "延長の受付を見直した", summary: "項目を1件変更", undoable: true, undone: false, items: [{ action: "changed", kind: "アクター", name: "会員", detail: "説明を追加", open: { kind: "element", id: "member" } }] }];
+  },
+  routeCharterField: () => {
+    Element.prototype.scrollIntoView = function () {
+      revealed = this;
+      if (this.classList.contains("charter-field")) $("main").scrollTop = 300;
+    };
+    landAt("/?view=charter&field=purpose");
+  },
+  routeRandom: () => {
+    server.plan = libraryPlan();
+    server.records = questionRecords();
+    server.decisions = libraryDecisions();
+    server.details = { "reservation-limit": detailedQuestion("reservation-limit", "予約できる冊数の上限を何冊にするか") };
+  },
+  routeSharedFlow: () => { landAt("/?view=figure&query=view%3Dbusiness-flow%26id%3Dextension-flow"); },
+  routeKinds: () => { server.plan = libraryPlan(); server.records = questionRecords(); server.decisions = libraryDecisions(); },
+  routeScroll: () => { server.plan = libraryPlan(); },
+  routeReload: () => {
+    server.records = questionRecords();
+    server.decisions = libraryDecisions();
+    landAt("/?view=question&id=renewal", {
+      maat: 1, base: "earlier", detail: "", scroll: null, extras: { from: { kind: "questions", list: "decided" }, trail: [] },
+      below: [[JSON.stringify(["main", "questions", "", "", "", "decided", "", "", "", "system", null, "", "", ""]), ""]],
+    });
+    browser.entries.unshift({ url: "/?view=questions&list=decided", state: null });
+    browser.at = 1;
+  },
+  routeSharedRecord: () => {
+    server.plan = libraryPlan();
+    server.details = { "hold-wait": detailedQuestion("hold-wait", "次の予約者を待たせる日数に上限を設けるか") };
+    landAt("/?view=roadmap&detail=question%3Ahold-wait");
+  },
+  routeSharedQuestionPanel: () => {
+    server.decisions = libraryDecisions();
+    server.details = { "hold-wait": detailedQuestion("hold-wait", "次の予約者を待たせる日数に上限を設けるか") };
+    landAt("/?view=questions&list=decided&detail=question%3Ahold-wait");
+  },
+  routeSharedRequirements: () => {
+    fillFigure();
+    landAt("/?view=info-list&list=requirements&cond=delivery%3Dpartial&shape=table");
+  },
   ...Object.fromEntries(["backlogEntry", "backlogMenuCloses", "backlogAddHidden", "backlogAddWhileSaving", "backlogSections", "backlogStatus", "backlogCancel", "backlogClash", "backlogRefused", "backlogAdd", "backlogAddRefused", "backlogComposingRepaint", "backlogNarrowing", "backlogPanel"].map((name) => [name, () => { server.plan = backlogPlan(); }])),
   ...Object.fromEntries(["taskListPanel", "taskListEdit", "taskListStatus", "taskListFailure", "taskListScroll", "taskListNarrow"].map((name) => [name, () => { server.plan = backlogPlan(); }])),
   ...Object.fromEntries(["taskListNotices", "taskListFilter"].map((name) => [name, () => { server.plan = concernedPlan(); }])),
@@ -6338,6 +7303,8 @@ priv fn write_screen(root: str) needs { std.sys.Fs } fails { std.sys.IoError } {
     std.sys.write_text("$root/api.js", API_JS)?
     std.sys.write_text("$root/dom.js", DOM_JS)?
     std.sys.write_text("$root/main.js", MAIN_JS)?
+    std.sys.write_text("$root/route.js", ROUTE_JS)?
+    std.sys.write_text("$root/journey.js", JOURNEY_JS)?
     std.sys.write_text("$root/delivery.js", DELIVERY_JS)?
     std.sys.write_text("$root/chats.js", CHATS_JS)?
     std.sys.write_text("$root/chatlist.js", CHATLIST_JS)?
@@ -6585,6 +7552,54 @@ test "the screen changes the planned period of an epic by dragging and by keys" 
         assert PLAN_CSS.contains(".rm-epic-bar.short .rm-handle.from { left: auto; right: calc(100% + 1px); }")
         assert PLAN_CSS.contains(".rm-epic-bar.short .rm-handle.to { right: auto; left: calc(100% + 1px); }")
         for scenario in ["roadmapDragMove", "roadmapDragStretch", "roadmapDragScroll", "roadmapDragScrollFromEdge", "roadmapPlace", "roadmapDraw", "roadmapTouch", "roadmapShortBar", "roadmapKeys", "roadmapDragCancel", "roadmapDragRefused", "roadmapDragQueued", "roadmapDragRepaint", "roadmapDragUnreflected", "roadmapDragWithdrawn", "roadmapKeptError", "roadmapPressRepaint"] {
+            assert screen_output(root, scenario)? == "$scenario: passed\n"
+        }
+    }
+}
+
+test "the screen gives each place an address and restores it through the history of the browser" {
+    provide { std.sys.Host } {
+        let temp = std.r#test.TempDir.with_prefix("maat-screen-route")?
+        let root = temp.path()
+        defer std.r#test.TempDir.close_quiet(move temp)
+        write_screen(root)?
+        for scenario in ["routeScreens", "routeReturn", "routeInAppBack", "routeFilters", "routeDetail", "routeShared", "routeEdit", "routeMenus", "routeInvalid", "routeMissingTask", "routeMissingQuestion", "routeMissingChat", "routeMissingDetail", "routeQuestionTab", "routeQuestionInput", "routeChats", "routeStoredChat", "routeNamedChat", "routeRace", "routeForgottenChat", "routeSideHierarchy", "routeSharedFlow", "routeSort", "routeSharedSort", "routeInvalidSort", "routeHint", "routeWidth", "routeKinds", "routeSend", "routeReload", "routeSharedRecord", "routeSharedQuestionPanel", "routeInfoDetail", "routeRequirements", "routeSharedRequirements"] {
+            assert screen_output(root, scenario)? == "$scenario: passed\n"
+        }
+    }
+}
+
+test "the screen restores the position of each entry of the history" {
+    provide { std.sys.Host } {
+        let temp = std.r#test.TempDir.with_prefix("maat-screen-position")?
+        let root = temp.path()
+        defer std.r#test.TempDir.close_quiet(move temp)
+        write_screen(root)?
+        for scenario in ["routeScroll", "routeScrollPanel", "routeScrollList", "routeScrollForward", "routeScrollLeftEarly", "routeScrollSteered", "routeScrollQuestion", "routeScrollCharter", "routeScrollMilestone", "routeSharedMilestone", "routeReloadScroll"] {
+            assert screen_output(root, scenario)? == "$scenario: passed\n"
+        }
+    }
+}
+
+test "the screen keeps positions and inputs when moves through the history overlap" {
+    provide { std.sys.Host } {
+        let temp = std.r#test.TempDir.with_prefix("maat-screen-overlap")?
+        let root = temp.path()
+        defer std.r#test.TempDir.close_quiet(move temp)
+        write_screen(root)?
+        for scenario in ["routeOverlapSameScreen", "routeOverlapOrder", "routeOverlapInput", "routeMissingQuestionPosition", "routeMissingChatPosition", "routeAnchorBelow", "routeCharterField", "routeOverlapPanel"] {
+            assert screen_output(root, scenario)? == "$scenario: passed\n"
+        }
+    }
+}
+
+test "the screen stays consistent through a long random walk in the history" {
+    provide { std.sys.Host } {
+        let temp = std.r#test.TempDir.with_prefix("maat-screen-walk")?
+        let root = temp.path()
+        defer std.r#test.TempDir.close_quiet(move temp)
+        write_screen(root)?
+        for scenario in ["routeRandom"] {
             assert screen_output(root, scenario)? == "$scenario: passed\n"
         }
     }
