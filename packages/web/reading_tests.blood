@@ -1,0 +1,74 @@
+namespace maat.web
+
+priv const READING_RUN: str = r##"
+import assert from "node:assert/strict";
+const { Reading } = await import("./reading.js");
+
+const requested = (reading, target, version = 1, blank = true) => Reading.requested(reading, target, version, blank);
+const read = (reading, target, version = 1) => {
+  const next = requested(reading, target, version);
+  return Reading.shown(next, next.serial);
+};
+
+const open = requested(Reading.initial, "a");
+assert.ok(Object.isFrozen(open) && Reading.pending(open) && Reading.begins(Reading.initial, open));
+assert.equal(Reading.initial.serial, 0, "a transition does not rewrite the value");
+assert.equal(requested(open, "a"), open, "an open read of the same content is not repeated");
+assert.equal(requested(open, "a", 2), open, "a newer version does not discard an open read");
+const other = requested(open, "b");
+assert.ok(Reading.begins(open, other) && !Reading.awaits(other, open.serial));
+assert.equal(Reading.shown(other, open.serial), other, "the answer of an earlier read is dropped");
+assert.equal(Reading.failed(other, open.serial, false), other);
+
+const shown = Reading.shown(open, open.serial);
+assert.ok(Object.isFrozen(shown) && Object.isFrozen(shown.held) && shown.kind === "shown");
+assert.equal(requested(shown, "a"), shown, "shown content is not read again");
+assert.ok(!Reading.superseded(shown, 1) && Reading.superseded(shown, 2));
+assert.ok(Reading.begins(shown, requested(shown, "a", 2)), "newer content is read");
+assert.ok(Reading.begins(shown, requested(Reading.updated(shown), "a")), "a notice of an update reads again");
+
+const told = Reading.updated(open);
+assert.equal(requested(told, "a"), told);
+const late = Reading.shown(told, told.serial);
+assert.ok(Reading.superseded(late, 1) && Reading.begins(late, requested(late, "a")), "content updated during a read is read once more");
+const once = read(late, "a");
+assert.ok(!Reading.superseded(once, 1) && requested(once, "a") === once);
+
+const failed = Reading.failed(open, open.serial, false);
+assert.ok(Reading.retries(failed, "a") && !Reading.retries(failed, "b") && !Reading.retries(open, "a"));
+const again = requested(failed, "a", 1, false);
+assert.ok(Reading.begins(failed, again) && !Reading.retries(Reading.failed(again, again.serial, false), "a"), "the timer reads a failed content once");
+
+const switching = requested(shown, "b");
+const kept = Reading.failed(switching, switching.serial, true);
+assert.ok(!Reading.begins(kept, requested(kept, "a")), "content that stays on the screen is not read again");
+assert.ok(Reading.begins(kept, requested(kept, "b")), "the failed content is read again when it is asked for");
+const returned = requested(switching, "a");
+assert.ok(!Reading.begins(switching, returned) && !Reading.awaits(returned, switching.serial), "returning to the shown content drops the other read");
+
+const erased = Reading.cleared(shown);
+assert.ok(Reading.begins(erased, requested(erased, "a")), "erased content is read");
+const refreshing = requested(shown, "a", 2, false);
+const blank = Reading.cleared(refreshing);
+assert.ok(Reading.awaits(blank, refreshing.serial) && requested(blank, "a", 2) === blank, "erasing keeps the open read");
+assert.ok(Reading.retries(Reading.failed(blank, blank.serial, false), "a"));
+const left = Reading.abandoned(switching);
+assert.ok(!Reading.awaits(left, switching.serial) && !Reading.pending(left) && !Reading.begins(left, requested(left, "a")));
+console.log("passed");
+"##
+
+test "the reading of the content changes one immutable value by pure transitions" {
+    provide { std.sys.Host } {
+        let temp = std.r#test.TempDir.with_prefix("maat-reading")?
+        let root = temp.path()
+        defer std.r#test.TempDir.close_quiet(move temp)
+        std.sys.write_text("$root/package.json", "{\"type\":\"module\"}")?
+        std.sys.write_text("$root/reading.js", READING_JS)?
+        std.sys.write_text("$root/run.js", READING_RUN)?
+        let command = std.sys.command("node")
+        std.sys.arg(mut command, "run.js")
+        std.sys.in_dir(mut command, root)
+        let output = std.sys.Process.run(command)?
+        assert output.stdout == "passed\n"
+    }
+}

@@ -29,6 +29,7 @@ import { createQuestionDetail, createQuestionEditor, questionView, read as readQ
 import { requirementViews } from "./info-list.js";
 import { createRouter, Route } from "./route.js";
 import { Journey, Screen } from "./journey.js";
+import { Reading } from "./reading.js";
 import { renderProblems } from "./info-problems.js";
 
 const $ = (id) => document.getElementById(id);
@@ -42,7 +43,6 @@ const LIST_DELAY = 100;
 const NARROW = window.matchMedia("(max-width: 760px)");
 const PANED = ["roadmap", "backlog", "tasks"];
 const INFORMING = ["info-list", "constraints", "records"];
-const LOADED_LATE = ["info-list", "questions", "question", "custom"];
 const WAITING = Object.freeze({ kind: "empty", message: "読み込み中です" });
 const NO_PANEL = Object.freeze({ detail: null, opener: "", trail: Object.freeze([]) });
 const CLOSED_LIMIT = 50;
@@ -58,8 +58,9 @@ let loads = 0;
 let memory = Object.freeze({});
 let listings = 0;
 let listTimer = 0;
-let views = 0;
-let figures = 0;
+let screenReading = Reading.initial;
+let figureReading = Reading.initial;
+let figureRead = null;
 let poll = 0;
 let tick = 0;
 let told = "";
@@ -352,7 +353,7 @@ const keyed = (key) => document.querySelector(`[data-key="${CSS.escape(key)}"]`)
 const ready = () => loaded === ui.conversation;
 
 const awaitsQuestion = () => ui.view.kind === "question" && (state?.question?.id || "") !== ui.questionId;
-const lacking = () => awaitsQuestion() || (LOADED_LATE.includes(ui.view.kind) && content.kind === "loading");
+const lacking = () => awaitsQuestion() || (content.kind === "loading" && Boolean(contentSource()));
 
 const facts = () => factsOf(state.agent, ui.working);
 
@@ -644,19 +645,23 @@ function settle(shown, answer, chosen, outdated) {
 const retained = (settled) => settled.status === "switch-failed" || settled.status === "refresh-failed";
 
 // 論点と図を同時に置き換えるため、図は描画の前に読み込む
-async function prepare() {
+async function prepare(hurried) {
   if (!ready() || ui.view.kind !== "focus") return;
   const figure = figurePanel.target(focused());
   const room = figureRoom();
-  const { version } = state;
-  const key = figure ? `${figure.query}|${room}|${version}` : "";
   const option = figure && ui.compare.query === figure.query ? ui.compare.option : "";
-  if (key === ui.figure.key && (option === ui.figure.option || ui.figure.content?.kind === "scenario")) {
-    figures++;
-    if (ui.figure.content?.stale) ui.figure = { ...ui.figure, content: { ...ui.figure.content, stale: false, failure: undefined } };
-    return;
-  }
-  const ticket = ++figures;
+  const plans = figure && ui.figure.query === figure.query && ui.figure.content?.kind === "scenario";
+  const base = figure ? `${figure.query}|${room}|` : "";
+  const next = Reading.requested(figureReading, figure && !plans ? base + option : base, state.version, false);
+  const begins = Reading.begins(figureReading, next);
+  figureReading = next;
+  if (begins) figureRead = readFigure(figure, room, option, next);
+  else if (!Reading.pending(next) && ui.figure.content?.stale) ui.figure = { ...ui.figure, content: { ...ui.figure.content, stale: false, failure: undefined } };
+  if (Reading.pending(next) && (begins || !hurried)) await figureRead;
+}
+
+async function readFigure(figure, room, option, { serial, target, version }) {
+  const key = figure ? `${figure.query}|${room}|${version}` : "";
   let answer = null;
   if (figure && !figure.query.startsWith("view=task-list")) {
     try {
@@ -665,25 +670,31 @@ async function prepare() {
       answer = { error };
     }
   }
-  if (ticket !== figures) return;
+  if (!Reading.awaits(figureReading, serial)) return;
   if (answer?.error) figurePanel.dropped();
   const shown = figure && ui.figure.query === figure.query ? ui.figure.content : null;
   const settled = answer ? settle(shown, answer, option, key !== ui.figure.key) : { status: "fetched", content: null };
   if (retained(settled)) {
+    figureReading = Reading.failed(figureReading, serial, true);
     if (settled.content.kind !== "scenario") ui.compare = { query: figure.query, option: ui.figure.option };
     ui.figure = { ...ui.figure, content: settled.content };
-    return;
+  } else {
+    const drawn = settled.content;
+    figureReading = Reading.shown(figureReading, serial, drawn?.kind === "scenario" ? `${figure.query}|${room}|` : target);
+    ui.figure = { key, option, query: figure?.query || "", content: drawn, version };
+    if (settled.status === "fetched" && drawn?.kind !== "scenario") {
+      for (const found of (drawn?.options || []).slice(0, 4)) {
+        if (found.id !== drawn.option) getFigure(figure.query, room, found.id).catch(() => {});
+      }
+    }
   }
-  const next = settled.content;
-  ui.figure = { key, option, query: figure?.query || "", content: next, version };
-  if (settled.status !== "fetched" || next?.kind === "scenario") return;
-  for (const found of (next?.options || []).slice(0, 4)) {
-    if (found.id !== next.option) getFigure(figure.query, room, found.id).catch(() => {});
-  }
+  if (!Reading.superseded(figureReading, state.version)) return;
+  paint();
+  await prepare();
 }
 
-async function refresh() {
-  await prepare();
+async function refresh(hurried) {
+  await prepare(hurried);
   paint();
 }
 
@@ -707,83 +718,118 @@ async function readRequirementViews() {
   return { ...table, figure };
 }
 
-async function loadInfoList() {
-  const ticket = ++views;
-  let found;
-  try {
-    found = await (ui.view.list === "requirements" ? readRequirementViews() : getInfoList(ui.view.list));
-  } catch (error) {
-    found = { failure: error.message };
+function contentSource() {
+  if (!ready() || awaitsQuestion()) return null;
+  const { kind, list } = ui.view;
+  if (kind === "info-list") {
+    return {
+      target: `${kind}:${list}`,
+      read: () => (list === "requirements" ? readRequirementViews() : getInfoList(list)),
+      put(answer) {
+        content = answer.view || { failure: answer.error.message };
+      },
+    };
   }
-  if (ticket !== views) return;
-  content = found;
-  paint();
-  infoDetail.reload();
-  return found.failure;
+  if (kind === "questions") {
+    const phase = ui.decisionPhase;
+    return {
+      target: `${kind}:${list || "questions"}:${phase}`,
+      read: () => getDecisionList(list || "questions", phase),
+      put(answer) {
+        content = answer.view || { failure: answer.error.message };
+        decisionPhases = content.phases || decisionPhases;
+      },
+    };
+  }
+  if (kind !== "custom" && kind !== "question") return null;
+  const query = currentQuery();
+  const chosen = kind === "custom" ? ui.view.option || "" : "";
+  const url = query ? query + (chosen ? "&option=" + chosen : "") : "";
+  const { version } = state;
+  return {
+    target: `${kind}:${url}`,
+    read: url ? () => getView(url) : null,
+    local: url ? null : { kind: "empty", message: state.question ? "影響を受ける要素が選択肢に登録されていません。" : "論点はありません" },
+    put(answer) {
+      if (ui.view.kind === "custom" && ui.view.query === query && answer.view?.title) ui.view.title = answer.view.title;
+      const drawnOption = ui.view.kind === "custom" ? content.option : undefined;
+      const settled = settle(ui.view.kind === "custom" ? content : null, answer, chosen, contentVersion !== version);
+      content = settled.content;
+      if (drawnOption && content.option !== drawnOption) infoDetail.compared();
+      if (retained(settled)) ui.view = { ...ui.view, option: content.option };
+      else contentVersion = version;
+      return retained(settled);
+    },
+  };
 }
 
-async function loadDecisionList() {
-  const ticket = ++views;
-  const view = ui.view;
-  let found;
-  try {
-    found = await getDecisionList(view.list || "questions", ui.decisionPhase);
-  } catch (error) {
-    found = { failure: error.message };
-  }
-  if (ticket !== views || view !== ui.view) return;
-  content = found;
-  decisionPhases = found.phases || decisionPhases;
-  paint();
-  questionDetail.reload();
-  return found.failure;
+const reloadDetail = () => (ui.view.kind === "questions" ? questionDetail : infoDetail).reload();
+
+function clearContent() {
+  content = { kind: "loading" };
+  screenReading = Reading.cleared(screenReading);
 }
 
 async function loadView() {
   if (!ready() || awaitsQuestion()) return;
-  if (ui.view.kind === "info-list") return loadInfoList();
-  if (ui.view.kind === "questions") return loadDecisionList();
   if (ui.view.kind === "constraints" || ui.view.kind === "records") return infoDetail.reload();
-  if (ui.view.kind === "focus" || PAGES.includes(ui.view.kind)) return;
-  const ticket = ++views;
-  const query = currentQuery();
-  const chosen = ui.view.kind === "custom" ? ui.view.option || "" : "";
-  const version = state.version;
-  let answer;
   if (ui.view.kind === "plan") {
-    answer = { view: { kind: "plan" } };
-  } else if (!query) {
-    answer = { view: { kind: "empty", message: state.question ? "影響を受ける要素が選択肢に登録されていません。" : "論点はありません" } };
-  } else {
-    const option = chosen ? "&option=" + chosen : "";
+    content = { kind: "plan" };
+    paint();
+    infoDetail.reload();
+    return;
+  }
+  const source = contentSource();
+  if (!source) return;
+  const next = Reading.requested(screenReading, source.target, state.version, content.kind === "loading");
+  const begins = Reading.begins(screenReading, next);
+  const turned = next !== screenReading;
+  screenReading = next;
+  if (!begins) {
+    if (turned) paint();
+    reloadDetail();
+    return;
+  }
+  const ticket = next.serial;
+  let answer = { view: source.local };
+  if (source.read) {
     try {
-      answer = { view: await getView(query + option) };
-      if (ui.view.kind === "custom" && ui.view.query === query && answer.view.title) ui.view.title = answer.view.title;
+      answer = { view: await source.read() };
     } catch (error) {
       answer = { error };
     }
   }
-  if (ticket !== views) return;
-  const drawnOption = ui.view.kind === "custom" ? content.option : undefined;
-  const settled = settle(ui.view.kind === "custom" ? content : null, answer, chosen, contentVersion !== version);
-  content = settled.content;
-  if (drawnOption && content.option !== drawnOption) infoDetail.compared();
-  if (retained(settled)) ui.view = { ...ui.view, option: content.option };
-  else contentVersion = version;
+  if (!Reading.awaits(screenReading, ticket)) return;
+  if (contentSource()?.target !== source.target) {
+    screenReading = Reading.abandoned(screenReading);
+    return;
+  }
+  const retains = source.put(answer);
+  screenReading = answer.error ? Reading.failed(screenReading, ticket, retains) : Reading.shown(screenReading, ticket);
   paint();
-  infoDetail.reload();
-  return answer.error;
+  reloadDetail();
+  if (Reading.retries(screenReading, source.target)) schedule();
+  if (Reading.superseded(screenReading, state.version)) await loadView();
+}
+
+function unschedule() {
+  clearTimeout(poll);
+  poll = 0;
 }
 
 function schedule(missed) {
-  clearTimeout(poll);
   // 完了の通知は未送信の上限を超えると失われるため、応答中は定期的にも取得する
-  if (missed || state?.agent.busy || state?.agent.held || ui.chats.answering || ui.delivery.kind === "sending") poll = setTimeout(load, 5000);
+  const waits = missed || state?.agent.busy || state?.agent.held || ui.chats.answering || ui.delivery.kind === "sending"
+    || (ui.view.kind === "focus" && Reading.pending(figureReading)) || Reading.retries(screenReading, contentSource()?.target);
+  if (!waits) unschedule();
+  else poll ||= setTimeout(recheck, 5000);
 }
 
-async function load() {
+const recheck = () => load("periodic");
+
+async function load(cause) {
   const ticket = ++loads;
-  clearTimeout(poll);
+  unschedule();
   const asked = ui.questionId;
   const chat = ui.conversation;
   let next;
@@ -797,11 +843,11 @@ async function load() {
     if (error.code === "conversation-not-found" && chat !== FIRST_CHAT) return abandon(chat, error);
     fail(error, "load");
     paint();
-    const lacked = !ready() || lacking() || Journey.awaits(journey);
+    schedule(!ready() || lacking() || Journey.awaits(journey));
     if (content.kind === "loading") await loadView();
-    if (ticket === loads) schedule(lacked);
     return;
   }
+  if (cause === "applied") screenReading = Reading.updated(screenReading);
   if (ticket !== loads) return;
   if (next.project_id !== project) {
     if (project) {
@@ -838,11 +884,11 @@ async function load() {
   if (entering) resumeScreen(chat);
   report(state.agent);
   const reconciled = reconcile(ui.delivery, state.conversation, state.agent.busy, !state.unreadable);
-  const drawn = deliver(finish(reconciled, state.agent.busy), refresh);
+  const drawn = deliver(finish(reconciled, state.agent.busy), () => refresh(cause === "periodic"));
+  schedule();
   await drawn;
-  const lacked = lacking();
-  const failed = await loadView();
-  if (ticket === loads) schedule(lacked && failed);
+  await loadView();
+  if (ticket === loads) schedule();
 }
 
 async function forget(asked, error) {
@@ -918,13 +964,12 @@ function enter(id) {
   take(id);
   loaded = "";
   Object.assign(ui, cleared(), recovered(recallOf(memory, id), ui.closedQuestions));
-  content = { kind: "loading" };
-  views++;
-  figures++;
+  clearContent();
+  figureReading = Reading.abandoned(figureReading);
   told = "";
   spoken = null;
   ui.createFault = "";
-  clearTimeout(poll);
+  unschedule();
   if (!ui.delivery.halted) fail(null);
   vacate();
   paintList();
@@ -959,7 +1004,7 @@ async function visit(id, view, keeps) {
   const before = { view: ui.view, content };
   ui.questionId = id;
   ui.view = view;
-  content = { kind: "loading" };
+  clearContent();
   travel("move");
   if (keeps) journey = Journey.followed(journey, shownScreen(), id);
   paint();
@@ -993,7 +1038,7 @@ function show(view, returning, keeps) {
   ui.view = next;
   if (resumed) ui.questionId = resumed;
   ui.drafts.clear();
-  content = { kind: "loading" };
+  clearContent();
   travel(returning ? "back" : "move");
   if (!keeps) journey = Journey.restored(journey);
   if (next.kind === "question") journey = Journey.followed(journey, shownScreen(), ui.questionId);
@@ -1286,8 +1331,7 @@ async function arrive(route, held) {
     journey = Journey.begun(journey, { target, stays, ...movement(route, view, held) });
     apply(route, view);
     if (stays) return;
-    content = { kind: "loading" };
-    views++;
+    clearContent();
     if (view.kind !== "focus") $("main").scrollTop = 0;
     if (view.kind === "charter" && held?.scroll) aimCharter("");
   });
@@ -1558,7 +1602,7 @@ const actions = {
   },
   filterPhase(phase) {
     ui.decisionPhase = phase;
-    content = { kind: "loading" };
+    clearContent();
     paint();
     loadView();
   },
@@ -1946,7 +1990,7 @@ function listen() {
   });
   source.addEventListener("applied", () => {
     refreshList();
-    return load();
+    return load("applied");
   });
   source.addEventListener("started", (event) => {
     refreshList();

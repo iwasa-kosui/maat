@@ -1890,6 +1890,135 @@ const scenarios = {
     await goBack();
     check("and the position stays in its entry", $("main").scrollTop === 51);
   },
+  async routeStuckRead() {
+    const stops = () => $("send").dataset.mode === "stop";
+    await emit("open");
+    server.busy = true;
+    await emit("applied");
+    check("the agent is answering", stops());
+    server.drawing = gate().wait;
+    await reached("/?view=question&id=fee");
+    server.busy = false;
+    await waited(600);
+    check("the periodic read ends the response while the figure of the screen is still read", !stops());
+  },
+  async routeStuckReadAway() {
+    const stops = () => $("send").dataset.mode === "stop";
+    await emit("open");
+    server.busy = true;
+    await emit("applied");
+    server.drawing = gate().wait;
+    await reached("/?view=question&id=fee");
+    await goTo("info", "changes");
+    check("the agent is answering on the next screen", stops() && $("title").textContent === "変更履歴");
+    server.busy = false;
+    await waited(600);
+    check("the periodic read ends the response after leaving a read that does not return", !stops());
+  },
+  async routeStuckFigure() {
+    server.busy = true;
+    server.asked = chatAsked("r1", "案を選びますか", { figure: "view=figure&id=f", highlight: [] });
+    await emit("applied");
+    check("the agent is answering", waiting());
+    server.drawing = gate().wait;
+    server.asked = chatAsked("r2", "次の案を選びますか", { figure: "view=figure&id=g", highlight: [] });
+    server.busy = false;
+    await waited(900);
+    check("the periodic read shows the reply while the figure of the chat is still read", !waiting() && shown().includes("次の案を選びますか"));
+  },
+  async routeSlowWhileAnswering() {
+    const reads = () => server.requested.filter((url) => url.startsWith("/api/view?")).length;
+    const drawn = () => Boolean($("stage").querySelector("svg"));
+    const opening = async (label, move) => {
+      const held = gate();
+      server.drawing = held.wait;
+      const before = reads();
+      await move();
+      const listed = server.listings;
+      await press("toggle");
+      await press("toggle");
+      await waited(600);
+      check("the list of the chats is read again: " + label, server.listings > listed);
+      server.drawing = null;
+      held.open();
+      await flush();
+      check("a figure slower than the interval is shown by one read while the agent answers: " + label, reads() - before === 1 && drawn());
+    };
+    server.busy = true;
+    server.answering = "main";
+    await emit("applied");
+    await opening("by its address", () => reached("/?view=question&id=fee"));
+    await goTo("info", "changes");
+    await opening("by going back", async () => { history.go(-2); await flush(); });
+    await goTo("info", "changes");
+    await opening("by the menu", () => press("side:business-flow:extension-flow"));
+  },
+  async routeSlowFromAddress() {
+    const reads = () => server.requested.filter((url) => url.startsWith("/api/view?")).length;
+    await press("toggle");
+    await press("toggle");
+    await waited(600);
+    server.drawing = null;
+    server.opened.open();
+    await flush();
+    check("a figure of the opened address is shown by one read while the agent answers", reads() === 1 && Boolean($("stage").querySelector("svg")));
+  },
+  async routeUpdatedWhileReading() {
+    const retitled = (title) => { server.decisions = { decided: [decisionGroup("decided", "決定事項", listedQuestion("reservation-limit", title, "decided"))] }; };
+    const text = () => $("stage").textContent;
+    server.busy = true;
+    await emit("applied");
+    for (const [label, tell] of [["by a notice", () => emit("applied")], ["by the periodic read", () => waited(300)]]) {
+      const first = gate();
+      const second = gate();
+      retitled("更新の前の論点");
+      server.answers["/api/decisions"] = [{ wait: first.wait }, { wait: second.wait }];
+      const before = decisionsAsked().length;
+      await reached("/?view=questions&list=decided");
+      server.version++;
+      retitled("更新の後の論点");
+      await tell();
+      check("an open read is not replaced: " + label, decisionsAsked().length === before + 1);
+      first.open();
+      await flush();
+      check("the answer is shown before one more read: " + label, text().includes("更新の前の論点") && decisionsAsked().length === before + 2);
+      second.open();
+      await flush();
+      await waited(300);
+      check("the updated content is shown at last: " + label, text().includes("更新の後の論点") && decisionsAsked().length === before + 2);
+      await reached("/?view=records");
+    }
+  },
+  async routeFigureUpdatedWhileReading() {
+    const reads = () => server.requested.filter((url) => url.startsWith("/api/view?view=figure&id=f&width=")).length;
+    server.asked = chatAsked("r1", "案を選びますか", { figure: "view=figure&id=f", highlight: [] });
+    const held = gate();
+    server.drawing = held.wait;
+    notify("applied");
+    await flush();
+    server.version = 2;
+    notify("applied");
+    await flush();
+    check("an open read of the figure of the chat is not replaced", reads() === 1);
+    server.drawing = null;
+    held.open();
+    await flush();
+    check("the figure of the chat is read once more after an update", reads() === 2 && shown().includes("案を選びますか"));
+  },
+  async routeFigureTogether() {
+    const held = gate();
+    server.drawing = held.wait;
+    server.asked = chatAsked("r1", "案を選びますか", { figure: "view=figure&id=f", highlight: [] });
+    notify("applied");
+    await flush();
+    notify("applied");
+    await flush();
+    check("a notice while the figure is read does not show the question before the figure", !shown().includes("案を選びますか"));
+    server.drawing = null;
+    held.open();
+    await flush();
+    check("the question and the figure are shown together", shown().includes("案を選びますか"));
+  },
   async routePushRefused() {
     await goTo("plan", "roadmap");
     browser.refusing = true;
@@ -7874,6 +8003,17 @@ const PRESETS = {
   },
   routeAwaitedQuestion: () => { server.records = questionRecords(); },
   routeSameScreenDuringRestore: () => { server.records = questionRecords(); },
+  ...Object.fromEntries(["routeStuckRead", "routeStuckReadAway", "routeStuckFigure", "routeSlowWhileAnswering", "routeSlowFromAddress", "routeUpdatedWhileReading", "routeFigureUpdatedWhileReading", "routeFigureTogether"].map((name) => [name, () => {
+    globalThis.setTimeout = (run, delay) => realTimeout(run, delay === 5000 ? 200 : delay);
+    server.records = questionRecords();
+    server.plan = libraryPlan();
+    server.decisions = libraryDecisions();
+    if (name.startsWith("routeStuckRead")) server.partner = "claude";
+    if (name !== "routeSlowFromAddress") return;
+    const held = gate();
+    Object.assign(server, { drawing: held.wait, opened: held, busy: true, answering: "main" });
+    landAt("/?view=question&id=fee");
+  }])),
   routeTabBeforeLoad: () => { server.records = questionRecords(); server.plan = libraryPlan(); },
   ...Object.fromEntries(["routePushRefused", "routePushRefusedThenMoved", "routePushRefusedThenBack"].map((name) => [name, () => {
     globalThis.setTimeout = (run, delay) => realTimeout(run, delay === 1000 ? 200 : delay);
@@ -7953,6 +8093,7 @@ priv fn write_screen(root: str) needs { std.sys.Fs } fails { std.sys.IoError } {
     std.sys.write_text("$root/main.js", MAIN_JS)?
     std.sys.write_text("$root/route.js", ROUTE_JS)?
     std.sys.write_text("$root/journey.js", JOURNEY_JS)?
+    std.sys.write_text("$root/reading.js", READING_JS)?
     std.sys.write_text("$root/delivery.js", DELIVERY_JS)?
     std.sys.write_text("$root/chats.js", CHATS_JS)?
     std.sys.write_text("$root/chatlist.js", CHATLIST_JS)?
@@ -8296,6 +8437,18 @@ test "the screen recovers from failed reads and keeps the choices made before an
         defer std.r#test.TempDir.close_quiet(move temp)
         write_screen(root)?
         for scenario in ["routeReturnQuestion", "routeReloadReturn", "routeLoadFailed", "routeBootFailed", "routeReadOnce", "routeSlowReads", "routeAwaitedQuestion", "routeTabBeforeLoad", "routeSameScreenDuringRestore"] {
+            assert screen_output(root, scenario)? == "$scenario: passed\n"
+        }
+    }
+}
+
+test "the screen keeps checking the agent and reads a slow content once" {
+    provide { std.sys.Host } {
+        let temp = std.r#test.TempDir.with_prefix("maat-screen-reading")?
+        let root = temp.path()
+        defer std.r#test.TempDir.close_quiet(move temp)
+        write_screen(root)?
+        for scenario in ["routeStuckRead", "routeStuckReadAway", "routeStuckFigure", "routeSlowWhileAnswering", "routeSlowFromAddress", "routeUpdatedWhileReading", "routeFigureUpdatedWhileReading", "routeFigureTogether"] {
             assert screen_output(root, scenario)? == "$scenario: passed\n"
         }
     }
