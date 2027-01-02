@@ -32,6 +32,7 @@ export type SettingsChange = Readonly<
 >;
 
 type BasisShape = Readonly<{ id: Text; title: Text; status: Text }>;
+type TentativeShape = Readonly<{ question: Text; title: Text; option: Text; label: Text; status: Text }>;
 type ClaimedOccupancyShape = Readonly<{ id: OccupancyId; expires_at: Natural }>;
 type HoldingShape = Readonly<{
   task: TaskId;
@@ -48,6 +49,7 @@ type HoldingShape = Readonly<{
   failed_reason: Text;
   setback: Text;
   basis: readonly Basis[];
+  tentative: readonly Tentative[];
 }>;
 type OccupancyShape = Readonly<{
   id: Text;
@@ -75,6 +77,7 @@ type RunListShape = Readonly<{ halted: Flag; runs: readonly Run[] }>;
 type IntakeShape = Readonly<{ halted: Flag }>;
 
 export type Basis = Brand<BasisShape, "Basis">;
+export type Tentative = Brand<TentativeShape, "Tentative">;
 export type ClaimedOccupancy = Brand<ClaimedOccupancyShape, "ClaimedOccupancy">;
 export type Holding = Brand<HoldingShape, "Holding">;
 export type Occupancy = Brand<OccupancyShape, "Occupancy">;
@@ -106,6 +109,13 @@ const assignmentKind = (value: unknown): Result<AssignmentKind, Malformed> =>
   ASSIGNMENTS.has(value) ? Result.ok(value as AssignmentKind) : Result.err("malformed");
 
 const basis = record<BasisShape, Basis>({ id: Text.parse, title: Text.parse, status: Text.parse });
+const tentative = record<TentativeShape, Tentative>({
+  question: Text.parse,
+  title: Text.parse,
+  option: Text.parse,
+  label: Text.parse,
+  status: Text.parse,
+});
 const claimedOccupancy = record<ClaimedOccupancyShape, ClaimedOccupancy>({ id: OccupancyId.parse, expires_at: Natural.parse });
 const holding = record<HoldingShape, Holding>({
   task: TaskId.parse,
@@ -122,6 +132,7 @@ const holding = record<HoldingShape, Holding>({
   failed_reason: Text.parse,
   setback: Text.parse,
   basis: list(basis),
+  tentative: (value: unknown) => list(tentative)(value === undefined ? [] : value),
 });
 const occupancy = record<OccupancyShape, Occupancy>({
   id: Text.parse,

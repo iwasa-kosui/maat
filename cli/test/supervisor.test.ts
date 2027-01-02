@@ -42,7 +42,11 @@ const [FIRST, SECOND] = SlotId.within(config.maxParallel);
 const at = (minutes: number) => must(Instant.parse(START + minutes * 60_000));
 const text = (value: string) => must(Text.parse(value));
 
-const claimed = (role: "execute" | "review", basis: readonly unknown[] = []): SlotEvent => {
+const claimed = (
+  role: "execute" | "review",
+  basis: readonly unknown[] = [],
+  tentative: readonly unknown[] | undefined = undefined,
+): SlotEvent => {
   const holding = {
     task: TASK,
     name: "分館へ予約の本を運ぶ曜日を決める",
@@ -58,6 +62,7 @@ const claimed = (role: "execute" | "review", basis: readonly unknown[] = []): Sl
     failed_reason: "",
     setback: "",
     basis,
+    tentative,
   };
   const found = must(Factory.claimed(JSON.stringify({ holding }))).value;
   assert.ok(found);
@@ -327,5 +332,27 @@ describe("指示文", () => {
     }
     assert.match(prompt("reviewer", []), /基準は2つです/);
     assert.match(prompt("reviewer", grounds), /基準は3つです/);
+  });
+
+  it("仮の選択肢があれば、従うことを実行者と検収者に指示する", () => {
+    const prompt = (role: "executor" | "reviewer", basis: readonly unknown[]) => {
+      const chosen = { question: "delivery-days", title: "運ぶ曜日", option: "weekly", label: "週1回", status: "considering" };
+      const event = claimed("execute", basis, [chosen]);
+      assert.ok(event.kind === "claimed");
+      return String(Prompt.of(role, event.holding, undefined, config.checks));
+    };
+    const grounds = [{ id: "pickup-hours", title: "受け取りの時間", status: "decided" }];
+    const listed = /仮の選択肢:\n- delivery-days \[considering\] 運ぶ曜日: weekly 週1回/;
+    for (const basis of [[], grounds]) {
+      assert.match(prompt("executor", basis), listed);
+      assert.match(prompt("executor", basis), /仮の選択肢に従って実装し、別の選択肢に変えないでください/);
+      assert.match(prompt("executor", basis), /summary に、仮の前提にした論点と選択肢を書いてください/);
+      assert.match(prompt("reviewer", basis), listed);
+      assert.match(prompt("reviewer", basis), /変更が仮の選択肢に従っていること/);
+    }
+    assert.match(prompt("executor", []), /仮の選択肢がある論点は自分で決めずに/);
+    assert.doesNotMatch(prompt("executor", grounds), /仮の選択肢がある論点は自分で決めずに/);
+    assert.match(prompt("reviewer", []), /基準は3つです/);
+    assert.match(prompt("reviewer", grounds), /基準は4つです/);
   });
 });
