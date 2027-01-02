@@ -1,8 +1,8 @@
-import { spawn, type ChildProcess } from "node:child_process";
 import { join } from "node:path";
 import { setTimeout as sleep } from "node:timers/promises";
 import type { Origin } from "../domain/target.ts";
 import type { Server } from "../usecase/supervise.ts";
+import { launch } from "./child.ts";
 import { signalGroup } from "./process.ts";
 
 export type ServerOptions = Readonly<{
@@ -19,7 +19,7 @@ const STOP_TIMEOUT_MS = 10_000;
 export function createMaatServer(options: ServerOptions): Server {
   const { origin, root, persistTo, log } = options;
   const directory = join(root, "cloudflare");
-  let child: ChildProcess | undefined;
+  let child: ReturnType<typeof launch> | undefined;
 
   const running = () => child?.pid !== undefined && child.exitCode === null && child.signalCode === null;
 
@@ -38,7 +38,7 @@ export function createMaatServer(options: ServerOptions): Server {
     args.push("--ip", "127.0.0.1", "--port", new URL(origin).port || "80", "--persist-to", persistTo);
     args.push("--var", "MAAT_LOCAL_WITHOUT_ACCESS:1", "--var", "MAAT_LITELLM_URL:", "--var", "MAAT_LITELLM_MODEL:");
     log("wrangler dev を起動します");
-    child = spawn(process.execPath, args, {
+    child = launch(process.execPath, args, {
       cwd: directory,
       env: options.env,
       detached: true,

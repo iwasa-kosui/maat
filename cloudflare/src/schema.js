@@ -9,6 +9,10 @@ export const MIGRATIONS = Object.freeze([
     "CREATE TABLE memberships (project_id TEXT NOT NULL, user_id INTEGER NOT NULL, role TEXT NOT NULL, PRIMARY KEY (project_id, user_id)) WITHOUT ROWID",
     "CREATE TABLE sessions (hash TEXT PRIMARY KEY, user_id INTEGER NOT NULL, created_at INTEGER NOT NULL, expires_at INTEGER NOT NULL) WITHOUT ROWID",
   ]),
+  Object.freeze([
+    "CREATE TABLE tokens (id TEXT PRIMARY KEY, hash TEXT NOT NULL UNIQUE, user_id INTEGER NOT NULL, kind TEXT NOT NULL, project_id TEXT, label TEXT NOT NULL, created_at INTEGER NOT NULL, expires_at INTEGER NOT NULL, revoked_at INTEGER, used_on TEXT) WITHOUT ROWID",
+    "CREATE INDEX tokens_user ON tokens (user_id)",
+  ]),
 ]);
 
 export function migrate(storage, now, migrations = MIGRATIONS) {

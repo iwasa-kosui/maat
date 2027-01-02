@@ -23,6 +23,48 @@ claude mcp add --transport http maat http://127.0.0.1:4700/mcp
 
 `claude mcp add` は、既定では実行したディレクトリのプロジェクトにだけ maat を登録します。全てのディレクトリで使う利用者は、`--scope user` を付けます。maat を `--port` で起動する利用者は、URL のポート番号を合わせます。
 
+### Cloudflare の maat に登録する
+
+Cloudflare の maat は、プロジェクトごとの URL `https://<maat のホスト名>/p/<プロジェクト ID>/mcp` で MCP の接続を受け付けます。併用の期間の利用者は、Cloudflare Access のヘッダーとエージェント用のアクセストークンの両方を指定します。利用者は、次の手順を上から順に実行します。
+
+1. 利用者は `https://<maat のホスト名>/tokens` を開き、GitHub でログインします。
+2. 利用者は種類にエージェント用を指定して、対象に接続するプロジェクトを指定します。利用者はトークンを発行して値をコピーします。
+3. 利用者は、Claude Code を起動するシェルで次のコマンドを実行します。1つ目のコマンドが入力を待ったら、コピーした値を貼り付けて Enter を押します。値は画面に表示されません。
+
+   ```sh
+   read -rs MAAT_TOKEN && export MAAT_TOKEN
+   cloudflared access login "https://<maat のホスト名>"
+   export CF_ACCESS_TOKEN="$(cloudflared access token -app="https://<maat のホスト名>")"
+   ```
+
+4. 利用者は、Claude Code を起動するディレクトリの `.mcp.json` に次の内容を保存します。Claude Code は `${変数名}` を環境変数の値に置き換えるので、利用者はトークンの値をファイルに書きません。
+
+   ```json
+   {
+     "mcpServers": {
+       "maat": {
+         "type": "http",
+         "url": "https://<maat のホスト名>/p/<プロジェクト ID>/mcp",
+         "headers": {
+           "cf-access-token": "${CF_ACCESS_TOKEN}",
+           "Authorization": "Bearer ${MAAT_TOKEN}"
+         }
+       }
+     }
+   }
+   ```
+
+   Cloudflare Access のサービストークンを使う利用者は、`cf-access-token` の行を次の2行に置き換えます。利用者は、手順3の `cloudflared` のコマンドの代わりに、2つの環境変数にサービストークンの値を設定します。
+
+   ```json
+   "CF-Access-Client-Id": "${CF_ACCESS_CLIENT_ID}",
+   "CF-Access-Client-Secret": "${CF_ACCESS_CLIENT_SECRET}",
+   ```
+
+5. 利用者は手順3のシェルで `claude` を起動し、`/mcp` で maat が接続済みであることを確認します。接続が 401 になる場合は、`MAAT_TOKEN` の値とトークンの期限を確認します。Access のログイン画面が返る場合は、手順3の `cloudflared` のコマンドを再実行します。
+
+エージェント用のトークンで接続した Claude は、対象のプロジェクトの内容の読み込みと変更と決定案の作成を実行できます。決定の確定と対話と `.maat` の取り込みは実行できません。この手順は、実際の Cloudflare と Claude Code では未確認です。
+
 ### ツール
 
 maat は、次の5つのツールを Claude Code に公開します。

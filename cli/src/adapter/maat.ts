@@ -1,15 +1,15 @@
 import type { OccupancyId, TaskId } from "../domain/factory.ts";
-import type { Failure } from "../domain/failure.ts";
+import { Failure } from "../domain/failure.ts";
 import type { ProjectId } from "../domain/project-id.ts";
 import { Result } from "../domain/result.ts";
 import type { Outcome } from "../domain/supervisor.ts";
 import type { Maat, Trouble } from "../usecase/supervise.ts";
 import type { Api } from "./http.ts";
 
-const troubleOf = (failure: Failure): Trouble => ({
-  cause: failure.duration === "lasting" ? "refused" : "unreachable",
-  detail: failure.message,
-});
+const troubleOf = (failure: Failure): Trouble => {
+  if (Failure.needsLogin(failure)) return { cause: "login-required", detail: failure.message };
+  return { cause: failure.duration === "lasting" ? "refused" : "unreachable", detail: failure.message };
+};
 
 function fieldsOf(outcome: Outcome): readonly (readonly [string, string])[] {
   switch (outcome.kind) {

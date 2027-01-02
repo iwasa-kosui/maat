@@ -1,6 +1,7 @@
 import { randomUUID } from "node:crypto";
 import { AccessToken } from "../domain/auth.ts";
 import { Catalog } from "../domain/catalog.ts";
+import { Demand, Holder, type Bearer } from "../domain/credentials.ts";
 import { Factory, type HaltAction, type RunAction, type SessionId, type SettingsChange, type TaskAction } from "../domain/factory.ts";
 import { Failure, Message, type Duration, type FailureCategory } from "../domain/failure.ts";
 import { Json, type Malformed } from "../domain/json.ts";
@@ -18,6 +19,8 @@ export type ApiOptions = Readonly<{
   target: Target;
   fetch: typeof fetch;
   token: (origin: Origin) => Promise<Result<AccessToken, Failure>>;
+  bearer?: ((origin: Origin) => Promise<Result<Bearer | undefined, Failure>>) | undefined;
+  unauthorized?: (() => void) | undefined;
   timeoutMs: number;
 }>;
 
@@ -55,11 +58,24 @@ function transportFailure(error: unknown, spec: Call, origin: Origin) {
   return failure("failed", method === "GET" ? what : `${what}。${unknownOutcome}`, "temporary");
 }
 
+function remedy(bearer: Bearer, origin: Origin) {
+  const option = bearer.purpose === "supervisor" ? " --supervisor" : "";
+  if (bearer.source === "environment") {
+    return `使った値は環境変数 MAAT_TOKEN の値です。発行し直した値を指定するか、MAAT_TOKEN を削除して maatctl login --url ${origin} を実行してください`;
+  }
+  return `使った値は保存した値です。発行し直して maatctl login${option} --url ${origin} を実行するか、maatctl logout${option} --url ${origin} で削除してください`;
+}
+
 function refused(verdict: Exclude<Verdict, { kind: "accepted" }>, spec: Call, origin: Origin) {
   const { method, notFound, unknownOutcome = UNKNOWN_OUTCOME[method] } = spec;
   switch (verdict.kind) {
     case "login-required":
       return failure("login-required", `ログインが必要です。maatctl login --url ${origin} を実行してください`);
+    case "token-rejected":
+      return failure(
+        "token-rejected",
+        `ログインが必要です。アクセストークンが無効か期限切れか失効しています。${remedy(verdict.bearer, origin)}`,
+      );
     case "forbidden":
       return failure("failed", `この操作を実行する権限がありません（HTTP 403）。${verdict.detail}`);
     case "redirected":
@@ -91,6 +107,10 @@ export function createApi(options: ApiOptions) {
       token = found.value;
       headers.set("cf-access-token", token);
     }
+    const held = await options.bearer?.(target.origin);
+    if (held && !held.ok) return held;
+    const bearer = held?.value;
+    if (bearer !== undefined) headers.set("Authorization", `Bearer ${bearer.token}`);
     if (spec.method !== "GET") {
       headers.set("Origin", target.origin);
       headers.set("Content-Type", "application/json");
@@ -118,7 +138,9 @@ export function createApi(options: ApiOptions) {
       location: response.headers.get("Location"),
       contentType: response.headers.get("Content-Type"),
       body: AccessToken.redact(token, body),
+      bearer,
     });
+    if (verdict.kind === "token-rejected" || verdict.kind === "login-required") options.unauthorized?.();
     if (verdict.kind !== "accepted") return Result.err(refused(verdict, spec, target.origin));
     return Result.ok({ body, version: response.headers.get("Maat-Version") });
   }
@@ -164,6 +186,12 @@ export function createApi(options: ApiOptions) {
 
     configure: (project: ProjectId, change: SettingsChange) =>
       read(post(project, "settings", change, checkSettings(project)), Factory.configured),
+
+    session: () => read({ method: "GET", path: "/api/session", expected: 200 }, Holder.confirmed),
+
+    demand: () => read({ method: "GET", path: "/api/session", expected: 200 }, Demand.announced),
+
+    reachable: () => read({ method: "GET", path: "/api/session", expected: 200 }, () => Result.ok(undefined)),
 
     projects: () => read({ method: "GET", path: "/api/projects", expected: 200 }, Catalog.projects),
 

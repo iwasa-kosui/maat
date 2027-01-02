@@ -1,4 +1,6 @@
 import { parseArgs } from "node:util";
+import type { Purpose } from "./domain/credentials.ts";
+import type { Input } from "./domain/entry.ts";
 import { Failure, Message } from "./domain/failure.ts";
 import { ProjectId } from "./domain/project-id.ts";
 import type { PullMode } from "./domain/pull.ts";
@@ -9,7 +11,8 @@ import { FACTORY_HELP, parseFactory, type FactoryCommand } from "./factory-args.
 export type Command =
   | Readonly<{ name: "help" }>
   | Readonly<{ name: "version" }>
-  | Readonly<{ name: "login"; url: string | undefined }>
+  | Readonly<{ name: "login"; url: string | undefined; input: Input; purpose: Purpose }>
+  | Readonly<{ name: "logout"; url: string | undefined; purpose: Purpose }>
   | Readonly<{ name: "projects"; url: string | undefined; json: boolean }>
   | Readonly<{ name: "projects-create"; url: string | undefined; json: boolean; id: ProjectId; title: string }>
   | Readonly<{ name: "pull"; url: string | undefined; project: ProjectId; directory: string; mode: PullMode }>
@@ -22,7 +25,8 @@ export type Command =
 export const HELP = `maatctl は maat をコマンドラインから操作するツールです。
 
 使い方:
-  maatctl login
+  maatctl login [--supervisor] [--token-stdin]
+  maatctl logout [--supervisor]
   maatctl projects [--json]
   maatctl projects create <id> <名称> [--json]
   maatctl pull <プロジェクト> [ディレクトリ] [--force]
@@ -37,6 +41,13 @@ ${FACTORY_HELP}
   --help        使い方を表示します
   --version     版を表示します
 
+認証:
+  login         アクセストークンを入力し、接続先で確認できた場合だけ保存します
+  --token-stdin アクセストークンをパイプの標準入力から読みます
+  logout        接続先に保存したアクセストークンを削除します
+  --supervisor  監督プロセス用の値を保存または削除します。利用者のコマンドはこの値を使いません
+  MAAT_TOKEN    保存したトークンより優先します。--url か MAAT_URL で指定した接続先にだけ送ります。監督プロセスは使いません
+
 tasks のオプション:
   --ready       着手できるタスクだけを着手の順に表示します
 
@@ -50,6 +61,8 @@ const OPTIONS = {
   force: { type: "boolean" },
   yes: { type: "boolean" },
   ready: { type: "boolean" },
+  "token-stdin": { type: "boolean" },
+  supervisor: { type: "boolean" },
   session: { type: "string" },
   occupancy: { type: "string" },
   keep: { type: "boolean" },
@@ -108,8 +121,15 @@ export function parseCommand(argv: readonly string[]): Result<Command, Failure> 
   switch (first) {
     case undefined:
       return usage("コマンドを指定してください");
-    case "login":
-      return allows() && between(0, 0) ? Result.ok({ name: "login", url }) : wrong();
+    case "login": {
+      if (!allows("token-stdin", "supervisor") || !between(0, 0)) return wrong();
+      const input = values["token-stdin"] ? "stdin" : "terminal";
+      return Result.ok({ name: "login", url, input, purpose: values.supervisor ? "supervisor" : "user" });
+    }
+    case "logout": {
+      if (!allows("supervisor") || !between(0, 0)) return wrong();
+      return Result.ok({ name: "logout", url, purpose: values.supervisor ? "supervisor" : "user" });
+    }
     case "projects": {
       if (!allows("json")) return wrong();
       if (between(0, 0)) return Result.ok({ name: "projects", url, json });

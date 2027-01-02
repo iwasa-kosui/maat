@@ -5,12 +5,15 @@ import { signInAgainReply } from "./home.js";
 import { LoginAttempt } from "./login.js";
 import { plain, SECURITY } from "./reply.js";
 import { Session } from "./session.js";
+import { bearerOf } from "./token.js";
 import { User } from "./user.js";
 
 const NOT_CONFIGURED = "GitHub でのログインは設定されていません";
 const FAILED = "ログインできませんでした。時間をおいて、もう一度ログインしてください。";
 const CANCELLED = "ログインをキャンセルしました。";
 const METHODS = Object.freeze({ start: "GET", callback: "GET", logout: "POST" });
+const VISITOR = Object.freeze({ kind: "visitor" });
+const BROWSER = Object.freeze({ kind: "browser" });
 
 const redirect = (status, location, cookies) => {
   const headers = new Headers({ ...SECURITY, Location: location });
@@ -29,6 +32,24 @@ export async function signedInUser(request, env, registry) {
   if (!loginConfigured(env)) return null;
   const hash = await sessionHash(request);
   return hash === null ? null : registry.signedIn(hash, Date.now());
+}
+
+async function sessionAccount(request, env, registry) {
+  const user = await signedInUser(request, env, registry);
+  return user ? Object.freeze({ kind: "user", user, credential: BROWSER }) : VISITOR;
+}
+
+function browserIdentity(request, env, registry) {
+  let found;
+  return Object.freeze({ token: false, account: () => (found ??= sessionAccount(request, env, registry)) });
+}
+
+export async function authenticate(request, env, registry) {
+  const bearer = bearerOf(request.headers.get("Authorization"));
+  if (bearer.kind === "other") return browserIdentity(request, env, registry);
+  if (bearer.kind !== "maat" || !loginConfigured(env)) return null;
+  const account = await registry.authenticate(await hashOf(bearer.value), Date.now());
+  return account && Object.freeze({ token: true, account: async () => account });
 }
 
 async function start(url, env) {
@@ -94,10 +115,12 @@ export async function authReply(request, env, action, registry) {
   return logout(request, url, registry);
 }
 
-export async function sessionReply(request, env, registry) {
+export async function sessionReply(request, env, registry, identity = browserIdentity(request, env, registry)) {
   if (request.method !== "GET") return plain("この方法では要求できません", 405);
-  const user = await signedInUser(request, env, registry);
+  const account = await identity.account();
   const configured = loginConfigured(env);
-  const found = user ? { configured, status: "signed_in", user: { id: user.id, login: user.login } } : { configured, status: "signed_out" };
-  return Response.json(found, { headers: SECURITY });
+  if (account.kind !== "user") return Response.json({ configured, status: "signed_out" }, { headers: SECURITY });
+  const { user, credential } = account;
+  const found = { configured, status: "signed_in", user: { id: user.id, login: user.login } };
+  return Response.json(identity.token ? { ...found, credential } : found, { headers: SECURITY });
 }

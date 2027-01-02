@@ -27,8 +27,8 @@ test("既存の表だけがある状態から移行し、2回実行しても結�
   const storage = existing();
   migrate(storage, 10);
   const [columns, applied] = [schema(storage), rows(storage, "SELECT * FROM schema_versions")];
-  assert.deepEqual(applied, [{ version: 1, applied_at: 10 }]);
-  assert.deepEqual(columns.map(({ name }) => name).filter((name) => !name.startsWith("sqlite_")), ["memberships", "projects", "schema_versions", "sessions", "users"]);
+  assert.deepEqual(applied, [{ version: 1, applied_at: 10 }, { version: 2, applied_at: 10 }]);
+  assert.deepEqual(columns.map(({ name }) => name).filter((name) => !name.startsWith("sqlite_")), ["memberships", "projects", "schema_versions", "sessions", "tokens", "tokens_user", "users"]);
   assert.deepEqual(rows(storage, "SELECT * FROM projects"), [{ id: "library", name: "図書館", created_at: 5, visibility: "private", rostered: 0 }]);
   migrate(storage, 20);
   assert.deepEqual(schema(storage), columns);
@@ -42,7 +42,7 @@ test("移行の途中で失敗したら、何も残さず、次の実行で適�
   assert.throws(() => migrate(storage, 10, broken));
   assert.deepEqual(schema(storage), before);
   migrate(storage, 20);
-  assert.deepEqual(rows(storage, "SELECT * FROM schema_versions"), [{ version: 1, applied_at: 20 }]);
+  assert.deepEqual(rows(storage, "SELECT * FROM schema_versions"), [{ version: 1, applied_at: 20 }, { version: 2, applied_at: 20 }]);
 });
 
 test("移行の後も、以前のコードの読み書きが動く", async () => {

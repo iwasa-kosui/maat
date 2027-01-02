@@ -12,6 +12,8 @@ const FIXTURES = {
   "src/domain/primitive.ts": "export type A = Readonly<{ name: string; list: readonly number[] }>;\nexport const f = (): boolean => true;\nexport type W = Brand<{ n: string }, 'W'>;\nexport const g = (x: String) => x;\n",
   "src/domain/allowed.ts": "import type { Brand } from './brand.ts';\nexport type Id = Brand<string, 'Id'>;\nexport const names = ['a'] as const;\nexport type Name = (typeof names)[number];\n",
   "src/domain/imports.ts": "import { readFile } from 'node:fs';\nimport x from '../adapter/http.ts';\nexport const load = () => import('node:path');\nexport const now = () => Date.now();\nexport { readFile, x };\n",
+  "src/adapter/spawning.ts": "import { spawn } from 'node:child_process';\nimport { fork } from 'child_process';\nexport { spawn, fork };\n",
+  "src/adapter/child.ts": "import { spawn } from 'node:child_process';\nexport { spawn };\n",
   "src/usecase/forge.ts": "const a: any = {};\nexport const b = a as Manifest;\nexport const c = (s: object) => ({ ...s, version: 1 });\nexport const d = (s: object) => Object.assign({}, s);\nexport const e = (s: unknown): s is Manifest => true;\n",
 };
 
@@ -54,6 +56,11 @@ describe("lint の規則", () => {
     assert.equal(count("src/domain/imports.ts", "eslint(no-restricted-imports)"), 3);
     assert.equal(count("src/domain/imports.ts", "maat(no-dynamic-import)"), 1);
     assert.equal(count("src/domain/imports.ts", "eslint(no-restricted-globals)"), 1);
+  });
+
+  it("adapter/child.ts の外での子プロセスの直接の起動を検出する", () => {
+    assert.equal(count("src/adapter/spawning.ts", "eslint(no-restricted-imports)"), 2);
+    assert.deepEqual(found.filter((item) => item.startsWith("src/adapter/child.ts")), []);
   });
 
   it("domain の外の any と型アサーションと状態の複製を検出する", () => {

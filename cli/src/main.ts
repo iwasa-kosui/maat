@@ -1,7 +1,9 @@
 #!/usr/bin/env node
 import { setTimeout as sleep } from "node:timers/promises";
 import pkg from "../package.json" with { type: "json" };
-import { accessToken } from "./adapter/cloudflared.ts";
+import { accessLogin, accessToken } from "./adapter/cloudflared.ts";
+import { TOKEN_VARIABLE } from "./adapter/child.ts";
+import { credentialsPath } from "./adapter/credentials.ts";
 import { createApi, type Api } from "./adapter/http.ts";
 import { HELP, parseCommand, type Command } from "./args.ts";
 import type { Received } from "./domain/catalog.ts";
@@ -15,9 +17,12 @@ import { DisplayText } from "./domain/text.ts";
 import type { FactoryCommand } from "./factory-args.ts";
 import { superviseFactory } from "./factory-supervise.ts";
 import * as factoryView from "./factory-view.ts";
+import { bearerFor } from "./usecase/bearer.ts";
 import { connectionTo, type Locator } from "./usecase/connection.ts";
+import { entryFrom } from "./usecase/enter.ts";
 import { keep } from "./usecase/keep.ts";
 import { login } from "./usecase/login.ts";
+import { logout } from "./usecase/logout.ts";
 import { pull } from "./usecase/pull.ts";
 import { send } from "./usecase/push.ts";
 import { review, type ReviewRequest } from "./usecase/review.ts";
@@ -36,22 +41,24 @@ const note = (text: string) => process.stderr.write(text);
 const done = Result.ok(undefined);
 const refused = (category: FailureCategory, text: string) => Result.err(Failure.of(category, Message.of(text)));
 
-const connect = (target: Target) => createApi({ target, fetch, token: accessToken, timeoutMs: TIMEOUT_MS });
-
 function locatorOf(url: string | undefined): Locator {
   return { flag: url, environment: process.env.MAAT_URL };
 }
 
+const connectWith = (locator: Locator) => (target: Target) =>
+  createApi({ target, fetch, token: accessToken, bearer: bearerFor(locator, process.env, "user"), timeoutMs: TIMEOUT_MS });
+
 function connected(url: string | undefined): Result<Readonly<{ target: Target; api: Api }>, Failure> {
-  const target = connectionTo(locatorOf(url));
-  return target.ok ? Result.ok({ target: target.value, api: connect(target.value) }) : target;
+  const locator = locatorOf(url);
+  const target = connectionTo(locator);
+  return target.ok ? Result.ok({ target: target.value, api: connectWith(locator)(target.value) }) : target;
 }
 
 const reviewRequest = (command: Readonly<{ url: string | undefined; directory: string }>): ReviewRequest => ({
   directory: command.directory,
   locator: locatorOf(command.url),
   color: process.stdout.isTTY ? "always" : "never",
-  connect,
+  connect: connectWith(locatorOf(command.url)),
 });
 
 const jsonText = (value: unknown) => `${DisplayText.json(value)}\n`;
@@ -83,7 +90,7 @@ async function factory(command: FactoryCommand): Promise<Result<void, Failure>> 
     }
     case "extend": {
       const { task, occupancy } = operation;
-      const extend = () => connect(target).record(project, "extend", { task, occupancy });
+      const extend = () => connectWith(locatorOf(url))(target).record(project, "extend", { task, occupancy });
       if (operation.keep) {
         return keep({
           extend,
@@ -133,12 +140,51 @@ async function execute(command: Command): Promise<Result<void, Failure>> {
       out(`${pkg.version}\n`);
       return done;
     case "login": {
-      const session = connected(command.url);
-      if (!session.ok) return session;
-      const { target, api } = session.value;
-      const result = await login(target, api, (url) => note(`ブラウザが開かない場合は次の URL を開いてください\n${url}\n`));
+      const { purpose } = command;
+      const locator = locatorOf(command.url);
+      const target = connectionTo(locator);
+      if (!target.ok) return target;
+      const enter = entryFrom(command.input, process.stdin, note);
+      if (!enter.ok) return enter;
+      const { origin, kind } = target.value;
+      const result = await login(target.value, purpose, {
+        access: (to) => accessLogin(to, (url) => note(`ブラウザが開かない場合は次の URL を開いてください\n${url}\n`)),
+        enter: enter.value,
+        current: bearerFor(locator, process.env, purpose),
+        api: (bearer) =>
+          createApi({
+            target: target.value,
+            fetch,
+            token: accessToken,
+            bearer: bearer === undefined ? undefined : async () => Result.ok(bearer),
+            timeoutMs: TIMEOUT_MS,
+          }),
+        announce: (holder) => out(view.scopeText(holder)),
+        path: credentialsPath(process.env),
+      });
       if (!result.ok) return result;
-      out(target.kind === "access" ? `${target.origin} にログインしました\n` : `${target.origin} は認証なしで接続できます\n`);
+      if (result.value.kind === "tokenless") {
+        out(`${origin} はトークンを要求しません。この接続先では、監督プロセスはトークンなしで動作します\n`);
+        return done;
+      }
+      if (result.value.kind === "unchanged") {
+        out(kind === "access" ? `${origin} にログインしました\n` : `${origin} は認証なしで接続できます\n`);
+        return done;
+      }
+      out(view.savedText(origin, purpose, result.value.holder, credentialsPath(process.env)));
+      if (result.value.limited) note(view.limitedText(origin));
+      if (purpose === "user" && process.env[TOKEN_VARIABLE]) {
+        note(`環境変数 ${TOKEN_VARIABLE} がある場合は、保存したトークンより優先します\n`);
+      }
+      return done;
+    }
+    case "logout": {
+      const target = connectionTo(locatorOf(command.url));
+      if (!target.ok) return target;
+      const removed = await logout(target.value, command.purpose, credentialsPath(process.env));
+      if (!removed.ok) return removed;
+      out(view.removedText(target.value.origin, command.purpose, removed.value));
+      if (process.env[TOKEN_VARIABLE]) note(`環境変数 ${TOKEN_VARIABLE} は削除していません\n`);
       return done;
     }
     case "projects": {
@@ -184,7 +230,8 @@ async function execute(command: Command): Promise<Result<void, Failure>> {
     }
     case "pull": {
       const { project, directory, mode, url } = command;
-      const result = await pull({ project, directory, mode, locator: locatorOf(url), connect });
+      const locator = locatorOf(url);
+      const result = await pull({ project, directory, mode, locator, connect: connectWith(locator) });
       if (!result.ok) return result;
       const { target, plan } = result.value;
       if (plan.kind !== "apply") return refused("failed", view.pullRefusalText(plan));

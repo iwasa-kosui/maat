@@ -1,10 +1,11 @@
 import type { Project, Question, QuestionSummary, Resolution, Task } from "./domain/catalog.ts";
 import type { Comparison, VersionCheck } from "./domain/comparison.ts";
+import type { Holder, Purpose } from "./domain/credentials.ts";
 import type { Manifest } from "./domain/manifest.ts";
 import type { PullPlan } from "./domain/pull.ts";
 import type { PushPlan, Settlement } from "./domain/push.ts";
 import type { SourceFile, SourceName } from "./domain/sources.ts";
-import type { Target } from "./domain/target.ts";
+import type { Origin, Target } from "./domain/target.ts";
 import { DisplayText } from "./domain/text.ts";
 
 export const DECISION_STATUS: Readonly<Record<string, string>> = {
@@ -31,6 +32,28 @@ const fileNames = (files: readonly SourceFile[]) => names(files.map((file) => fi
 export function time(epoch: number) {
   const date = new Date(epoch);
   return Number.isNaN(date.getTime()) ? "-" : date.toISOString();
+}
+
+const usage = (purpose: Purpose) => (purpose === "supervisor" ? "監督プロセス用の" : "");
+
+export function savedText(origin: Origin, purpose: Purpose, holder: Holder, path: string) {
+  const kind = holder.kind === "agent" ? `エージェント用、対象: ${cell(holder.project)}` : "本人用";
+  const location = purpose === "supervisor" ? `保存先: ${cell(path)}\n` : "";
+  return `${origin} の${usage(purpose)}アクセストークンを保存しました（${kind}）\n${location}`;
+}
+
+export function scopeText(holder: Holder) {
+  if (holder.kind !== "agent") return "";
+  return `このトークンの対象のプロジェクトは ${cell(holder.project)} です。監督プロセスは、設定の project が異なる場合はこのトークンを使いません\n`;
+}
+
+export function limitedText(origin: Origin) {
+  return `このトークンはエージェント用です。プロジェクトの一覧・作成と実行の停止・再開は実行できません。監督プロセスで使う値であれば、maatctl logout --url ${origin} で削除して maatctl login --supervisor --url ${origin} で保存してください\n`;
+}
+
+export function removedText(origin: Origin, purpose: Purpose, removed: "removed" | "absent") {
+  if (removed === "absent") return `${origin} に保存した${usage(purpose)}アクセストークンはありません\n`;
+  return `${origin} に保存した${usage(purpose)}アクセストークンを削除しました。サーバーで無効にするには ${origin}/tokens で失効させてください\n`;
 }
 
 export function projectsText(projects: readonly Project[]) {

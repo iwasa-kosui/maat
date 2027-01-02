@@ -83,7 +83,7 @@ export class FakeMaat {
 
 export type Sandbox = Readonly<{
   root: string;
-  run: (args: readonly string[], env?: Record<string, string>) => Promise<Outcome>;
+  run: (args: readonly string[], env?: Record<string, string>, input?: string) => Promise<Outcome>;
   redirected: (redirection: string, args: readonly string[]) => Promise<Outcome>;
   read: (path: string) => Promise<string>;
   write: (path: string, text: string) => Promise<void>;
@@ -110,7 +110,7 @@ export async function sandbox(): Promise<Sandbox> {
   await writeFile(join(bin, "cloudflared"), FAKE_CLOUDFLARED);
   await chmod(join(bin, "cloudflared"), 0o755);
 
-  const run = (args: readonly string[], env: Record<string, string> = {}) =>
+  const run = (args: readonly string[], env: Record<string, string> = {}, input?: string) =>
     new Promise<Outcome>((resolve) => {
       const base: Record<string, string> = {
         PATH: `${bin}${delimiter}${process.env.PATH}`,
@@ -119,9 +119,10 @@ export async function sandbox(): Promise<Sandbox> {
         FAKE_JWT: "",
       };
       for (const [name, value] of Object.entries(env)) base[name] = value;
-      execFile(process.execPath, [MAIN, ...args], { cwd: work, env: base }, (error, stdout, stderr) => {
+      const child = execFile(process.execPath, [MAIN, ...args], { cwd: work, env: base }, (error, stdout, stderr) => {
         resolve({ code: error ? Number(error.code) : 0, stdout, stderr });
       });
+      if (input !== undefined) child.stdin?.end(input);
     });
 
   const redirected = async (redirection: string, args: readonly string[]) => {

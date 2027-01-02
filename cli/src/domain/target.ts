@@ -30,6 +30,11 @@ export const Target = {
     return Result.ok({ kind: "local", origin } as Target);
   },
 
+  named(sources: Readonly<{ flag?: unknown; environment?: unknown }>): Origin | undefined {
+    const parsed = Target.parse(sources.flag ?? sources.environment);
+    return parsed.ok ? parsed.value.origin : undefined;
+  },
+
   resolve(sources: Readonly<{ flag?: unknown; recorded?: Target | undefined; environment?: unknown }>): Result<Target, ConnectionRejection> {
     const { flag, recorded, environment } = sources;
     if (flag !== undefined) {

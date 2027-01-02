@@ -2,7 +2,8 @@ import { PullRequest, PullRequestUrl, Repository, type Merge, type RepositorySlu
 import { Text, type Malformed } from "../domain/json.ts";
 import { Result } from "../domain/result.ts";
 import type { GitHub, Trouble } from "../usecase/supervise.ts";
-import { execute, firstLines, inherited } from "./process.ts";
+import { inherited } from "./child.ts";
+import { execute, firstLines } from "./process.ts";
 
 export type GitHubOptions = Readonly<{
   command?: string;

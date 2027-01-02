@@ -4,8 +4,10 @@ import { dirname, join, resolve } from "node:path";
 import { setTimeout as sleep } from "node:timers/promises";
 import { fileURLToPath } from "node:url";
 import { preventSleep } from "./adapter/caffeinate.ts";
+import { TOKEN_VARIABLE } from "./adapter/child.ts";
 import { createClaude } from "./adapter/claude.ts";
 import { accessToken } from "./adapter/cloudflared.ts";
+import { credentialsPath } from "./adapter/credentials.ts";
 import { createGit } from "./adapter/git.ts";
 import { createGitHub } from "./adapter/github.ts";
 import { createApi } from "./adapter/http.ts";
@@ -20,6 +22,7 @@ import { Failure, Message } from "./domain/failure.ts";
 import { Instant } from "./domain/instant.ts";
 import type { ProjectId } from "./domain/project-id.ts";
 import { Result } from "./domain/result.ts";
+import { savedBearer, supervisorGate, type BearerSource } from "./usecase/bearer.ts";
 import { supervise } from "./usecase/supervise.ts";
 
 const CYCLE_MS = 5_000;
@@ -67,29 +70,42 @@ export async function superviseFactory(project: ProjectId, path: string): Promis
     return Result.err(Failure.of("failed", Message.of(`別の監督プロセスが動いているので起動しません: ${base}`)));
   }
   const env = process.env;
+  const { target } = config;
+  const apiWith = (bearer: BearerSource, unauthorized?: () => void) =>
+    createApi({ target, fetch, token: accessToken, bearer, unauthorized, timeoutMs: TIMEOUT_MS });
+  const gate = supervisorGate(
+    { read: savedBearer(env, "supervisor"), path: credentialsPath(env) },
+    (candidate) => apiWith(async () => Result.ok(candidate)),
+    project,
+  );
   const controller = new AbortController();
   const { signal } = controller;
   for (const name of ["SIGTERM", "SIGINT"] as const) process.on(name, () => controller.abort());
   mkdirSync(join(base, "runs"), { recursive: true });
   const release = preventSleep(log);
+  if (env[TOKEN_VARIABLE]) {
+    log(`環境変数 ${TOKEN_VARIABLE} は使いません。監督プロセスは maatctl login --supervisor で保存したアクセストークンだけを使います`);
+  }
+
+  const server = createMaatServer({
+    origin: config.target.origin,
+    root: fileURLToPath(new URL("../..", import.meta.url)).replace(/\/$/, ""),
+    persistTo: join(base, "wrangler"),
+    env,
+    log,
+  });
 
   try {
     await supervise(
       config,
       {
-        maat: createMaat(createApi({ target: config.target, fetch, token: accessToken, timeoutMs: TIMEOUT_MS }), project),
+        maat: createMaat(apiWith(gate.bearer, gate.distrust), project),
         git: createGit({ layout, env, signal }),
         github: createGitHub({ cwd: base, env, signal }),
         claude: createClaude({ layout, command: config.claude, env, signal }),
         workspaces,
         journal: createJournal(base),
-        server: createMaatServer({
-          origin: config.target.origin,
-          root: fileURLToPath(new URL("../..", import.meta.url)).replace(/\/$/, ""),
-          persistTo: join(base, "wrangler"),
-          env,
-          log,
-        }),
+        server,
         now,
         newSession,
         wait: () => sleep(CYCLE_MS, undefined, { signal }).catch(() => undefined),

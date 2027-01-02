@@ -32,7 +32,7 @@ import {
   type SlotEvent,
 } from "../domain/supervisor.ts";
 
-export type Trouble = Readonly<{ cause: "unreachable" | "refused" | "broken"; detail: string }>;
+export type Trouble = Readonly<{ cause: "unreachable" | "refused" | "broken" | "login-required"; detail: string }>;
 type Attempt<T> = Promise<Result<T, Trouble>>;
 
 export type Maat = Readonly<{
@@ -108,14 +108,26 @@ const DROPPED_ON_SHUTDOWN = new Set<SlotEvent["kind"]>(["unreachable", "broken",
 export function createSupervisor(config: FactoryConfig, ports: Ports, signal: AbortSignal) {
   let fleet = Fleet.start(config);
   let lastTrouble = "";
+  let signIn = "";
   const retries = new Map<SlotId, readonly Command[]>();
   const busy = new Map<SlotId, Promise<void>>();
 
   const find = (id: SlotId) => fleet.slots.find((found) => Slot.id(found) === id);
 
-  function apply(decision: FleetDecision) {
-    fleet = decision.next;
+  function settle(next: Fleet) {
+    const before = fleet.access.kind;
+    fleet = next;
     ports.journal.save(Fleet.snapshot(fleet));
+    if (before === fleet.access.kind) return;
+    ports.log(
+      fleet.access.kind === "required"
+        ? `認証できないので、実行中の作業を保持して新しいタスクを受け取らずに待ちます: ${signIn}`
+        : "認証を確認できたので再開します",
+    );
+  }
+
+  function apply(decision: FleetDecision) {
+    settle(decision.next);
     return decision.commands;
   }
 
@@ -127,7 +139,16 @@ export function createSupervisor(config: FactoryConfig, ports: Ports, signal: Ab
     return commands;
   }
 
+  function awaitSignIn(detail: string) {
+    if (fleet.access.kind === "required" && detail !== signIn) ports.log(`認証を待っています: ${detail}`);
+    signIn = detail;
+  }
+
   function troubled(command: Command["kind"], trouble: Trouble): SlotEvent {
+    if (trouble.cause === "login-required") {
+      awaitSignIn(trouble.detail);
+      return { kind: "login-required" };
+    }
     ports.log(`${command}: ${trouble.detail}`);
     if (trouble.cause === "refused") return { kind: "record-refused" };
     if (trouble.cause === "broken") return { kind: "broken", reason: Reason.of(trouble.detail) };
@@ -270,11 +291,16 @@ export function createSupervisor(config: FactoryConfig, ports: Ports, signal: Ab
       // 続けて送る記録は、最後の応答だけで状態を決める
       if (event.kind === "recorded" && command.kind === "record" && rest[0]?.kind === "record") continue;
       const decided = step(id, event);
+      if (event.kind === "login-required") {
+        if (command.kind !== "confirm-lease" && rest.length > 0) retries.set(id, rest);
+        return;
+      }
       if (event.kind === "unreachable") {
         if (decided.length > 0) retries.set(id, decided);
         // 延長を確認できなければ、後に続く push と merge を実行しない
         if (decided.length > 0 || command.kind === "confirm-lease") return;
       } else if (decided.length > 0) {
+        retries.delete(id);
         queue = decided;
       }
     }
@@ -292,12 +318,27 @@ export function createSupervisor(config: FactoryConfig, ports: Ports, signal: Ab
     retries.delete(id);
     const before = find(id)?.kind;
     const ticked = step(id, { kind: "tick" });
-    const moved = find(id)?.kind !== before;
+    const current = find(id);
+    const moved = current?.kind !== before;
     const doubted = moved || runs === undefined ? [] : step(id, { kind: "runs-observed", runs });
     const fresh = [...doubted, ...ticked.filter((command) => !doubted.some((found) => found.kind === command.kind))];
-    const waiting = retried.filter((command) => !fresh.some((found) => found.kind === command.kind));
+    const held = !moved && current !== undefined && Slot.unverified(current);
+    if (held && retried.length > 0) retries.set(id, retried);
+    const waiting = held ? [] : retried.filter((command) => !fresh.some((found) => found.kind === command.kind));
     const commands = moved ? ticked : [...fresh, ...waiting];
     if (commands.length > 0) launch(id, () => drain(id, commands));
+  }
+
+  function observeRuns(runs: Result<RunList, Trouble>) {
+    if (!runs.ok && runs.error.cause === "login-required") {
+      awaitSignIn(runs.error.detail);
+      settle(Fleet.lose(fleet, ports.now()));
+      return;
+    }
+    const trouble = runs.ok ? "" : runs.error.detail;
+    if (trouble !== "" && trouble !== lastTrouble) ports.log(`runs: ${trouble}`);
+    lastTrouble = trouble;
+    if (runs.ok && fleet.access.kind === "required") settle(Fleet.regain(fleet));
   }
 
   async function settled() {
@@ -326,16 +367,19 @@ export function createSupervisor(config: FactoryConfig, ports: Ports, signal: Ab
 
     async cycle() {
       await ports.server.ensure();
-      const runs = await ports.maat.runs();
-      const trouble = runs.ok ? "" : runs.error.detail;
-      if (trouble !== "" && trouble !== lastTrouble) ports.log(`runs: ${trouble}`);
-      lastTrouble = trouble;
+      const runs = Fleet.asks(fleet, ports.now()) ? await ports.maat.runs() : undefined;
+      if (runs !== undefined) observeRuns(runs);
       if (signal.aborted) return;
+      const reminder = Fleet.remind(fleet, ports.now());
+      if (reminder.due) {
+        fleet = reminder.next;
+        ports.log(`認証を待っています: ${signIn}`);
+      }
       for (const slot of fleet.slots) {
         const id = Slot.id(slot);
-        if (!busy.has(id)) turn(id, runs.ok ? runs.value : undefined);
+        if (!busy.has(id)) turn(id, runs?.ok ? runs.value : undefined);
       }
-      if (!runs.ok) return;
+      if (!runs?.ok) return;
       fleet = Fleet.halt(fleet, runs.value.halted);
       const decision = Fleet.admit(fleet, ports.newSession(), ports.now());
       if (decision.commands.length === 0) return;
