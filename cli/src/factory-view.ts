@@ -51,6 +51,9 @@ export function claimText(holding: Holding | undefined, project: ProjectId, orig
   const tentative = holding.tentative.map(
     (item) => `  ${cell(item.question)} [${word(DECISION_STATUS, item.status)}] ${cell(item.title)}: ${cell(item.option)} ${cell(item.label)}`,
   );
+  const previous = holding.previous.map(
+    (item) => `  ${cell(item.question)} ${cell(item.title)}: ${cell(item.option)} ${cell(item.label)}`,
+  );
   const lines = [
     `割り当て: ${word(ASSIGNMENT, holding.role)}`,
     `タスク: ${holding.task} ${cell(holding.name)}`,
@@ -67,7 +70,8 @@ export function claimText(holding: Holding | undefined, project: ProjectId, orig
     ...given("直前の検収か merge の失敗の理由", holding.setback),
     ...(basis.length === 0 ? ["根拠の論点: -"] : ["根拠の論点:", ...basis]),
     ...(tentative.length === 0 ? [] : ["仮の選択肢:", ...tentative]),
-    ...(holding.revised ? ["実装の後に仮の選択肢が変更されています"] : []),
+    ...(holding.revised ? ["ブランチの実装は、今の仮の選択肢と異なる前提で書かれた可能性があります"] : []),
+    ...(previous.length === 0 ? [] : ["以前の仮の選択肢:", ...previous]),
     "次の操作:",
     ...nextCommands(holding, project, origin),
   ];

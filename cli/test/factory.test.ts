@@ -22,7 +22,7 @@ const HEAD = "0123456789abcdef0123456789abcdef01234567";
 const EXPIRES_AT = Date.UTC(2027, 0, 2, 3, 10);
 const PULL_REQUEST = "https://github.com/example/library/pull/1";
 
-const holdingWith = (tentative: unknown, revised: unknown = undefined) => ({
+const holdingWith = (tentative: unknown, revised: unknown = undefined, previous: unknown = undefined) => ({
   task: TASK,
   name: "分館へ予約の本を運ぶ曜日を決める",
   description: "",
@@ -39,6 +39,7 @@ const holdingWith = (tentative: unknown, revised: unknown = undefined) => ({
   basis: [],
   tentative,
   revised,
+  previous,
 });
 const holding = holdingWith(undefined);
 const occupancy = {
@@ -125,12 +126,15 @@ describe("factory claim", () => {
     assert.equal(claimed.code, 0, claimed.stderr);
     assert.match(claimed.stdout, /仮の選択肢:\n  delivery-days \[検討中\] 運ぶ曜日: weekly 週1回\n/);
 
-    answer(200, { holding: holdingWith([chosen("週1回")], true) });
+    const former = { question: "delivery-days", title: "運ぶ曜日", option: "daily", label: "毎日" };
+    answer(200, { holding: holdingWith([chosen("週1回")], true, [former]) });
     const revised = await factory(["claim", "library", "--session", "exec-1"]);
-    assert.match(revised.stdout, /実装の後に仮の選択肢が変更されています\n/);
-    assert.doesNotMatch(claimed.stdout, /実装の後に/);
-    answer(200, { holding: holdingWith([], "yes") });
-    assert.notEqual((await factory(["claim", "library", "--session", "exec-1"])).code, 0);
+    assert.match(revised.stdout, /今の仮の選択肢と異なる前提で書かれた可能性があります\n以前の仮の選択肢:\n  delivery-days 運ぶ曜日: daily 毎日\n/);
+    assert.doesNotMatch(claimed.stdout, /異なる前提/);
+    for (const malformed of [holdingWith([], "yes"), holdingWith([], true, [{ question: "delivery-days" }])]) {
+      answer(200, { holding: malformed });
+      assert.notEqual((await factory(["claim", "library", "--session", "exec-1"])).code, 0);
+    }
 
     for (const tentative of [null, "weekly", [chosen(1)]]) {
       answer(200, { holding: holdingWith(tentative) });

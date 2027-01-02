@@ -49,6 +49,7 @@ priv fn holding_of(session: str, id: str) -> WireHolding needs { http.Exchange }
         basis: [],
         tentative: [],
         revised: false,
+        previous: [],
     }
     assert found.holding.is_some()
     if found.holding is .Some(held) { holding = held.clone() }
@@ -242,13 +243,58 @@ priv fn check_changed_record(root: str) needs { http.Exchange, std.sys.Fs } fail
     assert again.role == "review"
     assert again.revised
     assert again.tentative[0].option == "allow-once"
+    assert again.previous[0].option == "reject"
+    assert again.previous[0].label == "認めない"
     assert recorded_result("/api/factory/accept", ACCEPTED.replace("review-1", "review-2"))?.state == "merging"
     std.sys.write_text("$root/plan.maat", TENTATIVE_SHELVING)?
     let revoked = holding_of("reviewer", "review-3")?
     assert revoked.role == "review"
     assert revoked.occupancy.id == "review-3"
-    assert !revoked.revised
+    assert revoked.revised
+    assert revoked.previous[0].option == "allow-once"
     assert revoked.tentative[0].option == "reject"
+}
+
+priv fn check_send_back_on_changed_record(root: str) needs { http.Exchange, std.sys.Fs } fails {
+    std.json.Bad,
+    std.sys.IoError,
+} {
+    let _ = holding_of("executor", "exec-1")?
+    assert recorded_result("/api/factory/submit", SUBMITTED)?.state == "awaiting-review"
+    let _ = holding_of("reviewer", "review-1")?
+    std.sys.write_text("$root/plan.maat", TENTATIVE_SHELVING.replace("extension-scope reject", "extension-scope allow-once"))?
+    let sent = recorded_result(
+        "/api/factory/send-back",
+        "{\"task\":\"choose-days\",\"occupancy\":\"review-1\",\"reason\":\"曜日が違います\"}",
+    )?
+    assert sent.state == "awaiting-review"
+    assert sent.attempts == 0
+}
+
+test "a send back on a changed record waits for another review over HTTP" {
+    provide { std.sys.Host } {
+        let temp = std.r#test.TempDir.with_prefix("maat-web-factory-send-back")?
+        let root = temp.path()
+        defer std.r#test.TempDir.close_quiet(move temp)
+        seed(root, LIBRARY_DECISIONS, LIBRARY_RDRA)?
+        std.sys.write_text("$root/plan.maat", TENTATIVE_SHELVING)?
+        provide { maat.storage.Directory(root) } {
+            provide { maat.storage.SystemTime, maat.storage.RandomIds, maat.storage.TurnLog(root), maat.storage.ShortPause } {
+                provide {
+                    maat.app.AgentDesk.Live,
+                    maat.app.HostedAgent.None(.Disabled),
+                    maat.app.HostedTurns.Live,
+                    LiveChatDesk,
+                    Outbox,
+                    HubFeed,
+                    MaatExchange(site_of(false))
+                } {
+                    assert status_of(posted("/api/factory/settings", LINK_TASK)) == 200
+                    check_send_back_on_changed_record(root)?
+                }
+            }
+        }
+    }
 }
 
 test "a changed record sends a passed result back to review" {

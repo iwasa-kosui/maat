@@ -47,6 +47,7 @@ const claimed = (
   basis: readonly unknown[] = [],
   tentative: readonly unknown[] | undefined = undefined,
   revised: boolean | undefined = undefined,
+  previous: readonly unknown[] | undefined = undefined,
 ): SlotEvent => {
   const holding = {
     task: TASK,
@@ -65,6 +66,7 @@ const claimed = (
     basis,
     tentative,
     revised,
+    previous,
   };
   const found = must(Factory.claimed(JSON.stringify({ holding }))).value;
   assert.ok(found);
@@ -358,16 +360,31 @@ describe("指示文", () => {
     assert.match(prompt("reviewer", grounds), /基準は4つです/);
   });
 
-  it("実装の後に仮の選択肢が変わっていれば、検収者に伝える", () => {
-    const prompt = (revised: boolean | undefined) => {
-      const chosen = { question: "delivery-days", title: "運ぶ曜日", option: "weekly", label: "週1回", status: "considering" };
-      const event = claimed("review", [], [chosen], revised);
+  it("ブランチの実装が以前の仮の選択肢に従っていれば、実行者と検収者に以前の組を伝える", () => {
+    const chosen = { question: "delivery-days", title: "運ぶ曜日", option: "weekly", label: "週1回", status: "considering" };
+    const former = { question: "delivery-days", title: "運ぶ曜日", option: "daily", label: "毎日" };
+    const prompt = (role: "executor" | "reviewer", tentative: readonly unknown[], revised: boolean | undefined) => {
+      const event = claimed("execute", [], tentative, revised, revised ? [former] : undefined);
       assert.ok(event.kind === "claimed");
-      return String(Prompt.of("reviewer", event.holding, undefined, config.checks));
+      return String(Prompt.of(role, event.holding, undefined, config.checks));
     };
-    const changed = /実行者が実装した後に、タスクの仮の選択肢が変更されています/;
-    assert.match(prompt(true), changed);
-    assert.doesNotMatch(prompt(false), changed);
-    assert.doesNotMatch(prompt(undefined), changed);
+    const stale = /今の仮の選択肢と異なる前提で書かれた可能性があります/;
+    const listed = /以前の仮の選択肢:\n- delivery-days 運ぶ曜日: daily 毎日/;
+    const removed = /タスクの仮の選択肢は削除されています/;
+    for (const role of ["executor", "reviewer"] as const) {
+      assert.match(prompt(role, [chosen], true), stale);
+      assert.match(prompt(role, [chosen], true), listed);
+      assert.doesNotMatch(prompt(role, [chosen], true), removed);
+      assert.match(prompt(role, [], true), removed);
+      assert.match(prompt(role, [], true), listed);
+      for (const unchanged of [false, undefined]) {
+        assert.doesNotMatch(prompt(role, [chosen], unchanged), stale);
+        assert.doesNotMatch(prompt(role, [chosen], unchanged), /以前の仮の選択肢/);
+      }
+    }
+    assert.match(prompt("executor", [chosen], true), /今の仮の選択肢に合わせて実装を直してください/);
+    assert.match(prompt("executor", [], true), /「以前の仮の選択肢」だけを前提にした実装を残さないでください/);
+    assert.match(prompt("reviewer", [chosen], true), /今の仮の選択肢に従っていない実装は不合格にしてください/);
+    assert.match(prompt("reviewer", [], true), /「以前の仮の選択肢」だけを前提にした実装は合格にしないでください/);
   });
 });
