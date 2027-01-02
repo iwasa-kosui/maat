@@ -43,6 +43,7 @@ const NARROW = window.matchMedia("(max-width: 760px)");
 const PANED = ["roadmap", "backlog", "tasks"];
 const INFORMING = ["info-list", "constraints", "records"];
 const LOADED_LATE = ["info-list", "questions", "question", "custom"];
+const WAITING = Object.freeze({ kind: "empty", message: "読み込み中です" });
 const NO_PANEL = Object.freeze({ detail: null, opener: "", trail: Object.freeze([]) });
 const CLOSED_LIMIT = 50;
 let state = null;
@@ -350,6 +351,9 @@ const keyed = (key) => document.querySelector(`[data-key="${CSS.escape(key)}"]`)
 
 const ready = () => loaded === ui.conversation;
 
+const awaitsQuestion = () => ui.view.kind === "question" && (state?.question?.id || "") !== ui.questionId;
+const lacking = () => awaitsQuestion() || (LOADED_LATE.includes(ui.view.kind) && content.kind === "loading");
+
 const facts = () => factsOf(state.agent, ui.working);
 
 // 失敗は応答ごとに1回だけ示し、応答の完了より後に出た操作の失敗は上書きしない
@@ -536,14 +540,17 @@ function paintScreen() {
     else if (kind === "questions") questionDetail.host($("stage"), (area, open, opened) => renderDecisionList(area, content, plan, open, opened));
     else renderList($("stage"), state, ui.view, actions);
   } else {
-    renderHead($("title"), $("tabs"), state, ui, actions);
+    const awaited = awaitsQuestion();
+    const shown = awaited ? { ...state, question: null, awaiting: true } : state;
+    const drawing = awaited ? WAITING : content;
+    renderHead($("title"), $("tabs"), shown, ui, actions);
     render($("attention"), "none", () => []);
-    renderReview($("review"), state, plan, ui, actions);
-    if (ui.view.query === "view=inconsistencies") renderProblems($("stage"), content, state, actions);
-    else if (Side.sectionOf(ui.view) === "info") infoDetail.host($("stage"), (area, press) => renderStage(area, content, state, actions, ui.view.query, press));
-    else renderStage($("stage"), content, state, actions, ui.view.query);
+    renderReview($("review"), shown, plan, ui, actions);
+    if (ui.view.query === "view=inconsistencies") renderProblems($("stage"), drawing, state, actions);
+    else if (Side.sectionOf(ui.view) === "info") infoDetail.host($("stage"), (area, press) => renderStage(area, drawing, state, actions, ui.view.query, press));
+    else renderStage($("stage"), drawing, state, actions, ui.view.query);
     highlight($("stage"), ui.pick);
-    renderCard($("card"), state, plan, ui, actions);
+    renderCard($("card"), shown, plan, ui, actions);
   }
 }
 
@@ -731,7 +738,7 @@ async function loadDecisionList() {
 }
 
 async function loadView() {
-  if (!ready()) return;
+  if (!ready() || awaitsQuestion()) return;
   if (ui.view.kind === "info-list") return loadInfoList();
   if (ui.view.kind === "questions") return loadDecisionList();
   if (ui.view.kind === "constraints" || ui.view.kind === "records") return infoDetail.reload();
@@ -768,7 +775,7 @@ async function loadView() {
 function schedule() {
   clearTimeout(poll);
   // 完了の通知は未送信の上限を超えると失われるため、応答中は定期的にも取得する
-  if (state && (!ready() || state.agent.busy || state.agent.held || ui.chats.answering) || ui.delivery.kind === "sending") poll = setTimeout(load, 5000);
+  if (!ready() || lacking() || Journey.awaits(journey) || state.agent.busy || state.agent.held || ui.chats.answering || ui.delivery.kind === "sending") poll = setTimeout(load, 5000);
 }
 
 async function load() {
@@ -787,6 +794,7 @@ async function load() {
     fail(error, "load");
     schedule();
     paint();
+    if (content.kind === "loading") loadView();
     return;
   }
   if (ticket !== loads) return;
@@ -948,6 +956,7 @@ async function visit(id, view, keeps) {
   content = { kind: "loading" };
   travel("move");
   if (keeps) journey = Journey.followed(journey, shownScreen(), id);
+  paint();
   const trip = journey.serial;
   const missing = (await load()) === "missing";
   if (chat !== ui.conversation || trip !== journey.serial) return false;
@@ -969,19 +978,27 @@ function leaveView(next) {
   actions.leaveScreen(next);
 }
 
+const subjectless = ({ question, ...view }) => view;
+
 function show(view, returning) {
-  leaveView(view);
-  ui.view = view;
+  const resumed = view.kind === "question" ? view.question : "";
+  const next = resumed ? subjectless(view) : view;
+  leaveView(next);
+  ui.view = next;
+  if (resumed) ui.questionId = resumed;
   ui.drafts.clear();
   content = { kind: "loading" };
   travel(returning ? "back" : "move");
+  if (next.kind === "question") journey = Journey.followed(journey, shownScreen(), ui.questionId);
   paint();
-  loadView();
+  if (resumed) load();
+  else loadView();
 }
 
 function open(view) {
   fail(null);
   show(view);
+  journey = Journey.restored(journey);
   $("main").scrollTop = 0;
   $("title").focus({ preventScroll: true });
 }
@@ -1121,7 +1138,7 @@ const scrolled = () => Object.freeze({
 
 function travel(how) {
   if (router.quiet()) return;
-  journey = Journey.cancelled(journey);
+  journey = Journey.cancelled(journey, shownScreen());
   router[how]();
 }
 
@@ -1132,8 +1149,7 @@ function travelWithin(how) {
   router[how]();
 }
 
-const drawn = () => ready() && (ui.view.kind !== "plan" || Boolean(plan)) && (ui.view.kind !== "charter" || !charterPending())
-  && !(LOADED_LATE.includes(ui.view.kind) && content.kind === "loading");
+const drawn = () => ready() && (ui.view.kind !== "plan" || Boolean(plan)) && (ui.view.kind !== "charter" || !charterPending()) && !lacking();
 
 function restorePanel({ detail, opener, trail }) {
   if (paned()) return actions.restorePanel(detail, opener, trail);
@@ -1597,13 +1613,12 @@ const actions = {
     }
     if (params.get("view") !== "decision-history") return actions.openFigure(query);
     fail(null);
-    if (!(await visit(params.get("id"), { kind: "question", tab: "history" }, true))) return;
-    ui.view.tab = "history";
-    await loadView();
+    await visit(params.get("id"), { kind: "question", tab: "history" }, true);
   },
   showImpact(id) {
     const held = ui.view.kind === "focus" || Boolean(ui.view.held);
-    show({ kind: "custom", query: "view=impact&origin=" + id, title: "", from: ui.view.kind === "focus" ? undefined : ui.view.kind === "custom" ? ui.view.from : ui.view, held });
+    const origin = ui.view.kind === "custom" ? ui.view.from : ui.view.kind === "question" ? { ...ui.view, question: ui.questionId } : ui.view;
+    show({ kind: "custom", query: "view=impact&origin=" + id, title: "", from: ui.view.kind === "focus" ? undefined : origin, held });
     $("main").scrollTop = 0;
     $("title").focus({ preventScroll: true });
   },
