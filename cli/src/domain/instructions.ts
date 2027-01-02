@@ -18,14 +18,16 @@ function request(holding: Holding) {
   const tentative = holding.tentative.map(
     (item) => `- ${item.question} [${item.status}] ${item.title}: ${item.option} ${item.label}`,
   );
-  const previous = holding.previous.map((item) => `- ${item.question} ${item.title}: ${item.option} ${item.label}`);
+  const listed = (items: Holding["previous"]) =>
+    items.map((item) => `- ${item.question} ${item.title}: ${item.option} ${item.label}`).join("\n");
   return [
     "<依頼>",
     ...section("タスクの名称", holding.name),
     ...section("タスクの説明", holding.description),
     ...section("根拠の論点", basis.join("\n")),
     ...section("仮の選択肢", tentative.join("\n")),
-    ...section("以前の仮の選択肢", previous.join("\n")),
+    ...section("以前の仮の選択肢", listed(holding.previous)),
+    ...section("削除された仮の選択肢", listed(removed(holding))),
     ...section("差し戻しの理由", holding.returned_reason),
     ...section("前の実行者が失敗した理由", holding.failed_reason),
     ...section("直前の検収か merge が失敗した理由", holding.setback),
@@ -48,6 +50,8 @@ const limits = (checks: readonly CheckCommand[]) => [
 
 const grounded = (holding: Holding) => holding.basis.length > 0;
 const provisional = (holding: Holding) => holding.tentative.length > 0;
+const removed = (holding: Holding) =>
+  holding.previous.filter((former) => holding.tentative.every((current) => current.question !== former.question));
 
 const STALE_IMPLEMENTATION = "ブランチの実装は、今の仮の選択肢と異なる前提で書かれた可能性があります。";
 
@@ -82,9 +86,9 @@ const ROLES: Readonly<Record<AgentRole, (holding: Holding, head: CommitSha | und
       ? []
       : ["- ただし、仮の選択肢がある論点は自分で決めずに、仮の選択肢に従ってください。"]),
     ...(holding.revised ? [`- ${STALE_IMPLEMENTATION}今の仮の選択肢に合わせて実装を直してください。`] : []),
-    ...(holding.revised && !provisional(holding)
-      ? ["- タスクの仮の選択肢は削除されています。<依頼> の「以前の仮の選択肢」だけを前提にした実装を残さないでください。"]
-      : []),
+    ...(removed(holding).length === 0
+      ? []
+      : ["- <依頼> の「削除された仮の選択肢」の論点は、仮の選択肢の記録が削除されています。その選択肢を前提にした実装を残さないでください。"]),
   ],
   reviewer: (holding, head) => [
     "あなたは検収者です。作業ディレクトリのファイルは変更せずに、実行者の変更を検収してください。",
@@ -99,9 +103,9 @@ const ROLES: Readonly<Record<AgentRole, (holding: Holding, head: CommitSha | und
       ? ["- 仮の選択肢がある論点は、実行者が自分で決める対象ではありません。実装が仮の選択肢と異なる場合は不合格にしてください。"]
       : []),
     ...(holding.revised ? [`- ${STALE_IMPLEMENTATION}今の仮の選択肢に従っていない実装は不合格にしてください。`] : []),
-    ...(holding.revised && !provisional(holding)
-      ? ["- タスクの仮の選択肢は削除されています。<依頼> の「以前の仮の選択肢」だけを前提にした実装は合格にしないでください。"]
-      : []),
+    ...(removed(holding).length === 0
+      ? []
+      : ["- <依頼> の「削除された仮の選択肢」の論点は、仮の選択肢の記録が削除されています。その選択肢を前提にした実装は合格にしないでください。"]),
     "- 合格は pass、不合格は fail で報告し、reason に理由を書いてください。",
   ],
 };

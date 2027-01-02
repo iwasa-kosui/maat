@@ -881,10 +881,33 @@ test "a record added to a branch written without one is reported" {
     assert previously(assigned.handover.drift.clone())? == ""
 }
 
+priv fn next_run(
+    world: World,
+    model: maat.core.DecisionModel,
+    settings: maat.factory.Settings,
+    run: maat.factory.RunId,
+    held: maat.factory.Claimant,
+    lapse: maat.core.Timestamp,
+    at: maat.core.Timestamp,
+) -> maat.factory.Started fails {
+    maat.dsl.lexer.SyntaxError,
+    maat.dsl.assembler.PlanRejection,
+    maat.factory.Refusal,
+    maat.plan.InvalidDate,
+    maat.plan.InvalidPlanId,
+    maat.plan.PlanViolation,
+} {
+    let lapsed = recorded_as(reclaimed(world, lapse)?, CHANGED)?
+    lapsed.ledger.clone().claim_new(
+        lapsed.plan.clone(), model.clone(), settings.clone(), task("shelf")?, run.clone(), held.clone(), today()?, at,
+    )?
+}
+
 priv fn drift_of_a_new_run(
     ledger: maat.factory.Ledger,
     plan: maat.plan.Plan,
     model: maat.core.DecisionModel,
+    settings: maat.factory.Settings,
 ) -> maat.factory.Drift fails {
     maat.dsl.lexer.SyntaxError,
     maat.dsl.assembler.PlanRejection,
@@ -894,26 +917,54 @@ priv fn drift_of_a_new_run(
     maat.plan.InvalidPlanId,
     maat.plan.PlanViolation,
 } {
-    let lapsed = recorded_as(reclaimed(World { ledger: ledger.clone(), plan: plan.clone() }, minutes(10))?, CHANGED)?
-    let next = lapsed.ledger.clone().claim_new(
-        lapsed.plan.clone(),
-        model.clone(),
-        settings()?,
-        task("shelf")?,
-        run_id("run-2")?,
-        claimant("exec-2", "second")?,
-        today()?,
-        minutes(11),
+    let next = next_run(
+        World { ledger: ledger.clone(), plan: plan.clone() }, model.clone(), settings.clone(),
+        run_id("run-2")?, claimant("exec-2", "second")?, minutes(10), minutes(11),
     )?
     next.handover.drift.clone()
 }
 
-test "a new run is told about a branch an earlier run left, and not about a branch that was never written" {
+test "a new run is told what an earlier executor was told, whether the branch was recorded or not" {
     let model = other_option()?
     let running = started()?
-    let kept = running.ledger.clone().record_work(task("shelf")?, occupancy("exec-1")?, work("factory/shelf-1")?, minutes(1))?
-    assert drift_of_a_new_run(kept, running.plan.clone(), model)? is .Revised(_)
-    assert drift_of_a_new_run(running.ledger.clone(), running.plan.clone(), model)? == .Unchanged
+    let recorded = running.ledger.clone().record_work(task("shelf")?, occupancy("exec-1")?, work("factory/shelf-1")?, minutes(1))?
+    assert previously(drift_of_a_new_run(recorded, running.plan.clone(), model, settings()?)?)? == "reject 認めない"
+    assert previously(drift_of_a_new_run(running.ledger.clone(), running.plan.clone(), model, settings()?)?)? == "reject 認めない"
+}
+
+test "a new run in another repository is told what an earlier executor was told" {
+    let running = started()?
+    let recorded = running.ledger.clone().record_work(task("shelf")?, occupancy("exec-1")?, work("factory/shelf-1")?, minutes(1))?
+    let moved_settings = settings()?.designate_task(maat.factory.TaskDesignation {
+        task: task("shelf")?,
+        designation: .Repository(repository("https://github.com/example/library-kiosk")?),
+    })
+    assert previously(drift_of_a_new_run(recorded, running.plan.clone(), other_option()?, moved_settings)?)? == "reject 認めない"
+}
+
+test "a run back in the first repository is told what the first executor was told, without a recorded branch" {
+    let model = other_option()?
+    let moved_settings = settings()?.designate_task(maat.factory.TaskDesignation {
+        task: task("shelf")?,
+        designation: .Repository(repository("https://github.com/example/library-kiosk")?),
+    })
+    let moved = next_run(
+        started()?, model.clone(), moved_settings,
+        run_id("run-2")?, claimant("exec-2", "second")?, minutes(10), minutes(11),
+    )?
+    assert moved.handover.repository == repository("https://github.com/example/library-kiosk")?
+    let back = next_run(
+        World { ledger: moved.ledger.clone(), plan: moved.plan.clone() }, model, settings()?,
+        run_id("run-3")?, claimant("exec-3", "third")?, minutes(21), minutes(22),
+    )?
+    assert back.handover.repository == repository("https://github.com/example/library-site")?
+    assert back.handover.work == .None
+    assert previously(back.handover.drift.clone())? == "reject 認めない"
+}
+
+test "the first executor of a task is not told of a change" {
+    assert started()?.ledger.clone().holding(maat.factory.SessionId.parse("executor")?, minutes(1)) is .Some(held)
+        && held.brief is .Execute(handover) && handover.drift == .Unchanged
 }
 
 test "a send back on a changed record waits for another review without counting" {
