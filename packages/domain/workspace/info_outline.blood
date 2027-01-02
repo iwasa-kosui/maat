@@ -51,9 +51,30 @@ pub struct OutlineItem {
 }
 
 @derive(std.Eq, std.Show)
+pub enum OutlineHeading {
+    Business { business: maat.core.ElementRef, name: maat.core.DisplayName },
+    LooseBucs,
+    StateDiagrams,
+    Figures(maat.figure.FigureKind),
+}
+
+@derive(std.Eq, std.Show)
+pub struct OutlineGroup {
+    pub heading: OutlineHeading
+    pub pages: Vec<OutlineItem>
+}
+
+@derive(std.Eq, std.Show)
+pub enum OutlineEntry {
+    Page(OutlineItem),
+    Index { page: OutlineItem, groups: Vec<OutlineGroup> },
+    Group(OutlineGroup),
+}
+
+@derive(std.Eq, std.Show)
 pub struct OutlineSection {
     pub kind: OutlineSectionKind
-    pub items: Vec<OutlineItem>
+    pub items: Vec<OutlineEntry>
 }
 
 pub fn Workspace.info_outline(workspace: Workspace) -> Vec<OutlineSection> {
@@ -71,11 +92,13 @@ pub fn Workspace.info_outline(workspace: Workspace) -> Vec<OutlineSection> {
     ]
 }
 
-priv fn uncounted(move open: OutlineTarget) -> OutlineItem { OutlineItem { open, count: .None } }
+priv fn leaf(move open: OutlineTarget) -> OutlineItem { OutlineItem { open, count: .None } }
 
-priv fn counted(move open: OutlineTarget, count: OutlineCount) -> OutlineItem { OutlineItem { open, count: .Some(count) } }
+priv fn uncounted(move open: OutlineTarget) -> OutlineEntry { .Page(leaf(open)) }
 
-priv fn theme_outline() -> Vec<OutlineItem> {
+priv fn counted(move open: OutlineTarget, count: OutlineCount) -> OutlineEntry { .Page(OutlineItem { open, count: .Some(count) }) }
+
+priv fn theme_outline() -> Vec<OutlineEntry> {
     [
         uncounted(.Charter(.Background)),
         uncounted(.Charter(.Purpose)),
@@ -84,26 +107,33 @@ priv fn theme_outline() -> Vec<OutlineItem> {
     ]
 }
 
-priv fn requirement_outline(workspace: Workspace) -> Vec<OutlineItem> {
-    let items: Vec<OutlineItem> = [uncounted(.Requirements), uncounted(.Stakeholders)]
-    group_outline(mut items, workspace, .Voices, .Voices)
-    group_outline(mut items, workspace, .Journey, .Journey)
+priv fn requirement_outline(workspace: Workspace) -> Vec<OutlineEntry> {
+    let items: Vec<OutlineEntry> = [uncounted(.Requirements), uncounted(.Stakeholders)]
+    sole_outline(mut items, workspace, .Voices, .Voices)
+    sole_outline(mut items, workspace, .Journey, .Journey)
     items
 }
 
-priv fn business_outline(workspace: Workspace) -> Vec<OutlineItem> {
-    let items: Vec<OutlineItem> = [uncounted(.Businesses)]
-    for node in workspace.elements.nodes() {
-        let element = node.element()
-        if element.kind() != .Buc || !node.links().any({ l => l is .Contain { kind: .Activity, .. } }) { continue }
-        items.push(uncounted(.BusinessFlow { buc: element.id().to_owned(), name: element.name().to_owned() }))
+priv fn business_outline(workspace: Workspace) -> Vec<OutlineEntry> {
+    let hierarchy = workspace.buc_hierarchy()
+    let groups: Vec<OutlineGroup> = []
+    for found in hierarchy.businesses {
+        if found.bucs.is_empty() { continue }
+        let heading: OutlineHeading = .Business { business: found.business.id().to_owned(), name: found.business.name().to_owned() }
+        groups.push(OutlineGroup { heading, pages: flow_pages(found.bucs) })
     }
+    if !hierarchy.loose.is_empty() { groups.push(OutlineGroup { heading: .LooseBucs, pages: flow_pages(hierarchy.loose) }) }
+    let items: Vec<OutlineEntry> = [.Index { page: leaf(.Businesses), groups }]
     figure_outline(mut items, workspace, .Blueprint)
     items
 }
 
-priv fn system_outline(workspace: Workspace) -> Vec<OutlineItem> {
-    let items: Vec<OutlineItem> = [uncounted(.UsecasesAndScreens)]
+priv fn flow_pages(bucs: Vec<maat.rdra.Element>) -> Vec<OutlineItem> {
+    [leaf(.BusinessFlow { buc: buc.id().to_owned(), name: buc.name().to_owned() }) for buc in bucs]
+}
+
+priv fn system_outline(workspace: Workspace) -> Vec<OutlineEntry> {
+    let items: Vec<OutlineEntry> = [uncounted(.UsecasesAndScreens)]
     figure_outline(mut items, workspace, .Robustness)
     figure_outline(mut items, workspace, .Sequence)
     figure_outline(mut items, workspace, .Dfd)
@@ -112,13 +142,15 @@ priv fn system_outline(workspace: Workspace) -> Vec<OutlineItem> {
     items
 }
 
-priv fn data_outline(workspace: Workspace) -> Vec<OutlineItem> {
-    let items: Vec<OutlineItem> = [uncounted(.DataRelations)]
+priv fn data_outline(workspace: Workspace) -> Vec<OutlineEntry> {
+    let items: Vec<OutlineEntry> = [uncounted(.DataRelations)]
+    let diagrams: Vec<OutlineItem> = []
     for node in workspace.elements.nodes() {
         let element = node.element()
         if element.kind() != .StateModel || !node.links().any({ l => l is .Contain { kind: .State, .. } }) { continue }
-        items.push(uncounted(.StateDiagram { state_model: element.id().to_owned(), name: element.name().to_owned() }))
+        diagrams.push(leaf(.StateDiagram { state_model: element.id().to_owned(), name: element.name().to_owned() }))
     }
+    group_outline(mut items, .StateDiagrams, diagrams)
     figure_outline(mut items, workspace, .Er)
     items.push(uncounted(.ConditionsAndVariations))
     figure_outline(mut items, workspace, .Table)
@@ -134,13 +166,17 @@ priv fn standalone_figures(workspace: Workspace, kind: maat.figure.FigureKind) -
     found
 }
 
-priv fn figure_outline(mut items: Vec<OutlineItem>, workspace: Workspace, kind: maat.figure.FigureKind) {
-    for figure in standalone_figures(workspace, kind) {
-        items.push(uncounted(.Figure { id: figure.id().to_owned(), title: figure.title().to_owned() }))
-    }
+priv fn figure_outline(mut items: Vec<OutlineEntry>, workspace: Workspace, kind: maat.figure.FigureKind) {
+    let pages = [leaf(.Figure { id: figure.id().to_owned(), title: figure.title().to_owned() }) for figure in standalone_figures(workspace, kind)]
+    group_outline(mut items, .Figures(kind), pages)
 }
 
-priv fn group_outline(mut items: Vec<OutlineItem>, workspace: Workspace, group: OutlineFigureGroup, kind: maat.figure.FigureKind) {
+priv fn group_outline(mut items: Vec<OutlineEntry>, move heading: OutlineHeading, move pages: Vec<OutlineItem>) {
+    if pages.is_empty() { return }
+    items.push(.Group(OutlineGroup { heading, pages }))
+}
+
+priv fn sole_outline(mut items: Vec<OutlineEntry>, workspace: Workspace, group: OutlineFigureGroup, kind: maat.figure.FigureKind) {
     let found = standalone_figures(workspace, kind)
     if found.is_empty() { return }
     if found.len() == 1 {
