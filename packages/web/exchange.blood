@@ -61,6 +61,9 @@ priv const ROUTE_DEPENDENCY_ADD: u32 = 69
 priv const ROUTE_DEPENDENCY_REMOVE: u32 = 70
 priv const ROUTE_QUESTION_PIN: u32 = 71
 priv const ROUTE_QUESTION_UNPIN: u32 = 72
+priv const ROUTE_REQUIREMENTS: u32 = 73
+priv const ROUTE_REQUIREMENT_ACTORS: u32 = 74
+priv const ROUTE_REQUIREMENT_FIGURE: u32 = 75
 
 priv const MAX_BODY_BYTES: u64 = 65_536
 
@@ -115,7 +118,7 @@ priv fn add_post(mut b: http.RouterBuilder, path: str, route: u32) fails { http.
 }
 
 pub layer MaatExchange(site: Site): http.Exchange
-    needs { ChatDesk, http.SseHub, maat.app.HostedAgent, maat.app.HostedTurns, maat.app.AgentDesk, maat.app.ReplyFeed, maat.app.Backoff, maat.app.ModelStore, maat.app.HistoryStore, maat.app.ConversationStore, maat.app.TurnStore, maat.app.Timekeeper, maat.app.Identifiers, std.sys.Clock }
+    needs { ChatDesk, http.SseHub, maat.app.HostedAgent, maat.app.HostedTurns, maat.app.AgentDesk, maat.app.ReplyFeed, maat.app.Backoff, maat.app.ModelStore, maat.app.HistoryStore, maat.app.ConversationStore, maat.app.TurnStore, maat.app.ExecutionLogStore, maat.app.Timekeeper, maat.app.Identifiers, std.sys.Clock }
 {
     fn routes(mut b: http.RouterBuilder) fails { http.RouteConflict } { add_routes(mut b)? }
 
@@ -159,6 +162,9 @@ priv fn add_routes(mut b: http.RouterBuilder) fails { http.RouteConflict } {
     add_get(mut b, "/api/info/outline", ROUTE_OUTLINE)?
     add_get(mut b, "/api/info/detail", ROUTE_DETAIL)?
     add_get(mut b, "/api/info/list", ROUTE_LIST)?
+    add_get(mut b, "/api/info/requirements", ROUTE_REQUIREMENTS)?
+    add_get(mut b, "/api/info/requirement-actors", ROUTE_REQUIREMENT_ACTORS)?
+    add_get(mut b, "/api/info/requirement-figure", ROUTE_REQUIREMENT_FIGURE)?
     add_get(mut b, "/api/decisions", ROUTE_DECISIONS)?
     add_get(mut b, "/api/question/detail", ROUTE_QUESTION_DETAIL)?
     add_post(mut b, "/api/task/status", ROUTE_TASK_STATUS)?
@@ -191,6 +197,7 @@ priv fn add_routes(mut b: http.RouterBuilder) fails { http.RouteConflict } {
     add_get(mut b, "/api/agent", ROUTE_AGENT)?
     add_post(mut b, "/mcp", ROUTE_MCP)?
     add_factory_routes(mut b)?
+    add_factory_log_routes(mut b)?
 }
 
 priv fn head_verdict(meta: http.RequestMeta, req: http.Request) -> http.ExchangeHeadVerdict {
@@ -207,7 +214,7 @@ priv fn outcome_of(
     meta: http.RequestMeta,
     req: http.Request,
 ) -> http.Outcome
-    needs { ChatDesk, http.SseHub, maat.app.HostedAgent, maat.app.HostedTurns, maat.app.AgentDesk, maat.app.ReplyFeed, maat.app.Backoff, maat.app.ModelStore, maat.app.HistoryStore, maat.app.ConversationStore, maat.app.TurnStore, maat.app.Timekeeper, maat.app.Identifiers, std.sys.Clock }
+    needs { ChatDesk, http.SseHub, maat.app.HostedAgent, maat.app.HostedTurns, maat.app.AgentDesk, maat.app.ReplyFeed, maat.app.Backoff, maat.app.ModelStore, maat.app.HistoryStore, maat.app.ConversationStore, maat.app.TurnStore, maat.app.ExecutionLogStore, maat.app.Timekeeper, maat.app.Identifiers, std.sys.Clock }
 {
     let answered = try route(site, meta, req)
     match move answered {
@@ -228,7 +235,7 @@ priv fn route(
     meta: http.RequestMeta,
     req: http.Request,
 ) -> http.Outcome
-    needs { ChatDesk, http.SseHub, maat.app.HostedAgent, maat.app.HostedTurns, maat.app.AgentDesk, maat.app.ReplyFeed, maat.app.Backoff, maat.app.ModelStore, maat.app.HistoryStore, maat.app.ConversationStore, maat.app.TurnStore, maat.app.Timekeeper, maat.app.Identifiers, std.sys.Clock }
+    needs { ChatDesk, http.SseHub, maat.app.HostedAgent, maat.app.HostedTurns, maat.app.AgentDesk, maat.app.ReplyFeed, maat.app.Backoff, maat.app.ModelStore, maat.app.HistoryStore, maat.app.ConversationStore, maat.app.TurnStore, maat.app.ExecutionLogStore, maat.app.Timekeeper, maat.app.Identifiers, std.sys.Clock }
     fails { Refusal }
 {
     let host = require_local_host(req.header("host"))?
@@ -241,6 +248,9 @@ priv fn route(
         && meta.route_id != ROUTE_CHARTER && meta.route_id != ROUTE_READY && meta.route_id != ROUTE_OUTLINE
         && meta.route_id != ROUTE_DETAIL && meta.route_id != ROUTE_LIST && meta.route_id != ROUTE_FACTORY_RUNS
         && meta.route_id != ROUTE_DECISIONS && meta.route_id != ROUTE_QUESTION_DETAIL
+        && meta.route_id != ROUTE_REQUIREMENTS && meta.route_id != ROUTE_REQUIREMENT_ACTORS
+        && meta.route_id != ROUTE_REQUIREMENT_FIGURE
+        && meta.route_id != ROUTE_FACTORY_LOGS && meta.route_id != ROUTE_FACTORY_LOG
     {
         require_same_origin(host, req.header("origin"))?
         require_json(req.header("content-type"))?
@@ -298,6 +308,14 @@ priv fn route(
     } else if id == ROUTE_LIST {
         let query = std.bytes.to_str(req.query()) catch { _malformed => fail bad_list() }
         .Reply(list_reply(query)?)
+    } else if id == ROUTE_REQUIREMENTS {
+        let query = std.bytes.to_str(req.query()) catch { _malformed => fail bad_list() }
+        .Reply(requirement_table_reply(query)?)
+    } else if id == ROUTE_REQUIREMENT_FIGURE {
+        .Reply(requirement_figure_reply(site.project)?)
+    } else if id == ROUTE_REQUIREMENT_ACTORS {
+        let query = std.bytes.to_str(req.query()) catch { _malformed => fail bad_detail() }
+        .Reply(requirement_actors_reply(query)?)
     } else if id == ROUTE_DECISIONS {
         let query = std.bytes.to_str(req.query()) catch { _malformed => fail bad_list() }
         .Reply(decisions_reply(query)?)
@@ -308,6 +326,8 @@ priv fn route(
         || id >= ROUTE_FACTORY_BRANCH && id <= ROUTE_FACTORY_CANCEL
     {
         .Reply(factory_reply(id, req)?)
+    } else if id >= ROUTE_FACTORY_LOGS && id <= ROUTE_FACTORY_LOG_APPEND {
+        .Reply(factory_log_reply(id, req)?)
     } else if id == ROUTE_CANCEL {
         .Reply(cancel_reply(body_text(req)?)?)
     } else if id == ROUTE_MESSAGE {
