@@ -23,7 +23,7 @@ import { Browsing, Lookup } from "./attention.js";
 import { dismissHint, Narrowing, Outline, Pending, revealMilestone, Scale } from "./roadmap.js";
 import { untouched } from "./estimate.js";
 import { createFigures } from "./panel.js";
-import { aimCharter, charterUnset, loadCharter, renderCharter, startCharter } from "./charter.js";
+import { aimCharter, charterPending, charterUnset, loadCharter, renderCharter, startCharter } from "./charter.js";
 import { createInfoDetail, detailBody, read as readDetail } from "./info-detail.js";
 import { createQuestionDetail, createQuestionEditor, questionView, read as readQuestion } from "./question-detail.js";
 import { requirementViews } from "./info-list.js";
@@ -41,7 +41,7 @@ const LIST_DELAY = 100;
 const NARROW = window.matchMedia("(max-width: 760px)");
 const PANED = ["roadmap", "backlog", "tasks"];
 const INFORMING = ["info-list", "constraints", "records"];
-const LOADED_LATE = ["info-list", "questions", "custom"];
+const LOADED_LATE = ["info-list", "questions", "question", "custom"];
 const NO_PANEL = Object.freeze({ detail: null, opener: "", trail: Object.freeze([]) });
 const CLOSED_LIMIT = 50;
 let state = null;
@@ -859,6 +859,7 @@ function restoreProject(identity) {
   book = withTyped(unpackBook(stored(projectKey(CHATS))), dropChat(book, ui.conversation));
   const opened = stored(projectKey(OPENED_CHAT)) || FIRST_CHAT;
   const redirected = !pinned && ui.conversation === FIRST_CHAT && opened !== FIRST_CHAT;
+  if (redirected && restoring === ui.conversation) restoring = opened;
   take(redirected ? opened : ui.conversation);
   $("message").value = joined($("message").value, typed);
   return redirected;
@@ -925,7 +926,7 @@ function enter(id) {
 
 export function openChat(id) {
   if (id === ui.conversation) return Promise.resolve();
-  router.leaving(scrolled());
+  router.leaving();
   leave();
   persist();
   enter(id);
@@ -969,7 +970,7 @@ async function visit(id, view, keeps) {
 }
 
 function leaveView(next) {
-  router.leaving(scrolled());
+  router.leaving();
   const anchor = ui.view.kind === "focus" ? anchorOf($("main"), $("now")) : null;
   ui.side = Side.visited(ui.side, { view: actions.captured(), question: ui.questionId, anchor });
   actions.leaveScreen(next);
@@ -1069,7 +1070,7 @@ async function transmit(chat, before, next) {
   if (chat === ui.conversation) {
     fail(null);
     const leaves = ui.view.kind !== "focus";
-    if (leaves) router.leaving(scrolled());
+    if (leaves) router.leaving();
     Object.assign(ui, SENT, { announced: null, refocus: true, view: { kind: "focus" } });
     if (leaves) travel("move");
     ui.stream = silent(ui.stream.reply);
@@ -1116,7 +1117,7 @@ function extras() {
   return { from, held, title, pane: scroll, opener, trail };
 }
 
-const router = createRouter({ snapshot, extras });
+const router = createRouter({ snapshot, extras, position: () => (arrival || !drawn() ? null : scrolled()) });
 
 const scrolled = () => Object.freeze({
   pane: actions.captured().scroll || null,
@@ -1133,7 +1134,13 @@ function travel(how) {
   router[how]();
 }
 
-const drawn = () => ready() && (ui.view.kind !== "plan" || Boolean(plan)) && !(LOADED_LATE.includes(ui.view.kind) && content.kind === "loading");
+function travelWithin(how) {
+  router.leaving();
+  travel(how);
+}
+
+const drawn = () => ready() && (ui.view.kind !== "plan" || Boolean(plan)) && (ui.view.kind !== "charter" || !charterPending())
+  && !(LOADED_LATE.includes(ui.view.kind) && content.kind === "loading");
 
 function restorePanel({ detail, opener, trail }) {
   if (paned()) return actions.restorePanel(detail, opener, trail);
@@ -1141,12 +1148,15 @@ function restorePanel({ detail, opener, trail }) {
   return informs() ? infoDetail.restore(detail, opener, trail) : Promise.resolve();
 }
 
+const arriving = (view, scroll) => Object.freeze({ from: null, restore: screenScroll(view, scroll) });
+
 function settleArrival() {
+  if (arrival && arrival.from === null) arrival = Object.freeze({ ...arrival, from: $("main").scrollTop });
   if (!drawn()) return;
   if (arrival) {
-    const settle = arrival;
+    const { from, restore } = arrival;
     arrival = null;
-    settle();
+    if ($("main").scrollTop === from) restore();
   }
   if (!wanted || wanted.opening) return;
   const pending = (wanted = Object.freeze({ ...wanted, opening: true }));
@@ -1194,11 +1204,14 @@ function apply(route, view, held) {
 
 function screenScroll(view, scroll) {
   return () => {
-    if (view.kind === "focus") return;
-    if (view.kind === "charter") aimCharter(view.field);
-    if (view.kind === "plan" && view.screen === "roadmap") {
+    if (view.kind === "focus") {
+      if (scroll?.anchor < 0) $("main").scrollTop = $("now").offsetTop + scroll.anchor;
+      return;
+    }
+    if (view.kind === "charter" && !scroll) aimCharter(view.field);
+    if (view.kind === "plan" && view.screen === "roadmap" && !view.scroll) {
       if (view.milestone) revealMilestone($("stage"), view.milestone);
-      else if (!view.scroll) actions.today();
+      else actions.today();
     }
     if (!view.scroll) $("main").scrollTop = scroll?.page || 0;
   };
@@ -1212,7 +1225,10 @@ function dismissOverlays() {
   requirementViews.dismiss();
 }
 
-const subject = (view) => JSON.stringify([view.kind, view.screen, view.id, view.tab, view.list, view.phase, view.field, view.query?.replace(/&limit=\d+/, ""), view.option]);
+const subject = (view) => JSON.stringify([
+  view.kind, view.screen, view.id, view.tab, view.kind === "questions" ? view.list || "questions" : view.list, view.phase, view.field,
+  view.query?.replace(/&limit=\d+/, ""), view.option,
+]);
 
 function closePanels(next, { detail }) {
   const differs = (shown) => Boolean(shown) && !(shown.kind === detail?.kind && shown.id === detail.id);
@@ -1252,20 +1268,19 @@ async function arrive(route, held) {
     if (switched || moved) {
       content = { kind: "loading" };
       views++;
+      if (view.kind !== "focus") $("main").scrollTop = 0;
+      if (view.kind === "charter" && held?.scroll) aimCharter("");
+      arrival = arriving(view, held?.scroll);
     }
-    arrival = screenScroll(view, held?.scroll);
   });
   paint();
   dismissHint();
   await load();
-  if (trip !== arrivals || view.kind !== "focus" || !ready()) return;
-  const anchor = held?.scroll?.anchor;
-  if (anchor < 0) $("main").scrollTop = $("now").offsetTop + anchor;
-  if (returns) figurePanel.refocus();
+  if (trip === arrivals && returns && ready()) figurePanel.refocus();
 }
 
 function boot() {
-  const held = history.state?.maat ? history.state : null;
+  const held = router.latest();
   const charter = location.hash === "#charter";
   if (charter) history.replaceState(held, "", location.pathname + location.search);
   const route = Route.parse(location.search);
@@ -1278,7 +1293,7 @@ function boot() {
   }
   const view = routedView(route, held);
   apply(route, view, held);
-  if (location.search) arrival = screenScroll(view, held?.scroll);
+  if (location.search || held?.scroll) arrival = arriving(view, held?.scroll);
 }
 
 const figurePanel = createFigures({
@@ -1317,7 +1332,7 @@ const infoDetail = createInfoDetail({
   openQuestion: (id) => actions.selectQuestion(id),
   openTask: (id) => actions.openTask(id),
   showImpact: (id) => actions.showImpact(id),
-  changed: travel,
+  changed: travelWithin,
 });
 
 const questionDetail = createQuestionDetail({
@@ -1331,7 +1346,7 @@ const questionDetail = createQuestionDetail({
   openTalk,
   openScreen: (id) => actions.selectQuestion(id),
   openTask: (id) => actions.openTask(id),
-  changed: travel,
+  changed: travelWithin,
 });
 
 const actions = {
@@ -1461,7 +1476,7 @@ const actions = {
     recordBody: detailBody,
     questionView,
     createQuestionEditor,
-    changed: travel,
+    changed: travelWithin,
   }),
   organize(title) {
     const box = $("message");
@@ -2013,12 +2028,12 @@ NARROW.addEventListener("change", () => {
   ui.sidebar = openedAt(stored(SIDEBAR), NARROW.matches);
   paintList();
 });
-requirementViews.watch((how) => (how === "settle" ? router.settle() : travel(how)));
+requirementViews.watch((how) => (how === "settle" ? router.settle() : travelWithin(how)));
 window.addEventListener("popstate", (event) => {
   const found = router.pop(event.state);
   if (found) arrive(found.route, found.state);
 });
-window.addEventListener("pagehide", () => router.leaving(scrolled()));
+window.addEventListener("pagehide", () => router.suspend());
 document.querySelector(".skip")?.addEventListener("click", (event) => {
   event.preventDefault();
   $("main").focus();

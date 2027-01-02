@@ -23,6 +23,7 @@ const RECORDS = Object.freeze(["element", "requirement", "constraint"]);
 const PLAN_DETAILS = Object.freeze(["task", "epic", "milestone", "task-concerns", "epic-concerns", "notices", "question", ...RECORDS]);
 const INFO_DETAILS = Object.freeze(["figure-item", ...RECORDS]);
 const DEPTH = 50;
+const POSITIONS = "maat.positions";
 
 const id = (value) => (ID.test(value || "") ? value : "");
 const among = (allowed, value, fallback = "") => (allowed.includes(value) ? value : fallback);
@@ -237,10 +238,22 @@ export const Visit = Object.freeze({
   },
 });
 
-export function createRouter({ snapshot, extras }) {
+const stamp = () => `${Date.now().toString(36)}-${Math.random().toString(36).slice(2, 8)}`;
+
+function storedPositions() {
+  try {
+    return new Map(JSON.parse(sessionStorage.getItem(POSITIONS) || "[]"));
+  } catch {
+    return new Map();
+  }
+}
+
+export function createRouter({ snapshot, extras, position }) {
   let quiet = false;
   let rewinding = false;
   let retry = 0;
+  let current = null;
+  const positions = storedPositions();
   const held = () => (history.state?.maat ? history.state : null);
   const address = (search) => location.pathname + search;
   const blocked = () => quiet || rewinding;
@@ -248,32 +261,57 @@ export function createRouter({ snapshot, extras }) {
   function write(method, state, search) {
     try {
       history[method](state, "", address(search));
+      current = state;
     } catch {
       clearTimeout(retry);
       retry = setTimeout(settle, 1000);
     }
   }
 
-  const entry = (keys, below, scroll) => ({ maat: 1, base: keys.base, detail: keys.detail, below, scroll, extras: extras() });
+  function remember(found) {
+    const scroll = found && position();
+    if (scroll) {
+      positions.delete(found.id);
+      positions.set(found.id, Object.freeze({ base: found.base, scroll }));
+    }
+    return scroll;
+  }
+
+  const latest = (found) => {
+    const kept = found && positions.get(found.id);
+    return kept && kept.base === found.base ? { ...found, scroll: kept.scroll } : found;
+  };
+
+  function leaving() {
+    const found = held();
+    if (blocked() || !found) return;
+    const scroll = remember(found);
+    if (scroll) write("replaceState", { ...found, scroll }, location.search);
+  }
+
+  const entry = (id, keys, below, scroll) => ({ maat: 1, id, base: keys.base, detail: keys.detail, below, scroll, extras: extras() });
 
   function settle() {
     if (blocked()) return;
-    const current = snapshot();
-    const keys = Route.keys(current);
-    const search = Route.query(current);
+    const shown = snapshot();
+    const keys = Route.keys(shown);
+    const search = Route.query(shown);
     const found = held();
-    const next = entry(keys, found?.below || [], found?.base === keys.base ? found.scroll : null);
-    if (found && location.search === search && JSON.stringify(found) === JSON.stringify(next)) return;
+    const next = entry(found?.id || stamp(), keys, found?.below || [], found?.base === keys.base ? found.scroll : null);
+    if (found && location.search === search && JSON.stringify(found) === JSON.stringify(next)) {
+      current = found;
+      return;
+    }
     write("replaceState", next, search);
   }
 
   function move() {
     if (blocked()) return;
-    const current = snapshot();
-    const keys = Route.keys(current);
+    const shown = snapshot();
+    const keys = Route.keys(shown);
     const found = held();
     if (found && Visit.same(found, keys)) return settle();
-    write("pushState", entry(keys, Visit.below(found), null), Route.query(current));
+    write("pushState", entry(stamp(), keys, Visit.below(found), null), Route.query(shown));
   }
 
   function retreat(count) {
@@ -301,20 +339,31 @@ export function createRouter({ snapshot, extras }) {
         quiet = false;
       }
     },
-    leaving(scroll) {
-      const found = held();
-      if (!blocked() && found) write("replaceState", { ...found, scroll }, location.search);
+    leaving,
+    latest: () => latest(held()),
+    suspend() {
+      leaving();
+      try {
+        sessionStorage.setItem(POSITIONS, JSON.stringify([...positions].slice(-DEPTH)));
+      } catch {
+        return;
+      }
     },
     pop(state) {
       if (rewinding) {
         rewinding = false;
-        (held() ? move : settle)();
+        current = held();
+        (current ? move : settle)();
         return null;
       }
       if (!state?.maat && location.hash) {
         settle();
         return null;
       }
+      remember(current);
+      current = held();
+      const found = latest(current);
+      if (found !== current) write("replaceState", found, location.search);
       return { route: Route.parse(location.search), state: held() };
     },
   });
