@@ -5,6 +5,7 @@ pub struct Handover {
     pub repository: RepositoryUrl
     pub work: Option<Work>
     pub feedback: Reasons
+    pub drift: Drift
 }
 
 @derive(std.Eq, std.Show)
@@ -12,6 +13,7 @@ pub struct ReviewHandover {
     pub repository: RepositoryUrl
     pub submission: Submission
     pub setback: Option<maat.core.Prose>
+    pub drift: Drift
 }
 
 @derive(std.Eq, std.Show)
@@ -83,15 +85,19 @@ pub fn Ledger.claim_new(
     require_unused(ledger, claimant.occupancy)?
     let repository = startable(ledger, plan, decisions, settings, task, today)?
     require_capacity(ledger, settings)?
-    let handover = execution_handover(ledger, task, repository)
-    let running = Running.claim(move run, task.clone(), move repository, move claimant, at)
-    let started = settled(with_started_run(move ledger, task.clone(), .Running(running)), move plan, task)?
+    let premise = Premise.of(plan, decisions, task)
+    let handover = execution_handover(ledger, task, repository, premise)
+    let implementation = implementation_after(ledger, task, repository, premise.clone())
+    let running = Running.claim(move run, task.clone(), move repository, move claimant, move premise, at)
+    let next = with_started_run(move ledger, task.clone(), .Running(running))
+    let started = settled(with_implementation(move next, task, move implementation), move plan, task)?
     Started { ledger: started.ledger.clone(), plan: started.plan.clone(), handover }
 }
 
 pub fn Ledger.claim_rerun(
     move ledger: Ledger,
     plan: maat.plan.Plan,
+    decisions: maat.core.DecisionModel,
     settings: Settings,
     task: maat.plan.TaskId,
     move claimant: Claimant,
@@ -102,15 +108,20 @@ pub fn Ledger.claim_rerun(
     let .Some(run) = ledger.latest(task) else { fail Refusal.NotAwaitingRerun }
     let .AwaitingRerun(state) = run else { fail Refusal.NotAwaitingRerun }
     require_planned(plan, task)?
+    require_uncontradicted(plan, decisions, task)?
     require_capacity(ledger, settings)?
-    let handover = execution_handover(ledger, task, run.repository())
-    let running = state.clone().rerun(move claimant, at)
-    Assigned { ledger: with_run(move ledger, task, .Running(running)), handover }
+    let premise = Premise.of(plan, decisions, task)
+    let handover = execution_handover(ledger, task, run.repository(), premise)
+    let implementation = implementation_after(ledger, task, run.repository(), premise.clone())
+    let running = state.clone().rerun(move claimant, move premise, at)
+    let next = with_run(move ledger, task, .Running(running))
+    Assigned { ledger: with_implementation(move next, task, move implementation), handover }
 }
 
 pub fn Ledger.claim_review(
     move ledger: Ledger,
     plan: maat.plan.Plan,
+    decisions: maat.core.DecisionModel,
     settings: Settings,
     task: maat.plan.TaskId,
     move claimant: Claimant,
@@ -121,16 +132,19 @@ pub fn Ledger.claim_review(
     let .Some(run) = ledger.latest(task) else { fail Refusal.NotAwaitingReview }
     let .AwaitingReview(state) = run else { fail Refusal.NotAwaitingReview }
     let .Some(found) = ledger.task_runs(task) else { fail Refusal.NotAwaitingReview }
-    let reviewing = state.clone().review(move claimant, found.runs().to_owned(), at)?
+    let premise = Premise.of(plan, decisions, task)
+    let reviewing = state.clone().review(move claimant, found.runs().to_owned(), premise.clone(), at)?
     require_planned(plan, task)?
+    require_uncontradicted(plan, decisions, task)?
     require_capacity(ledger, settings)?
-    let handover = review_handover(ledger, task, run.repository(), state.submission())
+    let handover = review_handover(ledger, task, run.repository(), state.submission(), premise)
     ReviewAssigned { ledger: with_run(move ledger, task, .Reviewing(reviewing)), handover }
 }
 
 pub fn Ledger.claim_merge(
     move ledger: Ledger,
     plan: maat.plan.Plan,
+    decisions: maat.core.DecisionModel,
     settings: Settings,
     task: maat.plan.TaskId,
     move claimant: Claimant,
@@ -142,8 +156,10 @@ pub fn Ledger.claim_merge(
     let .AwaitingMerge(waiting) = run else { fail Refusal.NotAwaitingMerge }
     let .Unattended(state) = waiting else { fail Refusal.NotAwaitingMerge }
     let .Some(found) = ledger.task_runs(task) else { fail Refusal.NotAwaitingMerge }
-    let merging = state.clone().claim(move claimant, found.runs().to_owned(), at)?
+    let merging = state.clone().claim(move claimant, found.runs().to_owned(), Premise.of(plan, decisions, task), at)?
     require_planned(plan, task)?
+    require_uncontradicted(plan, decisions, task)?
+    if superseded(plan, decisions, task, state.acceptance().to_owned()) { fail Refusal.TentativeRevised }
     require_capacity(ledger, settings)?
     let handover = merge_handover(ledger, task, run.repository(), state.acceptance())
     MergeAssigned { ledger: with_run(move ledger, task, .AwaitingMerge(.Merging(merging))), handover }
@@ -158,22 +174,23 @@ pub fn Ledger.next_assignment(
 ) -> Option<Assignment> {
     if ledger.intake() == .Halted || (try require_capacity(ledger, settings)).is_err() { return .None }
     for found in ledger.tasks() {
-        if latest_of(found) is .Some(run) && run is .AwaitingMerge(.Unattended(_)) {
-            if (try require_planned(plan, found.task().to_owned())).is_ok() {
+        if latest_of(found) is .Some(run) && run is .AwaitingMerge(.Unattended(waiting)) {
+            if assignable(plan, decisions, found.task().to_owned())
+                && !superseded(plan, decisions, found.task().to_owned(), waiting.acceptance().to_owned()) {
                 return .Some(.Merge(found.task().to_owned()))
             }
         }
     }
     for found in ledger.tasks() {
         if latest_of(found) is .Some(run) && run is .AwaitingReview(_) {
-            if (try require_planned(plan, found.task().to_owned())).is_ok() {
+            if assignable(plan, decisions, found.task().to_owned()) {
                 return .Some(.Review(found.task().to_owned()))
             }
         }
     }
     for found in ledger.tasks() {
         if latest_of(found) is .Some(run) && run is .AwaitingRerun(_) {
-            if (try require_planned(plan, found.task().to_owned())).is_ok() {
+            if assignable(plan, decisions, found.task().to_owned()) {
                 return .Some(.Rerun(found.task().to_owned()))
             }
         }
@@ -203,19 +220,44 @@ pub fn Ledger.holding(ledger: Ledger, session: SessionId, at: maat.core.Timestam
 
 priv fn brief_of(ledger: Ledger, task: maat.plan.TaskId, run: Run) -> Option<Brief> {
     match run {
-        .Running(_) => .Some(.Execute(execution_handover(ledger, task, run.repository()))),
-        .Reviewing(state) => .Some(.Review(review_handover(ledger, task, run.repository(), state.submission()))),
+        .Running(state) =>
+            .Some(.Execute(execution_handover(ledger, task, run.repository(), state.occupancy().premise().to_owned()))),
+        .Reviewing(state) =>
+            .Some(.Review(review_handover(ledger, task, run.repository(), state.submission(), state.occupancy().premise().to_owned()))),
         .AwaitingMerge(.Merging(state)) => .Some(.Merge(merge_handover(ledger, task, run.repository(), state.acceptance()))),
         .AwaitingMerge(.Unattended(_)) | .AwaitingReview(_) | .AwaitingRerun(_) | .HumanWaiting(_) | .Stopped(_) | .Done(_) | .Ended(_) => .None,
     }
 }
 
-priv fn execution_handover(ledger: Ledger, task: maat.plan.TaskId, repository: RepositoryUrl) -> Handover {
+priv fn execution_handover(
+    ledger: Ledger,
+    task: maat.plan.TaskId,
+    repository: RepositoryUrl,
+    told: Premise,
+) -> Handover {
     Handover {
         repository: repository.clone(),
         work: work_of(ledger, task, repository),
         feedback: ledger.reasons(task),
+        drift: drift_of(ledger, task, repository, told),
     }
+}
+
+priv fn drift_of(ledger: Ledger, task: maat.plan.TaskId, repository: RepositoryUrl, told: Premise) -> Drift {
+    if work_of(ledger, task, repository).is_none() { return .Unchanged }
+    let .Some(found) = ledger.task_runs(task) else { return .Unchanged }
+    drift_from(found.implementation(), told)
+}
+
+priv fn implementation_after(
+    ledger: Ledger,
+    task: maat.plan.TaskId,
+    repository: RepositoryUrl,
+    move told: Premise,
+) -> Implementation {
+    let .Some(found) = ledger.task_runs(task) else { return verified(move told) }
+    if work_of(ledger, task, repository).is_none() { return verified(move told) }
+    extended(found.implementation(), move told)
 }
 
 priv fn review_handover(
@@ -223,11 +265,13 @@ priv fn review_handover(
     task: maat.plan.TaskId,
     repository: RepositoryUrl,
     submission: Submission,
+    told: Premise,
 ) -> ReviewHandover {
     ReviewHandover {
         repository: repository.clone(),
         submission: submission.clone(),
         setback: ledger.review_setback(task),
+        drift: drift_of(ledger, task, repository, told),
     }
 }
 
@@ -280,6 +324,14 @@ priv fn repository_of(plan: maat.plan.Plan, settings: Settings, task: maat.plan.
 
 priv fn require_planned(plan: maat.plan.Plan, task: maat.plan.TaskId) fails { Refusal } {
     if plan.task(task) is .None { fail Refusal.NotInPlan }
+}
+
+priv fn require_uncontradicted(plan: maat.plan.Plan, decisions: maat.core.DecisionModel, task: maat.plan.TaskId) fails { Refusal } {
+    if contradicted(plan, decisions, task) { fail Refusal.TentativeContradicted }
+}
+
+priv fn assignable(plan: maat.plan.Plan, decisions: maat.core.DecisionModel, task: maat.plan.TaskId) -> bool {
+    plan.task(task).is_some() && !contradicted(plan, decisions, task)
 }
 
 priv fn require_accepting(ledger: Ledger) fails { Refusal } {

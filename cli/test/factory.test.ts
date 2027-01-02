@@ -22,7 +22,7 @@ const HEAD = "0123456789abcdef0123456789abcdef01234567";
 const EXPIRES_AT = Date.UTC(2027, 0, 2, 3, 10);
 const PULL_REQUEST = "https://github.com/example/library/pull/1";
 
-const holding = {
+const holdingWith = (tentative: unknown, revised: unknown = undefined, previous: unknown = undefined) => ({
   task: TASK,
   name: "分館へ予約の本を運ぶ曜日を決める",
   description: "",
@@ -37,7 +37,11 @@ const holding = {
   failed_reason: "",
   setback: "",
   basis: [],
-};
+  tentative,
+  revised,
+  previous,
+});
+const holding = holdingWith(undefined);
 const occupancy = {
   id: OCCUPANCY,
   role: "executor",
@@ -113,6 +117,31 @@ describe("factory claim", () => {
     assert.equal(text.stdout, "割り当てはありません\n");
     const json = await factory(["claim", "library", "--session", "exec-1", "--json"]);
     assert.deepEqual(JSON.parse(json.stdout), { holding: null });
+  });
+
+  it("仮の選択肢を表示し、形式の誤った項目がある応答は拒否する", async () => {
+    const chosen = (label: unknown) => ({ question: "delivery-days", title: "運ぶ曜日", option: "weekly", label, status: "considering" });
+    answer(200, { holding: holdingWith([chosen("週1回")]) });
+    const claimed = await factory(["claim", "library", "--session", "exec-1"]);
+    assert.equal(claimed.code, 0, claimed.stderr);
+    assert.match(claimed.stdout, /仮の選択肢:\n  delivery-days \[検討中\] 運ぶ曜日: weekly 週1回\n/);
+
+    const former = { question: "delivery-days", title: "運ぶ曜日", option: "daily", label: "毎日" };
+    answer(200, { holding: holdingWith([chosen("週1回")], true, [former]) });
+    const revised = await factory(["claim", "library", "--session", "exec-1"]);
+    assert.match(revised.stdout, /今の仮の選択肢と異なる前提で書かれた可能性があります\n以前の仮の選択肢:\n  delivery-days 運ぶ曜日: daily 毎日\n/);
+    assert.doesNotMatch(claimed.stdout, /異なる前提/);
+    for (const malformed of [holdingWith([], "yes"), holdingWith([], true, [{ question: "delivery-days" }])]) {
+      answer(200, { holding: malformed });
+      assert.notEqual((await factory(["claim", "library", "--session", "exec-1"])).code, 0);
+    }
+
+    for (const tentative of [null, "weekly", [chosen(1)]]) {
+      answer(200, { holding: holdingWith(tentative) });
+      const refused = await factory(["claim", "library", "--session", "exec-1"]);
+      assert.notEqual(refused.code, 0);
+      assert.equal(refused.stdout, "");
+    }
   });
 
   it("セッションの指定がなければ終了コード 2", async () => {

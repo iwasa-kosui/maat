@@ -14,6 +14,8 @@ pub enum Attention {
     EpicBasisConsidering { epic: EpicId, question: maat.core.QuestionId },
     EpicBasisWithdrawn { epic: EpicId, question: maat.core.QuestionId },
     EpicWithoutTasks(EpicId),
+    TentativeOverturned { task: TaskId, question: maat.core.QuestionId },
+    TentativeWithdrawn { task: TaskId, question: maat.core.QuestionId },
     DecisionWithoutWork(maat.core.QuestionId),
     ConstraintUnconfirmed { constraint: maat.core.ConstraintId, questions: Vec<maat.core.QuestionId> },
 }
@@ -43,6 +45,8 @@ pub fn AttentionTally.of(attentions: Vec<Attention>) -> AttentionTally {
             | .StartsBeforePredecessorDue { .. }
             | .OutsideEpicPeriod { .. }
             | .EpicWithoutTasks(_)
+            | .TentativeOverturned { .. }
+            | .TentativeWithdrawn { .. }
             | .DecisionWithoutWork(_)
             | .ConstraintUnconfirmed { .. } => {},
         }
@@ -193,7 +197,30 @@ pub fn Plan.unfinished_tasks_of_question(plan: Plan, question: maat.core.Questio
     [t.clone() for t in plan.tasks_of_question(question) if t.status() != .Done && t.status() != .Cancelled]
 }
 
-pub fn Plan.question_tally(plan: Plan, question: maat.core.QuestionId) -> Tally { tally_of(plan.tasks_of_question(question)) }
+pub fn Plan.tasks_affected_by(plan: Plan, question: maat.core.QuestionId) -> Vec<Task> {
+    let found: Vec<Task> = []
+    for task in plan.tasks() {
+        if !unfinished(task.status()) { continue }
+        let content = task.content().to_owned()
+        if content.tentative.any({ t => t.question() == question }) || plan.basis(content).contains(question) {
+            found.push(task.clone())
+        }
+    }
+    found
+}
+
+pub fn Plan.work_of_question(plan: Plan, question: maat.core.QuestionId, decisions: maat.core.DecisionModel) -> Vec<Task> {
+    let found: Vec<Task> = []
+    for task in plan.tasks() {
+        let content = task.content().to_owned()
+        if confirms(content, question, decisions) || plan.basis(content).contains(question) { found.push(task.clone()) }
+    }
+    found
+}
+
+pub fn Plan.question_tally(plan: Plan, question: maat.core.QuestionId, decisions: maat.core.DecisionModel) -> Tally {
+    tally_of(plan.work_of_question(question, decisions))
+}
 
 pub fn Plan.successors(plan: Plan, task: TaskId) -> Vec<Task> {
     [t.clone() for t in plan.tasks() if t.content().after.contains(task)]
@@ -333,6 +360,7 @@ pub fn Plan.ready(plan: Plan, decisions: maat.core.DecisionModel) -> Vec<TaskId>
         let content = task.content().to_owned()
         if !plan.pending_predecessors(content).is_empty() { continue }
         if !plan.basis(content).all({ q => status_of(decisions, q) == .Some(.Decided) }) { continue }
+        if content.contradicted_question(decisions).is_some() { continue }
         found.push(content.id.clone())
     }
     found
@@ -390,7 +418,10 @@ pub fn Plan.attentions(plan: Plan, decisions: maat.core.DecisionModel, today: Da
         if entry.decision().status() != .Decided { continue }
         let question = entry.question().id()
         let planned = plan.epics().any({ e => e.based_on.contains(question) })
-            || plan.tasks().any({ t => t.status() != .Cancelled && t.content().based_on.contains(question) })
+            || plan.tasks().any({ t =>
+                t.status() != .Cancelled
+                    && (t.content().based_on.contains(question) || confirms(t.content().to_owned(), question.to_owned(), decisions))
+            })
         if !planned { found.push(.DecisionWithoutWork(question.to_owned())) }
     }
     unconfirmed_attentions(decisions, mut found)
@@ -441,6 +472,15 @@ priv fn task_attentions(
             .Decided => {},
         }
     }
+    for tentative in content.tentative {
+        let question = tentative.question().to_owned()
+        match tentative.standing(decisions) {
+            .Overturned => found.push(.TentativeOverturned { task: id.clone(), question }),
+            .Withdrawn => found.push(.TentativeWithdrawn { task: id.clone(), question }),
+            .UnderReview => found.push(.BasisNeedsReview { task: id.clone(), question }),
+            .Pending | .Confirmed => {},
+        }
+    }
     if !open { return }
     if content.epic is .Some(owner) && plan.epic(owner) is .Some(epic) && outside_period(content, epic) {
         found.push(.OutsideEpicPeriod { task: id.clone(), epic: owner.clone() })
@@ -461,6 +501,10 @@ priv fn task_attentions(
             found.push(.DueAfterMilestone { task: id.clone(), milestone: milestone.clone() })
         }
     }
+}
+
+priv fn confirms(content: TaskContent, question: maat.core.QuestionId, decisions: maat.core.DecisionModel) -> bool {
+    content.tentative.any({ t => t.question() == question && t.standing(decisions) == .Confirmed })
 }
 
 priv fn provenance_of(start: Option<Date>, due: Option<Date>) -> Provenance {

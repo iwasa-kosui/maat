@@ -24,6 +24,12 @@ priv struct WireStoredTask {
     attempts: u64
     progress: WireStoredProgress
     @std.Json(omit_empty) work: Option<WireRepositoryWork>
+    @std.Json(omit_empty) followed: Option<Vec<WireFollowed>>
+}
+
+@derive(std.Json)
+priv struct WireFollowed {
+    tentative: Vec<WireTentative>
 }
 
 @derive(std.Json)
@@ -57,6 +63,7 @@ priv struct WireOccupancy {
     environment: str
     acquired_at: u64
     expires_at: u64
+    @std.Json(omit_empty) tentative: Option<Vec<WireTentative>>
 }
 
 @derive(std.Json)
@@ -81,6 +88,15 @@ priv struct WireAcceptance {
     head: str
     reviewer: str
     at: u64
+    @std.Json(omit_empty) tentative: Option<Vec<WireTentative>>
+}
+
+@derive(std.Json)
+priv struct WireTentative {
+    question: str
+    @std.Json(omit_empty) title: Option<str>
+    option: str
+    @std.Json(omit_empty) label: Option<str>
 }
 
 @derive(std.Json)
@@ -171,7 +187,20 @@ priv fn wire_stored_task(stored: maat.factory.StoredTask) -> WireStoredTask {
             reason: progress.reason.clone(),
         },
         work,
+        followed: wire_implementation(stored.implementation),
     }
+}
+
+priv fn wire_implementation(implementation: maat.factory.Implementation) -> Option<Vec<WireFollowed>> {
+    if implementation.followed().is_empty() { return .None }
+    .Some([WireFollowed { tentative: wire_options(held) } for held in implementation.followed()])
+}
+
+priv fn decode_implementation(wire: Option<Vec<WireFollowed>>) -> maat.factory.Implementation fails { Unreadable } {
+    let .Some(found) = wire else { return maat.factory.Implementation.none() }
+    let followed: Vec<maat.factory.Premise> = []
+    for held in found { followed.push(decode_options(held.tentative)?) }
+    maat.factory.Implementation.restore(followed)
 }
 
 priv fn decode_stored_task(wire: WireStoredTask) -> maat.factory.StoredTask fails { Unreadable } {
@@ -195,6 +224,7 @@ priv fn decode_stored_task(wire: WireStoredTask) -> maat.factory.StoredTask fail
         attempts: maat.factory.Attempts.from_u64(wire.attempts),
         progress,
         work,
+        implementation: decode_implementation(wire.followed)?,
     }
 }
 
@@ -365,6 +395,7 @@ priv fn cause_word(cause: maat.factory.Cause) -> str {
         .MergeFailed => "merge-failed",
         .ChecksMissing => "checks-missing",
         .PermissionRequired => "permission-required",
+        .TentativeContradicted => "tentative-contradicted",
     }
     word.clone()
 }
@@ -382,6 +413,8 @@ priv fn decode_cause(word: str) -> maat.factory.Cause fails { Unreadable } {
         .ChecksMissing
     } else if word == "permission-required" {
         .PermissionRequired
+    } else if word == "tentative-contradicted" {
+        .TentativeContradicted
     } else {
         fail Unreadable {}
     }
@@ -403,7 +436,46 @@ priv fn wire_occupancy(occupancy: maat.factory.Occupancy) -> WireOccupancy {
         environment: environment.clone(),
         acquired_at: occupancy.acquired_at().to_millis(),
         expires_at: occupancy.expires_at().to_millis(),
+        tentative: wire_premise(occupancy.premise()),
     }
+}
+
+priv fn wire_premise(premise: maat.factory.Premise) -> Option<Vec<WireTentative>> {
+    if premise.options().is_empty() { return .None }
+    .Some(wire_options(premise))
+}
+
+priv fn wire_options(premise: maat.factory.Premise) -> Vec<WireTentative> {
+    [wire_option(chosen) for chosen in premise.options()]
+}
+
+priv fn wire_option(chosen: maat.factory.PremiseOption) -> WireTentative {
+    let title: Option<str> = .None
+    if chosen.title() is .Some(found) { title = .Some(found.as_str().to_owned()) }
+    let label: Option<str> = .None
+    if chosen.label() is .Some(found) { label = .Some(found.as_str().to_owned()) }
+    WireTentative { question: chosen.question().as_str().to_owned(), title, option: chosen.option().as_str().to_owned(), label }
+}
+
+priv fn decode_premise(wire: Option<Vec<WireTentative>>) -> maat.factory.Premise fails { Unreadable } {
+    let .Some(found) = wire else { return maat.factory.Premise.none() }
+    decode_options(found)?
+}
+
+priv fn decode_options(wire: Vec<WireTentative>) -> maat.factory.Premise fails { Unreadable } {
+    let options: Vec<maat.factory.PremiseOption> = []
+    for chosen in wire {
+        let question = maat.core.QuestionId.parse(chosen.question) catch { _invalid => fail Unreadable {} }
+        let option = maat.core.OptionId.parse(chosen.option) catch { _invalid => fail Unreadable {} }
+        options.push(maat.factory.PremiseOption.new(question, decode_name(chosen.title)?, option, decode_name(chosen.label)?))
+    }
+    maat.factory.Premise.restore(options)
+}
+
+priv fn decode_name(wire: Option<str>) -> Option<maat.core.DisplayName> fails { Unreadable } {
+    let .Some(text) = wire else { return .None }
+    let name = maat.core.DisplayName.parse(text) catch { _invalid => fail Unreadable {} }
+    .Some(name)
 }
 
 priv fn decode_occupancy_field(wire: WireRun) -> maat.factory.Occupancy fails { Unreadable } {
@@ -432,6 +504,7 @@ priv fn decode_occupancy(wire: WireOccupancy) -> maat.factory.Occupancy fails { 
         role,
         decode_session(wire.session)?,
         environment,
+        decode_premise(wire.tentative)?,
         maat.core.Timestamp.from_millis(wire.acquired_at),
         maat.core.Timestamp.from_millis(wire.expires_at),
     )
@@ -445,6 +518,8 @@ priv fn wire_past(past: maat.factory.PastOccupancy) -> WirePast {
         .Completed => ("completed", .None, .None),
         .BasisUndecided => ("basis-undecided", .None, .None),
         .ChecksMissing => ("checks-missing", .None, .None),
+        .TentativeContradicted => ("tentative-contradicted", .None, .None),
+        .TentativeRevised => ("tentative-revised", .None, .None),
         .MergeFailed(text) => ("merge-failed", .None, .Some(text.as_str().to_owned())),
         .Failed(text) => ("failed", .None, .Some(text.as_str().to_owned())),
         .PermissionRequired(text) => ("permission-required", .None, .Some(text.as_str().to_owned())),
@@ -490,6 +565,10 @@ priv fn decode_outcome_of_occupancy(wire: WirePast) -> maat.factory.Outcome fail
         .BasisUndecided
     } else if wire.outcome == "checks-missing" {
         .ChecksMissing
+    } else if wire.outcome == "tentative-contradicted" {
+        .TentativeContradicted
+    } else if wire.outcome == "tentative-revised" {
+        .TentativeRevised
     } else if wire.outcome == "merge-failed" {
         .MergeFailed(decode_reason(wire.reason)?)
     } else if wire.outcome == "failed" {
@@ -545,6 +624,7 @@ priv fn wire_acceptance(acceptance: maat.factory.Acceptance) -> WireAcceptance {
         head: acceptance.head().as_str().to_owned(),
         reviewer: acceptance.reviewer().as_str().to_owned(),
         at: acceptance.at().to_millis(),
+        tentative: wire_premise(acceptance.premise()),
     }
 }
 
@@ -555,6 +635,7 @@ priv fn decode_acceptance_field(wire: WireRun) -> maat.factory.Acceptance fails 
         decode_submission(found.submission)?,
         move head,
         decode_session(found.reviewer)?,
+        decode_premise(found.tentative)?,
         maat.core.Timestamp.from_millis(found.at),
     )
 }

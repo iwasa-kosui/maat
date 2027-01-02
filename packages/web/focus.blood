@@ -21,12 +21,17 @@ priv struct WireReview {
 }
 
 @derive(std.Json)
+priv struct WirePhaseEntry {
+    shown: str
+    narrowed: str
+}
+
+@derive(std.Json)
 priv struct WireAsked {
     key: str
     open: bool
     phase: str
     question: str
-    reason: str
     topic: str
     choices: Vec<WireChoice>
     doubts: Vec<WireAssumption>
@@ -34,25 +39,10 @@ priv struct WireAsked {
     highlight: Vec<str>
     review: Option<WireReview>
     emptied: bool
+    entry: Option<WirePhaseEntry>
     @std.Json(omit_empty) conversation: str
     @std.Json(omit_empty) posed: str
     @std.Json(omit_empty) said: str
-}
-
-@derive(std.Json)
-priv struct WireSettled {
-    id: str
-    title: str
-    label: str
-    status: str
-}
-
-@derive(std.Json)
-priv struct WirePhase {
-    code: str
-    label: str
-    settled: Vec<WireSettled>
-    held: Vec<str>
 }
 
 @derive(std.Json)
@@ -71,16 +61,30 @@ priv struct WireFigureRef {
 }
 
 @derive(std.Json)
+priv struct WireResume {
+    id: str
+    title: str
+    status: str
+    phase: str
+}
+
+@derive(std.Json)
 priv struct WireFocus {
     phase: str
-    phases: Vec<WirePhase>
+    phases: Vec<WireDecisionPhase>
     held: Vec<WireHeld>
     asked: Option<WireAsked>
-    resume: Option<WireRow>
+    resume: Option<WireResume>
     drafts: Vec<WireProposal>
 }
 
 priv fn phase_code(phase: maat.core.Phase) -> str { maat.dsl.parser.phase_word(phase).as_str().to_owned() }
+
+priv fn wire_phase_entry(entry: maat.workspace.PhaseEntry) -> WirePhaseEntry {
+    let narrowed = ""
+    if entry.scope is .Only(phase) { narrowed = phase_code(phase) }
+    WirePhaseEntry { shown: phase_code(entry.shown), narrowed }
+}
 
 priv fn attachment_query(figure: Option<maat.workspace.Attachment>) -> (str, Vec<str>) {
     let .Some(attached) = figure else { return ("", []) }
@@ -112,8 +116,6 @@ priv fn shaped_asked(prompt: maat.workspace.Prompt, key: str, open: bool) -> Wir
     }
     let topic = ""
     if prompt.topic() is .Some(question) { topic = question.as_str().to_owned() }
-    let reason = ""
-    if prompt.reason() is .Some(text) { reason = text.as_str().to_owned() }
     let (figure, highlight) = attachment_query(prompt.shown_figure())
     let review: Option<WireReview> = .None
     if prompt.review() is .Some(found) {
@@ -127,7 +129,6 @@ priv fn shaped_asked(prompt: maat.workspace.Prompt, key: str, open: bool) -> Wir
         open,
         phase: phase_code(prompt.phase()),
         question: prompt.question().as_str().to_owned(),
-        reason,
         topic,
         choices,
         doubts: [],
@@ -138,20 +139,23 @@ priv fn shaped_asked(prompt: maat.workspace.Prompt, key: str, open: bool) -> Wir
         conversation: "",
         posed: "",
         said: "",
+        entry: .None,
     }
 }
 
-priv fn wire_posed(posed: Option<maat.workspace.PosedContent>) -> Option<WireAsked> {
+priv fn wire_posed(workspace: maat.workspace.Workspace, posed: Option<maat.workspace.PosedContent>) -> Option<WireAsked> {
     let .Some(content) = posed else { return .None }
     let notice = shaped_asked(content.asked().prompt, "", false)
     notice.posed = content.id().key().as_str().to_owned()
     notice.said = content.words().as_str().to_owned()
+    notice.entry = .Some(wire_phase_entry(content.asked().prompt.phase_entry(workspace)))
     .Some(notice)
 }
 
 // 決定の確認に進めるのは、ドメインが決定を受け付ける選択肢だけ
 priv fn current_asked(workspace: maat.workspace.Workspace, prompt: maat.workspace.Prompt, key: str, open: bool) -> WireAsked {
     let asked = shaped_asked(prompt, key, open)
+    asked.entry = .Some(wire_phase_entry(prompt.phase_entry(workspace)))
     let topic: Option<maat.core.QuestionId> = prompt.topic().to_owned()
     let .Some(question) = topic else { return asked }
     let choices: Vec<WireChoice> = []
@@ -186,33 +190,12 @@ priv fn current_asked(workspace: maat.workspace.Workspace, prompt: maat.workspac
     asked
 }
 
-priv fn settled_in(workspace: maat.workspace.Workspace, phase: maat.core.Phase) -> Vec<WireSettled> {
-    let found: Vec<WireSettled> = []
-    for entry in workspace.decisions().entries() {
-        let question = entry.question()
-        if question.phase() != .Some(phase) { continue }
-        let adopted = match entry.decision() {
-            .Decided(state) => option_label(question, state.resolution().adopted()),
-            .NeedsReview(state) => option_label(question, state.previous().adopted()),
-            .Drafted(state) => option_label(question, state.proposal().adopted()),
-            .Considering(_) | .Withdrawn(_) => continue,
-        }
-        found.push(WireSettled {
-            id: question.id().as_str().to_owned(),
-            title: question.title().as_str().to_owned(),
-            label: adopted,
-            status: status_code(entry.decision().status()),
-        })
-    }
-    found
-}
-
 // 現在の論点がないときに、続ける論点を1つだけ示す
 priv fn resume_row(
     workspace: maat.workspace.Workspace,
     conversations: Vec<maat.core.ConversationId>,
     turns: Vec<maat.app.TurnRecord>,
-) -> Option<WireRow> {
+) -> Option<WireResume> {
     let shown: Vec<maat.workspace.Asked> = []
     for turn in turns {
         if turn.asked() is .Some(found) { shown.push(found.clone()) }
@@ -220,12 +203,13 @@ priv fn resume_row(
     let .Some(wanted) = workspace.resumable_in(conversations, shown) else { return .None }
     for entry in workspace.decisions().entries() {
         if entry.question().id() != wanted { continue }
-        return .Some(WireRow {
+        let phase = ""
+        if entry.question().phase() is .Some(found) { phase = phase_code(found) }
+        return .Some(WireResume {
             id: wanted.as_str().to_owned(),
             title: entry.question().title().as_str().to_owned(),
             status: status_code(entry.decision().status()),
-            ranking: .None,
-            conversation: "",
+            phase,
         })
     }
     .None
@@ -260,15 +244,6 @@ priv fn wire_focus(
         shown.emptied = emptied
         asked = .Some(shown)
     }
-    let phases: Vec<WirePhase> = []
-    for phase in maat.core.Phase.all() {
-        phases.push(WirePhase {
-            code: phase_code(phase),
-            label: maat.app.phase_label(phase),
-            settled: settled_in(workspace, phase),
-            held: [h.topic().content.as_str().to_owned() for h in workspace.decisions().held_in(phase)],
-        })
-    }
     let held: Vec<WireHeld> = []
     for parked in workspace.decisions().parked() {
         let .Held(state) = parked else { continue }
@@ -281,8 +256,9 @@ priv fn wire_focus(
     }
     let phase = ""
     if current is .Some(found) { phase = phase_code(found) }
-    let resume: Option<WireRow> = .None
+    let resume: Option<WireResume> = .None
     if !answerable && !busy { resume = resume_row(workspace, conversations, turns) }
+    let phases = [wire_decision_phase(each) for each in maat.core.Phase.all()]
     WireFocus { phase, phases, held, asked, resume, drafts: wire_drafts(workspace, past) }
 }
 

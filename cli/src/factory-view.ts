@@ -24,6 +24,7 @@ const CAUSE: Readonly<Record<string, string>> = {
   "merge-failed": "merge の失敗",
   "checks-missing": "PR に CI の検査が未設定",
   "permission-required": "許可されていない操作が必要",
+  "tentative-contradicted": "仮の選択肢と異なる決定か、論点の取り下げ",
 };
 const NEXT_ACTIONS: Readonly<Record<string, readonly string[]>> = {
   execute: ["submit --branch <ブランチ> --pull-request <URL> --verification <検証の内容>"],
@@ -47,6 +48,12 @@ export function claimText(holding: Holding | undefined, project: ProjectId, orig
   if (holding === undefined) return "割り当てはありません\n";
   const given = (label: string, value: string) => (value === "" ? [] : [`${label}: ${cell(value)}`]);
   const basis = holding.basis.map((item) => `  ${cell(item.id)} [${word(DECISION_STATUS, item.status)}] ${cell(item.title)}`);
+  const tentative = holding.tentative.map(
+    (item) => `  ${cell(item.question)} [${word(DECISION_STATUS, item.status)}] ${cell(item.title)}: ${cell(item.option)} ${cell(item.label)}`,
+  );
+  const previous = holding.previous.map(
+    (item) => `  ${cell(item.question)} ${cell(item.title)}: ${cell(item.option)} ${cell(item.label)}`,
+  );
   const lines = [
     `割り当て: ${word(ASSIGNMENT, holding.role)}`,
     `タスク: ${holding.task} ${cell(holding.name)}`,
@@ -62,6 +69,9 @@ export function claimText(holding: Holding | undefined, project: ProjectId, orig
     ...given("実行者の失敗の理由", holding.failed_reason),
     ...given("直前の検収か merge の失敗の理由", holding.setback),
     ...(basis.length === 0 ? ["根拠の論点: -"] : ["根拠の論点:", ...basis]),
+    ...(tentative.length === 0 ? [] : ["仮の選択肢:", ...tentative]),
+    ...(holding.revised ? ["ブランチの実装は、今の仮の選択肢と異なる前提で書かれた可能性があります"] : []),
+    ...(previous.length === 0 ? [] : ["以前の仮の選択肢:", ...previous]),
     "次の操作:",
     ...nextCommands(holding, project, origin),
   ];

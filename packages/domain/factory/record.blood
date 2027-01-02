@@ -13,6 +13,120 @@ pub struct RepositoryWork {
 }
 
 @derive(std.Eq, std.Show)
+pub struct PremiseOption {
+    priv question: maat.core.QuestionId
+    priv title: Option<maat.core.DisplayName>
+    priv option: maat.core.OptionId
+    priv label: Option<maat.core.DisplayName>
+}
+
+pub fn PremiseOption.new(
+    move question: maat.core.QuestionId,
+    move title: Option<maat.core.DisplayName>,
+    move option: maat.core.OptionId,
+    move label: Option<maat.core.DisplayName>,
+) -> PremiseOption {
+    PremiseOption { question, title, option, label }
+}
+
+pub fn PremiseOption.question(chosen: PremiseOption) -> view maat.core.QuestionId { chosen.question }
+
+pub fn PremiseOption.title(chosen: PremiseOption) -> view Option<maat.core.DisplayName> { chosen.title }
+
+pub fn PremiseOption.option(chosen: PremiseOption) -> view maat.core.OptionId { chosen.option }
+
+pub fn PremiseOption.label(chosen: PremiseOption) -> view Option<maat.core.DisplayName> { chosen.label }
+
+@derive(std.Eq, std.Show)
+pub struct Premise {
+    priv options: Vec<PremiseOption>
+}
+
+pub fn Premise.none() -> Premise { Premise { options: [] } }
+
+pub fn Premise.restore(move options: Vec<PremiseOption>) -> Premise { Premise { options } }
+
+pub fn Premise.of(plan: maat.plan.Plan, decisions: maat.core.DecisionModel, task: maat.plan.TaskId) -> Premise {
+    let .Some(found) = plan.task(task) else { return Premise.none() }
+    Premise { options: [premise_option(decisions, chosen) for chosen in found.content().tentative] }
+}
+
+pub fn Premise.options(premise: Premise) -> view Vec<PremiseOption> { premise.options }
+
+priv fn premise_option(decisions: maat.core.DecisionModel, chosen: maat.plan.TentativeOption) -> PremiseOption {
+    let title: Option<maat.core.DisplayName> = .None
+    let label: Option<maat.core.DisplayName> = .None
+    for entry in decisions.entries() {
+        if entry.question().id() != chosen.question() { continue }
+        title = .Some(entry.question().title().to_owned())
+        for alternative in entry.question().alternatives() {
+            if alternative.id() == chosen.option() { label = .Some(alternative.label().to_owned()) }
+        }
+    }
+    PremiseOption { question: chosen.question().to_owned(), title, option: chosen.option().to_owned(), label }
+}
+
+priv fn agreed(held: Premise, current: Premise) -> bool {
+    held.options.len() == current.options.len() && held.options.all({ o => current.options.contains(o) })
+}
+
+priv fn superseded(
+    plan: maat.plan.Plan,
+    decisions: maat.core.DecisionModel,
+    task: maat.plan.TaskId,
+    acceptance: Acceptance,
+) -> bool {
+    plan.task(task).is_some() && !agreed(acceptance.premise, Premise.of(plan, decisions, task))
+}
+
+@derive(std.Eq, std.Show)
+pub struct Implementation {
+    priv followed: Vec<Premise>
+}
+
+@derive(std.Eq, std.Show)
+pub enum Drift {
+    Unchanged,
+    Revised(Premise),
+}
+
+pub fn Implementation.none() -> Implementation { Implementation { followed: [] } }
+
+pub fn Implementation.restore(move followed: Vec<Premise>) -> Implementation { Implementation { followed } }
+
+pub fn Implementation.followed(implementation: Implementation) -> view Vec<Premise> { implementation.followed }
+
+priv fn verified(move premise: Premise) -> Implementation { implementation_of([premise]) }
+
+priv fn extended(implementation: Implementation, move told: Premise) -> Implementation {
+    let followed = candidates(implementation)
+    if !followed.any({ held => agreed(held, told) }) { followed.push(told) }
+    implementation_of(move followed)
+}
+
+priv fn drift_from(implementation: Implementation, told: Premise) -> Drift {
+    let differing = [held.clone() for held in candidates(implementation) if !agreed(held, told)]
+    if differing.is_empty() { return .Unchanged }
+    let previous: Vec<PremiseOption> = []
+    for held in differing {
+        for chosen in held.options {
+            if !told.options.contains(chosen) && !previous.contains(chosen) { previous.push(chosen.clone()) }
+        }
+    }
+    .Revised(Premise { options: previous })
+}
+
+priv fn candidates(implementation: Implementation) -> Vec<Premise> {
+    if implementation.followed.is_empty() { return [Premise.none()] }
+    implementation.followed.clone()
+}
+
+priv fn implementation_of(move followed: Vec<Premise>) -> Implementation {
+    if followed.all({ held => held.options.is_empty() }) { return Implementation.none() }
+    Implementation { followed }
+}
+
+@derive(std.Eq, std.Show)
 pub struct Submission {
     pub branch: BranchName
     pub pull_request: PullRequestUrl
@@ -24,6 +138,7 @@ pub struct Acceptance {
     priv submission: Submission
     priv head: CommitSha
     priv reviewer: SessionId
+    priv premise: Premise
     priv at: maat.core.Timestamp
 }
 
@@ -31,9 +146,10 @@ pub fn Acceptance.by(
     move submission: Submission,
     move head: CommitSha,
     move reviewer: SessionId,
+    move premise: Premise,
     at: maat.core.Timestamp,
 ) -> Acceptance {
-    Acceptance { submission, head, reviewer, at }
+    Acceptance { submission, head, reviewer, premise, at }
 }
 
 pub fn Acceptance.submission(acceptance: Acceptance) -> view Submission { acceptance.submission }
@@ -41,6 +157,8 @@ pub fn Acceptance.submission(acceptance: Acceptance) -> view Submission { accept
 pub fn Acceptance.head(acceptance: Acceptance) -> view CommitSha { acceptance.head }
 
 pub fn Acceptance.reviewer(acceptance: Acceptance) -> view SessionId { acceptance.reviewer }
+
+pub fn Acceptance.premise(acceptance: Acceptance) -> view Premise { acceptance.premise }
 
 pub fn Acceptance.at(acceptance: Acceptance) -> maat.core.Timestamp { acceptance.at }
 
@@ -61,15 +179,23 @@ pub enum Checks {
 pub enum Basis {
     Decided,
     Undecided,
+    Contradicted,
 }
 
 pub fn Basis.of(plan: maat.plan.Plan, decisions: maat.core.DecisionModel, task: maat.plan.TaskId) -> Basis {
     let .Some(found) = plan.task(task) else { return .Undecided }
+    if contradicted(plan, decisions, task) { return .Contradicted }
     for question in plan.basis(found.content().to_owned()) {
         let .Some(decision) = decisions.decision(question) else { return .Undecided }
         if decision.status() != .Decided { return .Undecided }
     }
     .Decided
+}
+
+priv fn contradicted(plan: maat.plan.Plan, decisions: maat.core.DecisionModel, task: maat.plan.TaskId) -> bool {
+    let .Some(found) = plan.task(task) else { return false }
+    let content = found.content().to_owned()
+    content.contradicted_question(decisions).is_some()
 }
 
 @derive(Copy, std.Eq, std.Show)
@@ -80,6 +206,7 @@ pub enum Cause {
     MergeFailed,
     ChecksMissing,
     PermissionRequired,
+    TentativeContradicted,
 }
 
 @derive(std.Eq, std.Show)
@@ -90,6 +217,8 @@ pub enum Outcome {
     Completed,
     BasisUndecided,
     ChecksMissing,
+    TentativeContradicted,
+    TentativeRevised,
     MergeFailed(maat.core.Prose),
     Failed(maat.core.Prose),
     PermissionRequired(maat.core.Prose),
