@@ -109,11 +109,11 @@ priv fn applied(
         )?
         World { ledger: started.ledger.clone(), plan: started.plan.clone() }
     } else if operation == 1 {
-        with_ledger(world, ledger.claim_rerun(plan, maat.core.DecisionModel.empty(), links, target, fresh_id, at)?.ledger)
+        with_ledger(world, ledger.claim_rerun(plan, fix.decisions.clone(), links, target, fresh_id, at)?.ledger)
     } else if operation == 2 {
-        with_ledger(world, ledger.claim_review(plan, maat.core.DecisionModel.empty(), links, target, fresh_id, at)?.ledger)
+        with_ledger(world, ledger.claim_review(plan, fix.decisions.clone(), links, target, fresh_id, at)?.ledger)
     } else if operation == 3 {
-        with_ledger(world, ledger.claim_merge(plan, maat.core.DecisionModel.empty(), links, target, fresh_id, at)?.ledger)
+        with_ledger(world, ledger.claim_merge(plan, fix.decisions.clone(), links, target, fresh_id, at)?.ledger)
     } else if operation == 4 {
         with_ledger(world, ledger.submit(target, held, submission()?, at)?)
     } else if operation == 5 {
@@ -229,7 +229,8 @@ priv fn attempted(walk: Walk, fix: Fixed, operation: u64, choice: u64, links: ma
             | maat.factory.Refusal.NotInPlan
             | maat.factory.Refusal.RecordedTaskId
             | maat.factory.Refusal.NotStoppable
-            | maat.factory.Refusal.NotResumable => return .None,
+            | maat.factory.Refusal.NotResumable
+            | maat.factory.Refusal.TentativeContradicted => return .None,
         _ => ?,
     }
     .Some(next)
@@ -406,4 +407,239 @@ test "no order of operations breaks the rules of a run" {
     assert reached.charged > 0
     assert reached.third_starts > 0
     assert reached.spent > 0
+}
+
+priv const CLAIM_NEXT: u64 = 27
+priv const SWEEP: u64 = 28
+priv const REPORTED: u64 = 29
+priv const NEED_PERSON: u64 = 30
+priv const TENTATIVE_OPERATIONS: u64 = 31
+priv const TENTATIVE_SEEDS: u64 = 120
+
+priv fn tentative_library() -> str {
+    "plan\nepic online-extension \"貸出の延長をオンラインで受け付ける\"\ntask extend-api \"延長の処理を追加する\" {\n  epic online-extension\n  tentative extension-scope reject\n  priority highest\n}\ntask notify \"延長の結果を会員に案内する\" { priority high }\n"
+}
+
+priv fn tentative_fixed(model: maat.core.DecisionModel) -> Fixed fails {
+    maat.dsl.lexer.SyntaxError,
+    maat.dsl.assembler.PlanRejection,
+    maat.factory.InvalidValue,
+    maat.plan.InvalidPlanId,
+} {
+    let linked = limited(1)?
+    let unlinked = linked.clone().designate_task(maat.factory.TaskDesignation { task: task("extend-api")?, designation: .Excluded })
+    Fixed {
+        decisions: model.clone(),
+        linked,
+        unlinked,
+        full: plan_of(tentative_library())?,
+        removed: plan_of("plan\ntask notify \"延長の結果を会員に案内する\"\n")?,
+    }
+}
+
+priv fn natural(found: Option<maat.factory.Run>, choice: u64) -> u64 {
+    let .Some(run) = found else { return CLAIM_NEXT }
+    match run {
+        .Running(_) => match choice % 5 { 0 => 10, 1 => NEED_PERSON, 2 => 12, _ => 4 },
+        .Reviewing(_) => match choice % 5 { 0 => 10, 1 => NEED_PERSON, _ => 5 },
+        .AwaitingMerge(.Merging(_)) => match choice % 5 { 0 => 13, 1 => NEED_PERSON, 2 => 10, _ => 7 },
+        .AwaitingReview(_) | .AwaitingRerun(_) | .AwaitingMerge(.Unattended(_)) | .Ended(_) => CLAIM_NEXT,
+        .HumanWaiting(_) | .Stopped(_) => 16,
+        .Done(_) => 19,
+    }
+}
+
+priv fn source_of(found: Option<maat.factory.Run>) -> str {
+    let .Some(run) = found else { return "none" }
+    match run {
+        .Running(_) => "running",
+        .AwaitingReview(_) => "awaiting-review",
+        .Reviewing(_) => "reviewing",
+        .AwaitingMerge(.Merging(_)) => "merging",
+        .AwaitingMerge(.Unattended(_)) => {
+            let history = run.history()
+            if !history.is_empty() && history[history.len() - 1].outcome() == .Stopped {
+                "unattended-after-stop"
+            } else {
+                "unattended"
+            }
+        },
+        .AwaitingRerun(_) => "awaiting-rerun",
+        .HumanWaiting(_) => "human-waiting",
+        .Stopped(_) => "stopped",
+        .Done(_) => "done",
+        .Ended(_) => "ended",
+    }.clone()
+}
+
+priv fn held_by_halt(found: Option<maat.factory.Run>) -> bool {
+    let .Some(run) = found else { return false }
+    let .HumanWaiting(state) = run else { return false }
+    state.cause() == .TentativeContradicted
+}
+
+priv fn restorable(ledger: maat.factory.Ledger) -> bool {
+    let stored = [found.stored() for found in ledger.tasks()]
+    let restored = try maat.factory.Ledger.restore(stored, ledger.intake())
+    match move restored {
+        .Ok(found) => found == ledger,
+        .Err(_) => false,
+    }
+}
+
+priv fn session_of(ledger: maat.factory.Ledger, choice: u64, issued: u64) -> maat.factory.SessionId fails {
+    maat.factory.InvalidValue,
+    maat.plan.InvalidPlanId,
+} {
+    if choice % 2 == 0 && ledger.latest(task("extend-api")?) is .Some(run) && run.occupancy() is .Some(held) {
+        return held.session().to_owned()
+    }
+    maat.factory.SessionId.parse("session-$issued")?
+}
+
+priv fn claimed_next(
+    world: World,
+    fix: Fixed,
+    session: maat.factory.SessionId,
+    issued: u64,
+    at: maat.core.Timestamp,
+) -> World fails {
+    maat.factory.InvalidValue,
+    maat.factory.Refusal,
+    maat.plan.InvalidDate,
+    maat.plan.PlanViolation,
+} {
+    if world.ledger.holding(session.clone(), at).is_some() { return world.clone() }
+    let next = world.ledger.clone().next_assignment(world.plan.clone(), fix.decisions.clone(), fix.linked.clone(), today()?)
+    let .Some(assignment) = next else { return world.clone() }
+    let claimant = maat.factory.Claimant { occupancy: occupancy("occupancy-$issued")?, session: session.clone(), environment: .Local }
+    let ledger = world.ledger.clone()
+    let plan = world.plan.clone()
+    match assignment {
+        .Start(target) => {
+            let started = ledger.claim_new(
+                plan, fix.decisions.clone(), fix.linked.clone(), target, run_id("run-$issued")?, claimant, today()?, at,
+            )?
+            World { ledger: started.ledger.clone(), plan: started.plan.clone() }
+        },
+        .Rerun(target) =>
+            with_ledger(world, ledger.claim_rerun(plan, fix.decisions.clone(), fix.linked.clone(), target, claimant, at)?.ledger),
+        .Review(target) =>
+            with_ledger(world, ledger.claim_review(plan, fix.decisions.clone(), fix.linked.clone(), target, claimant, at)?.ledger),
+        .Merge(target) =>
+            with_ledger(world, ledger.claim_merge(plan, fix.decisions.clone(), fix.linked.clone(), target, claimant, at)?.ledger),
+    }
+}
+
+test "no order of operations and decision changes leaves a ledger that cannot be restored" {
+    let models = states()?
+    let sources: Vec<str> = []
+    for seed in 0..TENTATIVE_SEEDS {
+        let walk = Walk { world: World { ledger: maat.factory.Ledger.empty(), plan: plan_of(tentative_library())? }, now: 0, issued: 0, started: 0, accepted: .None }
+        let chosen_model: u64 = 0
+        for step in 0..STEPS {
+            let draw = step * 8
+            let target = task("extend-api")?
+            if drawn(seed, draw + 7, 6) == 0 { chosen_model = drawn(seed, draw + 6, models.len()) }
+            let (model, course) = models[chosen_model].clone()
+            let fix = tentative_fixed(model.clone())?
+            let found = walk.world.ledger.latest(target.clone())
+            let choice = drawn(seed, draw + 2, 64)
+            let kind = drawn(seed, draw, 10)
+            let operation = if walk.world.ledger.intake() == .Halted && drawn(seed, draw + 1, 4) == 0 {
+                15
+            } else if kind < 4 {
+                natural(found, choice)
+            } else if kind < 6 {
+                if choice % 4 == 0 { REPORTED } else { SWEEP }
+            } else if kind == 6 {
+                CLAIM_NEXT
+            } else if kind == 7 {
+                13
+            } else {
+                drawn(seed, draw + 1, TENTATIVE_OPERATIONS)
+            }
+            if drawn(seed, draw + 4, 12) == 0 { walk.now += 10 + drawn(seed, draw + 5, 55) } else { walk.now += 1 }
+            walk.issued += 1
+            let at = minutes(walk.now)
+            let links: view maat.factory.Settings = if drawn(seed, draw + 3, 8) == 0 { fix.unlinked } else { fix.linked }
+            let before = walk.world.clone()
+            let world = walk.world.clone()
+            let trace = "seed $seed step $step operation $operation choice $choice model $chosen_model from ${source_of(found)}"
+
+            if operation == CLAIM_NEXT {
+                let reclaimed_world = reclaimed(world, at)?
+                let session = session_of(reclaimed_world.ledger.clone(), choice, walk.issued)?
+                let swept = reclaimed_world.ledger.clone().halt_assignments(reclaimed_world.plan.clone(), model.clone(), session.clone(), at)
+                if held_by_halt(swept.latest(target.clone())) && !held_by_halt(reclaimed_world.ledger.latest(target.clone())) {
+                    sources.push(source_of(reclaimed_world.ledger.latest(target.clone())))
+                }
+                let broken = if restorable(swept.clone()) { "" } else { trace.clone() }
+                assert broken == ""
+                world = claimed_next(with_ledger(reclaimed_world, swept), fix, session, walk.issued, at)?
+            } else if operation == SWEEP {
+                let session = session_of(world.ledger.clone(), choice, walk.issued)?
+                let swept = world.ledger.clone().halt_assignments(world.plan.clone(), model.clone(), session, at)
+                if held_by_halt(swept.latest(target.clone())) && !held_by_halt(found) { sources.push(source_of(found)) }
+                world = with_ledger(world, swept)
+            } else if operation == REPORTED {
+                world = settled_world(world.ledger.clone().halt_reported(world.plan.clone(), model.clone(), target.clone(), at)?)
+            } else if operation == NEED_PERSON {
+                let held = if found is .Some(run) && run.occupancy() is .Some(occupied) { occupied.id().to_owned() } else { occupancy("occupancy-none")? }
+                let asked = try world.ledger.clone().require_person(target.clone(), held, prose("許可が必要です")?, at)
+                if asked is .Ok(ledger) { world = with_ledger(world, ledger.clone()) }
+            } else if operation == 5 && choice % 4 != 0 {
+                let held = if found is .Some(run) && run.occupancy() is .Some(occupied) { occupied.id().to_owned() } else { occupancy("occupancy-none")? }
+                let basis = maat.factory.Basis.of(world.plan.clone(), model.clone(), target.clone())
+                let judged_ledger = try world.ledger.clone().accept(target.clone(), held, head()?, .Passed, basis, at)
+                if judged_ledger is .Ok(ledger) { world = with_ledger(world, ledger.clone()) }
+            } else {
+                let applied_world = attempted(Walk { world: world.clone(), now: walk.now, issued: walk.issued, started: 0, accepted: .None }, fix, operation, choice, links.clone())?
+                if applied_world is .Some(next) {
+                    world = next.clone()
+                    let reported = operation == 4 || operation == 6 || operation == 9 || operation == 10 || operation == 26
+                        || (operation == 5 && choice % 4 == 0)
+                        || (operation == 7 && (choice % 4 == 0 || choice % 4 == 3))
+                    if reported {
+                        let raw = if restorable(world.ledger.clone()) { "" } else { trace.clone() }
+                        assert raw == ""
+                        let settled = settled_world(world.ledger.clone().halt_reported(world.plan.clone(), model.clone(), target.clone(), at)?)
+                        if held_by_halt(settled.ledger.latest(target.clone())) {
+                            sources.push("report-${source_of(found)}")
+                        }
+                        world = settled.clone()
+                    }
+                }
+            }
+
+            let broken = if restorable(world.ledger.clone()) { "" } else { trace.clone() }
+            assert broken == ""
+            if before.ledger.latest(target.clone()) is .Some(run) && run is .HumanWaiting(_) && (operation == SWEEP || operation == REPORTED) {
+                assert world.ledger == before.ledger
+            }
+            if course == .Halts && (operation == SWEEP || operation == CLAIM_NEXT) {
+                let after = world.ledger.latest(target.clone())
+                if after is .Some(left) {
+                    assert !(left is .AwaitingRerun(_))
+                    assert !(left is .AwaitingReview(_))
+                    assert !(left is .AwaitingMerge(.Unattended(_)))
+                }
+            }
+            if course == .Halts {
+                let chosen = world.ledger.clone().next_assignment(world.plan.clone(), model.clone(), fix.linked.clone(), today()?)
+                assert chosen != .Some(.Start(target.clone()))
+                assert chosen != .Some(.Rerun(target.clone()))
+                assert chosen != .Some(.Review(target.clone()))
+                assert chosen != .Some(.Merge(target.clone()))
+            }
+            walk.world = world.clone()
+        }
+    }
+    for source in [
+        "running", "awaiting-review", "reviewing", "merging", "unattended", "unattended-after-stop", "awaiting-rerun",
+        "report-running", "report-reviewing", "report-merging",
+    ] {
+        let missing = if sources.contains(source.clone()) { "" } else { source.clone() }
+        assert missing == ""
+    }
 }

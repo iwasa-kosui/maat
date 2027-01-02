@@ -457,3 +457,74 @@ test "a held run is assigned again once the record or the decision is changed an
         assert next_review(resumed.ledger, plan, model)? == expected
     }
 }
+
+priv fn reason_of(world: World) -> Option<maat.core.Prose> fails { maat.plan.InvalidPlanId, NotFound } {
+    let .HumanWaiting(state) = latest(world, "shelf")? else { fail NotFound {} }
+    state.reason()
+}
+
+test "a run held for its tentative option does not show the reason of an earlier wait" {
+    let running = started()?
+    let asked = running.ledger.clone().require_person(task("shelf")?, occupancy("exec-1")?, prose("許可が必要です")?, minutes(1))?
+    assert reason_of(World { ledger: asked.clone(), plan: running.plan.clone() })? == .Some(prose("許可が必要です")?)
+    let resumed = asked.resume(running.plan.clone(), task("shelf")?, minutes(2))?
+    let again = resumed.ledger.clone().claim_new(
+        resumed.plan.clone(),
+        maat.spec.model(maat.spec.undecided())?,
+        settings()?,
+        task("shelf")?,
+        run_id("run-2")?,
+        claimant("exec-2", "second")?,
+        today()?,
+        minutes(3),
+    )?
+    let submitted_again = submitted(World { ledger: again.ledger.clone(), plan: again.plan.clone() }, "shelf", "exec-2", minutes(4))?
+    let inspecting = reviewed(submitted_again, "shelf", "review-1", "reviewer", minutes(5))?
+    let blocked = inspecting.ledger.clone().require_person(task("shelf")?, occupancy("review-1")?, prose("別の許可が必要です")?, minutes(6))?
+    let cleared = blocked.resume(inspecting.plan.clone(), task("shelf")?, minutes(7))?
+    let held = cleared.ledger.clone().halt_assignments(
+        cleared.plan.clone(), other_option()?, maat.factory.SessionId.parse("newcomer")?, minutes(8),
+    )
+    assert halted_stage(held.clone())? == submitted_stage()?
+    assert reason_of(World { ledger: held, plan: cleared.plan.clone() })? == .None
+}
+
+test "a run held at the merge after a stop and a resume can be restored" {
+    let merging_world = passed_shelf()?
+    let stopped = merging_world.ledger.clone().stop(task("shelf")?, minutes(4))?
+    let resumed = stopped.resume(merging_world.plan.clone(), task("shelf")?, minutes(5))?
+    assert latest(settled_shelf(resumed), "shelf")? is .AwaitingMerge(.Unattended(_))
+    let held = resumed.ledger.clone().halt_assignments(
+        resumed.plan.clone(), other_option()?, maat.factory.SessionId.parse("newcomer")?, minutes(6),
+    )
+    assert halted_stage(held.clone())? == accepted_stage()?
+    assert_restorable(held)?
+}
+
+test "a run ended by other than a failure report is not held by a later report" {
+    let running = started()?
+    let stopped = running.ledger.clone().stop(task("shelf")?, minutes(1))?
+    let resumed = stopped.resume(running.plan.clone(), task("shelf")?, minutes(2))?
+    let found = resumed.ledger.clone().halt_reported(resumed.plan.clone(), other_option()?, task("shelf")?, minutes(3))?
+    assert found.ledger == resumed.ledger
+}
+
+test "a run resumed from the start while the option is contradicted is not assigned again and draws attention" {
+    let running = started()?
+    let session = maat.factory.SessionId.parse("executor")?
+    let held = running.ledger.clone().halt_assignments(running.plan.clone(), other_option()?, session.clone(), minutes(1))
+    assert halted_stage(held.clone())? == .Start
+    let resumed = held.resume(running.plan.clone(), task("shelf")?, minutes(2))?
+    assert latest(settled_shelf(resumed), "shelf")? is .Ended(_)
+    assert status(settled_shelf(resumed), "shelf")? == .NotStarted
+    let swept = resumed.ledger.clone().halt_assignments(resumed.plan.clone(), other_option()?, session, minutes(3))
+    assert swept == resumed.ledger
+    assert swept.next_assignment(resumed.plan.clone(), other_option()?, settings()?, today()?) == .None
+    assert resumed.plan.clone().attentions(other_option()?, today()?).contains(
+        .TentativeOverturned { task: task("shelf")?, question: maat.spec.question_id()? },
+    )
+}
+
+priv fn settled_shelf(settled: maat.factory.Settled) -> World {
+    World { ledger: settled.ledger.clone(), plan: settled.plan.clone() }
+}
