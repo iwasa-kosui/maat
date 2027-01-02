@@ -1,0 +1,119 @@
+namespace maat.spec.membership
+
+priv fn user(raw: u64) -> maat.core.UserId fails { maat.core.InvalidUserId } { maat.core.UserId.parse(raw)? }
+
+priv fn admin(raw: u64) -> maat.core.Membership fails { maat.core.InvalidUserId } {
+    maat.core.Membership { user: user(raw)?, role: .Admin }
+}
+
+priv fn member(raw: u64) -> maat.core.Membership fails { maat.core.InvalidUserId } {
+    maat.core.Membership { user: user(raw)?, role: .Member }
+}
+
+priv fn team() -> maat.core.Roster fails { maat.core.InvalidUserId, maat.core.BrokenRoster } {
+    maat.core.Roster.restore([admin(1)?, member(2)?])?
+}
+
+priv fn holds(roster: maat.core.Roster, expected: Vec<maat.core.Membership>) {
+    assert roster.memberships().len() == expected.len()
+    for index in 0..expected.len() {
+        assert roster.memberships()[index] == expected[index]
+    }
+}
+
+test "a user id rejects zero and returns the number it was parsed from" {
+    let zero = try maat.core.UserId.parse(0)
+    assert zero.err() == .Some(maat.core.InvalidUserId {})
+    assert user(1)?.to_u64() == 1
+    assert user(18446744073709551615)?.to_u64() == 18446744073709551615
+    assert user(7)? == user(7)?
+    assert user(7)? != user(8)?
+}
+
+test "a founded roster holds only its creator as an admin" {
+    let roster = maat.core.Roster.founded(user(1)?)
+    holds(roster, [admin(1)?])
+    assert roster.role_of(user(1)?) == .Some(.Admin)
+    assert roster.role_of(user(2)?) == .None
+}
+
+test "a restored roster keeps its members in order and tells their roles" {
+    let roster = team()?
+    holds(roster, [admin(1)?, member(2)?])
+    assert roster.role_of(user(1)?) == .Some(.Admin)
+    assert roster.role_of(user(2)?) == .Some(.Member)
+    assert roster.role_of(user(3)?) == .None
+}
+
+test "restoring rejects a repeated user and a roster without an admin" {
+    let repeated = try maat.core.Roster.restore([admin(1)?, admin(1)?])
+    assert repeated.err() == .Some(.Duplicated)
+    let two_roles = try maat.core.Roster.restore([admin(1)?, member(1)?])
+    assert two_roles.err() == .Some(.Duplicated)
+    let leaderless = try maat.core.Roster.restore([member(1)?, member(2)?])
+    assert leaderless.err() == .Some(.NoAdmin)
+    let empty = try maat.core.Roster.restore([])
+    assert empty.err() == .Some(.NoAdmin)
+}
+
+test "adopting makes the owner the admin only when no membership was ever recorded" {
+    let adopted = maat.core.Roster.adopted(.None, user(9)?)?
+    holds(adopted, [admin(9)?])
+    let emptied = try maat.core.Roster.adopted(.Some([]), user(9)?)
+    assert emptied.err() == .Some(.NoAdmin)
+    let kept = maat.core.Roster.adopted(.Some([admin(1)?, member(2)?]), user(9)?)?
+    assert kept == team()?
+    assert kept.role_of(user(9)?) == .None
+    let repeated = try maat.core.Roster.adopted(.Some([admin(1)?, admin(1)?]), user(9)?)
+    assert repeated.err() == .Some(.Duplicated)
+    let leaderless = try maat.core.Roster.adopted(.Some([member(1)?]), user(9)?)
+    assert leaderless.err() == .Some(.NoAdmin)
+}
+
+test "adding appends a new user and rejects one who already belongs" {
+    let before = team()?
+    let added = before.clone().add(user(3)?, .Admin)?
+    holds(added, [admin(1)?, member(2)?, admin(3)?])
+    assert before == team()?
+    let same_role = try before.clone().add(user(2)?, .Member)
+    assert same_role.err() == .Some(.AlreadyMember)
+    let other_role = try before.clone().add(user(2)?, .Admin)
+    assert other_role.err() == .Some(.AlreadyMember)
+}
+
+test "assigning changes one role and accepts the role already held" {
+    let before = team()?
+    let promoted = before.clone().assign(user(2)?, .Admin)?
+    holds(promoted, [admin(1)?, admin(2)?])
+    assert before == team()?
+    let demoted = promoted.assign(user(1)?, .Member)?
+    holds(demoted, [member(1)?, admin(2)?])
+    assert before.clone().assign(user(1)?, .Admin)? == before
+    assert before.clone().assign(user(2)?, .Member)? == before
+    let stranger = try before.clone().assign(user(3)?, .Member)
+    assert stranger.err() == .Some(.NotMember)
+}
+
+test "the last admin cannot be demoted or removed" {
+    let demoted = try team()?.assign(user(1)?, .Member)
+    assert demoted.err() == .Some(.LastAdmin)
+    let removed = try team()?.remove(user(1)?)
+    assert removed.err() == .Some(.LastAdmin)
+    let alone = try maat.core.Roster.founded(user(1)?).remove(user(1)?)
+    assert alone.err() == .Some(.LastAdmin)
+    let handed_over = team()?.assign(user(2)?, .Admin)?.assign(user(1)?, .Member)?
+    let successor = try handed_over.assign(user(2)?, .Member)
+    assert successor.err() == .Some(.LastAdmin)
+}
+
+test "removing drops a member, and an admin may leave while another admin stays" {
+    let before = team()?
+    holds(before.clone().remove(user(2)?)?, [admin(1)?])
+    assert before == team()?
+    let shared = before.clone().add(user(3)?, .Admin)?
+    let left = shared.remove(user(1)?)?
+    holds(left, [member(2)?, admin(3)?])
+    assert left.role_of(user(1)?) == .None
+    let stranger = try before.clone().remove(user(3)?)
+    assert stranger.err() == .Some(.NotMember)
+}

@@ -36,7 +36,7 @@ export function openStorage(db = new DatabaseSync(":memory:")) {
   return { db, sql, transactionSync, setAlarm: async () => {}, deleteAlarm: async () => {} };
 }
 
-export async function openWorkshop(storage = openStorage(), env = {}) {
+export function registerRuntime() {
   hooks ??= registerHooks({
     resolve: (specifier, context, next) =>
       specifier === "cloudflare:workers" ? { url: RUNTIME, shortCircuit: true } : next(specifier, context),
@@ -45,6 +45,10 @@ export async function openWorkshop(storage = openStorage(), env = {}) {
         ? { format: "module", shortCircuit: true, source: `import { readFileSync } from "node:fs"; export default new WebAssembly.Module(readFileSync(new URL(${JSON.stringify(url)})));` }
         : next(url, context),
   });
+}
+
+export async function openWorkshop(storage = openStorage(), env = {}) {
+  registerRuntime();
   const { Workshop } = await import("../src/workshop.js");
   const workshop = new Workshop({ storage, waitUntil: () => {} }, env);
   const claims = encodeURIComponent(JSON.stringify({ email: "local@localhost", sub: "local" }));

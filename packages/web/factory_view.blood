@@ -84,10 +84,24 @@ priv struct WireHolding {
     returned_reason: str
     failed_reason: str
     setback: str
-    basis: Vec<WireBasis>
+    basis: Vec<WireHeldBasis>
     tentative: Vec<WireHeldTentative>
     revised: bool
     previous: Vec<WirePreviousTentative>
+}
+
+@derive(std.Json)
+priv struct WireHeldBasis {
+    id: str
+    title: str
+    status: str
+    adopted: Option<WireHeldChoice>
+}
+
+@derive(std.Json)
+priv struct WireHeldChoice {
+    option: str
+    label: str
 }
 
 @derive(std.Json)
@@ -96,6 +110,8 @@ priv struct WirePreviousTentative {
     title: str
     option: str
     label: str
+    change: str
+    current: Option<WireHeldChoice>
 }
 
 @derive(std.Json)
@@ -200,13 +216,13 @@ priv fn wire_holding(holding: maat.factory.Holding, workspace: maat.workspace.Wo
     let plan = workspace.plan()
     let name = ""
     let description = ""
-    let basis: Vec<WireBasis> = []
+    let basis: Vec<WireHeldBasis> = []
     let tentative = [wire_held_tentative(workspace, chosen) for chosen in holding.occupancy.premise().options()]
     if plan.task(holding.task) is .Some(found) {
         let content = found.content().to_owned()
         name = content.name.as_str().to_owned()
         if content.description is .Some(text) { description = text.as_str().to_owned() }
-        basis = [wire_basis(workspace, question) for question in plan.basis(content)]
+        basis = [wire_held_basis(workspace, question) for question in plan.basis(content)]
     }
     let wire = WireHolding {
         task: holding.task.as_str().to_owned(),
@@ -240,14 +256,14 @@ priv fn wire_holding(holding: maat.factory.Holding, workspace: maat.workspace.Wo
             }
             wire.returned_reason = reason_text(handover.feedback.returned)
             wire.failed_reason = reason_text(handover.feedback.failed)
-            drifted(mut wire, handover.drift)
+            drifted(mut wire, handover.drift, holding.task.clone(), holding.occupancy.premise().to_owned(), workspace)
         },
         .Review(handover) => {
             wire.role = "review"
             wire.repository = handover.repository.as_str().to_owned()
             submitted(mut wire, handover.submission)
             wire.setback = reason_text(handover.setback)
-            drifted(mut wire, handover.drift)
+            drifted(mut wire, handover.drift, holding.task.clone(), holding.occupancy.premise().to_owned(), workspace)
         },
         .Merge(handover) => {
             wire.role = "merge"
@@ -260,34 +276,83 @@ priv fn wire_holding(holding: maat.factory.Holding, workspace: maat.workspace.Wo
     wire
 }
 
+priv fn wire_held_basis(workspace: maat.workspace.Workspace, question: maat.core.QuestionId) -> WireHeldBasis {
+    let shown = wire_basis(workspace, question)
+    let adopted: Option<WireHeldChoice> = .None
+    if maat.factory.PremiseOption.adopted(workspace.decisions().to_owned(), question) is .Some(found) {
+        adopted = .Some(wire_choice(found))
+    }
+    WireHeldBasis { id: shown.id.clone(), title: shown.title.clone(), status: shown.status.clone(), adopted }
+}
+
 priv fn wire_held_tentative(workspace: maat.workspace.Workspace, chosen: maat.factory.PremiseOption) -> WireHeldTentative {
-    let shown = wire_previous_tentative(chosen)
+    let choice = wire_choice(chosen)
     WireHeldTentative {
-        question: shown.question.clone(),
-        title: shown.title.clone(),
-        option: shown.option.clone(),
-        label: shown.label.clone(),
+        question: chosen.question().as_str().to_owned(),
+        title: premise_title(chosen),
+        option: choice.option.clone(),
+        label: choice.label.clone(),
         status: wire_basis(workspace, chosen.question().to_owned()).status.clone(),
     }
 }
 
-priv fn wire_previous_tentative(chosen: maat.factory.PremiseOption) -> WirePreviousTentative {
-    let title = ""
-    if chosen.title() is .Some(found) { title = found.as_str().to_owned() }
-    let label = ""
-    if chosen.label() is .Some(found) { label = found.as_str().to_owned() }
+priv fn wire_previous_tentative(chosen: maat.factory.PremiseOption, change: maat.factory.PremiseChange) -> WirePreviousTentative {
+    let choice = wire_choice(chosen)
     WirePreviousTentative {
         question: chosen.question().as_str().to_owned(),
-        title,
-        option: chosen.option().as_str().to_owned(),
-        label,
+        title: premise_title(chosen),
+        option: choice.option.clone(),
+        label: choice.label.clone(),
+        change: change_code(change),
+        current: current_choice(change),
     }
 }
 
-priv fn drifted(mut wire: WireHolding, drift: maat.factory.Drift) {
+priv fn premise_title(chosen: maat.factory.PremiseOption) -> str {
+    let title = ""
+    if chosen.title() is .Some(found) { title = found.as_str().to_owned() }
+    title
+}
+
+priv fn wire_choice(chosen: maat.factory.PremiseOption) -> WireHeldChoice {
+    let label = ""
+    if chosen.label() is .Some(found) { label = found.as_str().to_owned() }
+    WireHeldChoice { option: chosen.option().as_str().to_owned(), label }
+}
+
+priv fn change_code(change: maat.factory.PremiseChange) -> str {
+    match change {
+        .Switched(_) => "switched",
+        .Kept(_) => "kept",
+        .Settled(_) => "settled",
+        .Overruled(_) => "overruled",
+        .Unsettled => "unsettled",
+        .Dropped => "dropped",
+    }
+}
+
+priv fn current_choice(change: maat.factory.PremiseChange) -> Option<WireHeldChoice> {
+    match change {
+        .Switched(current) | .Kept(current) | .Settled(current) | .Overruled(current) => .Some(wire_choice(current)),
+        .Unsettled | .Dropped => .None,
+    }
+}
+
+priv fn drifted(
+    mut wire: WireHolding,
+    drift: maat.factory.Drift,
+    task: maat.plan.TaskId,
+    told: maat.factory.Premise,
+    workspace: maat.workspace.Workspace,
+) {
     let .Revised(previous) = drift else { return }
     wire.revised = true
-    wire.previous = [wire_previous_tentative(chosen) for chosen in previous.options()]
+    let plan = workspace.plan().to_owned()
+    let decisions = workspace.decisions().to_owned()
+    wire.previous = [
+        wire_previous_tentative(chosen, maat.factory.PremiseChange.of(chosen, told, plan, decisions, task))
+        for chosen in previous.options()
+    ]
 }
 
 priv fn submitted(mut wire: WireHolding, submission: maat.factory.Submission) {

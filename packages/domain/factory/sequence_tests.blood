@@ -115,7 +115,7 @@ priv fn applied(
     } else if operation == 3 {
         with_ledger(world, ledger.claim_merge(plan, fix.decisions.clone(), links, target, fresh_id, at)?.ledger)
     } else if operation == 4 {
-        with_ledger(world, ledger.submit(target, held, submission()?, at)?)
+        with_ledger(world, ledger.submit(target, held, submission_for(world, "extend-api")?, at)?)
     } else if operation == 5 {
         if choice % 4 == 0 {
             let current = maat.factory.Premise.of(plan, fix.decisions.clone(), target.clone())
@@ -552,6 +552,12 @@ priv fn resumed_from_merge(before: Option<maat.factory.Run>, after: Option<maat.
     }
 }
 
+priv fn executor_of(found: Option<maat.factory.Run>) -> Option<str> {
+    let .Some(run) = found else { return .None }
+    let .Running(state) = run else { return .None }
+    .Some(state.occupancy().id().as_str().to_owned())
+}
+
 priv fn merging_occupancy(found: Option<maat.factory.Run>) -> Option<str> {
     let .Some(run) = found else { return .None }
     let .AwaitingMerge(waiting) = run else { return .None }
@@ -587,6 +593,7 @@ priv fn session_of(ledger: maat.factory.Ledger, choice: u64, issued: u64) -> maa
 priv fn claimed_next(
     world: World,
     fix: Fixed,
+    links: maat.factory.Settings,
     session: maat.factory.SessionId,
     issued: u64,
     at: maat.core.Timestamp,
@@ -597,7 +604,7 @@ priv fn claimed_next(
     maat.plan.PlanViolation,
 } {
     if world.ledger.holding(session.clone(), at).is_some() { return world.clone() }
-    let next = world.ledger.clone().next_assignment(world.plan.clone(), fix.decisions.clone(), fix.linked.clone(), today()?)
+    let next = world.ledger.clone().next_assignment(world.plan.clone(), fix.decisions.clone(), links.clone(), today()?)
     let .Some(assignment) = next else { return world.clone() }
     let claimant = maat.factory.Claimant { occupancy: occupancy("occupancy-$issued")?, session: session.clone(), environment: .Local }
     let ledger = world.ledger.clone()
@@ -605,16 +612,16 @@ priv fn claimed_next(
     match assignment {
         .Start(target) => {
             let started = ledger.claim_new(
-                plan, fix.decisions.clone(), fix.linked.clone(), target, run_id("run-$issued")?, claimant, today()?, at,
+                plan, fix.decisions.clone(), links.clone(), target, run_id("run-$issued")?, claimant, today()?, at,
             )?
             World { ledger: started.ledger.clone(), plan: started.plan.clone() }
         },
         .Rerun(target) =>
-            with_ledger(world, ledger.claim_rerun(plan, fix.decisions.clone(), fix.linked.clone(), target, claimant, at)?.ledger),
+            with_ledger(world, ledger.claim_rerun(plan, fix.decisions.clone(), links.clone(), target, claimant, at)?.ledger),
         .Review(target) =>
-            with_ledger(world, ledger.claim_review(plan, fix.decisions.clone(), fix.linked.clone(), target, claimant, at)?.ledger),
+            with_ledger(world, ledger.claim_review(plan, fix.decisions.clone(), links.clone(), target, claimant, at)?.ledger),
         .Merge(target) =>
-            with_ledger(world, ledger.claim_merge(plan, fix.decisions.clone(), fix.linked.clone(), target, claimant, at)?.ledger),
+            with_ledger(world, ledger.claim_merge(plan, fix.decisions.clone(), links.clone(), target, claimant, at)?.ledger),
     }
 }
 
@@ -658,7 +665,18 @@ test "no order of operations, decision changes and record changes merges what wa
             if drawn(seed, draw + 4, 12) == 0 { walk.now += 10 + drawn(seed, draw + 5, 55) } else { walk.now += 1 }
             walk.issued += 1
             let at = minutes(walk.now)
-            let links: view maat.factory.Settings = if drawn(seed, draw + 3, 8) == 0 { fix.unlinked } else { fix.linked }
+            let relocated = fix.linked.clone().designate_task(maat.factory.TaskDesignation {
+                task: target.clone(),
+                designation: .Repository(repository("https://github.com/example/library-kiosk")?),
+            })
+            let placed = drawn(seed, draw + 3, 8)
+            let links: view maat.factory.Settings = if placed == 0 {
+                fix.unlinked
+            } else if placed < 3 {
+                relocated
+            } else {
+                fix.linked
+            }
             let before = walk.world.clone()
             let world = walk.world.clone()
             let trace = "seed $seed step $step operation $operation choice $choice model $chosen_model label $chosen_label record $chosen_record from ${source_of(found)}"
@@ -675,7 +693,7 @@ test "no order of operations, decision changes and record changes merges what wa
                 }
                 let broken = if restorable(swept.clone()) { "" } else { trace.clone() }
                 assert broken == ""
-                world = claimed_next(with_ledger(reclaimed_world, swept), fix, session, walk.issued, at)?
+                world = claimed_next(with_ledger(reclaimed_world, swept), fix, links.clone(), session, walk.issued, at)?
             } else if operation == SWEEP {
                 let session = session_of(world.ledger.clone(), choice, walk.issued)?
                 let swept = world.ledger.clone().screen_assignments(world.plan.clone(), model.clone(), session, at)
@@ -724,8 +742,9 @@ test "no order of operations, decision changes and record changes merges what wa
             } else {
                 ""
             }
-            if (operation == 4 || operation == 23) && found is .Some(.Running(_)) && world.ledger != before.ledger {
-                written = with_written(written.clone(), told_before.clone())
+            if executor_of(after_step.clone()) != executor_of(found.clone())
+                && after_step.clone() is .Some(.Running(state)) {
+                written = with_written(written.clone(), pairs(state.occupancy().premise().to_owned()))
             }
             if found is .Some(.Reviewing(_)) && after_step.clone() is .Some(.AwaitingMerge(.Merging(_))) {
                 written = [told_before.clone()]
@@ -751,6 +770,12 @@ test "no order of operations, decision changes and record changes merges what wa
                     assert untold_at == ""
                     if written.any({ held => held != told }) {
                         sources.push(if occupied.role() == .Executor { "told-executor" } else { "told-reviewer" })
+                        let .Some(kept) = world.ledger.task_runs(target.clone()) else { continue }
+                        if kept.work() is .Some(recorded_work) {
+                            if recorded_work.repository != run.repository() { sources.push("told-in-another-repository") }
+                        } else {
+                            sources.push("told-without-work")
+                        }
                     }
                 }
             }
@@ -807,7 +832,7 @@ test "no order of operations, decision changes and record changes merges what wa
         "running", "awaiting-review", "reviewing", "merging", "unattended", "unattended-after-stop", "awaiting-rerun",
         "report-running", "report-reviewing", "report-merging",
         "revoked-merging", "revoked-unattended", "revoked-unattended-after-stop", "revoked-accept", "revoked-resume",
-        "revoked-send-back", "told-executor", "told-reviewer",
+        "revoked-send-back", "told-executor", "told-reviewer", "told-without-work", "told-in-another-repository",
     ] {
         let missing = if sources.contains(source.clone()) { "" } else { source.clone() }
         assert missing == ""

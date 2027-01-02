@@ -1,0 +1,150 @@
+namespace maat.core
+
+@derive(Copy, std.Eq, std.Show)
+pub enum Denial {
+    Unseen,
+    SignInRequired,
+    Forbidden,
+}
+
+@derive(Copy, std.Eq, std.Show)
+pub enum Surface {
+    Workbench,
+    Published,
+    Unseen,
+}
+
+@derive(Copy, std.Eq, std.Show)
+pub struct InvalidProjectKey {}
+
+@derive(std.Eq, std.Show)
+pub struct ProjectKey { priv value: str }
+
+pub fn ProjectKey.parse(raw: str) -> ProjectKey fails { InvalidProjectKey } {
+    if raw.is_empty() { fail InvalidProjectKey {} }
+    ProjectKey { value: raw.clone() }
+}
+
+pub fn ProjectKey.as_str(key: ProjectKey) -> view str { key.value }
+
+@derive(std.Eq, std.Show)
+pub enum Credential {
+    Browser,
+    PersonToken,
+    AgentToken(ProjectKey),
+}
+
+@derive(std.Eq, std.Show)
+pub enum Account {
+    Visitor,
+    User { user: UserId, credential: Credential },
+}
+
+@derive(std.Eq, std.Show)
+pub struct ProjectAccess {
+    priv key: ProjectKey
+    priv visibility: Visibility
+    priv roster: Roster
+}
+
+pub fn ProjectAccess.new(move key: ProjectKey, visibility: Visibility, move roster: Roster) -> ProjectAccess {
+    ProjectAccess { key, visibility, roster }
+}
+
+@derive(Copy, std.Eq, std.Show)
+priv enum Standing {
+    Visitor(Visibility),
+    Outsider(Visibility),
+    Collaborator(Principal),
+    Manager,
+}
+
+@derive(Copy, std.Eq, std.Show)
+pub struct Viewer { priv standing: Standing }
+
+@derive(std.Eq, std.Show)
+pub struct CreatorList { priv users: Vec<UserId> }
+
+pub fn CreatorList.new(move users: Vec<UserId>) -> CreatorList { CreatorList { users } }
+
+pub fn Viewer.anonymous(access: ProjectAccess) -> Viewer { Viewer { standing: .Visitor(access.visibility) } }
+
+pub fn Viewer.signed_in(user: UserId, credential: Credential, access: ProjectAccess) -> Viewer {
+    let principal: Principal = match credential {
+        .Browser => .Person,
+        .PersonToken => .Person,
+        .AgentToken(bound) => {
+            if bound != access.key { return Viewer.anonymous(access) }
+            .Service
+        },
+    }
+    let .Some(role) = access.roster.role_of(user) else { return Viewer { standing: .Outsider(access.visibility) } }
+    let standing: Standing = match role {
+        .Member => .Collaborator(principal),
+        .Admin => match credential {
+            .Browser => .Manager,
+            .PersonToken => .Collaborator(principal),
+            .AgentToken(_) => .Collaborator(principal),
+        },
+    }
+    Viewer { standing }
+}
+
+pub fn Viewer.local() -> Viewer { Viewer { standing: .Manager } }
+
+pub fn Viewer.permit(viewer: Viewer, operation: OperationKind) fails { Denial } {
+    match viewer.standing {
+        .Visitor(visibility) => permit_outside(visibility, operation, .SignInRequired)?,
+        .Outsider(visibility) => permit_outside(visibility, operation, .Forbidden)?,
+        .Collaborator(principal) => permit_as(principal, operation)?,
+        .Manager => match operation {
+            .Administer => {},
+            .View | .ViewPublished | .ConnectAgent | .Converse | .Judge | .ExportFiles | .ImportFiles | .Work => permit_as(.Person, operation)?,
+        },
+    }
+}
+
+pub fn Viewer.surface(viewer: Viewer) -> Surface {
+    if (try viewer.permit(.View)).is_ok() { return .Workbench }
+    if (try viewer.permit(.ViewPublished)).is_ok() { return .Published }
+    .Unseen
+}
+
+pub fn Account.permit_creation(account: Account, creators: CreatorList) fails { Denial } {
+    match account {
+        .Visitor => fail .SignInRequired,
+        .User { user, credential } => {
+            match credential {
+                .Browser => {},
+                .PersonToken => {},
+                .AgentToken(_) => fail .Forbidden,
+            }
+            if !creators.users.contains(user) { fail .Forbidden }
+        },
+    }
+}
+
+pub fn Account.permit_token_management(account: Account) fails { Denial } {
+    match account {
+        .Visitor => fail .SignInRequired,
+        .User { credential, .. } => match credential {
+            .Browser => {},
+            .PersonToken => fail .Forbidden,
+            .AgentToken(_) => fail .Forbidden,
+        },
+    }
+}
+
+priv fn permit_outside(visibility: Visibility, operation: OperationKind, refusal: Denial) fails { Denial } {
+    match visibility {
+        .Private => fail .Unseen,
+        .Public => match operation {
+            .ViewPublished => {},
+            .View | .ConnectAgent | .Converse | .Judge | .ExportFiles | .ImportFiles | .Work | .Administer => fail refusal,
+        },
+    }
+}
+
+priv fn permit_as(principal: Principal, operation: OperationKind) fails { Denial } {
+    principal.permit(operation) catch { NotPermitted { .. } => fail .Forbidden }
+}

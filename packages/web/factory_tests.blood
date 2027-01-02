@@ -245,6 +245,9 @@ priv fn check_changed_record(root: str) needs { http.Exchange, std.sys.Fs } fail
     assert again.tentative[0].option == "allow-once"
     assert again.previous[0].option == "reject"
     assert again.previous[0].label == "認めない"
+    assert again.previous[0].change == "switched"
+    let current = again.previous[0].current.clone()
+    assert current is .Some(found) && found.option == "allow-once"
     assert recorded_result("/api/factory/accept", ACCEPTED.replace("review-1", "review-2"))?.state == "merging"
     std.sys.write_text("$root/plan.maat", TENTATIVE_SHELVING)?
     let revoked = holding_of("reviewer", "review-3")?
@@ -253,6 +256,121 @@ priv fn check_changed_record(root: str) needs { http.Exchange, std.sys.Fs } fail
     assert revoked.revised
     assert revoked.previous[0].option == "allow-once"
     assert revoked.tentative[0].option == "reject"
+}
+
+priv const BASED_SHELVING: str = "plan\n\ntask choose-days \"分館へ本を運ぶ曜日を決める\" {\n  based-on extension-scope\n}\n"
+
+priv fn rewritten_label(decisions: str) -> str {
+    let rewritten = decisions.replace("option reject \"認めない\"", "option reject \"延長しない\"")
+    assert rewritten != decisions
+    rewritten
+}
+
+priv fn assert_told(holding: WireHolding, change: str, current: str, adopted: str) {
+    assert holding.revised
+    assert holding.previous.len() == 1
+    assert holding.previous[0].option == "reject"
+    assert holding.previous[0].change == change
+    let chosen = ""
+    if holding.previous[0].current is .Some(found) { chosen = found.option.clone() }
+    assert chosen == current
+    let decided = ""
+    if holding.basis.len() == 1 && holding.basis[0].adopted is .Some(found) { decided = "${found.option} ${found.label}" }
+    assert decided == adopted
+}
+
+priv fn check_former_option_against_the_basis(root: str) needs { http.Exchange, std.sys.Fs } fails {
+    std.json.Bad,
+    std.sys.IoError,
+} {
+    let _ = holding_of("executor", "exec-1")?
+    assert recorded_result("/api/factory/submit", SUBMITTED)?.state == "awaiting-review"
+    std.sys.write_text("$root/plan.maat", BASED_SHELVING)?
+    assert_told(holding_of("reviewer", "review-1")?, "unsettled", "", "")
+    std.sys.write_text("$root/decisions.maat", rewritten_label(adopting("reject")))?
+    let settled = holding_of("reviewer", "review-1")?
+    assert_told(settled, "settled", "reject", "reject 延長しない")
+    assert settled.previous[0].label == "認めない"
+    let now = ""
+    if settled.previous[0].current is .Some(found) { now = found.label.clone() }
+    assert now == "延長しない"
+    std.sys.write_text("$root/decisions.maat", rewritten_label(adopting("allow-once")))?
+    let overruled = holding_of("reviewer", "review-1")?
+    assert overruled.basis[0].status == "decided"
+    let label = ""
+    if overruled.basis[0].adopted is .Some(found) { label = found.label.clone() }
+    assert !label.is_empty()
+    assert_told(overruled, "overruled", "allow-once", "allow-once $label")
+    std.sys.write_text("$root/plan.maat", "plan\n\ntask choose-days \"分館へ本を運ぶ曜日を決める\" {\n  priority medium\n}\n")?
+    assert_told(holding_of("reviewer", "review-1")?, "dropped", "", "")
+}
+
+priv fn assert_current(holding: WireHolding, change: str, label: str) {
+    assert holding.previous.len() == 1
+    assert holding.previous[0].label == "認めない"
+    assert holding.previous[0].change == change
+    let found = ""
+    if holding.previous[0].current is .Some(current) { found = "${current.option} ${current.label}" }
+    assert found == "reject $label"
+}
+
+priv fn check_rewritten_label(root: str) needs { http.Exchange, std.sys.Fs } fails { std.json.Bad, std.sys.IoError } {
+    let _ = holding_of("executor", "exec-1")?
+    assert recorded_result("/api/factory/submit", SUBMITTED)?.state == "awaiting-review"
+    std.sys.write_text("$root/decisions.maat", rewritten_label(LIBRARY_DECISIONS.clone()))?
+    assert_current(holding_of("reviewer", "review-1")?, "kept", "延長しない")
+}
+
+test "a rewritten label of the same option reaches the reviewer as the current content" {
+    provide { std.sys.Host } {
+        let temp = std.r#test.TempDir.with_prefix("maat-web-factory-label")?
+        let root = temp.path()
+        defer std.r#test.TempDir.close_quiet(move temp)
+        seed(root, LIBRARY_DECISIONS, LIBRARY_RDRA)?
+        std.sys.write_text("$root/plan.maat", TENTATIVE_SHELVING)?
+        provide { maat.storage.Directory(root) } {
+            provide { maat.storage.SystemTime, maat.storage.RandomIds, maat.storage.TurnLog(root), maat.storage.ShortPause } {
+                provide {
+                    maat.app.AgentDesk.Live,
+                    maat.app.HostedAgent.None(.Disabled),
+                    maat.app.HostedTurns.Live,
+                    LiveChatDesk,
+                    Outbox,
+                    HubFeed,
+                    MaatExchange(site_of(false))
+                } {
+                    assert status_of(posted("/api/factory/settings", LINK_TASK)) == 200
+                    check_rewritten_label(root)?
+                }
+            }
+        }
+    }
+}
+
+test "a former tentative option reaches the reviewer with what the basis now says of it" {
+    provide { std.sys.Host } {
+        let temp = std.r#test.TempDir.with_prefix("maat-web-factory-basis")?
+        let root = temp.path()
+        defer std.r#test.TempDir.close_quiet(move temp)
+        seed(root, LIBRARY_DECISIONS, LIBRARY_RDRA)?
+        std.sys.write_text("$root/plan.maat", TENTATIVE_SHELVING)?
+        provide { maat.storage.Directory(root) } {
+            provide { maat.storage.SystemTime, maat.storage.RandomIds, maat.storage.TurnLog(root), maat.storage.ShortPause } {
+                provide {
+                    maat.app.AgentDesk.Live,
+                    maat.app.HostedAgent.None(.Disabled),
+                    maat.app.HostedTurns.Live,
+                    LiveChatDesk,
+                    Outbox,
+                    HubFeed,
+                    MaatExchange(site_of(false))
+                } {
+                    assert status_of(posted("/api/factory/settings", LINK_TASK)) == 200
+                    check_former_option_against_the_basis(root)?
+                }
+            }
+        }
+    }
 }
 
 priv fn check_send_back_on_changed_record(root: str) needs { http.Exchange, std.sys.Fs } fails {

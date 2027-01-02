@@ -2,7 +2,8 @@ import type { AgentRole } from "./agent-report.ts";
 import type { Brand } from "./brand.ts";
 import type { CommitSha } from "./delivery.ts";
 import type { CheckCommand } from "./factory-config.ts";
-import type { Holding } from "./factory.ts";
+import type { Basis, Holding, PremiseChange, PreviousTentative } from "./factory.ts";
+import type { Text } from "./json.ts";
 import { DisplayText } from "./text.ts";
 
 export type Prompt = Brand<string, "Prompt">;
@@ -13,12 +14,78 @@ const quoted = (value: unknown) => DisplayText.visible(value).replace(DELIMITER,
 
 const section = (label: unknown, value: unknown) => (quoted(value) === "" ? [] : [`${label}:`, quoted(value), ""]);
 
+type Told = PremiseChange | "unknown";
+type Wording = Readonly<{ now: (current: unknown) => unknown; executor: unknown; reviewer: unknown }>;
+
+const SAME_EXECUTOR =
+  "選択肢が同じままか、同じ選択肢に決定した論点は、実装が今の内容に合っていれば作り直す必要はありません。内容が変わっている箇所は直してください。";
+const SAME_REVIEWER =
+  "選択肢が同じままか、同じ選択肢に決定した論点は、実装が今の内容に合うかを確認してください。今の内容に合う実装を、前提の変更だけを理由に不合格にしないでください。";
+const NOT_A_DECISION = "決定済みでない根拠の論点は、以前の選択肢も直前に採用された選択肢も決定とみなさないでください。";
+const UNKNOWN = "今の前提が不明の以前の選択肢を、決定とみなさないでください。";
+const ABSENT = "<依頼> の「仮の選択肢」にも「根拠の論点」にもない論点では、以前の選択肢だけを前提にした実装を";
+
+const CHANGES: Readonly<Record<Told, Wording>> = {
+  switched: {
+    now: (current) => `仮の選択肢は ${current} に変わりました`,
+    executor: "別の仮の選択肢に変わった以前の選択肢だけを前提にした実装は残さず、今の仮の選択肢に合わせて直してください。",
+    reviewer: "別の仮の選択肢に変わった以前の選択肢だけを前提にした実装は、合格にしないでください。",
+  },
+  kept: {
+    now: (current) => `同じ仮の選択肢のままで、今の内容は ${current} です`,
+    executor: SAME_EXECUTOR,
+    reviewer: SAME_REVIEWER,
+  },
+  settled: {
+    now: (current) => `根拠の論点に移り、同じ選択肢に決定しました。今の内容は ${current} です`,
+    executor: SAME_EXECUTOR,
+    reviewer: SAME_REVIEWER,
+  },
+  overruled: {
+    now: (current) => `根拠の論点に移り、別の選択肢 ${current} に決定しました`,
+    executor: "別の選択肢に決定した以前の選択肢だけを前提にした実装は残さず、決定した選択肢に合わせて直してください。",
+    reviewer: "別の選択肢に決定した以前の選択肢だけを前提にした実装は、合格にしないでください。",
+  },
+  unsettled: {
+    now: () => "根拠の論点に移りましたが、決定済みではありません",
+    executor: `${NOT_A_DECISION}この論点が決定済みでないことだけを理由に、実装を取り除く必要はありません。`,
+    reviewer: `${NOT_A_DECISION}この論点が決定済みでないことだけを理由に、不合格にしないでください。`,
+  },
+  dropped: {
+    now: () => "仮の選択肢にも根拠の論点にもありません",
+    executor: "仮の選択肢にも根拠の論点にもない以前の選択肢だけを前提にした実装は、残さないでください。",
+    reviewer: "仮の選択肢にも根拠の論点にもない以前の選択肢だけを前提にした実装は、合格にしないでください。",
+  },
+  unknown: {
+    now: () => "不明です",
+    executor: `${UNKNOWN}${ABSENT}残さないでください。`,
+    reviewer: `${UNKNOWN}${ABSENT}合格にしないでください。`,
+  },
+};
+
+const told = (former: PreviousTentative): Told => former.change ?? "unknown";
+
+export function premiseNow(former: PreviousTentative, shown: (value: Text) => unknown) {
+  const current = former.current === undefined ? "" : `${shown(former.current.option)} ${shown(former.current.label)}`;
+  return CHANGES[told(former)].now(current);
+}
+
+const decided = (basis: Basis) => String(basis.status) === "decided";
+
+export function adoptedNow(basis: Basis, shown: (value: Text) => unknown) {
+  if (basis.adopted === undefined) return "";
+  const option = `${shown(basis.adopted.option)} ${shown(basis.adopted.label)}`;
+  return decided(basis) ? `: 採用された選択肢は ${option}` : `: 直前に採用された選択肢は ${option}（決定済みではありません）`;
+}
+
 function request(holding: Holding) {
-  const basis = holding.basis.map((item) => `- ${item.id} [${item.status}] ${item.title}`);
+  const basis = holding.basis.map((item) => `- ${item.id} [${item.status}] ${item.title}${adoptedNow(item, (value) => value)}`);
   const tentative = holding.tentative.map(
     (item) => `- ${item.question} [${item.status}] ${item.title}: ${item.option} ${item.label}`,
   );
-  const previous = holding.previous.map((item) => `- ${item.question} ${item.title}: ${item.option} ${item.label}`);
+  const previous = holding.previous.map(
+    (item) => `- ${item.question} ${item.title}: ${item.option} ${item.label} → 今の前提: ${premiseNow(item, (value) => value)}`,
+  );
   return [
     "<依頼>",
     ...section("タスクの名称", holding.name),
@@ -48,13 +115,29 @@ const limits = (checks: readonly CheckCommand[]) => [
 
 const grounded = (holding: Holding) => holding.basis.length > 0;
 const provisional = (holding: Holding) => holding.tentative.length > 0;
+const concluded = (holding: Holding) => holding.basis.some(decided);
+const premises = (holding: Holding) => [
+  ...(provisional(holding) ? ["今の仮の選択肢"] : []),
+  ...(concluded(holding) ? ["根拠の論点の決定"] : []),
+];
+const wordings = (holding: Holding, role: "executor" | "reviewer") => [
+  ...new Set(
+    Object.entries(CHANGES)
+      .filter(([change]) => holding.previous.some((former) => told(former) === change))
+      .map(([, wording]) => `- ${wording[role]}`),
+  ),
+];
 
-const STALE_IMPLEMENTATION = "ブランチの実装は、今の仮の選択肢と異なる前提で書かれた可能性があります。";
+function stale(holding: Holding, required: unknown) {
+  const names = premises(holding);
+  const follow = names.length === 0 ? "" : `${names.join("と")}に従っていない${required}`;
+  return `- ブランチの実装は、今とは異なる前提で書かれた可能性があります。${follow}`;
+}
 
 function criteria(holding: Holding) {
   const listed = [
     "変更が依頼の内容を満たすこと",
-    ...(grounded(holding) ? ["変更が根拠の論点の決定に合うこと"] : []),
+    ...(concluded(holding) ? ["変更が根拠の論点の決定に合うこと"] : []),
     ...(provisional(holding) ? ["変更が仮の選択肢に従っていること"] : []),
     "CI が成功していること",
   ];
@@ -81,10 +164,11 @@ const ROLES: Readonly<Record<AgentRole, (holding: Holding, head: CommitSha | und
     ...(grounded(holding) || !provisional(holding)
       ? []
       : ["- ただし、仮の選択肢がある論点は自分で決めずに、仮の選択肢に従ってください。"]),
-    ...(holding.revised ? [`- ${STALE_IMPLEMENTATION}今の仮の選択肢に合わせて実装を直してください。`] : []),
-    ...(holding.revised && !provisional(holding)
-      ? ["- タスクの仮の選択肢は削除されています。<依頼> の「以前の仮の選択肢」だけを前提にした実装を残さないでください。"]
-      : []),
+    ...(holding.revised ? [stale(holding, "箇所は直してください。")] : []),
+    ...(holding.previous.length === 0
+      ? []
+      : ["- <依頼> の「以前の仮の選択肢」の各行は、以前の選択肢と今の前提を示します。今の前提と異なる以前の選択肢だけを前提にした実装を残さないでください。"]),
+    ...wordings(holding, "executor"),
   ],
   reviewer: (holding, head) => [
     "あなたは検収者です。作業ディレクトリのファイルは変更せずに、実行者の変更を検収してください。",
@@ -98,10 +182,8 @@ const ROLES: Readonly<Record<AgentRole, (holding: Holding, head: CommitSha | und
     ...(provisional(holding)
       ? ["- 仮の選択肢がある論点は、実行者が自分で決める対象ではありません。実装が仮の選択肢と異なる場合は不合格にしてください。"]
       : []),
-    ...(holding.revised ? [`- ${STALE_IMPLEMENTATION}今の仮の選択肢に従っていない実装は不合格にしてください。`] : []),
-    ...(holding.revised && !provisional(holding)
-      ? ["- タスクの仮の選択肢は削除されています。<依頼> の「以前の仮の選択肢」だけを前提にした実装は合格にしないでください。"]
-      : []),
+    ...(holding.revised ? [stale(holding, "実装は合格にしないでください。")] : []),
+    ...wordings(holding, "reviewer"),
     "- 合格は pass、不合格は fail で報告し、reason に理由を書いてください。",
   ],
 };

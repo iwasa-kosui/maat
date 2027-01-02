@@ -1,4 +1,5 @@
 import { admit, CLAIMS_HEADER } from "./access.js";
+import { authReply, sessionReply, signedInUser } from "./auth.js";
 import { homeReply } from "./home.js";
 import { PROJECT_HEADER } from "./project.js";
 import { projectsApi } from "./projects.js";
@@ -18,7 +19,11 @@ export default {
     if (route.kind === "home") return homeReply(request.method, route.path);
     const claimed = JSON.stringify(claims);
     const registry = env.REGISTRY.get(env.REGISTRY.idFromName("registry"));
-    if (route.kind === "projects" || route.kind === "named") return projectsApi(request, route, registry, claimed);
+    if (route.kind === "auth") return authReply(request, env, route.action, registry);
+    if (route.kind === "session") return sessionReply(request, env, registry);
+    if (route.kind === "projects" || route.kind === "named") {
+      return projectsApi(request, route, registry, claimed, () => signedInUser(request, env, registry));
+    }
     const project = await registry.find(route.id);
     if (!project) return plain("指定されたプロジェクトが見つかりません", 404);
     if (route.kind === "bare") {
