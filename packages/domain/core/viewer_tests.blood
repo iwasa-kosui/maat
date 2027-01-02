@@ -1,0 +1,247 @@
+namespace maat.spec.viewer
+
+@derive(Copy, std.Eq, std.Show)
+priv enum Verdict {
+    Ok,
+    Hidden,
+    SignIn,
+    No,
+}
+
+priv struct Row {
+    private_viewer: maat.core.Viewer
+    public_viewer: maat.core.Viewer
+    private_verdicts: Vec<Verdict>
+    public_verdicts: Vec<Verdict>
+    private_surface: maat.core.Surface
+    public_surface: maat.core.Surface
+}
+
+priv fn operations() -> Vec<maat.core.OperationKind> {
+    [.View, .ViewPublished, .ConnectAgent, .Converse, .Judge, .ExportFiles, .ImportFiles, .Work, .Administer]
+}
+
+priv fn hidden() -> Vec<Verdict> {
+    [.Hidden, .Hidden, .Hidden, .Hidden, .Hidden, .Hidden, .Hidden, .Hidden, .Hidden]
+}
+
+priv fn visitor() -> Vec<Verdict> {
+    [.SignIn, .Ok, .SignIn, .SignIn, .SignIn, .SignIn, .SignIn, .SignIn, .SignIn]
+}
+
+priv fn signed_in_outside() -> Vec<Verdict> {
+    [.No, .Ok, .No, .No, .No, .No, .No, .No, .No]
+}
+
+priv fn browser_admin() -> Vec<Verdict> {
+    [.Ok, .Ok, .Ok, .Ok, .Ok, .Ok, .Ok, .Ok, .Ok]
+}
+
+priv fn person() -> Vec<Verdict> {
+    [.Ok, .Ok, .Ok, .Ok, .Ok, .Ok, .Ok, .Ok, .No]
+}
+
+priv fn agent() -> Vec<Verdict> {
+    [.Ok, .Ok, .Ok, .No, .No, .Ok, .No, .Ok, .No]
+}
+
+priv fn key(raw: str) -> maat.core.ProjectKey fails { maat.core.InvalidProjectKey } { maat.core.ProjectKey.parse(raw)? }
+
+priv fn admin_id() -> maat.core.UserId fails { maat.core.InvalidUserId } { maat.core.UserId.parse(1)? }
+
+priv fn member_id() -> maat.core.UserId fails { maat.core.InvalidUserId } { maat.core.UserId.parse(2)? }
+
+priv fn stranger_id() -> maat.core.UserId fails { maat.core.InvalidUserId } { maat.core.UserId.parse(3)? }
+
+priv fn library(visibility: maat.core.Visibility) -> maat.core.ProjectAccess fails {
+    maat.core.InvalidProjectKey,
+    maat.core.InvalidUserId,
+    maat.core.BrokenRoster,
+} {
+    let roster = maat.core.Roster.restore([
+        maat.core.Membership { user: admin_id()?, role: .Admin },
+        maat.core.Membership { user: member_id()?, role: .Member },
+    ])?
+    maat.core.ProjectAccess.new(key("library")?, visibility, move roster)
+}
+
+priv fn museum(visibility: maat.core.Visibility) -> maat.core.ProjectAccess fails {
+    maat.core.InvalidProjectKey,
+    maat.core.InvalidUserId,
+} {
+    maat.core.ProjectAccess.new(key("museum")?, visibility, maat.core.Roster.founded(stranger_id()?))
+}
+
+priv fn outsider_row(credential: maat.core.Credential) -> Row fails {
+    maat.core.InvalidProjectKey,
+    maat.core.InvalidUserId,
+    maat.core.BrokenRoster,
+} {
+    Row {
+        private_viewer: maat.core.Viewer.signed_in(stranger_id()?, credential, library(.Private)?),
+        public_viewer: maat.core.Viewer.signed_in(stranger_id()?, credential, library(.Public)?),
+        private_verdicts: hidden(),
+        public_verdicts: signed_in_outside(),
+        private_surface: .Unseen,
+        public_surface: .Published,
+    }
+}
+
+priv fn insider_row(user: maat.core.UserId, credential: maat.core.Credential, move verdicts: Vec<Verdict>) -> Row fails {
+    maat.core.InvalidProjectKey,
+    maat.core.InvalidUserId,
+    maat.core.BrokenRoster,
+} {
+    Row {
+        private_viewer: maat.core.Viewer.signed_in(user, credential, library(.Private)?),
+        public_viewer: maat.core.Viewer.signed_in(user, credential, library(.Public)?),
+        private_verdicts: verdicts.clone(),
+        public_verdicts: verdicts,
+        private_surface: .Workbench,
+        public_surface: .Workbench,
+    }
+}
+
+priv fn table() -> Vec<Row> fails { maat.core.InvalidProjectKey, maat.core.InvalidUserId, maat.core.BrokenRoster } {
+    let agent_token: maat.core.Credential = .AgentToken(key("library")?)
+    [
+        Row {
+            private_viewer: maat.core.Viewer.anonymous(library(.Private)?),
+            public_viewer: maat.core.Viewer.anonymous(library(.Public)?),
+            private_verdicts: hidden(),
+            public_verdicts: visitor(),
+            private_surface: .Unseen,
+            public_surface: .Published,
+        },
+        outsider_row(.Browser)?,
+        outsider_row(.PersonToken)?,
+        outsider_row(agent_token)?,
+        insider_row(member_id()?, .Browser, person())?,
+        insider_row(admin_id()?, .Browser, browser_admin())?,
+        insider_row(member_id()?, .PersonToken, person())?,
+        insider_row(admin_id()?, .PersonToken, person())?,
+        insider_row(member_id()?, agent_token, agent())?,
+        insider_row(admin_id()?, agent_token, agent())?,
+    ]
+}
+
+priv fn verdict(viewer: maat.core.Viewer, operation: maat.core.OperationKind) -> Verdict {
+    let outcome = try viewer.permit(operation)
+    match outcome.err() {
+        .None => .Ok,
+        .Some(.Unseen) => .Hidden,
+        .Some(.SignInRequired) => .SignIn,
+        .Some(.Forbidden) => .No,
+    }
+}
+
+priv fn matches(viewer: maat.core.Viewer, expected: Vec<Verdict>) {
+    let kinds = operations()
+    assert expected.len() == kinds.len()
+    for index in 0..kinds.len() {
+        assert verdict(viewer, kinds[index]) == expected[index]
+    }
+}
+
+priv fn agrees(viewer: maat.core.Viewer) {
+    let full = verdict(viewer, .View)
+    let published = verdict(viewer, .ViewPublished)
+    match viewer.surface() {
+        .Workbench => assert full == .Ok && published == .Ok,
+        .Published => assert full != .Ok && published == .Ok,
+        .Unseen => assert full == .Hidden && published == .Hidden,
+    }
+}
+
+priv fn creation(account: maat.core.Account, creators: maat.core.CreatorList) -> Verdict {
+    let outcome = try account.permit_creation(creators)
+    match outcome.err() {
+        .None => .Ok,
+        .Some(.Unseen) => .Hidden,
+        .Some(.SignInRequired) => .SignIn,
+        .Some(.Forbidden) => .No,
+    }
+}
+
+priv fn token_management(account: maat.core.Account) -> Verdict {
+    let outcome = try account.permit_token_management()
+    match outcome.err() {
+        .None => .Ok,
+        .Some(.Unseen) => .Hidden,
+        .Some(.SignInRequired) => .SignIn,
+        .Some(.Forbidden) => .No,
+    }
+}
+
+test "a project key rejects an empty string and returns the string it was parsed from" {
+    let empty = try maat.core.ProjectKey.parse("")
+    assert empty.err() == .Some(maat.core.InvalidProjectKey {})
+    assert key("library")?.as_str() == "library"
+    assert key("library")? == key("library")?
+    assert key("library")? != key("museum")?
+}
+
+test "an agent token of another project is anonymous, even for a user who is an admin here" {
+    let visibilities: Vec<maat.core.Visibility> = [.Private, .Public]
+    for visibility in visibilities {
+        let foreign = maat.core.Viewer.signed_in(admin_id()?, .AgentToken(key("museum")?), library(visibility)?)
+        assert foreign == maat.core.Viewer.anonymous(library(visibility)?)
+        let own = maat.core.Viewer.signed_in(admin_id()?, .AgentToken(key("library")?), library(visibility)?)
+        assert own != maat.core.Viewer.anonymous(library(visibility)?)
+        matches(own, agent())
+    }
+}
+
+test "the roster of the project decides what a signed in user may do" {
+    matches(maat.core.Viewer.signed_in(admin_id()?, .Browser, library(.Private)?), browser_admin())
+    matches(maat.core.Viewer.signed_in(admin_id()?, .Browser, museum(.Private)?), hidden())
+    matches(maat.core.Viewer.signed_in(stranger_id()?, .Browser, museum(.Private)?), browser_admin())
+    matches(maat.core.Viewer.signed_in(stranger_id()?, .Browser, library(.Private)?), hidden())
+}
+
+test "every viewer, visibility and operation is permitted or refused as the table says" {
+    let rows = table()?
+    assert rows.len() == 10
+    for row in rows {
+        matches(row.private_viewer, row.private_verdicts)
+        matches(row.public_viewer, row.public_verdicts)
+    }
+}
+
+test "the surface follows what the viewer is permitted to see" {
+    for row in table()? {
+        assert row.private_viewer.surface() == row.private_surface
+        assert row.public_viewer.surface() == row.public_surface
+        agrees(row.private_viewer)
+        agrees(row.public_viewer)
+    }
+}
+
+test "the local viewer is an admin in a browser and may do everything" {
+    let local = maat.core.Viewer.local()
+    assert local == maat.core.Viewer.signed_in(admin_id()?, .Browser, library(.Private)?)
+    matches(local, browser_admin())
+    assert local.surface() == .Workbench
+}
+
+test "only a listed user in a browser or with a person token may create a project" {
+    let listed = admin_id()?
+    let unlisted = member_id()?
+    let creators = maat.core.CreatorList.new([listed])
+    assert creation(.Visitor, creators) == .SignIn
+    assert creation(.User { user: listed, credential: .Browser }, creators) == .Ok
+    assert creation(.User { user: listed, credential: .PersonToken }, creators) == .Ok
+    assert creation(.User { user: listed, credential: .AgentToken(key("library")?) }, creators) == .No
+    assert creation(.User { user: unlisted, credential: .Browser }, creators) == .No
+    assert creation(.User { user: unlisted, credential: .PersonToken }, creators) == .No
+    assert creation(.User { user: unlisted, credential: .AgentToken(key("library")?) }, creators) == .No
+    assert creation(.User { user: listed, credential: .Browser }, maat.core.CreatorList.new([])) == .No
+}
+
+test "only a signed in browser may manage tokens" {
+    let user = admin_id()?
+    assert token_management(.Visitor) == .SignIn
+    assert token_management(.User { user, credential: .Browser }) == .Ok
+    assert token_management(.User { user, credential: .PersonToken }) == .No
+    assert token_management(.User { user, credential: .AgentToken(key("library")?) }) == .No
+}
