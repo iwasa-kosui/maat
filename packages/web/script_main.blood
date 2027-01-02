@@ -1,7 +1,7 @@
 namespace maat.web
 
 priv const MAIN_JS: str = r##"import { BASE, getAgent, getChats, getDecisionList, getInfoList, getInfoOutline, getInfoRequirements, getPlan, getProjects, getRequirementFigure, getState, getView, post } from "./api.js";
-import { icon, render } from "./dom.js";
+import { icon, OUTDATED, render } from "./dom.js";
 import { fit, highlight, renderHead, renderReview, renderStage } from "./center.js";
 import { renderCard, renderHistory, renderRecords } from "./chat.js";
 import { renderUnsent } from "./unsent.js";
@@ -29,7 +29,7 @@ import { createQuestionDetail, createQuestionEditor, questionView, read as readQ
 import { requirementViews } from "./info-list.js";
 import { createRouter, Route } from "./route.js";
 import { Journey, Screen } from "./journey.js";
-import { Display, Reading } from "./reading.js";
+import { Content, createReader, createRetries, Display, Latest, Reading, Retry } from "./reading.js";
 import { renderProblems } from "./info-problems.js";
 
 const $ = (id) => document.getElementById(id);
@@ -53,7 +53,9 @@ let plan = null;
 let outline = null;
 let decisionPhases = [];
 let display = Display.initial;
-let loads = 0;
+let stateRead = Latest.initial;
+let owed = false;
+let outlineFault = "";
 let memory = Object.freeze({});
 let listings = 0;
 let listTimer = 0;
@@ -282,6 +284,15 @@ const marks = () => Object.fromEntries(
   [...Object.entries(book).map(([id, chat]) => [id, chat.delivery]), [ui.conversation, ui.delivery]].map(([id, delivery]) => [id, markOf(delivery)]),
 );
 
+const outlineReader = createReader(getInfoOutline, ({ found, error }) => {
+  outline = found ?? outline;
+  outlineFault = error ? OUTDATED + error.message : "";
+});
+
+const projectReader = createReader(getProjects, ({ found, error }) => {
+  ui.projects = error ? { items: ui.projects.items, fault: error.message } : { items: found.projects, fault: "" };
+});
+
 const drawerHolder = () => (ui.sidebar && NARROW.matches ? $("chats") : null);
 
 function paintNarrow() {
@@ -301,8 +312,8 @@ function paintList() {
   $("toggle").setAttribute("aria-expanded", String(ui.sidebar));
   paintNarrow();
   const section = Side.sectionOf(ui.view);
-  const fault = ui.createFault || ui.chats.fault;
-  $("chats-fault").hidden = !fault || section !== "talk";
+  const fault = section === "talk" ? ui.createFault || ui.chats.fault : section === "info" ? outlineFault : "";
+  $("chats-fault").hidden = !fault;
   $("chats-fault").textContent = fault;
   if (ui.composing) return;
   const scrolled = $("side-scroll").scrollTop;
@@ -434,6 +445,11 @@ function focused() {
 }
 
 function paint() {
+  draw();
+  arrange();
+}
+
+function draw() {
   if (!ready()) return;
   infoDetail.follow(ui.view);
   questionDetail.follow(ui.view);
@@ -628,16 +644,18 @@ function settle(shown, answer, chosen, outdated) {
     if (answer.view.kind !== "empty") return { status: "fetched", content: answer.view };
     return { status: "unavailable", content: { ...answer.view, ...tabs } };
   }
+  if (!Content.filled(shown)) return { status: "unavailable", content: Content.lost({ kind: "empty", message: answer.error.message, ...tabs }) };
   if (plans) {
     const note = outdated ? "表示中の図は更新前の内容です。" : "";
     return { status: "refresh-failed", content: { ...shown, stale: outdated, failure: `図を取得できませんでした。${note}` } };
   }
-  if (shown?.kind !== "drawing" || !shown.options?.length) return { status: "unavailable", content: { kind: "empty", message: answer.error.message, ...tabs } };
-  const status = outdated || !switching ? "refresh-failed" : "switch-failed";
-  const label = shown.options.find((found) => found.id === (chosen || shown.option))?.label;
+  const status = shown.options?.length && switching && !outdated ? "switch-failed" : "refresh-failed";
   const stale = status === "refresh-failed";
-  const note = stale ? "表示中の図は更新前の内容です。" : "";
-  return { status, content: { ...shown, stale, failure: `「${label}」の図を取得できませんでした。${note}再度選択してください。` } };
+  if (shown.kind !== "drawing" && !shown.options?.length) return { status, content: { ...shown, stale, failure: OUTDATED + answer.error.message } };
+  const label = shown.options?.find((found) => found.id === (chosen || shown.option))?.label;
+  const subject = label ? `「${label}」の図` : "図";
+  const note = stale ? "表示中の図は更新前の内容です。" : "再度選択してください。";
+  return { status, content: { ...shown, stale, failure: `${subject}を取得できませんでした。${note}` } };
 }
 
 const retained = (settled) => settled.status === "switch-failed" || settled.status === "refresh-failed";
@@ -650,12 +668,11 @@ async function prepare(hurried) {
   const option = figure && ui.compare.query === figure.query ? ui.compare.option : "";
   const plans = figure && ui.figure.query === figure.query && ui.figure.content?.kind === "scenario";
   const base = figure ? `${figure.query}|${room}|` : "";
-  const blank = Boolean(figure) && (ui.figure.query !== figure.query || !ui.figure.content);
-  const next = Reading.requested(figureReading, figure && !plans ? base + option : base, state.version, blank);
+  const next = Reading.requested(figureReading, figure && !plans ? base + option : base, state.version);
   const begins = Reading.begins(figureReading, next);
   figureReading = next;
   if (begins) figureRead = readFigure(figure, room, option, next);
-  else if (!Reading.pending(next) && ui.figure.content?.stale) ui.figure = { ...ui.figure, content: { ...ui.figure.content, stale: false, failure: undefined } };
+  else if (next.kind === "shown" && ui.figure.content?.stale) ui.figure = { ...ui.figure, content: { ...ui.figure.content, stale: false, failure: undefined } };
   if (Reading.pending(next) && (begins || !hurried)) await figureRead;
 }
 
@@ -673,15 +690,15 @@ async function readFigure(figure, room, option, { serial, target, version }) {
   if (answer?.error) figurePanel.dropped();
   const shown = figure && ui.figure.query === figure.query ? ui.figure.content : null;
   const settled = answer ? settle(shown, answer, option, key !== ui.figure.key) : { status: "fetched", content: null };
+  const declined = settled.status === "switch-failed";
+  const drawn = settled.content;
+  if (declined) figureReading = Reading.declined(figureReading, serial);
+  else if (answer?.error) figureReading = Reading.failed(figureReading, serial, retained(settled), answer.error);
+  else figureReading = Reading.shown(figureReading, serial, drawn?.kind === "scenario" ? `${figure.query}|${room}|` : target);
   if (retained(settled)) {
-    figureReading = Reading.failed(figureReading, serial, true);
-    if (settled.content.kind !== "scenario") ui.compare = { query: figure.query, option: ui.figure.option };
-    ui.figure = { ...ui.figure, content: settled.content };
+    if (declined) ui.compare = { query: figure.query, option: ui.figure.option };
+    ui.figure = { ...ui.figure, content: drawn };
   } else {
-    const drawn = settled.content;
-    figureReading = answer?.error
-      ? Reading.failed(figureReading, serial, false)
-      : Reading.shown(figureReading, serial, drawn?.kind === "scenario" ? `${figure.query}|${room}|` : target);
     ui.figure = { key, option, query: figure?.query || "", content: drawn, version };
     if (settled.status === "fetched" && drawn?.kind !== "scenario") {
       for (const found of (drawn?.options || []).slice(0, 4)) {
@@ -689,7 +706,6 @@ async function readFigure(figure, room, option, { serial, target, version }) {
       }
     }
   }
-  if (Reading.retries(figureReading, figureReading.target)) schedule();
   if (!Reading.superseded(figureReading, state.version)) return;
   paint();
   await prepare();
@@ -720,6 +736,12 @@ async function readRequirementViews() {
   return { ...table, figure };
 }
 
+function listed(answer) {
+  if (answer.view) return { content: answer.view };
+  if (!Content.filled(display.content)) return { content: Content.lost({ failure: answer.error.message }) };
+  return { content: Content.stale(display.content, OUTDATED + answer.error.message), retained: true };
+}
+
 function contentSource() {
   if (!ready() || awaitsQuestion()) return null;
   const { kind, list } = ui.view;
@@ -727,7 +749,7 @@ function contentSource() {
     return {
       target: `${kind}:${list}`,
       read: () => (list === "requirements" ? readRequirementViews() : getInfoList(list)),
-      put: (answer) => ({ content: answer.view || { failure: answer.error.message } }),
+      put: listed,
     };
   }
   if (kind === "questions") {
@@ -737,7 +759,7 @@ function contentSource() {
       read: () => getDecisionList(list || "questions", phase),
       put(answer) {
         decisionPhases = answer.view?.phases || decisionPhases;
-        return { content: answer.view || { failure: answer.error.message } };
+        return listed(answer);
       },
     };
   }
@@ -753,10 +775,11 @@ function contentSource() {
     put(answer) {
       if (ui.view.kind === "custom" && ui.view.query === query && answer.view?.title) ui.view.title = answer.view.title;
       const drawnOption = ui.view.kind === "custom" ? display.content.option : undefined;
-      const settled = settle(ui.view.kind === "custom" ? display.content : null, answer, chosen, display.version !== version);
+      const settled = settle(ui.view.kind === "custom" || answer.error ? display.content : null, answer, chosen, display.version !== version);
       if (drawnOption && settled.content.option !== drawnOption) infoDetail.compared();
-      if (retained(settled)) ui.view = { ...ui.view, option: settled.content.option };
-      return { content: settled.content, retained: retained(settled) };
+      const declined = settled.status === "switch-failed";
+      if (declined) ui.view = { ...ui.view, option: settled.content.option };
+      return { content: settled.content, retained: retained(settled), declined };
     },
   };
 }
@@ -801,10 +824,9 @@ async function loadView() {
     display = Display.abandoned(display);
     return;
   }
-  display = Display.answered(display, ticket, { ...source.put(answer), version, failed: Boolean(answer.error) });
+  display = Display.answered(display, ticket, { ...source.put(answer), version, error: answer.error });
   paint();
   reloadDetail();
-  if (Reading.retries(display.reading, source.target)) schedule();
   if (Reading.superseded(display.reading, state.version)) await loadView();
 }
 
@@ -813,39 +835,53 @@ function unschedule() {
   poll = 0;
 }
 
-function schedule(missed) {
+function schedule() {
   // 完了の通知は未送信の上限を超えると失われるため、応答中は定期的にも取得する
-  const waits = missed || state?.agent.busy || state?.agent.held || ui.chats.answering || ui.delivery.kind === "sending"
-    || (ui.view.kind === "focus" && (Reading.pending(figureReading) || Reading.retries(figureReading, figureReading.target)))
-    || Reading.retries(display.reading, contentSource()?.target);
+  const waits = state?.agent.busy || state?.agent.held || ui.chats.answering || ui.delivery.kind === "sending"
+    || (ui.view.kind === "focus" && Reading.pending(figureReading));
   if (!waits) unschedule();
   else poll ||= setTimeout(recheck, 5000);
 }
 
 const recheck = () => load("periodic");
 
+function hurry() {
+  stateRead = Latest.hurried(stateRead);
+  outlineReader.hurry();
+  projectReader.hurry();
+  display = Display.hurried(display);
+  figureReading = Reading.hurried(figureReading);
+  infoDetail.hurry();
+  questionDetail.hurry();
+  actions.hurryRecord();
+}
+
 async function load(cause) {
-  const ticket = ++loads;
-  unschedule();
+  stateRead = Latest.asked(stateRead);
+  const ticket = stateRead.issued;
+  if (cause !== "retry") unschedule();
+  if (cause === "applied") owed = true;
   const asked = ui.questionId;
   const chat = ui.conversation;
   let next;
   let planned;
-  let outlined;
   try {
-    [next, planned, outlined] = await Promise.all([getState(chat, asked), getPlan(), getInfoOutline().catch(() => null)]);
+    [next, planned] = await Promise.all([getState(chat, asked), getPlan(), outlineReader.resting() ? null : outlineReader.read()]);
   } catch (error) {
-    if (ticket !== loads) return;
+    if (!Latest.is(stateRead, ticket)) return;
     if (error.code === "question-not-found") return forget(asked, error);
     if (error.code === "conversation-not-found" && chat !== FIRST_CHAT) return abandon(chat, error);
+    stateRead = Latest.answered(stateRead, ticket, error);
     fail(error, "load");
     paint();
-    schedule(!ready() || lacking() || Journey.awaits(journey));
+    schedule();
     if (display.content.kind === "loading") await loadView();
     return;
   }
-  if (cause === "applied") display = Display.updated(display);
-  if (ticket !== loads) return;
+  if (!Latest.is(stateRead, ticket)) return;
+  stateRead = Latest.answered(stateRead, ticket);
+  if (owed) display = Display.updated(display);
+  owed = false;
   if (next.project_id !== project) {
     if (project) {
       loaded = "";
@@ -862,7 +898,6 @@ async function load(cause) {
   state = next;
   loaded = chat;
   plan = planned;
-  outline = outlined ?? outline;
   save(projectKey(OPENED_CHAT), chat);
   adopt(state.agent);
   if (!state.agent.busy) ui.announced = null;
@@ -881,11 +916,11 @@ async function load(cause) {
   if (entering) resumeScreen(chat);
   report(state.agent);
   const reconciled = reconcile(ui.delivery, state.conversation, state.agent.busy, !state.unreadable);
-  const drawn = deliver(finish(reconciled, state.agent.busy), () => refresh(cause === "periodic"));
+  const drawn = deliver(finish(reconciled, state.agent.busy), () => refresh(cause === "periodic" || cause === "retry"));
   schedule();
   await drawn;
   await loadView();
-  if (ticket === loads) schedule();
+  if (Latest.is(stateRead, ticket)) schedule();
 }
 
 async function forget(asked, error) {
@@ -1035,6 +1070,7 @@ function show(view, returning, keeps) {
   ui.view = next;
   if (resumed) ui.questionId = resumed;
   ui.drafts.clear();
+  hurry();
   clearContent();
   travel(returning ? "back" : "move");
   if (!keeps) journey = Journey.restored(journey);
@@ -1313,6 +1349,7 @@ async function arrive(route, held) {
   router.silently(() => {
     if (state?.question) journey = Journey.keeping(journey, state.question.id, formInput(state.question.id));
     if (!ui.delivery.halted) fail(null);
+    hurry();
     dismissOverlays();
     closePanels(view, route);
     returns = view.kind === "focus" && ui.view.kind !== "focus";
@@ -1364,6 +1401,7 @@ const figurePanel = createFigures({
   focused,
   paint,
   refresh,
+  hurry: () => { figureReading = Reading.hurried(figureReading); },
   keyed,
   holder: drawerHolder,
   fail: () => fail(null),
@@ -1407,6 +1445,27 @@ const questionDetail = createQuestionDetail({
   openScreen: (id) => actions.selectQuestion(id),
   openTask: (id) => actions.openTask(id),
   changed: travelWithin,
+});
+
+const arrange = createRetries({
+  state: () => ({ key: ui.conversation, retry: stateRead.retry, busy: Latest.pending(stateRead), run: () => load("retry") }),
+  outline: () => (Side.sectionOf(ui.view) === "info" ? outlineReader.due("outline", paintList) : null),
+  projects: () => (ui.projectsOpen && BASE ? projectReader.due("projects", paint) : null),
+  view: () => {
+    const source = contentSource();
+    if (source?.target !== display.reading.target) return null;
+    return {
+      key: source.target, retry: display.reading.retry, busy: Reading.pending(display.reading),
+      run: () => { display = Display.hurried(display); return loadView(); },
+    };
+  },
+  figure: () => (ready() && ui.view.kind === "focus" ? {
+    key: figureReading.target, retry: figureReading.retry, busy: Reading.pending(figureReading),
+    run: () => { figureReading = Reading.hurried(figureReading); return refresh(); },
+  } : null),
+  info: () => infoDetail.due(),
+  question: () => questionDetail.due(),
+  record: () => (paned() ? actions.recordDue() : null),
 });
 
 const actions = {
@@ -1585,11 +1644,7 @@ const actions = {
     if (!ui.projectsOpen) return;
     loadCharter();
     if (!BASE) return;
-    try {
-      ui.projects = { items: (await getProjects()).projects, fault: "" };
-    } catch (error) {
-      ui.projects = { items: ui.projects.items, fault: error.message };
-    }
+    await projectReader.read();
     paint();
   },
   showList: (kind) => open({ kind }),
@@ -1620,6 +1675,8 @@ const actions = {
     const shown = custom ? display.content : ui.figure.content;
     if (!shown?.options?.some((found) => found.id === option)) return;
     const query = custom ? ui.view.query : ui.figure.query;
+    if (custom) display = Display.hurried(display);
+    else figureReading = Reading.hurried(figureReading);
     if (!custom && figurePanel.compared(query, option)) paint();
     if (shown.kind === "scenario") {
       if (!shown.stale && ui.compare.query === query && ui.compare.option === option) return;
@@ -1635,7 +1692,7 @@ const actions = {
       else ui.figure = { ...ui.figure, content: { ...shown, failure: undefined } };
       paint();
     }
-    if (!retry && wanted === option) return;
+    if (!retry && wanted === option) return paint();
     if (custom) {
       if (!retry) infoDetail.compared();
       ui.view = { ...ui.view, option };
@@ -1677,6 +1734,7 @@ const actions = {
     } else {
       ui.view = { ...ui.view, limit };
     }
+    display = Display.hurried(display);
     await loadView();
     if (!document.querySelector('[data-key="further"]')) $("main").focus({ preventScroll: true });
   },
@@ -1959,6 +2017,7 @@ function listen() {
     ui.announced = null;
     loadAgent();
     refreshList();
+    hurry();
     load();
   });
   const elsewhere = (data) => data.conversation && data.conversation !== ui.conversation;
@@ -1987,6 +2046,7 @@ function listen() {
   });
   source.addEventListener("applied", () => {
     refreshList();
+    hurry();
     return load("applied");
   });
   source.addEventListener("started", (event) => {

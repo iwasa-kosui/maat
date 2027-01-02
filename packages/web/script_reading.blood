@@ -2,39 +2,144 @@ namespace maat.web
 
 priv const READING_JS: str = r##"const frozen = Object.freeze;
 
-const initial = frozen({ kind: "idle", serial: 0, target: "", version: -1, outdated: false, blank: false, held: null });
+const FIRST_WAIT = 5000;
+const LONGEST_WAIT = 60000;
+const LASTING = frozen([400, 404, 422]);
+
+const attempt = (failures, lasting, hurried) => frozen({ failures, lasting, hurried });
+
+export const Retry = frozen({
+  none: attempt(0, false, false),
+  failed: (retry, error) => attempt(retry.failures + 1, LASTING.includes(error.status), retry.hurried),
+  started: (retry) => (retry.hurried ? attempt(retry.failures, retry.lasting, false) : retry),
+  hurried: (retry) => (retry.hurried ? retry : attempt(retry.failures, retry.lasting, true)),
+  failing: (retry) => retry.failures > 0,
+  resting: (retry) => retry.failures > 0 && !retry.hurried,
+  wait(retry) {
+    if (!retry.failures || retry.lasting) return null;
+    return retry.hurried ? 0 : Math.min(LONGEST_WAIT, FIRST_WAIT * 2 ** (retry.failures - 1));
+  },
+});
+
+export const Latest = frozen({
+  initial: frozen({ issued: 0, settled: 0, retry: Retry.none }),
+  asked: (read) => frozen({ ...read, issued: read.issued + 1, retry: Retry.started(read.retry) }),
+  is: (read, ticket) => read.issued === ticket,
+  answered(read, ticket, error) {
+    if (!Latest.is(read, ticket)) return read;
+    return frozen({ ...read, settled: ticket, retry: error ? Retry.failed(read.retry, error) : Retry.none });
+  },
+  pending: (read) => read.settled < read.issued,
+  hurried: (read) => (Latest.pending(read) || Retry.failing(read.retry) ? frozen({ ...read, retry: Retry.hurried(read.retry) }) : read),
+});
+
+export function createReader(fetch, put) {
+  let latest = Latest.initial;
+  const read = async () => {
+    latest = Latest.asked(latest);
+    const ticket = latest.issued;
+    let answer;
+    try {
+      answer = { found: await fetch() };
+    } catch (error) {
+      answer = { error };
+    }
+    if (!Latest.is(latest, ticket)) return;
+    latest = Latest.answered(latest, ticket, answer.error);
+    put(answer);
+  };
+  return frozen({
+    read,
+    resting: () => Retry.resting(latest.retry),
+    hurry() {
+      latest = Latest.hurried(latest);
+    },
+    due: (key, drawn) => ({ key, retry: latest.retry, busy: Latest.pending(latest), run: () => read().then(drawn) }),
+  });
+}
+
+export function createRetries(subjects) {
+  const booked = new Map();
+  const arrange = () => {
+    for (const [name, subject] of Object.entries(subjects)) {
+      const due = subject();
+      const wait = due ? Retry.wait(due.retry) : null;
+      const key = wait === null ? "" : `${due.retry.hurried ? "now" : "later"} ${due.key}`;
+      const held = booked.get(name);
+      if (held?.key === key) continue;
+      clearTimeout(held?.timer);
+      booked.delete(name);
+      if (wait === null || due.busy) continue;
+      booked.set(name, { key, timer: setTimeout(() => fire(name), wait) });
+    }
+  };
+  const fire = async (name) => {
+    booked.delete(name);
+    const due = subjects[name]();
+    if (!due || due.busy || Retry.wait(due.retry) === null) return;
+    try {
+      await due.run();
+    } finally {
+      arrange();
+    }
+  };
+  return arrange;
+}
+
+export const Content = frozen({
+  filled: (content) => Boolean(content) && content.kind !== "loading" && !content.lost,
+  lost: (content) => frozen({ ...content, lost: true }),
+  stale: (content, failure) => frozen({ ...content, failure }),
+});
+
+export const Detail = frozen({
+  taken(held, answer) {
+    const same = held?.target?.kind === answer.target.kind && held.target.id === answer.target.id;
+    if (!answer.failure) return frozen({ ...answer, retry: Retry.none });
+    const retry = Retry.failed(same ? Detail.retry(held) : Retry.none, answer);
+    return frozen(same && held.detail && !answer.missing ? { ...held, failure: answer.failure, retry } : { ...answer, retry });
+  },
+  retry: (held) => held?.retry || Retry.none,
+  started: (held) => held && frozen({ ...held, retry: Retry.started(Detail.retry(held)) }),
+  hurried: (held) => (Retry.failing(Detail.retry(held)) ? frozen({ ...held, retry: Retry.hurried(held.retry) }) : held),
+});
+
+const initial = frozen({ kind: "idle", serial: 0, target: "", version: -1, outdated: false, held: null, retry: Retry.none });
 
 const dropped = (reading, held) => frozen({ ...initial, serial: reading.serial, held });
 
-const answered = (reading, kind, held) => frozen({ ...reading, kind, held });
+const answered = (reading, kind, held, retry) => frozen({ ...reading, kind, held, retry });
 
 export const Reading = frozen({
   initial,
-  requested(reading, target, version, blank) {
-    if (reading.kind === "reading" && reading.target === target) return reading;
+  requested(reading, target, version) {
+    const same = reading.target === target;
+    if (reading.kind === "reading" && same) return reading;
+    if (reading.kind === "failed" && same && reading.version === version && !reading.outdated && Retry.resting(reading.retry)) return reading;
     const { held } = reading;
-    const next = { ...reading, target, version, outdated: false };
-    if (held?.target !== target || held.version !== version) return frozen({ ...next, kind: "reading", serial: reading.serial + 1, blank });
-    if (reading.kind === "shown" && reading.target === target) return reading;
-    return frozen({ ...next, kind: "shown", serial: reading.serial + 1 });
+    const next = { ...reading, target, version, outdated: false, retry: same ? Retry.started(reading.retry) : Retry.none };
+    if (held?.target !== target || held.version !== version) return frozen({ ...next, kind: "reading", serial: reading.serial + 1 });
+    if (reading.kind === "shown" && same) return reading;
+    return frozen({ ...next, kind: "shown", serial: reading.serial + 1, retry: Retry.none });
   },
   begins: (before, after) => after !== before && after.kind === "reading",
   awaits: (reading, serial) => reading.kind === "reading" && reading.serial === serial,
   shown(reading, serial, target = reading.target) {
     if (!Reading.awaits(reading, serial)) return reading;
-    return answered(reading, "shown", reading.outdated ? null : frozen({ target, version: reading.version }));
+    return answered(reading, "shown", reading.outdated ? null : frozen({ target, version: reading.version }), Retry.none);
   },
-  failed(reading, serial, retained) {
+  failed(reading, serial, retained, error) {
     if (!Reading.awaits(reading, serial)) return reading;
-    return answered(reading, "failed", retained ? reading.held : null);
+    return answered(reading, "failed", retained ? reading.held : null, Retry.failed(reading.retry, error));
   },
-  updated: (reading) => frozen({ ...reading, outdated: true, held: null }),
-  cleared: (reading) => (reading.kind === "reading" ? frozen({ ...reading, blank: true, held: null }) : dropped(reading, null)),
+  declined: (reading, serial) => (Reading.awaits(reading, serial) ? answered(reading, "failed", reading.held, Retry.none) : reading),
+  updated: (reading) => Reading.hurried(frozen({ ...reading, outdated: true, held: null })),
+  hurried: (reading) => (reading.kind === "reading" || Retry.failing(reading.retry) ? frozen({ ...reading, retry: Retry.hurried(reading.retry) }) : reading),
+  cleared: (reading) => (reading.kind === "reading" ? frozen({ ...reading, held: null }) : dropped(reading, null)),
   abandoned: (reading) => dropped(reading, reading.held),
   resumed: (reading, before) => dropped(reading, before.held),
   pending: (reading) => reading.kind === "reading",
   superseded: (reading, version) => reading.outdated || reading.version !== version,
-  retries: (reading, target) => reading.kind === "failed" && reading.blank && reading.target === target,
 });
 
 const erasure = frozen({ kind: "loading" });
@@ -43,13 +148,15 @@ const recorded = (display, reading) => (reading === display.reading ? display : 
 
 export const Display = frozen({
   initial: frozen({ content: erasure, version: -1, reading: Reading.initial }),
-  requested: (display, target, version) => recorded(display, Reading.requested(display.reading, target, version, display.content.kind === "loading")),
+  requested: (display, target, version) => recorded(display, Reading.requested(display.reading, target, version)),
   updated: (display) => recorded(display, Reading.updated(display.reading)),
+  hurried: (display) => recorded(display, Reading.hurried(display.reading)),
   abandoned: (display) => recorded(display, Reading.abandoned(display.reading)),
   erased: (display, content = erasure) => frozen({ ...display, content, reading: Reading.cleared(display.reading) }),
-  answered(display, serial, { content, version, failed, retained }) {
+  answered(display, serial, { content, version, error, retained, declined }) {
     if (!Reading.awaits(display.reading, serial)) return display;
-    const reading = failed ? Reading.failed(display.reading, serial, retained) : Reading.shown(display.reading, serial);
+    const reading = declined ? Reading.declined(display.reading, serial)
+      : error ? Reading.failed(display.reading, serial, retained, error) : Reading.shown(display.reading, serial);
     return frozen({ content, version: retained ? display.version : version, reading });
   },
   dismissed: (display) => frozen({ ...display, content: { ...display.content, failure: undefined } }),

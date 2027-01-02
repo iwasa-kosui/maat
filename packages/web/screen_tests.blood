@@ -234,7 +234,7 @@ globalThis.ResizeObserver = class {
   constructor(run) { this.run = run; }
   observe(target) { sizeWatchers.push({ run: this.run, target }); }
 };
-globalThis.location = { pathname: NAME.startsWith("prefixed") ? "/p/library/" : "/", search: "", hash: "", reload: () => { server.reloads++; } };
+globalThis.location = { pathname: NAME.startsWith("prefixed") || NAME.endsWith("Projects") ? "/p/library/" : "/", search: "", hash: "", reload: () => { server.reloads++; } };
 const browser = { entries: [{ url: globalThis.location.pathname, state: null }], at: 0, pushes: 0, replaces: 0 };
 const located = (url) => {
   const found = new URL(url, "http://maat.test");
@@ -1810,9 +1810,10 @@ const scenarios = {
     answer("/api/decisions", refusedWith(503, "store-busy", "読み取れません"));
     await reached("/?view=questions&list=held");
     const failed = server.loads.length;
+    const listed = decisionsAsked().length;
     check("the failure of the list is shown", $("stage").querySelector(".empty")?.textContent === "読み取れません");
     await waited(300);
-    check("a failed read of a list is read again once", server.loads.length === failed + 1 && $("stage").querySelector(".empty")?.textContent !== "読み取れません");
+    check("a failed read of a list is read again once without reading the state", decisionsAsked().length === listed + 1 && server.loads.length === failed && $("stage").querySelector(".empty")?.textContent !== "読み取れません");
   },
   async routeSlowReads() {
     const slow = async (route, url, hold) => {
@@ -3763,7 +3764,7 @@ const scenarios = {
     unread();
     revise(4, () => {});
     await emit("applied");
-    check("a failure of reading without a save says nothing", !notice() && byKey("question-pin").textContent === "固定を解除");
+    check("a failure of reading without a save keeps the content and does not speak of a save", notice()?.textContent === "最新の内容を取得できませんでした。読み取れません" && byKey("question-pin").textContent === "固定を解除");
   },
   async roadmapRecordRefresh() {
     await openRoadmap();
@@ -8198,6 +8199,305 @@ const PRESETS = {
   backlogEmpty: () => { server.plan = emptyPlan(); },
   decisionEmpty: () => { server.plan = emptyPlan(); },
 };
+const RETRY_WAITS = [5000, 10000, 20000, 40000, 60000];
+const FAILED = /取得できません|読み取れません/;
+const outage = { path: "", status: 503, reads: 0 };
+const waits = [];
+const failingReads = () => {
+  const served = globalThis.fetch;
+  globalThis.fetch = (url, options) => {
+    if (options?.method || !outage.path || !url.includes(outage.path)) return served(url, options);
+    outage.reads++;
+    return Promise.resolve(respond(outage.status, { code: "store-busy", error: "読み取れません" }));
+  };
+  globalThis.setTimeout = (run, delay) => {
+    if (RETRY_WAITS.includes(delay)) waits.push(delay);
+    return realTimeout(run, delay === 30000 ? 400 : RETRY_WAITS.includes(delay) ? delay / 50 : delay);
+  };
+};
+const until = async (held) => {
+  for (let i = 0; i < 500 && !held(); i++) await waited(10);
+};
+const updated = async () => {
+  server.version++;
+  if (server.plan) revise(server.plan.version + 1, () => {});
+  await emit("applied");
+};
+const lostIn = (...ids) => ids.map((id) => $(id).querySelector(".lost")).find((node) => node && !node.hidden)?.textContent || "";
+const emptyIn = (node) => node?.querySelectorAll(".empty").map((found) => found.textContent).find((text) => FAILED.test(text)) || "";
+const drawnIn = (...ids) => ids.some((id) => $(id).querySelector(".canvas"));
+const unsaved = () => $("stage").querySelector(".item-unsaved")?.textContent || "";
+const sidebarFault = () => ($("chats-fault").hidden ? "" : $("chats-fault").textContent);
+const projectFault = () => $("project").querySelector(".menu-note")?.textContent || "";
+const stageFigure = { notice: () => lostIn("stage"), error: () => emptyIn($("stage")), leave: () => goTo("info", "changes") };
+const SURFACES = {
+  Figure: { ...stageFigure, path: "/api/view?", show: () => reached("/?view=figure&query=view%3Dsystem-context"), shown: () => drawnIn("stage") },
+  Inconsistencies: { ...stageFigure, path: "/api/view?", show: () => reached("/?view=figure&query=view%3Dinconsistencies"), shown: () => $("stage").textContent.includes("定義のない参照") },
+  QuestionTab: { ...stageFigure, path: "/api/view?", show: () => reached("/?view=question&id=fee"), shown: () => drawnIn("stage") },
+  Decisions: { ...stageFigure, path: "/api/decisions", show: () => reached("/?view=questions&list=decided"), shown: () => Boolean(byKey("question:reservation-limit")) },
+  Information: { ...stageFigure, path: "/api/info/list", show: () => reached("/?view=info-list&list=businesses"), shown: () => $("stage").textContent.includes("延長を申し出る") },
+  Requirements: { ...stageFigure, path: "/api/info/requirements", show: () => reached("/?view=info-list&list=requirements"), shown: () => $("stage").textContent.includes("会員は、来館せずに貸出を延長したい") },
+  SideFigure: {
+    path: "/api/view?view=figure&id=f",
+    show: async () => {
+      server.asked = chatAsked("r1", "案を選びますか", { figure: "view=figure&id=f", highlight: [] });
+      await emit("applied");
+    },
+    shown: () => drawnIn("figure", "figure-view"),
+    notice: () => lostIn("figure", "figure-view"),
+    error: () => emptyIn($("figure")) || emptyIn($("figure-view")),
+    leave: () => goTo("info", "changes"),
+  },
+  State: { path: "/api/workspace", boot: true, show: async () => {}, shown: () => $("question").textContent.includes("案を選びますか"), notice: () => alerted(), error: () => alerted() },
+  Plan: { path: "/api/plan", boot: true, show: () => openRoadmap(), shown: () => Boolean(byKey("expand:online-extension")), notice: () => alerted(), error: () => alerted() },
+  Outline: {
+    path: "/api/info/outline", boot: true,
+    show: async () => {
+      await press("section:info");
+      if (outage.path) await updated();
+    },
+    shown: () => Boolean(byKey("side:business-flow:extension-flow")),
+    notice: () => sidebarFault(), error: () => sidebarFault(), leave: () => press("section:plan"),
+  },
+  QuestionPanel: {
+    path: "/api/question/detail",
+    show: async () => {
+      await reached("/?view=questions&list=decided");
+      await press("question:reservation-limit");
+    },
+    shown: () => panelTitle() === "予約できる冊数の上限を何冊にするか",
+    notice: () => unsaved(), error: () => emptyIn(questionDialog()), leave: () => press("question-detail-close"),
+  },
+  InfoPanel: {
+    path: "/api/info/detail",
+    show: async () => {
+      await press("section:info");
+      await press("side:changes");
+      await press("change:2:0");
+    },
+    shown: () => $("stage").querySelector(".info-name")?.textContent === "会員",
+    notice: () => unsaved(), error: () => emptyIn(detail()), leave: () => press("info-close"),
+  },
+  RecordPanel: {
+    path: "/api/info/detail",
+    show: async () => {
+      await openRoadmap();
+      await press("notice-list");
+      await press("concern:constraint:personal-data");
+    },
+    shown: () => recordName() === "個人情報の扱い",
+    notice: () => unsaved(), error: () => emptyIn(detail()), leave: () => press("detail-close"),
+  },
+  Projects: {
+    path: "/api/projects",
+    show: () => press("project"),
+    change: async () => {
+      await press("project");
+      await press("project");
+    },
+    shown: () => Boolean(byKey("project:archive")),
+    notice: () => projectFault(), error: () => projectFault(), leave: () => onDocument("keydown", { key: "Escape" }),
+  },
+};
+const failingData = (kind) => {
+  failingReads();
+  server.records = { ...questionRecords(), "reservation-limit": recordOf("reservation-limit", "予約できる冊数の上限を何冊にするか") };
+  server.decisions = libraryDecisions();
+  server.details = { "reservation-limit": detailedQuestion("reservation-limit", "予約できる冊数の上限を何冊にするか") };
+  server.plan = kind === "RecordPanel" ? concernedPlan() : libraryPlan();
+  if (kind === "State") server.asked = chatAsked("r1", "案を選びますか");
+  server.changes = [{ version: 2, at: 0, origin: "", reason: "会員を直した", summary: "項目を1件変更", undoable: false, undone: false, items: [{ action: "changed", kind: "アクター", name: "会員", detail: "説明を追加", open: { kind: "element", id: "member" } }] }];
+};
+const keeps = async (kind) => {
+  const surface = SURFACES[kind];
+  await surface.show();
+  check(kind + " is shown", surface.shown() && surface.notice() === "");
+  outage.path = surface.path;
+  await (surface.change || updated)();
+  await until(() => surface.notice() !== "");
+  check(kind + " keeps its content with a notice", surface.shown() && FAILED.test(surface.notice()));
+  await until(() => outage.reads >= 3);
+  check(kind + " is read again while it fails", outage.reads >= 3 && surface.shown() && FAILED.test(surface.notice()));
+  outage.path = "";
+  await until(() => surface.notice() === "");
+  check(kind + " drops the notice when it is read", surface.shown() && surface.notice() === "");
+};
+const lacks = async (kind) => {
+  const surface = SURFACES[kind];
+  outage.path = surface.path;
+  await surface.show();
+  check(kind + " shows the error instead of the content", !surface.shown() && FAILED.test(surface.error()));
+  await until(() => outage.reads >= 3);
+  check(kind + " is read again after the second failure", outage.reads >= 3 && !surface.shown());
+  outage.path = "";
+  await until(() => surface.shown() && surface.error() === "");
+  check(kind + " is shown at last", surface.shown() && surface.error() === "");
+};
+const quiet = async (label) => {
+  const reads = outage.reads;
+  await waited(1500);
+  check(label + ": " + (outage.reads - reads), outage.reads === reads);
+};
+const leaves = async (kind) => {
+  const surface = SURFACES[kind];
+  outage.path = surface.path;
+  await surface.show();
+  await until(() => outage.reads >= 2);
+  check(kind + " is read again before leaving", outage.reads >= 2);
+  await surface.leave();
+  await quiet(kind + " is not read again after it was left");
+};
+const expires = async (kind, hang) => {
+  const surface = SURFACES[kind];
+  await surface.show();
+  check(kind + " is shown", surface.shown() && surface.notice() === "");
+  hang();
+  await updated();
+  server.drawing = null;
+  await until(() => surface.notice() !== "");
+  check(kind + " keeps its content when the read expires", surface.shown() && FAILED.test(surface.notice()));
+  await until(() => surface.notice() === "");
+  check(kind + " is read again after the expiry", surface.shown() && surface.notice() === "");
+};
+const hung = (route) => () => { server.answers[route] = [{ wait: gate().wait }]; };
+for (const kind of Object.keys(SURFACES)) {
+  const preset = () => failingData(kind);
+  Object.assign(PRESETS, {
+    ["kept" + kind]: preset,
+    ["lacked" + kind]: () => {
+      preset();
+      if (SURFACES[kind].boot) outage.path = SURFACES[kind].path;
+    },
+    ["left" + kind]: preset,
+  });
+  Object.assign(scenarios, { ["kept" + kind]: () => keeps(kind), ["lacked" + kind]: () => lacks(kind), ["left" + kind]: () => leaves(kind) });
+}
+const FAILURES = {
+  async expiredDecisions() {
+    await expires("Decisions", hung("/api/decisions"));
+  },
+  async expiredFigure() {
+    await expires("Figure", () => { server.drawing = gate().wait; });
+  },
+  async expiredPlainFigure() {
+    server.figure = { options: [] };
+    await expires("Figure", () => { server.drawing = gate().wait; });
+  },
+  async retryChoice() {
+    await SURFACES.Figure.show();
+    outage.path = "option=b";
+    await press("option:b");
+    check("a choice that cannot be read keeps the shown one", drawnIn("stage") && lostIn("stage") === "「案B」の図を取得できませんでした。再度選択してください。");
+    await quiet("a choice that was given up is not read again");
+    outage.path = "";
+    await press("option:b");
+    check("choosing it again reads it", byKey("option:b").getAttribute("aria-pressed") === "true" && lostIn("stage") === "");
+  },
+  async expiredQuestionPanel() {
+    await expires("QuestionPanel", hung("/api/question/detail"));
+  },
+  async expiredInfoPanel() {
+    await expires("InfoPanel", hung("/api/info/detail"));
+  },
+  async expiredState() {
+    await SURFACES.Decisions.show();
+    server.decisions = { decided: [decisionGroup("decided", "決定事項", listedQuestion("reservation-limit", "通知の後の論点", "decided"))] };
+    server.holding = true;
+    notify("applied");
+    await flush();
+    server.holding = false;
+    await until(() => alerted() !== "");
+    check("the read of the state expires", alerted() === "サーバーから時間内に取得できませんでした" && SURFACES.Decisions.shown());
+    await until(() => $("stage").textContent.includes("通知の後の論点"));
+    check("the state is read again and the notice of the update is carried over", $("stage").textContent.includes("通知の後の論点") && alerted() === "");
+  },
+  async expiredPlan() {
+    await openRoadmap();
+    const passed = globalThis.fetch;
+    let hanging = true;
+    globalThis.fetch = (url, options) => (hanging && url === "/api/plan" ? aborted(options.signal) : passed(url, options));
+    server.plan = withSpan("new-system", "2027-03-01", "2027-03-31", 2);
+    notify("applied");
+    await flush();
+    hanging = false;
+    await until(() => alerted() !== "");
+    check("the read of the plan expires", alerted() === "サーバーから時間内に取得できませんでした");
+    await until(() => barDates("new-system") === "3/1〜3/31");
+    check("the plan is read again", barDates("new-system") === "3/1〜3/31" && alerted() === "");
+  },
+  async retryIntervals() {
+    outage.path = "/api/view?";
+    await SURFACES.Figure.show();
+    await until(() => waits.length >= 6);
+    check("the interval grows up to a minute: " + waits.join(), waits.slice(0, 6).join() === "5000,10000,20000,40000,60000,60000");
+    outage.path = "";
+    await until(() => SURFACES.Figure.shown());
+    waits.length = 0;
+    outage.path = "/api/view?";
+    await updated();
+    await until(() => waits.length >= 1);
+    check("a success starts the interval over: " + waits.join(), waits[0] === 5000);
+  },
+  async retryWhileAnswering() {
+    server.busy = true;
+    await emit("applied");
+    outage.path = "/api/view?";
+    await SURFACES.Figure.show();
+    const loads = server.loads.length;
+    await waited(1500);
+    check("the periodic read goes on while a figure fails", server.loads.length - loads >= 8);
+    check("and does not read the figure: " + outage.reads, outage.reads >= 3 && outage.reads <= 5);
+    outage.path = "/api/workspace";
+    outage.reads = 0;
+    await waited(1500);
+    check("the periodic read goes on while the state fails: " + outage.reads, outage.reads >= 8);
+    outage.path = "";
+    await until(() => alerted() === "" && SURFACES.Figure.shown());
+    check("both recover", alerted() === "" && SURFACES.Figure.shown());
+  },
+  async retryHurried() {
+    globalThis.setTimeout = realTimeout;
+    const at = async (label, act, count) => {
+      const reads = outage.reads;
+      await act();
+      check(label + " reads without waiting: " + (outage.reads - reads), outage.reads - reads === count);
+    };
+    outage.path = "/api/decisions";
+    await SURFACES.Decisions.show();
+    await at("a notice of an update", () => emit("applied"), 1);
+    await at("choosing the list again", () => press("side:decided"), 1);
+    outage.path = "/api/view?view=figure&id=f";
+    await goTo("talk", "history");
+    await $("return").fire("click");
+    await flush();
+    await SURFACES.SideFigure.show();
+    await goTo("talk", "history");
+    await at("returning to the chat", async () => { $("return").fire("click"); await flush(); }, 1);
+    await at("a notice of an update to the figure of the chat", () => emit("applied"), 1);
+    outage.path = "/api/question/detail";
+    await SURFACES.QuestionPanel.show();
+    await at("a notice of an update to a panel", () => emit("applied"), 1);
+  },
+  async retryMissing() {
+    outage.status = 404;
+    for (const kind of ["Figure", "Decisions", "InfoPanel", "QuestionPanel", "RecordPanel"]) {
+      outage.path = "";
+      await reached("/");
+      if (kind === "RecordPanel") {
+        server.plan = { ...concernedPlan(), version: 9 };
+        await emit("applied");
+      }
+      outage.path = SURFACES[kind].path;
+      const reads = outage.reads;
+      await SURFACES[kind].show();
+      check(kind + " that does not exist says so", FAILED.test(SURFACES[kind].error()));
+      await quiet(kind + " that does not exist is not read again");
+      check(kind + " was read", outage.reads > reads);
+    }
+  },
+};
+Object.assign(scenarios, FAILURES);
+for (const name of Object.keys(FAILURES)) PRESETS[name] = () => failingData(name === "expiredPlan" ? "Plan" : "");
 PRESETS[process.argv[2]]?.();
 const page = await import("./main.js");
 await flush();
@@ -8573,6 +8873,46 @@ test "the screen keeps checking the agent and reads a slow content once" {
             assert screen_output(root, scenario)? == "$scenario: passed\n"
         }
         for scenario in ["routeStuckRead", "routeStuckReadAway", "routeStuckFigure", "routeSlowWhileAnswering", "routeSlowFromAddress", "routeUpdatedWhileReading", "routeFigureUpdatedWhileReading", "routeFigureTogether"] {
+            assert screen_output(root, scenario)? == "$scenario: passed\n"
+        }
+    }
+}
+
+test "the screen keeps shown content through a failed read and reads again until it succeeds" {
+    provide { std.sys.Host } {
+        let temp = std.r#test.TempDir.with_prefix("maat-screen-failures")?
+        let root = temp.path()
+        defer std.r#test.TempDir.close_quiet(move temp)
+        write_screen(root)?
+        for kind in ["Figure", "Inconsistencies", "QuestionTab", "Decisions", "Information", "Requirements", "SideFigure", "State", "Plan", "Outline", "QuestionPanel", "InfoPanel", "RecordPanel", "Projects"] {
+            for mode in ["kept", "lacked"] {
+                let scenario = "$mode$kind"
+                assert screen_output(root, scenario)? == "$scenario: passed\n"
+            }
+        }
+    }
+}
+
+test "the screen stops reading a failed content that is no longer shown" {
+    provide { std.sys.Host } {
+        let temp = std.r#test.TempDir.with_prefix("maat-screen-failures")?
+        let root = temp.path()
+        defer std.r#test.TempDir.close_quiet(move temp)
+        write_screen(root)?
+        for kind in ["Figure", "Inconsistencies", "QuestionTab", "Decisions", "Information", "Requirements", "SideFigure", "Outline", "QuestionPanel", "InfoPanel", "RecordPanel", "Projects"] {
+            let scenario = "left$kind"
+            assert screen_output(root, scenario)? == "$scenario: passed\n"
+        }
+    }
+}
+
+test "the screen keeps content when a read expires and times its retries apart from the periodic read" {
+    provide { std.sys.Host } {
+        let temp = std.r#test.TempDir.with_prefix("maat-screen-failures")?
+        let root = temp.path()
+        defer std.r#test.TempDir.close_quiet(move temp)
+        write_screen(root)?
+        for scenario in ["expiredDecisions", "expiredFigure", "expiredPlainFigure", "retryChoice", "expiredQuestionPanel", "expiredInfoPanel", "expiredState", "expiredPlan", "retryIntervals", "retryWhileAnswering", "retryHurried", "retryMissing"] {
             assert screen_output(root, scenario)? == "$scenario: passed\n"
         }
     }
