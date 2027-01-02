@@ -66,7 +66,7 @@ async function register(origin, id) {
 /** 本番と同じ workerd で動かす */
 export async function startWorker({ vars = {}, state, project = "library" } = {}) {
   const own = state ?? (await mkdtemp(join(tmpdir(), "maat-worker-")));
-  const settings = Object.entries({ MAAT_LOCAL_WITHOUT_ACCESS: "1", MAAT_LITELLM_URL: "", MAAT_LITELLM_MODEL: "", ...vars }).flatMap(([name, value]) => ["--var", `${name}:${value}`]);
+  const settings = Object.entries({ MAAT_LOCAL_WITHOUT_ACCESS: "1", MAAT_LITELLM_URL: "", MAAT_LITELLM_MODEL: "", GITHUB_CLIENT_ID: "", MAAT_OWNER_GITHUB_ID: "", ...vars }).flatMap(([name, value]) => ["--var", `${name}:${value}`]);
   const child = spawn("node_modules/.bin/wrangler", ["dev", "--ip", "127.0.0.1", "--port", "0", "--inspector-port", "0", "--persist-to", own, "--show-interactive-dev-session=false", ...settings], {
     cwd: here,
     detached: true,

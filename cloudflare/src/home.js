@@ -17,9 +17,10 @@ const PAGE = `<!doctype html>
 <link rel="icon" href="data:,">
 <link rel="stylesheet" href="/assets/home.css">
 <script type="module" src="/assets/home.js"></script>
+<script type="module" src="/assets/account.js"></script>
 </head>
 <body>
-<header class="top">maat</header>
+<header class="top">maat<div class="account" id="account" hidden></div></header>
 <main>
   <h1>プロジェクト一覧</h1>
   <p class="alert" id="alert" role="alert" hidden></p>
@@ -60,7 +61,9 @@ h1, h2, p, ul { margin: 0; padding: 0; }
 ul { list-style: none; }
 [hidden] { display: none !important; }
 :focus-visible { outline: 2px solid var(--focus); outline-offset: 2px; }
-.top { padding: 14px 16px; font-size: 15px; font-weight: 600; }
+.top { display: flex; flex-wrap: wrap; align-items: center; justify-content: space-between; gap: 8px; padding: 14px 16px; font-size: 15px; font-weight: 600; }
+.account { display: flex; flex-wrap: wrap; align-items: center; gap: 8px; font-size: 13px; font-weight: 400; color: var(--muted); overflow-wrap: anywhere; }
+a.button, a.quiet { display: inline-flex; align-items: center; text-decoration: none; }
 main { max-width: 640px; margin: 0 auto; padding: 8px 16px 32px; display: flex; flex-direction: column; gap: 16px; }
 h1 { font-size: 20px; font-weight: 600; }
 h2 { padding: 6px 12px 8px; font-size: 14px; font-weight: 500; }
@@ -267,10 +270,75 @@ $("create").addEventListener("submit", async (event) => {
 load();
 `;
 
+const START = "/auth/github/start?return_to=";
+
+const ACCOUNT_SCRIPT = `const account = document.getElementById("account");
+
+function element(tag, properties) {
+  return Object.assign(document.createElement(tag), properties);
+}
+
+function signedIn(login) {
+  const name = element("span", { textContent: "@" + login + " でログインしています" });
+  const logout = element("button", { type: "button", className: "quiet", textContent: "ログアウト" });
+  logout.addEventListener("click", async () => {
+    logout.disabled = true;
+    const response = await fetch("/auth/logout", { method: "POST" }).catch(() => null);
+    if (response?.ok) return location.reload();
+    logout.disabled = false;
+    const alert = document.getElementById("alert");
+    alert.textContent = "ログアウトできませんでした";
+    alert.hidden = false;
+  });
+  return [name, logout];
+}
+
+async function load() {
+  const response = await fetch("/api/session");
+  if (!response.ok) return;
+  const session = await response.json();
+  if (!session.configured) return;
+  const signIn = () => [element("a", { className: "quiet", href: "${START}%2F", textContent: "GitHub でログイン" })];
+  account.append(...(session.status === "signed_in" ? signedIn(session.user.login) : signIn()));
+  account.hidden = false;
+}
+
+load().catch(() => {});
+`;
+
+const retryPage = (message, returnTo) => `<!doctype html>
+<html lang="ja">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<meta name="color-scheme" content="light dark">
+<title>ログイン - maat</title>
+<link rel="icon" href="data:,">
+<link rel="stylesheet" href="/assets/home.css">
+</head>
+<body>
+<header class="top">maat</header>
+<main>
+  <h1>ログイン</h1>
+  <p class="alert" role="alert">${message}</p>
+  <div><a class="button" href="${START}${encodeURIComponent(returnTo)}">GitHub でログイン</a></div>
+  <div><a class="quiet" href="/">プロジェクト一覧に戻る</a></div>
+</main>
+</body>
+</html>
+`;
+
+export function signInAgainReply({ message, returnTo, status, cookie }) {
+  const headers = { ...PAGE_SECURITY, "Content-Type": "text/html; charset=utf-8" };
+  if (cookie) headers["Set-Cookie"] = cookie;
+  return new Response(retryPage(message, returnTo), { status, headers });
+}
+
 const SERVED = Object.freeze({
   "/": ["text/html; charset=utf-8", PAGE],
   "/assets/home.js": ["text/javascript; charset=utf-8", SCRIPT],
   "/assets/home.css": ["text/css; charset=utf-8", STYLE],
+  "/assets/account.js": ["text/javascript; charset=utf-8", ACCOUNT_SCRIPT],
 });
 
 export function homeReply(method, path) {
