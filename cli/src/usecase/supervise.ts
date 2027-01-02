@@ -291,12 +291,16 @@ export function createSupervisor(config: FactoryConfig, ports: Ports, signal: Ab
       // 続けて送る記録は、最後の応答だけで状態を決める
       if (event.kind === "recorded" && command.kind === "record" && rest[0]?.kind === "record") continue;
       const decided = step(id, event);
-      if (event.kind === "login-required") return;
+      if (event.kind === "login-required") {
+        if (command.kind !== "confirm-lease" && rest.length > 0) retries.set(id, rest);
+        return;
+      }
       if (event.kind === "unreachable") {
         if (decided.length > 0) retries.set(id, decided);
         // 延長を確認できなければ、後に続く push と merge を実行しない
         if (decided.length > 0 || command.kind === "confirm-lease") return;
       } else if (decided.length > 0) {
+        retries.delete(id);
         queue = decided;
       }
     }
@@ -314,10 +318,13 @@ export function createSupervisor(config: FactoryConfig, ports: Ports, signal: Ab
     retries.delete(id);
     const before = find(id)?.kind;
     const ticked = step(id, { kind: "tick" });
-    const moved = find(id)?.kind !== before;
+    const current = find(id);
+    const moved = current?.kind !== before;
     const doubted = moved || runs === undefined ? [] : step(id, { kind: "runs-observed", runs });
     const fresh = [...doubted, ...ticked.filter((command) => !doubted.some((found) => found.kind === command.kind))];
-    const waiting = retried.filter((command) => !fresh.some((found) => found.kind === command.kind));
+    const held = !moved && current !== undefined && Slot.unverified(current);
+    if (held && retried.length > 0) retries.set(id, retried);
+    const waiting = held ? [] : retried.filter((command) => !fresh.some((found) => found.kind === command.kind));
     const commands = moved ? ticked : [...fresh, ...waiting];
     if (commands.length > 0) launch(id, () => drain(id, commands));
   }

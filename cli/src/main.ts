@@ -163,11 +163,15 @@ async function execute(command: Command): Promise<Result<void, Failure>> {
         path: credentialsPath(process.env),
       });
       if (!result.ok) return result;
+      if (result.value.kind === "tokenless") {
+        out(`${origin} はトークンを要求しません。この接続先では、監督プロセスはトークンなしで動作します\n`);
+        return done;
+      }
       if (result.value.kind === "unchanged") {
         out(kind === "access" ? `${origin} にログインしました\n` : `${origin} は認証なしで接続できます\n`);
         return done;
       }
-      out(view.savedText(origin, purpose, result.value.holder));
+      out(view.savedText(origin, purpose, result.value.holder, credentialsPath(process.env)));
       if (result.value.limited) note(view.limitedText(origin));
       if (purpose === "user" && process.env[TOKEN_VARIABLE]) {
         note(`環境変数 ${TOKEN_VARIABLE} がある場合は、保存したトークンより優先します\n`);

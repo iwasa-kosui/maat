@@ -36,9 +36,10 @@ export function time(epoch: number) {
 
 const usage = (purpose: Purpose) => (purpose === "supervisor" ? "監督プロセス用の" : "");
 
-export function savedText(origin: Origin, purpose: Purpose, holder: Holder) {
+export function savedText(origin: Origin, purpose: Purpose, holder: Holder, path: string) {
   const kind = holder.kind === "agent" ? `エージェント用、対象: ${cell(holder.project)}` : "本人用";
-  return `${origin} の${usage(purpose)}アクセストークンを保存しました（${kind}）\n`;
+  const location = purpose === "supervisor" ? `保存先: ${cell(path)}\n` : "";
+  return `${origin} の${usage(purpose)}アクセストークンを保存しました（${kind}）\n${location}`;
 }
 
 export function scopeText(holder: Holder) {

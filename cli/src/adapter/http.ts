@@ -20,6 +20,7 @@ export type ApiOptions = Readonly<{
   fetch: typeof fetch;
   token: (origin: Origin) => Promise<Result<AccessToken, Failure>>;
   bearer?: ((origin: Origin) => Promise<Result<Bearer | undefined, Failure>>) | undefined;
+  unauthorized?: (() => void) | undefined;
   timeoutMs: number;
 }>;
 
@@ -139,6 +140,7 @@ export function createApi(options: ApiOptions) {
       body: AccessToken.redact(token, body),
       bearer,
     });
+    if (verdict.kind === "token-rejected" || verdict.kind === "login-required") options.unauthorized?.();
     if (verdict.kind !== "accepted") return Result.err(refused(verdict, spec, target.origin));
     return Result.ok({ body, version: response.headers.get("Maat-Version") });
   }

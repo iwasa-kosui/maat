@@ -22,22 +22,31 @@ export type Fit = "fits" | "limited" | "unfit";
 export type Demand = Brand<"required" | "open", "Demand">;
 export type Evidence = Brand<
   Readonly<
+    | { kind: "open" }
     | { kind: "unreadable" }
-    | { kind: "absent"; demand: Demand }
+    | { kind: "absent" }
     | { kind: "rejected" }
     | { kind: "accepted"; holder: Holder }
   >,
   "Evidence"
 >;
+export type Sending = "saved" | "nothing";
 export type Usability = Brand<
   Readonly<
-    | { kind: "usable" }
+    | { kind: "usable"; sends: Sending }
     | { kind: "unusable"; reason: "unsaved" | "unreadable" | "rejected" | "person" }
     | { kind: "unusable"; reason: "other-project"; project: ProjectId }
   >,
   "Usability"
 >;
-export type Trust = Brand<Readonly<{ kind: "unjudged" } | { kind: "judged"; token: MaatToken | undefined }>, "Trust">;
+export type Stored = Brand<
+  Readonly<{ kind: "token"; token: MaatToken } | { kind: "absent" } | { kind: "unreadable" }>,
+  "Stored"
+>;
+export type Trust = Brand<
+  Readonly<{ kind: "unjudged" } | { kind: "judged"; stored: Stored; sends: Sending }>,
+  "Trust"
+>;
 
 const VALUE = /^maat_pat_[A-Za-z0-9_-]{43}$/;
 const VERSION = 1;
@@ -164,11 +173,14 @@ export const Demand = {
 };
 
 export const Evidence = {
+  open(): Evidence {
+    return { kind: "open" } as Evidence;
+  },
   unreadable(): Evidence {
     return { kind: "unreadable" } as Evidence;
   },
-  absent(demand: Demand): Evidence {
-    return { kind: "absent", demand } as Evidence;
+  absent(): Evidence {
+    return { kind: "absent" } as Evidence;
   },
   rejected(): Evidence {
     return { kind: "rejected" } as Evidence;
@@ -178,36 +190,50 @@ export const Evidence = {
   },
 };
 
-const usable = () => ({ kind: "usable" }) as Usability;
+const usable = (sends: Sending) => ({ kind: "usable", sends }) as Usability;
 const unusable = (reason: "unsaved" | "unreadable" | "rejected" | "person") => ({ kind: "unusable", reason }) as Usability;
 
 export const Usability = {
   judge(evidence: Evidence, project: ProjectId): Usability {
     switch (evidence.kind) {
+      case "open":
+        return usable("nothing");
       case "unreadable":
         return unusable("unreadable");
       case "absent":
-        return evidence.demand === "open" ? usable() : unusable("unsaved");
+        return unusable("unsaved");
       case "rejected":
         return unusable("rejected");
       case "accepted": {
         const { holder } = evidence;
         if (holder.kind === "person") return unusable("person");
-        if (holder.project === project) return usable();
+        if (holder.project === project) return usable("saved");
         return { kind: "unusable", reason: "other-project", project: holder.project } as Usability;
       }
     }
   },
 };
 
+export const Stored = {
+  of(token: MaatToken | undefined): Stored {
+    return (token === undefined ? { kind: "absent" } : { kind: "token", token }) as Stored;
+  },
+  unreadable(): Stored {
+    return { kind: "unreadable" } as Stored;
+  },
+};
+
+const sameStored = (one: Stored, other: Stored) =>
+  one.kind === "token" ? other.kind === "token" && one.token === other.token : one.kind === other.kind;
+
 export const Trust = {
   none(): Trust {
     return { kind: "unjudged" } as Trust;
   },
-  judged(token: MaatToken | undefined): Trust {
-    return { kind: "judged", token } as Trust;
+  judged(stored: Stored, sends: Sending): Trust {
+    return { kind: "judged", stored, sends } as Trust;
   },
-  covers(trust: Trust, token: MaatToken | undefined): Flag {
-    return (trust.kind === "judged" && trust.token === token) as unknown as Flag;
+  recall(trust: Trust, stored: Stored): Sending | undefined {
+    return trust.kind === "judged" && sameStored(trust.stored, stored) ? trust.sends : undefined;
   },
 };

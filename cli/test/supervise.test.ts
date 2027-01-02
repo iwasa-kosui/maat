@@ -23,8 +23,8 @@ import { Instant, Span } from "../src/domain/instant.ts";
 import { ProjectId } from "../src/domain/project-id.ts";
 import { Result } from "../src/domain/result.ts";
 import { Target } from "../src/domain/target.ts";
-import { savedBearer, supervisorBearer, type BearerSource } from "../src/usecase/bearer.ts";
-import { createSupervisor, supervise, type Maat, type Ports, type Trouble } from "../src/usecase/supervise.ts";
+import { savedBearer, supervisorGate, type BearerSource } from "../src/usecase/bearer.ts";
+import { createSupervisor, supervise, type Claude, type Git, type Maat, type Ports, type Trouble } from "../src/usecase/supervise.ts";
 import { FakeMaat, sandbox, TOKEN, type Handler } from "./support.ts";
 
 function must<T>(result: Readonly<{ ok: true; value: T }> | Readonly<{ ok: false }>): T {
@@ -286,15 +286,25 @@ const config = () => {
   );
 };
 
-function ports(controller: AbortController, journal = createJournal(base), wait = () => sleep(10), port = maat): Ports {
+type Wrapped = Readonly<{ git?: (inner: Git) => Git; claude?: (inner: Claude) => Claude }>;
+
+function ports(
+  controller: AbortController,
+  journal = createJournal(base),
+  wait = () => sleep(10),
+  port = maat,
+  wrapped: Wrapped = {},
+): Ports {
   const layout = layoutOf(base);
   const { signal } = controller;
   const env = { PATH: process.env["PATH"], HOME: root, LANG: "ja_JP.UTF-8", SECRET_VALUE: "x", MAAT_TOKEN: `maat_pat_${"s".repeat(43)}` };
+  const git = createGit({ layout, env, signal, globalConfig: join(root, "gitconfig") });
+  const claude = createClaude({ layout, command: config().claude, env, signal });
   return {
     maat: port,
-    git: createGit({ layout, env, signal, globalConfig: join(root, "gitconfig") }),
+    git: wrapped.git?.(git) ?? git,
     github: createGitHub({ command: join(bin, "gh"), cwd: base, env, signal }),
-    claude: createClaude({ layout, command: config().claude, env, signal }),
+    claude: wrapped.claude?.(claude) ?? claude,
     workspaces: createWorkspaces(base, dirname(dirname(process.execPath))),
     journal,
     server: { ensure: async () => {}, stop: async () => {} },
@@ -305,10 +315,10 @@ function ports(controller: AbortController, journal = createJournal(base), wait 
   };
 }
 
-function supervisor(journal = createJournal(base), port = maat) {
+function supervisor(journal = createJournal(base), port = maat, wrapped: Wrapped = {}) {
   const controller = new AbortController();
   controllers.push(controller);
-  const created = createSupervisor(config(), ports(controller, journal, undefined, port), controller.signal);
+  const created = createSupervisor(config(), ports(controller, journal, undefined, port, wrapped), controller.signal);
   must(created.restore());
   return { created, controller };
 }
@@ -749,6 +759,98 @@ describe("認証の失敗", () => {
     assert.deepEqual(accepted, ["branch", "submit"]);
   });
 
+  function interrupted(step: "prepare" | "start-agent") {
+    const calls = { prepare: 0, "start-agent": 0 };
+    const down = Result.err<Trouble>({ cause: "unreachable", detail: "通信に失敗しました" });
+    const wrapped: Wrapped = {
+      git: (inner) => ({
+        review: inner.review,
+        changes: inner.changes,
+        push: inner.push,
+        prepare: async (slotId, repository, branch, role) => {
+          calls.prepare += 1;
+          return step === "prepare" && calls.prepare === 1 ? down : inner.prepare(slotId, repository, branch, role);
+        },
+      }),
+      claude: (inner) => ({
+        find: inner.find,
+        observe: inner.observe,
+        stop: inner.stop,
+        sweep: inner.sweep,
+        start: async (launch) => {
+          calls["start-agent"] += 1;
+          return step === "start-agent" && calls["start-agent"] === 1 ? down : inner.start(launch);
+        },
+      }),
+    };
+    return { calls, wrapped };
+  }
+
+  for (const [name, step] of [
+    ["作業場所の準備", "prepare"],
+    ["エージェントの起動", "start-agent"],
+  ] as const) {
+    it(`${name}の再試行を待つ間に延長で認証が切れても失わず、占有を確認した後に1回だけ実行する`, async () => {
+      const { calls, wrapped } = interrupted(step);
+      holdings.push(holding("execute"));
+      behave({});
+      const { created } = supervisor(createJournal(base), maat, wrapped);
+      await until(created, () => calls[step] === 1);
+      signsOutAtExtend = true;
+      await passes(created, 2, 3, 5);
+      assert.ok(signedOut);
+      assert.equal(calls[step], 1);
+      assert.equal(claudeCalls().length, 0);
+
+      signedOut = false;
+      const from = requests.length;
+      await passes(created, 6);
+      assert.equal(calls[step], 1);
+      assert.ok(requests.slice(from).includes("extend"));
+      await until(created, () => claudeCalls().length === 1);
+      for (let turn = 0; turn < 3; turn += 1) await cycle(created);
+      assert.equal(calls[step], 2);
+      assert.equal(claudeCalls().length, 1);
+      assert.equal(slot().kind, "working");
+    });
+
+    it(`${name}の再試行を待つ間に一覧の取得で認証が切れたら、占有を確認するまで実行しない`, async () => {
+      const { calls, wrapped } = interrupted(step);
+      holdings.push(holding("execute"));
+      behave({});
+      const { created } = supervisor(createJournal(base), maat, wrapped);
+      await until(created, () => calls[step] === 1);
+      signedOut = true;
+      await passes(created, 1, 1.5, 2);
+      assert.equal(calls[step], 1);
+
+      signedOut = false;
+      minutes = 3;
+      await until(created, () => claudeCalls().length === 1);
+      for (let turn = 0; turn < 3; turn += 1) await cycle(created);
+      assert.equal(calls[step], 2);
+      assert.equal(claudeCalls().length, 1);
+    });
+  }
+
+  it("merge の直前に認証が切れたら、回復の後に占有の延長をやり直してから1回だけ merge する", async () => {
+    const created = await submitted();
+    holdings.push(holding("review"));
+    behave({ output: { verdict: "pass", reason: "内容が合う" } });
+    signsOutAtExtend = true;
+    await until(created, () => signedOut);
+    await passes(created, 1, 3);
+    assert.ok(!events().includes("gh merge"));
+
+    signedOut = false;
+    const from = events().length;
+    minutes = 4;
+    await until(created, recorded("complete"));
+    const after = events().slice(from);
+    assert.equal(after.filter((event) => event === "gh merge").length, 1);
+    assert.ok(after.indexOf("extend") < after.indexOf("gh merge"), after.join(", "));
+  });
+
   it("割り当ての要求で認証できなければ、タスクを取らず、回復の後に取る", async () => {
     holdings.push(holding("execute"));
     behave({});
@@ -788,12 +890,14 @@ describe("監督プロセスのトークンの確認", () => {
     };
     const given = seen.headers.authorization?.slice("Bearer ".length);
     const holder = given === undefined ? undefined : HOLDERS[given];
-    if (given !== undefined && holder === undefined) return reply(401, { error: "アクセストークンを確認できません" });
+    const refusedToken = given !== undefined && (!login || holder === undefined);
+    if (refusedToken) return reply(401, { error: "アクセストークンを確認できません" });
     if (seen.path === "/api/session") {
       return holder === undefined
         ? reply(200, { configured: login, status: "signed_out" })
         : reply(200, { configured: true, status: "signed_in", credential: holder });
     }
+    if (login && holder === undefined) return reply(401, { error: "ログインが必要です" });
     if (holder?.kind === "agent" && holder.project !== "library") return reply(404, { error: "指定されたプロジェクトが見つかりません" });
     const answer = <T>(result: Result<T, Trouble>, wrap: (found: T) => unknown) =>
       result.ok ? reply(200, wrap(result.value)) : reply(result.error.cause === "refused" ? 404 : 500, { error: result.error.detail });
@@ -822,14 +926,17 @@ describe("監督プロセスのトークンの確認", () => {
   function gated() {
     const target = must(Target.parse(server.url));
     const project = must(ProjectId.parse("library"));
-    const apiWith = (bearer: BearerSource) =>
-      createApi({ target, fetch, token: async () => Result.ok(must(AccessToken.parse(TOKEN))), bearer, timeoutMs: 5000 });
-    const bearer = supervisorBearer(
-      savedBearer({ HOME: root, MAAT_TOKEN: OTHER }, "supervisor"),
+    const apiWith = (bearer: BearerSource, unauthorized?: () => void) => {
+      const token = async () => Result.ok(must(AccessToken.parse(TOKEN)));
+      return createApi({ target, fetch, token, bearer, unauthorized, timeoutMs: 5000 });
+    };
+    const env = { HOME: root, MAAT_TOKEN: OTHER };
+    const gate = supervisorGate(
+      { read: savedBearer(env, "supervisor"), path: saved() },
       (candidate) => apiWith(async () => Result.ok(candidate)),
       project,
     );
-    return createMaat(apiWith(bearer), project);
+    return createMaat(apiWith(gate.bearer, gate.distrust), project);
   }
 
   beforeEach(async () => {
@@ -993,8 +1100,66 @@ describe("監督プロセスのトークンの確認", () => {
     await until(created, () => existsSync(join(base, "kept")));
     assert.ok(!running(call.pid));
     assert.equal(access(), undefined);
-    assert.equal(server.requests.filter((seen) => seen.path === "/api/session").length, 1);
+    assert.equal(server.requests.filter((seen) => seen.path === "/api/session").length, 2);
   });
+
+  for (const [name, prepare] of [
+    ["古いトークンが残っていても", () => store(EXPIRED)],
+    ["別のプロジェクト用のトークンが残っていても", () => store(OTHER)],
+    ["保存ファイルが壊れていても", async () => {
+      mkdirSync(dirname(saved()), { recursive: true });
+      writeFileSync(saved(), "{");
+    }],
+  ] as const) {
+    it(`ログインを設定していない maat は、${name}トークンなしで実行する`, async () => {
+      login = false;
+      await prepare();
+      holdings.push(holding("execute"));
+      behave({ files: { "docs/delivery.md": "火曜\n" }, output: done });
+      const { created } = supervisor(createJournal(base), gated());
+      await until(created, () => accepted.includes("submit"));
+      assert.deepEqual(bearers(), [undefined]);
+      assert.deepEqual(server.requests.filter((seen) => seen.headers.authorization !== undefined), []);
+      assert.equal(server.requests.filter((seen) => seen.path === "/api/session").length, 1);
+    });
+  }
+
+  for (const [name, before, after, sends] of [
+    ["要求する状態から要求しない状態", true, false, undefined],
+    ["要求しない状態から要求する状態", false, true, `Bearer ${AGENT}`],
+  ] as const) {
+    it(`実行中に接続先が${name}に変わっても、作業を保持して確認し直す`, async () => {
+      login = before;
+      if (before) await store(AGENT);
+      const finish = join(bin, "finish");
+      holdings.push(holding("execute"));
+      behave({ files: { "docs/delivery.md": "火曜と金曜\n" }, output: done, after: finish });
+      const { created } = supervisor(createJournal(base), gated());
+      await until(created, () => claudeCalls().length === 1);
+      await cycle(created);
+      const [call] = claudeCalls();
+
+      login = after;
+      await passes(created, 1);
+      assert.equal(access(), "login-required");
+      assert.ok(running(call.pid));
+      if (after) {
+        await passes(created, 2, 3);
+        assert.equal(access(), "login-required");
+        assert.ok(logged(REASONS.unsaved), logs.join("\n"));
+        assert.ok(logged(new RegExp(`保存ファイルは ${saved()} です`)), logs.join("\n"));
+        await store(AGENT);
+      }
+      server.requests.length = 0;
+      await passes(created, 4, 5);
+      assert.equal(access(), undefined);
+      writeFileSync(finish, "");
+      await until(created, () => accepted.includes("submit"));
+      assert.deepEqual(accepted, ["branch", "submit"]);
+      assert.equal(claudeCalls().length, 1);
+      assert.deepEqual(bearers(), [sends]);
+    });
+  }
 
   it("ログインを設定していない maat は、保存がなくてもトークンなしで実行する", async () => {
     login = false;

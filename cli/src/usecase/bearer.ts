@@ -7,9 +7,11 @@ import {
   Demand,
   Evidence,
   MaatToken,
+  Stored,
   Trust,
   Usability,
   type Purpose,
+  type Sending,
 } from "../domain/credentials.ts";
 import { Failure, Message, type FailureCategory } from "../domain/failure.ts";
 import type { ProjectId } from "../domain/project-id.ts";
@@ -19,6 +21,8 @@ import type { Locator } from "./connection.ts";
 
 export type BearerSource = (origin: Origin) => Promise<Result<Bearer | undefined, Failure>>;
 export type SessionApi = (bearer: Bearer | undefined) => Pick<Api, "session" | "demand">;
+export type SavedStore = Readonly<{ read: BearerSource; path: string }>;
+export type Gate = Readonly<{ bearer: BearerSource; distrust: () => void }>;
 
 const refused = (category: FailureCategory, text: string) => Result.err(Failure.of(category, Message.of(text)));
 const postponed = (cause: Failure) => Result.err(Failure.of("failed", cause.message, "temporary"));
@@ -47,13 +51,17 @@ export const NOT_FOR_SUPERVISOR =
 
 type Unusable = Extract<Usability, { kind: "unusable" }>;
 
-function guidance(found: Unusable, origin: Origin, project: ProjectId, detail: string) {
+function guidance(found: Unusable, origin: Origin, project: ProjectId, path: string, detail: string) {
   const save = `maatctl login --supervisor --url ${origin} で、対象が ${project} のエージェント用のトークンを保存してください`;
+  const read = `監督プロセスが読む保存ファイルは ${path} です`;
   switch (found.reason) {
     case "unsaved":
-      return refused("login-required", `監督プロセス用のアクセストークンがありません。${save}`);
+      return refused("login-required", `監督プロセス用のアクセストークンがありません。${read}。${save}`);
     case "unreadable":
-      return refused("token-unreadable", `監督プロセス用のアクセストークンを読み取れません。${detail}。保存し直す場合は、${save}`);
+      return refused(
+        "token-unreadable",
+        `監督プロセス用のアクセストークンを読み取れません。${read}。${detail}。保存し直す場合は、${save}`,
+      );
     case "rejected":
       return refused("token-rejected", `監督プロセス用のアクセストークンが無効か期限切れか失効しています。${save}`);
     case "person":
@@ -66,31 +74,50 @@ function guidance(found: Unusable, origin: Origin, project: ProjectId, detail: s
   }
 }
 
-async function examine(bearer: Bearer | undefined, api: SessionApi): Promise<Result<Evidence, Failure>> {
-  const asked = api(bearer);
-  if (bearer === undefined) {
-    const demand = await asked.demand();
-    if (demand.ok) return Result.ok(Evidence.absent(demand.value));
-    if (demand.error.category === "login-required") return Result.ok(Evidence.absent(Demand.required()));
-    return postponed(demand.error);
-  }
-  const holder = await asked.session();
+export async function demandOf(api: Pick<Api, "demand">): Promise<Result<Demand, Failure>> {
+  const demand = await api.demand();
+  if (demand.ok || demand.error.category !== "login-required") return demand;
+  return Result.ok(Demand.required());
+}
+
+async function examine(
+  held: Result<Bearer | undefined, Failure>,
+  api: SessionApi,
+): Promise<Result<Evidence, Failure>> {
+  const demand = await demandOf(api(undefined));
+  if (!demand.ok) return postponed(demand.error);
+  if (demand.value === "open") return Result.ok(Evidence.open());
+  if (!held.ok) return Result.ok(Evidence.unreadable());
+  if (held.value === undefined) return Result.ok(Evidence.absent());
+  const holder = await api(held.value).session();
   if (holder.ok) return Result.ok(Evidence.accepted(holder.value));
   if (holder.error.category === "token-rejected") return Result.ok(Evidence.rejected());
   return Failure.needsLogin(holder.error) ? holder : postponed(holder.error);
 }
 
-export function supervisorBearer(saved: BearerSource, api: SessionApi, project: ProjectId): BearerSource {
+export function supervisorGate(store: SavedStore, api: SessionApi, project: ProjectId): Gate {
   let trust = Trust.none();
-  return async (origin) => {
-    const held = await saved(origin);
-    if (held.ok && Trust.covers(trust, held.value?.token)) return held;
-    trust = Trust.none();
-    const examined = held.ok ? await examine(held.value, api) : Result.ok(Evidence.unreadable());
-    if (!examined.ok) return examined;
-    const usability = Usability.judge(examined.value, project);
-    if (usability.kind === "unusable") return guidance(usability, origin, project, held.ok ? "" : held.error.message);
-    if (held.ok) trust = Trust.judged(held.value?.token);
-    return held;
+  const sent = (sends: Sending, held: Result<Bearer | undefined, Failure>) =>
+    sends === "saved" ? held : Result.ok(undefined);
+
+  return {
+    distrust() {
+      trust = Trust.none();
+    },
+    async bearer(origin) {
+      const held = await store.read(origin);
+      const stored = held.ok ? Stored.of(held.value?.token) : Stored.unreadable();
+      const recalled = Trust.recall(trust, stored);
+      if (recalled !== undefined) return sent(recalled, held);
+      trust = Trust.none();
+      const examined = await examine(held, api);
+      if (!examined.ok) return examined;
+      const usability = Usability.judge(examined.value, project);
+      if (usability.kind === "unusable") {
+        return guidance(usability, origin, project, store.path, held.ok ? "" : held.error.message);
+      }
+      trust = Trust.judged(stored, usability.sends);
+      return sent(usability.sends, held);
+    },
   };
 }

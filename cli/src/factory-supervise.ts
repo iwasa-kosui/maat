@@ -7,6 +7,7 @@ import { preventSleep } from "./adapter/caffeinate.ts";
 import { TOKEN_VARIABLE } from "./adapter/child.ts";
 import { createClaude } from "./adapter/claude.ts";
 import { accessToken } from "./adapter/cloudflared.ts";
+import { credentialsPath } from "./adapter/credentials.ts";
 import { createGit } from "./adapter/git.ts";
 import { createGitHub } from "./adapter/github.ts";
 import { createApi } from "./adapter/http.ts";
@@ -21,7 +22,7 @@ import { Failure, Message } from "./domain/failure.ts";
 import { Instant } from "./domain/instant.ts";
 import type { ProjectId } from "./domain/project-id.ts";
 import { Result } from "./domain/result.ts";
-import { savedBearer, supervisorBearer, type BearerSource } from "./usecase/bearer.ts";
+import { savedBearer, supervisorGate, type BearerSource } from "./usecase/bearer.ts";
 import { supervise } from "./usecase/supervise.ts";
 
 const CYCLE_MS = 5_000;
@@ -70,9 +71,10 @@ export async function superviseFactory(project: ProjectId, path: string): Promis
   }
   const env = process.env;
   const { target } = config;
-  const apiWith = (bearer: BearerSource) => createApi({ target, fetch, token: accessToken, bearer, timeoutMs: TIMEOUT_MS });
-  const bearer = supervisorBearer(
-    savedBearer(env, "supervisor"),
+  const apiWith = (bearer: BearerSource, unauthorized?: () => void) =>
+    createApi({ target, fetch, token: accessToken, bearer, unauthorized, timeoutMs: TIMEOUT_MS });
+  const gate = supervisorGate(
+    { read: savedBearer(env, "supervisor"), path: credentialsPath(env) },
     (candidate) => apiWith(async () => Result.ok(candidate)),
     project,
   );
@@ -97,7 +99,7 @@ export async function superviseFactory(project: ProjectId, path: string): Promis
     await supervise(
       config,
       {
-        maat: createMaat(apiWith(bearer), project),
+        maat: createMaat(apiWith(gate.bearer, gate.distrust), project),
         git: createGit({ layout, env, signal }),
         github: createGitHub({ cwd: base, env, signal }),
         claude: createClaude({ layout, command: config.claude, env, signal }),

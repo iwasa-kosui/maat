@@ -21,6 +21,8 @@ import {
   Evidence,
   Holder,
   MaatToken,
+  Stored,
+  Trust,
   Usability,
   type Purpose,
 } from "../src/domain/credentials.ts";
@@ -30,7 +32,7 @@ import { ProjectId } from "../src/domain/project-id.ts";
 import { Result } from "../src/domain/result.ts";
 import { Target } from "../src/domain/target.ts";
 import { DisplayText } from "../src/domain/text.ts";
-import { supervisorBearer, type BearerSource, type SessionApi } from "../src/usecase/bearer.ts";
+import { supervisorGate, type BearerSource, type SessionApi } from "../src/usecase/bearer.ts";
 import { entryFrom } from "../src/usecase/enter.ts";
 import { login, type LoginPorts } from "../src/usecase/login.ts";
 import { FakeMaat, sandbox, TOKEN, type Sandbox } from "./support.ts";
@@ -403,8 +405,8 @@ describe("監督プロセス", () => {
     server.requests.length = 0;
     const { output } = await supervised({ MAAT_TOKEN: PERSON });
     assert.ok(factoryRequests().length > 0, output);
-    const judged = server.requests.filter((seen) => seen.path !== "/api/projects");
-    assert.deepEqual([...new Set(judged.map((seen) => seen.headers.authorization))], [`Bearer ${AGENT}`], output);
+    assert.deepEqual([...new Set(factoryRequests().map((seen) => seen.headers.authorization))], [`Bearer ${AGENT}`], output);
+    assert.ok(server.requests.every((seen) => [undefined, `Bearer ${AGENT}`].includes(seen.headers.authorization)), output);
     assert.equal(ignored(output), 1, output);
     assert.ok(!output.includes(AGENT) && !output.includes(PERSON));
   });
@@ -541,11 +543,34 @@ describe("利用者用と監督プロセス用の保存", () => {
     assert.doesNotMatch(stored.stderr, /保存したトークンより優先します/);
   });
 
-  it("監督プロセス用の接続の確認は MAAT_TOKEN を使わない", async () => {
+  it("監督プロセス用の値がなく接続先がトークンを要求する場合は、login-required で失敗して発行を案内する", async () => {
     accepting(server, agent);
+    const empty = await box.run(["login", "--url", server.url, "--supervisor"], { MAAT_TOKEN: AGENT });
+    assert.equal(empty.code, 3, empty.stderr);
+    assert.equal(empty.stdout, "");
+    assert.match(empty.stderr, new RegExp(`${server.url}/tokens でエージェント用のトークンを発行し`));
+    assert.deepEqual(server.requests.map((seen) => [seen.path, seen.headers.authorization]), [["/api/session", undefined]]);
+    await assert.rejects(stat(credentials()));
+  });
+
+  it("監督プロセス用の値がなく接続先がトークンを要求しない場合は、トークンなしで動作することを示す", async () => {
+    accepting(server, agent, false);
     const empty = await box.run(["login", "--url", server.url, "--supervisor"], { MAAT_TOKEN: "secret-value" });
     assert.equal(empty.code, 0, empty.stderr);
-    assert.deepEqual([...new Set(authorizations(server))], [undefined]);
+    assert.match(empty.stdout, /この接続先では、監督プロセスはトークンなしで動作します/);
+    assert.deepEqual(authorizations(server), [undefined]);
+  });
+
+  it("監督プロセス用の保存の成功は、保存先のパスを表示する", async () => {
+    accepting(server, agent);
+    const config = join(dirname(box.root), "xdg");
+    const stored = await box.run(["login", "--url", server.url, "--supervisor", "--token-stdin"], { XDG_CONFIG_HOME: config }, AGENT);
+    assert.equal(stored.code, 0, stored.stderr);
+    assert.ok(stored.stdout.includes(`保存先: ${join(config, "maatctl", "credentials.json")}\n`), stored.stdout);
+  });
+
+  it("監督プロセス用の接続の確認は MAAT_TOKEN を使わない", async () => {
+    accepting(server, agent);
 
     assert.equal((await box.run(["login", "--url", server.url, "--supervisor", "--token-stdin"], {}, AGENT)).code, 0);
     server.requests.length = 0;
@@ -716,18 +741,27 @@ describe("監督プロセスの認証の状態", () => {
   const project = must(ProjectId.parse("library"));
   const person = () => must(Holder.confirmed(JSON.stringify({ status: "signed_in", credential: { kind: "person" } })));
 
-  it("使えるかの判定は、保存の有無と接続先の応答と設定の project で決まる", () => {
+  it("使えるかの判定は、接続先の要求と保存の有無と接続先の応答と設定の project で決まる", () => {
     const judged = (evidence: Evidence) => Usability.judge(evidence, project);
     const other = must(ProjectId.parse("harbor"));
     const scoped = must(Holder.confirmed(JSON.stringify({ status: "signed_in", credential: { kind: "agent", project: other } })));
+    assert.deepEqual(judged(Evidence.open()), { kind: "usable", sends: "nothing" });
     assert.deepEqual(judged(Evidence.unreadable()), { kind: "unusable", reason: "unreadable" });
-    assert.deepEqual(judged(Evidence.absent(Demand.required())), { kind: "unusable", reason: "unsaved" });
-    const open = must(Demand.announced(JSON.stringify({ configured: false, status: "signed_out" })));
-    assert.deepEqual(judged(Evidence.absent(open)), { kind: "usable" });
+    assert.deepEqual(judged(Evidence.absent()), { kind: "unusable", reason: "unsaved" });
     assert.deepEqual(judged(Evidence.rejected()), { kind: "unusable", reason: "rejected" });
     assert.deepEqual(judged(Evidence.accepted(person())), { kind: "unusable", reason: "person" });
-    assert.deepEqual(judged(Evidence.accepted(holder("agent"))), { kind: "usable" });
+    assert.deepEqual(judged(Evidence.accepted(holder("agent"))), { kind: "usable", sends: "saved" });
     assert.deepEqual(judged(Evidence.accepted(scoped)), { kind: "unusable", reason: "other-project", project: other });
+  });
+
+  it("確認の結果は、保存の状態が同じ間だけ使う", () => {
+    const token = must(MaatToken.parse(AGENT));
+    const states = [Stored.of(token), Stored.of(must(MaatToken.parse(PERSON))), Stored.of(undefined), Stored.unreadable()];
+    for (const [at, judged] of states.entries()) {
+      const trust = Trust.judged(judged, "nothing");
+      assert.deepEqual(states.map((stored) => Trust.recall(trust, stored)), states.map((_, index) => (index === at ? "nothing" : undefined)));
+    }
+    assert.equal(Trust.recall(Trust.none(), Stored.of(token)), undefined);
   });
 
   it("接続先がトークンを要求するかは、ログインの設定の有無で読み取る", () => {
@@ -739,52 +773,92 @@ describe("監督プロセスの認証の状態", () => {
     }
   });
 
-  it("要求のたびに保存を読み、値が変わったら接続先に確認し直す", async () => {
-    let current: Result<Bearer | undefined, Failure> = Result.ok(bearer(AGENT));
-    let outage = false;
-    const asked: (Bearer | undefined)[] = [];
-    const api: SessionApi = (candidate) => {
-      asked.push(candidate);
-      return {
-        session: async () => {
-          if (outage) return Result.err(Failure.of("failed", Message.of("通信に失敗しました"), "temporary"));
-          return Result.ok(candidate?.token === must(MaatToken.parse(PERSON)) ? person() : holder("agent"));
-        },
-        demand: async () => Result.ok(Demand.required()),
-      };
+  function gated() {
+    const path = "/config/maatctl/credentials.json";
+    const state: {
+      current: Result<Bearer | undefined, Failure>;
+      demand: Result<Demand, Failure>;
+      session: Failure | undefined;
+      asked: string[];
+    } = { current: Result.ok(bearer(AGENT)), demand: Result.ok(Demand.required()), session: undefined, asked: [] };
+    const api: SessionApi = (candidate) => ({
+      session: async () => {
+        state.asked.push("session");
+        if (state.session) return Result.err(state.session);
+        return Result.ok(candidate?.token === must(MaatToken.parse(PERSON)) ? person() : holder("agent"));
+      },
+      demand: async () => {
+        state.asked.push("demand");
+        return state.demand;
+      },
+    });
+    const gate = supervisorGate({ read: async () => state.current, path }, api, project);
+    const answered = async () => {
+      const result = await gate.bearer(origin);
+      return result.ok ? result.value?.token : result.error.category;
     };
-    const gate = supervisorBearer(async () => current, api, project);
-    await gate(origin);
-    await gate(origin);
-    assert.equal(asked.length, 1);
+    return { state, gate, answered, path };
+  }
 
-    const renewed = bearer(`maat_pat_${"b".repeat(43)}`);
-    current = Result.ok(renewed);
-    assert.deepEqual(await gate(origin), Result.ok(renewed));
-    assert.equal(asked.length, 2);
+  const outage = Failure.of("failed", Message.of("通信に失敗しました"), "temporary");
+  const broken = Failure.of("token-unreadable", Message.of("読み取れません"));
+  const open = must(Demand.announced(JSON.stringify({ configured: false, status: "signed_out" })));
 
-    const category = async () => {
-      const answered = await gate(origin);
-      return answered.ok ? "ok" : answered.error.category;
-    };
-    current = Result.ok(bearer(PERSON));
-    assert.equal(await category(), "token-unsuitable");
-    assert.equal(await category(), "token-unsuitable");
-    current = Result.ok(renewed);
-    assert.equal(await category(), "ok");
-    assert.equal(asked.length, 5);
+  it("値が変わった場合と 401 の後だけ、接続先の要求と資格情報を確認し直す", async () => {
+    const { state, gate, answered } = gated();
+    assert.equal(await answered(), AGENT);
+    assert.equal(await answered(), AGENT);
+    assert.deepEqual(state.asked, ["demand", "session"]);
 
-    current = Result.ok(undefined);
-    assert.equal(await category(), "login-required");
-    current = Result.err(Failure.of("token-unreadable", Message.of("読み取れません")));
-    assert.equal(await category(), "token-unreadable");
-    assert.equal(asked.length, 6);
+    gate.distrust();
+    assert.equal(await answered(), AGENT);
+    assert.equal(state.asked.length, 4);
 
-    outage = true;
-    current = Result.ok(bearer(AGENT));
-    assert.equal(await category(), "failed");
-    outage = false;
-    assert.equal(await category(), "ok");
+    state.current = Result.ok(bearer(PERSON));
+    assert.equal(await answered(), "token-unsuitable");
+    assert.equal(await answered(), "token-unsuitable");
+    assert.equal(state.asked.length, 8);
+  });
+
+  it("接続先がトークンを要求しなければ、保存の状態にかかわらずトークンを送らない", async () => {
+    const { state, answered } = gated();
+    state.demand = Result.ok(open);
+    for (const current of [Result.ok(bearer(AGENT)), Result.ok(bearer(PERSON)), Result.ok(undefined), Result.err(broken)]) {
+      state.current = current;
+      assert.equal(await answered(), undefined);
+      assert.equal(await answered(), undefined);
+    }
+    assert.deepEqual(state.asked, ["demand", "demand", "demand", "demand"]);
+  });
+
+  it("接続先の要求を確認できなければ、要求しないとみなさずに通信の失敗にする", async () => {
+    const { state, answered } = gated();
+    state.demand = Result.err(outage);
+    for (const current of [Result.ok(bearer(AGENT)), Result.ok(undefined), Result.err(broken)]) {
+      state.current = current;
+      assert.equal(await answered(), "failed");
+    }
+    state.demand = Result.err(Failure.of("login-required", Message.of("ログインが必要です")));
+    state.current = Result.ok(undefined);
+    assert.equal(await answered(), "login-required");
+    state.demand = Result.ok(Demand.required());
+    state.current = Result.ok(bearer(AGENT));
+    state.session = outage;
+    assert.equal(await answered(), "failed");
+    state.session = Failure.of("token-rejected", Message.of("無効です"));
+    assert.equal(await answered(), "token-rejected");
+    state.session = undefined;
+    assert.equal(await answered(), AGENT);
+  });
+
+  it("未保存と読み取りの失敗の案内は、監督プロセスが読む保存ファイルのパスを含む", async () => {
+    const { state, gate, path } = gated();
+    for (const current of [Result.ok(undefined), Result.err(broken)]) {
+      state.current = current;
+      const result = await gate.bearer(origin);
+      assert.ok(!result.ok);
+      assert.ok(result.error.message.includes(`監督プロセスが読む保存ファイルは ${path} です`), result.error.message);
+    }
   });
 
   it("401 と読み取りの失敗を、占有の拒否と通信の失敗から区別する", async () => {

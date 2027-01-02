@@ -439,6 +439,7 @@ export const AgentProcess = {
 
 export const Slot = {
   id: slotIdOf,
+  unverified,
 
   expectsAgent(current: Slot) {
     return current.kind === "starting" || current.kind === "working";

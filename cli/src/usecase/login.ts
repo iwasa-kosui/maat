@@ -4,7 +4,7 @@ import { Bearer, Credentials, Holder, MaatToken, type Purpose } from "../domain/
 import { Failure, Message } from "../domain/failure.ts";
 import { Result } from "../domain/result.ts";
 import type { Origin, Target } from "../domain/target.ts";
-import { NOT_FOR_SUPERVISOR, type BearerSource } from "./bearer.ts";
+import { demandOf, NOT_FOR_SUPERVISOR, type BearerSource } from "./bearer.ts";
 import type { Enter } from "./enter.ts";
 
 export type LoginPorts = Readonly<{
@@ -18,9 +18,11 @@ export type LoginPorts = Readonly<{
 
 export type LoggedIn =
   | Readonly<{ kind: "unchanged" }>
+  | Readonly<{ kind: "tokenless" }>
   | Readonly<{ kind: "saved"; holder: Holder; limited: boolean }>;
 
 const UNCHANGED = { kind: "unchanged" } as const;
+const TOKENLESS = { kind: "tokenless" } as const;
 
 const unsaved = (cause: Failure) => {
   const reason = cause.category === "token-rejected" ? "トークンが無効か期限切れか失効しています" : cause.message;
@@ -29,11 +31,20 @@ const unsaved = (cause: Failure) => {
 
 const unsuitable = (text: string) => Result.err(Failure.of("token-unsuitable", Message.of(text)));
 
+async function withoutSaved(origin: Origin, api: Api): Promise<Result<LoggedIn, Failure>> {
+  const demand = await demandOf(api);
+  if (!demand.ok) return demand;
+  if (demand.value === "open") return Result.ok(TOKENLESS);
+  const text = `監督プロセス用のアクセストークンを保存していません。この接続先は監督プロセスにトークンを要求します。${origin}/tokens でエージェント用のトークンを発行し、maatctl login --supervisor --url ${origin} で保存してください`;
+  return Result.err(Failure.of("login-required", Message.of(text)));
+}
+
 async function verified(target: Target, purpose: Purpose, ports: LoginPorts): Promise<Result<LoggedIn, Failure>> {
   const held = await ports.current(target.origin);
   if (!held.ok) return held;
   const api = ports.api(held.value);
   if (held.value === undefined) {
+    if (purpose === "supervisor") return withoutSaved(target.origin, api);
     const readable = await api.projects();
     return readable.ok ? Result.ok(UNCHANGED) : readable;
   }
