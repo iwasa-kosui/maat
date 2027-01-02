@@ -1,7 +1,7 @@
 namespace maat.web
 
 priv const MAIN_JS: str = r##"import { BASE, getAgent, getChats, getDecisionList, getInfoList, getInfoOutline, getInfoRequirements, getPlan, getProjects, getRequirementFigure, getState, getView, post } from "./api.js";
-import { icon, render } from "./dom.js";
+import { icon, OUTDATED, render } from "./dom.js";
 import { fit, highlight, renderHead, renderReview, renderStage } from "./center.js";
 import { renderCard, renderHistory, renderRecords } from "./chat.js";
 import { renderUnsent } from "./unsent.js";
@@ -28,7 +28,9 @@ import { createInfoDetail, detailBody, read as readDetail } from "./info-detail.
 import { createQuestionDetail, createQuestionEditor, questionView, read as readQuestion } from "./question-detail.js";
 import { requirementViews } from "./info-list.js";
 import { createRouter, Route } from "./route.js";
+import { figureKey } from "./tabs.js";
 import { Journey, Screen } from "./journey.js";
+import { Content, createReader, createRetries, Display, Latest, Reading, Retry } from "./reading.js";
 import { renderProblems } from "./info-problems.js";
 
 const $ = (id) => document.getElementById(id);
@@ -42,7 +44,7 @@ const LIST_DELAY = 100;
 const NARROW = window.matchMedia("(max-width: 760px)");
 const PANED = ["roadmap", "backlog", "tasks"];
 const INFORMING = ["info-list", "constraints", "records"];
-const LOADED_LATE = ["info-list", "questions", "question", "custom"];
+const WAITING = Object.freeze({ kind: "empty", message: "読み込み中です" });
 const NO_PANEL = Object.freeze({ detail: null, opener: "", trail: Object.freeze([]) });
 const CLOSED_LIMIT = 50;
 let state = null;
@@ -51,14 +53,15 @@ let project = "";
 let plan = null;
 let outline = null;
 let decisionPhases = [];
-let content = { kind: "loading" };
-let contentVersion = -1;
-let loads = 0;
+let display = Display.initial;
+let stateRead = Latest.initial;
+let owed = false;
+let outlineFault = "";
 let memory = Object.freeze({});
 let listings = 0;
 let listTimer = 0;
-let views = 0;
-let figures = 0;
+let figureReading = Reading.initial;
+let figureRead = null;
 let poll = 0;
 let tick = 0;
 let told = "";
@@ -282,6 +285,15 @@ const marks = () => Object.fromEntries(
   [...Object.entries(book).map(([id, chat]) => [id, chat.delivery]), [ui.conversation, ui.delivery]].map(([id, delivery]) => [id, markOf(delivery)]),
 );
 
+const outlineReader = createReader(getInfoOutline, ({ found, error }) => {
+  outline = found ?? outline;
+  outlineFault = error ? OUTDATED + error.message : "";
+});
+
+const projectReader = createReader(getProjects, ({ found, error }) => {
+  ui.projects = error ? { items: ui.projects.items, fault: error.message } : { items: found.projects, fault: "" };
+});
+
 const drawerHolder = () => (ui.sidebar && NARROW.matches ? $("chats") : null);
 
 function paintNarrow() {
@@ -301,8 +313,8 @@ function paintList() {
   $("toggle").setAttribute("aria-expanded", String(ui.sidebar));
   paintNarrow();
   const section = Side.sectionOf(ui.view);
-  const fault = ui.createFault || ui.chats.fault;
-  $("chats-fault").hidden = !fault || section !== "talk";
+  const fault = section === "talk" ? ui.createFault || ui.chats.fault : section === "info" ? outlineFault : "";
+  $("chats-fault").hidden = !fault;
   $("chats-fault").textContent = fault;
   if (ui.composing) return;
   const scrolled = $("side-scroll").scrollTop;
@@ -349,6 +361,9 @@ function showSidebar(open) {
 const keyed = (key) => document.querySelector(`[data-key="${CSS.escape(key)}"]`);
 
 const ready = () => loaded === ui.conversation;
+
+const awaitsQuestion = () => ui.view.kind === "question" && (state?.question?.id || "") !== ui.questionId;
+const lacking = () => awaitsQuestion() || (currentContent().kind === "loading" && Boolean(contentSource()));
 
 const facts = () => factsOf(state.agent, ui.working);
 
@@ -431,6 +446,11 @@ function focused() {
 }
 
 function paint() {
+  draw();
+  arrange();
+}
+
+function draw() {
   if (!ready()) return;
   infoDetail.follow(ui.view);
   questionDetail.follow(ui.view);
@@ -532,18 +552,21 @@ function paintScreen() {
     else if (kind === "records") infoDetail.host($("stage"), (area) => renderRecords(area, state, ui, actions));
     else if (kind === "constraints") infoDetail.host($("stage"), (area) => renderConstraints(area, state, ui, actions));
     else if (kind === "charter") renderCharter($("stage"), state.version, ui.view.field);
-    else if (kind === "info-list") infoDetail.render($("stage"), content);
-    else if (kind === "questions") questionDetail.host($("stage"), (area, open, opened) => renderDecisionList(area, content, plan, open, opened));
+    else if (kind === "info-list") infoDetail.render($("stage"), currentContent());
+    else if (kind === "questions") questionDetail.host($("stage"), (area, open, opened) => renderDecisionList(area, currentContent(), plan, open, opened));
     else renderList($("stage"), state, ui.view, actions);
   } else {
-    renderHead($("title"), $("tabs"), state, ui, actions);
+    const awaited = awaitsQuestion();
+    const shown = awaited ? { ...state, question: null, awaiting: true } : state;
+    const drawing = awaited ? WAITING : currentContent();
+    renderHead($("title"), $("tabs"), shown, ui, actions);
     render($("attention"), "none", () => []);
-    renderReview($("review"), state, plan, ui, actions);
-    if (ui.view.query === "view=inconsistencies") renderProblems($("stage"), content, state, actions);
-    else if (Side.sectionOf(ui.view) === "info") infoDetail.host($("stage"), (area, press) => renderStage(area, content, state, actions, ui.view.query, press));
-    else renderStage($("stage"), content, state, actions, ui.view.query);
+    renderReview($("review"), shown, plan, ui, actions);
+    if (ui.view.query === "view=inconsistencies") renderProblems($("stage"), drawing, state, actions);
+    else if (Side.sectionOf(ui.view) === "info") infoDetail.host($("stage"), (area, press) => renderStage(area, drawing, state, actions, ui.view.query, press));
+    else renderStage($("stage"), drawing, state, actions, ui.view.query);
     highlight($("stage"), ui.pick);
-    renderCard($("card"), state, plan, ui, actions);
+    renderCard($("card"), shown, plan, ui, actions);
   }
 }
 
@@ -622,34 +645,40 @@ function settle(shown, answer, chosen, outdated) {
     if (answer.view.kind !== "empty") return { status: "fetched", content: answer.view };
     return { status: "unavailable", content: { ...answer.view, ...tabs } };
   }
+  if (!Content.filled(shown)) return { status: "unavailable", content: Content.lost({ kind: "empty", message: answer.error.message, ...tabs }) };
   if (plans) {
     const note = outdated ? "表示中の図は更新前の内容です。" : "";
     return { status: "refresh-failed", content: { ...shown, stale: outdated, failure: `図を取得できませんでした。${note}` } };
   }
-  if (shown?.kind !== "drawing" || !shown.options?.length) return { status: "unavailable", content: { kind: "empty", message: answer.error.message, ...tabs } };
-  const status = outdated || !switching ? "refresh-failed" : "switch-failed";
-  const label = shown.options.find((found) => found.id === (chosen || shown.option))?.label;
+  const status = shown.options?.length && switching && !outdated ? "switch-failed" : "refresh-failed";
   const stale = status === "refresh-failed";
-  const note = stale ? "表示中の図は更新前の内容です。" : "";
-  return { status, content: { ...shown, stale, failure: `「${label}」の図を取得できませんでした。${note}再度選択してください。` } };
+  if (shown.kind !== "drawing" && !shown.options?.length) return { status, content: { ...shown, stale, failure: OUTDATED + answer.error.message } };
+  const label = shown.options?.find((found) => found.id === (chosen || shown.option))?.label;
+  const subject = label ? `「${label}」の図` : "図";
+  const note = stale ? "表示中の図は更新前の内容です。" : "再度選択してください。";
+  return { status, content: { ...shown, stale, failure: `${subject}を取得できませんでした。${note}` } };
 }
 
 const retained = (settled) => settled.status === "switch-failed" || settled.status === "refresh-failed";
 
 // 論点と図を同時に置き換えるため、図は描画の前に読み込む
-async function prepare() {
+async function prepare(hurried) {
   if (!ready() || ui.view.kind !== "focus") return;
   const figure = figurePanel.target(focused());
   const room = figureRoom();
-  const { version } = state;
-  const key = figure ? `${figure.query}|${room}|${version}` : "";
   const option = figure && ui.compare.query === figure.query ? ui.compare.option : "";
-  if (key === ui.figure.key && (option === ui.figure.option || ui.figure.content?.kind === "scenario")) {
-    figures++;
-    if (ui.figure.content?.stale) ui.figure = { ...ui.figure, content: { ...ui.figure.content, stale: false, failure: undefined } };
-    return;
-  }
-  const ticket = ++figures;
+  const plans = figure && ui.figure.query === figure.query && ui.figure.content?.kind === "scenario";
+  const base = figure ? `${figure.query}|${room}|` : "";
+  const next = Reading.requested(figureReading, figure && !plans ? base + option : base, state.version);
+  const begins = Reading.begins(figureReading, next);
+  figureReading = next;
+  if (begins) figureRead = readFigure(figure, room, option, next);
+  else if (next.kind === "shown" && ui.figure.content?.stale) ui.figure = { ...ui.figure, content: { ...ui.figure.content, stale: false, failure: undefined } };
+  if (Reading.pending(next) && (begins || !hurried)) await figureRead;
+}
+
+async function readFigure(figure, room, option, { serial, target, version }) {
+  const key = figure ? `${figure.query}|${room}|${version}` : "";
   let answer = null;
   if (figure && !figure.query.startsWith("view=task-list")) {
     try {
@@ -658,25 +687,36 @@ async function prepare() {
       answer = { error };
     }
   }
-  if (ticket !== figures) return;
-  if (answer?.error) figurePanel.dropped();
-  const shown = figure && ui.figure.query === figure.query ? ui.figure.content : null;
+  if (!Reading.awaits(figureReading, serial)) return;
+  const subject = figure ? figureKey(figure.query) : "";
+  const shown = figure ? Content.of(ui.figure, subject) : null;
   const settled = answer ? settle(shown, answer, option, key !== ui.figure.key) : { status: "fetched", content: null };
+  const declined = settled.status === "switch-failed";
+  const drawn = settled.content;
+  if (declined) figureReading = Reading.declined(figureReading, serial);
+  else if (answer?.error) figureReading = Reading.failed(figureReading, serial, retained(settled), answer.error);
+  else figureReading = Reading.shown(figureReading, serial, drawn?.kind === "scenario" ? `${figure.query}|${room}|` : target);
   if (retained(settled)) {
-    if (settled.content.kind !== "scenario") ui.compare = { query: figure.query, option: ui.figure.option };
-    ui.figure = { ...ui.figure, content: settled.content };
-    return;
+    if (declined) {
+      figurePanel.dropped();
+      ui.compare = { query: figure.query, option: ui.figure.option };
+    }
+    ui.figure = { ...ui.figure, query: figure.query, content: drawn };
+  } else {
+    ui.figure = { key, option, query: figure?.query || "", subject, content: drawn, version };
+    if (settled.status === "fetched" && drawn?.kind !== "scenario") {
+      for (const found of (drawn?.options || []).slice(0, 4)) {
+        if (found.id !== drawn.option) getFigure(figure.query, room, found.id).catch(() => {});
+      }
+    }
   }
-  const next = settled.content;
-  ui.figure = { key, option, query: figure?.query || "", content: next, version };
-  if (settled.status !== "fetched" || next?.kind === "scenario") return;
-  for (const found of (next?.options || []).slice(0, 4)) {
-    if (found.id !== next.option) getFigure(figure.query, room, found.id).catch(() => {});
-  }
+  if (!Reading.superseded(figureReading, state.version)) return;
+  paint();
+  await prepare();
 }
 
-async function refresh() {
-  await prepare();
+async function refresh(hurried) {
+  await prepare(hurried);
   paint();
 }
 
@@ -700,96 +740,165 @@ async function readRequirementViews() {
   return { ...table, figure };
 }
 
-async function loadInfoList() {
-  const ticket = ++views;
-  let found;
-  try {
-    found = await (ui.view.list === "requirements" ? readRequirementViews() : getInfoList(ui.view.list));
-  } catch (error) {
-    found = { failure: error.message };
-  }
-  if (ticket !== views) return;
-  content = found;
-  paint();
-  infoDetail.reload();
+function listed(answer, subject) {
+  if (answer.view) return { content: answer.view };
+  const held = Content.of(display, subject);
+  if (!Content.filled(held)) return { content: Content.lost({ failure: answer.error.message }) };
+  return { content: Content.stale(held, OUTDATED + answer.error.message), retained: true };
 }
 
-async function loadDecisionList() {
-  const ticket = ++views;
-  const view = ui.view;
-  let found;
-  try {
-    found = await getDecisionList(view.list || "questions", ui.decisionPhase);
-  } catch (error) {
-    found = { failure: error.message };
+function currentContent() {
+  const source = contentSource();
+  return source ? Content.of(display, source.subject) : display.content;
+}
+
+function contentSource() {
+  if (!ready() || awaitsQuestion()) return null;
+  const { kind, list } = ui.view;
+  if (kind === "info-list") {
+    const target = `${kind}:${list}`;
+    return {
+      target,
+      subject: target,
+      read: () => (list === "requirements" ? readRequirementViews() : getInfoList(list)),
+      put: (answer) => listed(answer, target),
+    };
   }
-  if (ticket !== views || view !== ui.view) return;
-  content = found;
-  decisionPhases = found.phases || decisionPhases;
-  paint();
-  questionDetail.reload();
+  if (kind === "questions") {
+    const phase = ui.decisionPhase;
+    const target = `${kind}:${list || "questions"}:${phase}`;
+    return {
+      target,
+      subject: target,
+      read: () => getDecisionList(list || "questions", phase),
+      put(answer) {
+        decisionPhases = answer.view?.phases || decisionPhases;
+        return listed(answer, target);
+      },
+    };
+  }
+  if (kind !== "custom" && kind !== "question") return null;
+  const query = currentQuery();
+  const chosen = kind === "custom" ? ui.view.option || "" : "";
+  const url = query ? query + (chosen ? "&option=" + chosen : "") : "";
+  const { version } = state;
+  const subject = kind === "custom" ? `${kind}:${figureKey(query)}` : `${kind}:${state.question?.id}:${ui.view.tab}`;
+  return {
+    target: `${kind}:${url}`,
+    subject,
+    read: url ? () => getView(url) : null,
+    local: url ? null : { kind: "empty", message: state.question ? "影響を受ける要素が選択肢に登録されていません。" : "論点はありません" },
+    put(answer) {
+      if (ui.view.kind === "custom" && ui.view.query === query && answer.view?.title) ui.view.title = answer.view.title;
+      const held = Content.of(display, subject);
+      const drawnOption = ui.view.kind === "custom" ? held.option : undefined;
+      const settled = settle(ui.view.kind === "custom" || answer.error ? held : null, answer, chosen, display.version !== version);
+      if (drawnOption && settled.content.option !== drawnOption) infoDetail.compared();
+      const declined = settled.status === "switch-failed";
+      if (declined) ui.view = { ...ui.view, option: settled.content.option };
+      return { content: settled.content, retained: retained(settled), declined };
+    },
+  };
+}
+
+const reloadDetail = () => (ui.view.kind === "questions" ? questionDetail : infoDetail).reload();
+
+function clearContent() {
+  display = Display.erased(display);
 }
 
 async function loadView() {
-  if (!ready()) return;
-  if (ui.view.kind === "info-list") return loadInfoList();
-  if (ui.view.kind === "questions") return loadDecisionList();
+  if (!ready() || awaitsQuestion()) return;
   if (ui.view.kind === "constraints" || ui.view.kind === "records") return infoDetail.reload();
-  if (ui.view.kind === "focus" || PAGES.includes(ui.view.kind)) return;
-  const ticket = ++views;
-  const query = currentQuery();
-  const chosen = ui.view.kind === "custom" ? ui.view.option || "" : "";
-  const version = state.version;
-  let answer;
   if (ui.view.kind === "plan") {
-    answer = { view: { kind: "plan" } };
-  } else if (!query) {
-    answer = { view: { kind: "empty", message: state.question ? "影響を受ける要素が選択肢に登録されていません。" : "論点はありません" } };
-  } else {
-    const option = chosen ? "&option=" + chosen : "";
+    display = Display.erased(display, { kind: "plan" });
+    paint();
+    infoDetail.reload();
+    return;
+  }
+  const source = contentSource();
+  if (!source) return;
+  const next = Display.requested(display, source.target, state.version);
+  const begins = Reading.begins(display.reading, next.reading);
+  const turned = next !== display;
+  display = next;
+  if (!begins) {
+    if (turned) paint();
+    reloadDetail();
+    return;
+  }
+  const { serial: ticket, version } = next.reading;
+  let answer = { view: source.local };
+  if (source.read) {
     try {
-      answer = { view: await getView(query + option) };
-      if (ui.view.kind === "custom" && ui.view.query === query && answer.view.title) ui.view.title = answer.view.title;
+      answer = { view: await source.read() };
     } catch (error) {
       answer = { error };
     }
   }
-  if (ticket !== views) return;
-  const drawnOption = ui.view.kind === "custom" ? content.option : undefined;
-  const settled = settle(ui.view.kind === "custom" ? content : null, answer, chosen, contentVersion !== version);
-  content = settled.content;
-  if (drawnOption && content.option !== drawnOption) infoDetail.compared();
-  if (retained(settled)) ui.view = { ...ui.view, option: content.option };
-  else contentVersion = version;
+  if (!Reading.awaits(display.reading, ticket)) return;
+  if (contentSource()?.target !== source.target) {
+    display = Display.abandoned(display);
+    return;
+  }
+  display = Display.answered(display, ticket, { ...source.put(answer), subject: source.subject, version, error: answer.error });
   paint();
-  infoDetail.reload();
+  reloadDetail();
+  if (Reading.superseded(display.reading, state.version)) await loadView();
+}
+
+function unschedule() {
+  clearTimeout(poll);
+  poll = 0;
 }
 
 function schedule() {
-  clearTimeout(poll);
   // 完了の通知は未送信の上限を超えると失われるため、応答中は定期的にも取得する
-  if (state && (!ready() || state.agent.busy || state.agent.held || ui.chats.answering) || ui.delivery.kind === "sending") poll = setTimeout(load, 5000);
+  const waits = state?.agent.busy || state?.agent.held || ui.chats.answering || ui.delivery.kind === "sending"
+    || (ui.view.kind === "focus" && Reading.pending(figureReading));
+  if (!waits) unschedule();
+  else poll ||= setTimeout(recheck, 5000);
 }
 
-async function load() {
-  const ticket = ++loads;
+const recheck = () => load("periodic");
+
+function hurry() {
+  stateRead = Latest.hurried(stateRead);
+  outlineReader.hurry();
+  projectReader.hurry();
+  display = Display.hurried(display);
+  figureReading = Reading.hurried(figureReading);
+  infoDetail.hurry();
+  questionDetail.hurry();
+  actions.hurryRecord();
+}
+
+async function load(cause) {
+  stateRead = Latest.asked(stateRead);
+  const ticket = stateRead.issued;
+  if (cause !== "retry") unschedule();
+  if (cause === "applied") owed = true;
   const asked = ui.questionId;
   const chat = ui.conversation;
   let next;
   let planned;
-  let outlined;
   try {
-    [next, planned, outlined] = await Promise.all([getState(chat, asked), getPlan(), getInfoOutline().catch(() => null)]);
+    [next, planned] = await Promise.all([getState(chat, asked), getPlan(), outlineReader.resting() ? null : outlineReader.read()]);
   } catch (error) {
-    if (ticket !== loads) return;
+    if (!Latest.is(stateRead, ticket)) return;
     if (error.code === "question-not-found") return forget(asked, error);
     if (error.code === "conversation-not-found" && chat !== FIRST_CHAT) return abandon(chat, error);
+    stateRead = Latest.answered(stateRead, ticket, error);
     fail(error, "load");
-    schedule();
     paint();
+    schedule();
+    if (currentContent().kind === "loading") await loadView();
     return;
   }
-  if (ticket !== loads) return;
+  if (!Latest.is(stateRead, ticket)) return;
+  stateRead = Latest.answered(stateRead, ticket);
+  if (owed) display = Display.updated(display);
+  owed = false;
   if (next.project_id !== project) {
     if (project) {
       loaded = "";
@@ -806,7 +915,6 @@ async function load() {
   state = next;
   loaded = chat;
   plan = planned;
-  outline = outlined ?? outline;
   save(projectKey(OPENED_CHAT), chat);
   adopt(state.agent);
   if (!state.agent.busy) ui.announced = null;
@@ -825,10 +933,11 @@ async function load() {
   if (entering) resumeScreen(chat);
   report(state.agent);
   const reconciled = reconcile(ui.delivery, state.conversation, state.agent.busy, !state.unreadable);
-  const drawn = deliver(finish(reconciled, state.agent.busy), refresh);
+  const drawn = deliver(finish(reconciled, state.agent.busy), () => refresh(cause === "periodic" || cause === "retry"));
   schedule();
   await drawn;
   await loadView();
+  if (Latest.is(stateRead, ticket)) schedule();
 }
 
 async function forget(asked, error) {
@@ -904,13 +1013,12 @@ function enter(id) {
   take(id);
   loaded = "";
   Object.assign(ui, cleared(), recovered(recallOf(memory, id), ui.closedQuestions));
-  content = { kind: "loading" };
-  views++;
-  figures++;
+  clearContent();
+  figureReading = Reading.abandoned(figureReading);
   told = "";
   spoken = null;
   ui.createFault = "";
-  clearTimeout(poll);
+  unschedule();
   if (!ui.delivery.halted) fail(null);
   vacate();
   paintList();
@@ -942,19 +1050,20 @@ async function visit(id, view, keeps) {
   const chat = ui.conversation;
   ui.drafts.clear();
   leaveView(view);
-  const before = { view: ui.view, content };
+  const before = { view: ui.view, display };
   ui.questionId = id;
   ui.view = view;
-  content = { kind: "loading" };
+  clearContent();
   travel("move");
   if (keeps) journey = Journey.followed(journey, shownScreen(), id);
+  paint();
   const trip = journey.serial;
   const missing = (await load()) === "missing";
   if (chat !== ui.conversation || trip !== journey.serial) return false;
   if (!missing) return true;
   if (id !== state.question?.id) {
     ui.view = before.view;
-    content = before.content;
+    display = Display.restored(display, before.display);
     travel("back");
     await refresh();
     await loadView();
@@ -969,14 +1078,23 @@ function leaveView(next) {
   actions.leaveScreen(next);
 }
 
-function show(view, returning) {
-  leaveView(view);
-  ui.view = view;
+const subjectless = ({ question, ...view }) => view;
+
+function show(view, returning, keeps) {
+  const resumed = view.kind === "question" ? view.question : "";
+  const next = resumed ? subjectless(view) : view;
+  leaveView(next);
+  ui.view = next;
+  if (resumed) ui.questionId = resumed;
   ui.drafts.clear();
-  content = { kind: "loading" };
+  hurry();
+  clearContent();
   travel(returning ? "back" : "move");
+  if (!keeps) journey = Journey.restored(journey);
+  if (next.kind === "question") journey = Journey.followed(journey, shownScreen(), ui.questionId);
   paint();
-  loadView();
+  if (resumed) load();
+  else loadView();
 }
 
 function open(view) {
@@ -1121,7 +1239,7 @@ const scrolled = () => Object.freeze({
 
 function travel(how) {
   if (router.quiet()) return;
-  journey = Journey.cancelled(journey);
+  journey = Journey.cancelled(journey, shownScreen());
   router[how]();
 }
 
@@ -1132,8 +1250,7 @@ function travelWithin(how) {
   router[how]();
 }
 
-const drawn = () => ready() && (ui.view.kind !== "plan" || Boolean(plan)) && (ui.view.kind !== "charter" || !charterPending())
-  && !(LOADED_LATE.includes(ui.view.kind) && content.kind === "loading");
+const drawn = () => ready() && (ui.view.kind !== "plan" || Boolean(plan)) && (ui.view.kind !== "charter" || !charterPending()) && !lacking();
 
 function restorePanel({ detail, opener, trail }) {
   if (paned()) return actions.restorePanel(detail, opener, trail);
@@ -1249,6 +1366,7 @@ async function arrive(route, held) {
   router.silently(() => {
     if (state?.question) journey = Journey.keeping(journey, state.question.id, formInput(state.question.id));
     if (!ui.delivery.halted) fail(null);
+    hurry();
     dismissOverlays();
     closePanels(view, route);
     returns = view.kind === "focus" && ui.view.kind !== "focus";
@@ -1264,8 +1382,7 @@ async function arrive(route, held) {
     journey = Journey.begun(journey, { target, stays, ...movement(route, view, held) });
     apply(route, view);
     if (stays) return;
-    content = { kind: "loading" };
-    views++;
+    clearContent();
     if (view.kind !== "focus") $("main").scrollTop = 0;
     if (view.kind === "charter" && held?.scroll) aimCharter("");
   });
@@ -1301,6 +1418,7 @@ const figurePanel = createFigures({
   focused,
   paint,
   refresh,
+  hurry: () => { figureReading = Reading.hurried(figureReading); },
   keyed,
   holder: drawerHolder,
   fail: () => fail(null),
@@ -1344,6 +1462,27 @@ const questionDetail = createQuestionDetail({
   openScreen: (id) => actions.selectQuestion(id),
   openTask: (id) => actions.openTask(id),
   changed: travelWithin,
+});
+
+const arrange = createRetries({
+  state: () => ({ key: ui.conversation, retry: stateRead.retry, busy: Latest.pending(stateRead), run: () => load("retry") }),
+  outline: () => (Side.sectionOf(ui.view) === "info" ? outlineReader.due("outline", paintList) : null),
+  projects: () => (ui.projectsOpen && BASE ? projectReader.due("projects", paint) : null),
+  view: () => {
+    const source = contentSource();
+    if (source?.target !== display.reading.target) return null;
+    return {
+      key: source.target, retry: display.reading.retry, busy: Reading.pending(display.reading),
+      run: () => { display = Display.hurried(display); return loadView(); },
+    };
+  },
+  figure: () => (ready() && ui.view.kind === "focus" ? {
+    key: figureReading.target, retry: figureReading.retry, busy: Reading.pending(figureReading),
+    run: () => { figureReading = Reading.hurried(figureReading); return refresh(); },
+  } : null),
+  info: () => infoDetail.due(),
+  question: () => questionDetail.due(),
+  record: () => (paned() ? actions.recordDue() : null),
 });
 
 const actions = {
@@ -1522,11 +1661,7 @@ const actions = {
     if (!ui.projectsOpen) return;
     loadCharter();
     if (!BASE) return;
-    try {
-      ui.projects = { items: (await getProjects()).projects, fault: "" };
-    } catch (error) {
-      ui.projects = { items: ui.projects.items, fault: error.message };
-    }
+    await projectReader.read();
     paint();
   },
   showList: (kind) => open({ kind }),
@@ -1536,7 +1671,7 @@ const actions = {
   },
   filterPhase(phase) {
     ui.decisionPhase = phase;
-    content = { kind: "loading" };
+    clearContent();
     paint();
     loadView();
   },
@@ -1551,12 +1686,14 @@ const actions = {
     ui.decisionPhase = phase;
     open({ kind: "questions", list: "questions" });
   },
-  showTab: (tab) => show({ ...ui.view, tab }),
+  showTab: (tab) => show({ ...ui.view, tab }, false, true),
   async compare(option) {
     const custom = ui.view.kind === "custom";
-    const shown = custom ? content : ui.figure.content;
+    const shown = custom ? currentContent() : ui.figure.content;
     if (!shown?.options?.some((found) => found.id === option)) return;
     const query = custom ? ui.view.query : ui.figure.query;
+    if (custom) display = Display.hurried(display);
+    else figureReading = Reading.hurried(figureReading);
     if (!custom && figurePanel.compared(query, option)) paint();
     if (shown.kind === "scenario") {
       if (!shown.stale && ui.compare.query === query && ui.compare.option === option) return;
@@ -1568,11 +1705,11 @@ const actions = {
     const wanted = custom ? ui.view.option || shown.option : ui.compare.query === query ? ui.compare.option || shown.option : shown.option;
     const retry = shown.stale && option === shown.option;
     if (!retry && shown.failure && option === shown.option) {
-      if (custom) content = { ...shown, failure: undefined };
+      if (custom) display = Display.dismissed(display);
       else ui.figure = { ...ui.figure, content: { ...shown, failure: undefined } };
       paint();
     }
-    if (!retry && wanted === option) return;
+    if (!retry && wanted === option) return paint();
     if (custom) {
       if (!retry) infoDetail.compared();
       ui.view = { ...ui.view, option };
@@ -1597,13 +1734,12 @@ const actions = {
     }
     if (params.get("view") !== "decision-history") return actions.openFigure(query);
     fail(null);
-    if (!(await visit(params.get("id"), { kind: "question", tab: "history" }, true))) return;
-    ui.view.tab = "history";
-    await loadView();
+    await visit(params.get("id"), { kind: "question", tab: "history" }, true);
   },
   showImpact(id) {
     const held = ui.view.kind === "focus" || Boolean(ui.view.held);
-    show({ kind: "custom", query: "view=impact&origin=" + id, title: "", from: ui.view.kind === "focus" ? undefined : ui.view.kind === "custom" ? ui.view.from : ui.view, held });
+    const origin = ui.view.kind === "custom" ? ui.view.from : ui.view.kind === "question" ? { ...ui.view, question: ui.questionId } : ui.view;
+    show({ kind: "custom", query: "view=impact&origin=" + id, title: "", from: ui.view.kind === "focus" ? undefined : origin, held });
     $("main").scrollTop = 0;
     $("title").focus({ preventScroll: true });
   },
@@ -1615,6 +1751,7 @@ const actions = {
     } else {
       ui.view = { ...ui.view, limit };
     }
+    display = Display.hurried(display);
     await loadView();
     if (!document.querySelector('[data-key="further"]')) $("main").focus({ preventScroll: true });
   },
@@ -1897,6 +2034,7 @@ function listen() {
     ui.announced = null;
     loadAgent();
     refreshList();
+    hurry();
     load();
   });
   const elsewhere = (data) => data.conversation && data.conversation !== ui.conversation;
@@ -1925,7 +2063,8 @@ function listen() {
   });
   source.addEventListener("applied", () => {
     refreshList();
-    return load();
+    hurry();
+    return load("applied");
   });
   source.addEventListener("started", (event) => {
     refreshList();

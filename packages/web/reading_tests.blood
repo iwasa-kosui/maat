@@ -1,0 +1,150 @@
+namespace maat.web
+
+priv const READING_RUN: str = r##"
+import assert from "node:assert/strict";
+const { Content, Detail, Display, Latest, Reading, Retry } = await import("./reading.js");
+const offline = { status: 503 };
+const absent = { status: 404 };
+
+const requested = (reading, target, version = 1, blank = true) => Reading.requested(reading, target, version, blank);
+const read = (reading, target, version = 1) => {
+  const next = requested(reading, target, version);
+  return Reading.shown(next, next.serial);
+};
+
+const open = requested(Reading.initial, "a");
+assert.ok(Object.isFrozen(open) && Reading.pending(open) && Reading.begins(Reading.initial, open));
+assert.equal(Reading.initial.serial, 0, "a transition does not rewrite the value");
+assert.equal(requested(open, "a"), open, "an open read of the same content is not repeated");
+assert.equal(requested(open, "a", 2), open, "a newer version does not discard an open read");
+const other = requested(open, "b");
+assert.ok(Reading.begins(open, other) && !Reading.awaits(other, open.serial));
+assert.equal(Reading.shown(other, open.serial), other, "the answer of an earlier read is dropped");
+assert.equal(Reading.failed(other, open.serial, false), other);
+
+const shown = Reading.shown(open, open.serial);
+assert.ok(Object.isFrozen(shown) && Object.isFrozen(shown.held) && shown.kind === "shown");
+assert.equal(requested(shown, "a"), shown, "shown content is not read again");
+assert.ok(!Reading.superseded(shown, 1) && Reading.superseded(shown, 2));
+assert.ok(Reading.begins(shown, requested(shown, "a", 2)), "newer content is read");
+assert.ok(Reading.begins(shown, requested(Reading.updated(shown), "a")), "a notice of an update reads again");
+
+const told = Reading.updated(open);
+assert.equal(requested(told, "a"), told);
+const late = Reading.shown(told, told.serial);
+assert.ok(Reading.superseded(late, 1) && Reading.begins(late, requested(late, "a")), "content updated during a read is read once more");
+const once = read(late, "a");
+assert.ok(!Reading.superseded(once, 1) && requested(once, "a") === once);
+
+const failed = Reading.failed(open, open.serial, false, offline);
+assert.ok(failed.retry.failures === 1 && requested(failed, "a") === failed, "a failed content waits for its retry");
+const again = requested(Reading.hurried(failed), "a");
+assert.ok(Reading.begins(failed, again) && Reading.failed(again, again.serial, false, offline).retry.failures === 2);
+assert.equal(requested(failed, "b").retry.failures, 0, "another content starts without failures");
+assert.ok(Reading.begins(failed, requested(failed, "a", 2)), "newer content is read without waiting");
+assert.ok(Reading.begins(failed, requested(Reading.updated(failed), "a")), "a notice of an update reads without waiting");
+const interrupted = Reading.updated(again);
+assert.equal(Reading.failed(interrupted, interrupted.serial, false, offline).retry.hurried, true, "a notice during a failing read is not lost");
+const recovered = Reading.shown(again, again.serial);
+assert.ok(recovered.retry === Retry.none, "a success forgets the failures");
+const gone = Reading.failed(open, open.serial, false, absent);
+assert.ok(Retry.wait(gone.retry) === null && requested(gone, "a") === gone, "a content that does not exist is not read again");
+assert.ok(Retry.wait(Retry.hurried(gone.retry)) === null);
+
+const switching = requested(shown, "b");
+const kept = Reading.declined(switching, switching.serial);
+assert.equal(Retry.wait(kept.retry), null, "a choice that was given up is not read again");
+assert.ok(!Reading.begins(kept, requested(kept, "a")), "content that stays on the screen is not read again");
+assert.ok(Reading.begins(kept, requested(kept, "b")), "the failed content is read again when it is asked for");
+const returned = requested(switching, "a");
+assert.ok(!Reading.begins(switching, returned) && !Reading.awaits(returned, switching.serial), "returning to the shown content drops the other read");
+
+const erased = Reading.cleared(shown);
+assert.ok(Reading.begins(erased, requested(erased, "a")), "erased content is read");
+const refreshing = requested(shown, "a", 2, false);
+const blank = Reading.cleared(refreshing);
+assert.ok(Reading.awaits(blank, refreshing.serial) && requested(blank, "a", 2) === blank, "erasing keeps the open read");
+assert.equal(Retry.wait(Reading.failed(blank, blank.serial, false, offline).retry), 5000);
+const left = Reading.abandoned(switching);
+assert.ok(!Reading.awaits(left, switching.serial) && !Reading.pending(left) && !Reading.begins(left, requested(left, "a")));
+
+const loading = Display.requested(Display.initial, "a", 1);
+assert.ok(Object.isFrozen(loading) && Reading.pending(loading.reading));
+const drawing = { kind: "drawing" };
+const drawn = Display.answered(loading, loading.reading.serial, { content: drawing, subject: "figure", version: 1 });
+assert.equal(Content.of(drawn, "figure"), drawing);
+assert.equal(Content.of(drawn, "another figure").kind, "loading", "content of another subject is no content");
+assert.ok(!Content.filled(Content.of(drawn, "another figure")) && Content.of(Display.erased(drawn), "figure").kind === "loading");
+assert.ok(Object.isFrozen(drawn) && drawn.content === drawing && drawn.version === 1 && drawn.reading.kind === "shown");
+assert.equal(Display.answered(drawn, loading.reading.serial, { content: {}, version: 2, failed: false }), drawn, "an answer that is not awaited changes neither");
+assert.equal(Display.requested(drawn, "a", 1), drawn);
+
+const erasedDisplay = Display.erased(drawn);
+const newer = Display.requested(erasedDisplay, "a", 2);
+const replaced = Display.answered(newer, newer.reading.serial, { content: { kind: "drawing" }, version: 2, failed: false });
+const back = Display.restored(replaced, drawn);
+assert.ok(back.content === drawing && back.version === 1 && back.reading.serial === replaced.reading.serial);
+assert.ok(Reading.begins(back.reading, Display.requested(back, "a", 2).reading), "restored content of an older version is read again");
+assert.equal(Display.requested(back, "a", 1).reading.kind, "shown");
+
+const returnedLoading = Display.restored(newer, loading);
+assert.ok(!Reading.awaits(returnedLoading.reading, newer.reading.serial) && !Reading.awaits(returnedLoading.reading, loading.reading.serial));
+const asked = Display.requested(returnedLoading, "a", 1);
+assert.ok(asked.reading.serial > newer.reading.serial && Reading.pending(asked.reading), "content restored while it was read is read again");
+
+const noted = Display.dismissed(Object.freeze({ ...drawn, content: { kind: "drawing", failure: "失敗" } }));
+assert.ok(noted.content.failure === undefined && noted.reading === drawn.reading);
+
+const waits = [];
+for (let retry = Retry.none; waits.length < 7;) {
+  retry = Retry.failed(retry, offline);
+  waits.push(Retry.wait(retry));
+}
+assert.deepEqual(waits, [5000, 10000, 20000, 40000, 60000, 60000, 60000]);
+assert.ok(Object.isFrozen(Retry.none) && Retry.none.failures === 0 && Retry.wait(Retry.none) === null);
+assert.equal(Retry.wait(Retry.hurried(Retry.failed(Retry.none, offline))), 0, "a hurried retry does not wait");
+for (const status of [400, 404, 422]) assert.equal(Retry.wait(Retry.failed(Retry.none, { status })), null);
+for (const status of [undefined, 409, 500, 503]) assert.equal(Retry.wait(Retry.failed(Retry.none, { status })), 5000);
+
+const first = Latest.asked(Latest.initial);
+const second = Latest.asked(first);
+assert.equal(Latest.answered(second, first.issued, offline), second, "an earlier failure is dropped while a newer read is open");
+assert.equal(Latest.answered(second, first.issued), second, "and so is an earlier success");
+const answeredLater = Latest.answered(second, second.issued, offline);
+assert.ok(answeredLater.retry.failures === 1 && !Latest.pending(answeredLater));
+assert.equal(Latest.answered(answeredLater, first.issued), answeredLater, "an earlier answer after a newer one is dropped");
+const third = Latest.asked(answeredLater);
+assert.equal(Latest.answered(third, third.issued).retry, Retry.none);
+
+const error = Content.lost({ kind: "empty", message: "失敗" });
+assert.ok(!Content.filled(error) && !Content.filled({ kind: "loading" }) && Content.filled({ kind: "empty", message: "論点はありません" }));
+
+const target = { kind: "element", id: "member" };
+const held = Detail.taken(null, { target, detail: { name: "会員" } });
+const stale = Detail.taken(held, { target, failure: "失敗", status: 503 });
+assert.ok(stale.detail === held.detail && stale.failure === "失敗" && stale.retry.failures === 1 && held.failure === undefined);
+assert.equal(Detail.taken(stale, { target, failure: "失敗" }).retry.failures, 2);
+assert.equal(Detail.taken(stale, { target, detail: {} }).retry, Retry.none);
+const lost = Detail.taken(null, { target, failure: "失敗" });
+assert.ok(!lost.detail && Detail.taken(lost, { target, failure: "別の失敗" }).failure === "別の失敗", "an error is not kept as content");
+const removed = Detail.taken(held, { target, failure: "ない", missing: true, status: 404 });
+assert.ok(!removed.detail && Retry.wait(removed.retry) === null);
+assert.equal(Detail.taken(held, { target: { kind: "element", id: "other" }, failure: "失敗" }).detail, undefined);
+console.log("passed");
+"##
+
+test "the reading of the content changes one immutable value by pure transitions" {
+    provide { std.sys.Host } {
+        let temp = std.r#test.TempDir.with_prefix("maat-reading")?
+        let root = temp.path()
+        defer std.r#test.TempDir.close_quiet(move temp)
+        std.sys.write_text("$root/package.json", "{\"type\":\"module\"}")?
+        std.sys.write_text("$root/reading.js", READING_JS)?
+        std.sys.write_text("$root/run.js", READING_RUN)?
+        let command = std.sys.command("node")
+        std.sys.arg(mut command, "run.js")
+        std.sys.in_dir(mut command, root)
+        let output = std.sys.Process.run(command)?
+        assert output.stdout == "passed\n"
+    }
+}

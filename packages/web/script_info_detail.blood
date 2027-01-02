@@ -3,22 +3,25 @@ namespace maat.web
 priv const INFO_DETAIL_JS: str = r##"import { getInfoDetail } from "./api.js";
 import { fit } from "./center.js";
 import { createDrawer, Drawer } from "./drawer.js";
-import { h, icon, render } from "./dom.js";
+import { h, icon, render, unread } from "./dom.js";
 import { STATUS } from "./focus.js";
 import { renderInfoList } from "./info-list.js";
+import { Detail, Retry } from "./reading.js";
 import { stateMark } from "./roadmap.js";
 import { Trail } from "./trail.js";
 
-const visit = (found, trail) => Object.freeze({ found: found && Object.freeze(found), trail });
+const visit = (found, trail) => Object.freeze({ found, trail });
 
 export const Inspection = Object.freeze({
   initial: visit(null, Trail.empty),
-  arrived: (inspection, drawer, view, found) => visit(found, drawer.target && !Drawer.shows(drawer, found.target.kind, found.target.id)
+  arrived: (inspection, drawer, view, answer) => visit(Detail.taken(inspection.found, answer), drawer.target && !Drawer.shows(drawer, answer.target.kind, answer.target.id)
     ? Trail.added(inspection.trail, { section: "info", view, target: drawer.target })
     : inspection.trail),
-  returned: (inspection, found) => visit(found, Trail.back(inspection.trail).rest),
-  reread: (inspection, found) => visit(found, inspection.trail),
-  restored: (found, trail) => visit(found, Object.freeze([...trail])),
+  returned: (inspection, answer) => visit(Detail.taken(inspection.found, answer), Trail.back(inspection.trail).rest),
+  reread: (inspection, answer) => visit(Detail.taken(inspection.found, answer), inspection.trail),
+  restored: (inspection, answer, trail) => visit(Detail.taken(inspection.found, answer), Object.freeze([...trail])),
+  started: (inspection) => visit(Detail.started(inspection.found), inspection.trail),
+  hurried: (inspection) => visit(Detail.hurried(inspection.found), inspection.trail),
 });
 
 const link = (key, label, onclick, leading) =>
@@ -88,7 +91,7 @@ export async function read(target) {
   try {
     return { target, detail: await getInfoDetail(target.kind, target.id) };
   } catch (error) {
-    return { target, failure: error.message, missing: error.status === 404 };
+    return { target, failure: error.message, missing: error.status === 404, status: error.status };
   }
 }
 
@@ -99,6 +102,9 @@ export function createInfoDetail({ view, paint, fallback, talkOf, openTalk, open
   let place = "";
   let marked = "";
   let choices = 0;
+  let reads = 0;
+  let reread = 0;
+  let pending = 0;
   const area = h("div", { class: "info-area" });
   const hosted = h("div", { class: "hosted-area" });
   let measured = 0;
@@ -120,9 +126,16 @@ export function createInfoDetail({ view, paint, fallback, talkOf, openTalk, open
     },
   });
 
+  const fetched = async (target) => {
+    pending += 1;
+    const found = await read(target);
+    pending -= 1;
+    return found;
+  };
+
   const choose = async (target, from) => {
     const choice = ++choices;
-    const found = await read(target);
+    const found = await fetched(target);
     if (choice !== choices) return;
     inspection = Inspection.arrived(inspection, shown, view(), found);
     drawer.open(target, from);
@@ -146,7 +159,7 @@ export function createInfoDetail({ view, paint, fallback, talkOf, openTalk, open
   const goBack = async () => {
     const back = Trail.back(inspection.trail);
     const choice = ++choices;
-    const found = await read(back.entry.target);
+    const found = await fetched(back.entry.target);
     if (choice !== choices) return;
     inspection = Inspection.returned(inspection, found);
     drawer.open(found.target, undefined, false, "back");
@@ -167,14 +180,40 @@ export function createInfoDetail({ view, paint, fallback, talkOf, openTalk, open
       label: detail ? detail.typeLabel + "の詳細" : "詳細",
       focus: "info-name",
       back: trail.length ? goBack : undefined,
-      signature: [found, detail?.questions.map((question) => talkOf(question.id) || "")],
+      signature: [found.target, detail, failure, detail?.questions.map((question) => talkOf(question.id) || "")],
       content: () => (detail
-        ? { path: detail.typeLabel, body: [detailBody(detail, { choose, openQuestion, openTask, showImpact, talkOpener })] }
+        ? { path: detail.typeLabel, body: [unread(found), detailBody(detail, { choose, openQuestion, openTask, showImpact, talkOpener })] }
         : { path: "詳細", body: [h("p", { class: "empty" }, failure)] }),
     };
   };
 
+  const hurry = () => {
+    inspection = Inspection.hurried(inspection);
+  };
+
+  const reload = async () => {
+    const { target } = shown;
+    if (!target || Retry.resting(Detail.retry(inspection.found))) return;
+    const choice = choices;
+    const turn = ++reads;
+    inspection = Inspection.started(inspection);
+    const found = await fetched(target);
+    if (turn < reread || (found.failure && turn !== reads) || choice !== choices || !Drawer.shows(shown, target.kind, target.id)) return;
+    reread = turn;
+    inspection = Inspection.reread(inspection, found);
+    paint();
+  };
+
+  const due = () => {
+    const { found } = inspection;
+    if (!found || !Drawer.shows(shown, found.target.kind, found.target.id)) return null;
+    return { key: `${found.target.kind}:${found.target.id}`, retry: found.retry, busy: pending > 0, run: () => { hurry(); return reload(); } };
+  };
+
   return Object.freeze({
+    hurry,
+    due,
+    reload,
     render(container, content) {
       const opened = Boolean(shown.target);
       render(container, ["info-list", opened], () => {
@@ -189,9 +228,9 @@ export function createInfoDetail({ view, paint, fallback, talkOf, openTalk, open
     async restore(target, opener, trail) {
       const held = document.activeElement;
       const choice = ++choices;
-      const found = await read(target);
+      const found = await fetched(target);
       if (choice !== choices) return;
-      inspection = Inspection.restored(found, trail);
+      inspection = Inspection.restored(inspection, found, trail);
       drawer.open(target, opener, drawer.elsewhere(held), "quiet");
     },
     close() {
@@ -220,15 +259,6 @@ export function createInfoDetail({ view, paint, fallback, talkOf, openTalk, open
       if (entered === place) return;
       place = entered;
       dismiss();
-    },
-    async reload() {
-      const { target } = shown;
-      if (!target) return;
-      const choice = choices;
-      const found = await read(target);
-      if (choice !== choices || !Drawer.shows(shown, target.kind, target.id)) return;
-      inspection = Inspection.reread(inspection, found);
-      paint();
     },
     escape: (event) => drawer.escape(event),
   });

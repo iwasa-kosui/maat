@@ -2,9 +2,10 @@ namespace maat.web
 
 priv const QUESTION_DETAIL_JS: str = r##"import { getQuestionDetail } from "./api.js";
 import { createDrawer, Drawer, entering } from "./drawer.js";
-import { h, icon, render } from "./dom.js";
+import { h, icon, render, unread } from "./dom.js";
 import { STATUS } from "./focus.js";
 import { Inspection } from "./info-detail.js";
+import { Detail, Retry } from "./reading.js";
 import { short, stateMark } from "./roadmap.js";
 import { Trail } from "./trail.js";
 
@@ -137,16 +138,18 @@ export function questionDetailBody(detail, { form, plan, busy, openQuestion, ope
     filled("関連するタスク", detail.tasks.filter(({ id }) => !held.has(id)).map(task)));
 }
 
-export function questionView({ target, detail, failure }, { form, busy, plan, talk, openTalk, ...handlers }) {
+export function questionView(found, { form, busy, plan, talk, openTalk, ...handlers }) {
+  const { target, detail, failure, owed } = found;
   return {
     label: "論点の詳細",
-    signature: [target, detail, failure, form.pinning, form.adding, form.sending, form.failure, busy, talk || "", plan.today],
+    signature: [target, detail, failure, owed, form.pinning, form.adding, form.sending, form.failure, busy, talk || "", plan.today],
     content: (modal) => {
       const alerts = modal && form.failure ? [h("p", { class: "item-unsaved", role: "alert" }, form.failure)] : [];
       if (!detail) return { path: "論点", alerts, body: [h("p", { class: "empty" }, failure)] };
       return {
         path: `論点（${STATUS[detail.status]}）`,
         alerts,
+        notice: unread(found),
         body: [questionDetailBody(detail, { ...handlers, form, plan, busy: busy || form.sending, openTalk: talk ? () => openTalk(talk) : undefined })],
       };
     },
@@ -209,7 +212,7 @@ export async function read(target) {
   try {
     return { target, detail: await getQuestionDetail(target.id) };
   } catch (error) {
-    return { target, failure: error.message, missing: error.status === 404 };
+    return { target, failure: error.message, missing: error.status === 404, status: error.status };
   }
 }
 
@@ -220,6 +223,7 @@ export function createQuestionDetail({ view, plan, busy, paint, fallback, operat
   let choices = 0;
   let reads = 0;
   let latest = Promise.resolve();
+  let pending = 0;
   const area = h("div", { class: "question-area" });
   const drawer = createDrawer({
     name: "question-detail",
@@ -235,25 +239,36 @@ export function createQuestionDetail({ view, plan, busy, paint, fallback, operat
     },
   });
 
+  const fetched = async (target) => {
+    pending += 1;
+    const found = await read(target);
+    pending -= 1;
+    return found;
+  };
+
   const reread = async () => {
     const { target } = shown;
     if (!target) return;
     const choice = choices;
     const turn = ++reads;
-    const found = await read(target);
+    inspection = Inspection.started(inspection);
+    const found = await fetched(target);
     if (choice !== choices) return;
     if (turn !== reads) return latest;
     if (!Drawer.shows(shown, target.kind, target.id)) return;
     inspection = Inspection.reread(inspection, found);
     paint();
   };
-  const reload = () => (latest = reread());
+  const reload = () => (Retry.resting(Detail.retry(inspection.found)) ? latest : (latest = reread()));
+  const hurry = () => {
+    inspection = Inspection.hurried(inspection);
+  };
 
-  const editor = createQuestionEditor({ operate, paint, reload, root: drawer.element, elsewhere: drawer.elsewhere });
+  const editor = createQuestionEditor({ operate, paint, reload: () => { hurry(); return reload(); }, root: drawer.element, elsewhere: drawer.elsewhere });
 
   const choose = async (id, from) => {
     const choice = ++choices;
-    const found = await read({ kind: "question", id });
+    const found = await fetched({ kind: "question", id });
     if (choice !== choices) return;
     inspection = Inspection.arrived(inspection, shown, view(), found);
     editor.reset();
@@ -263,7 +278,7 @@ export function createQuestionDetail({ view, plan, busy, paint, fallback, operat
   const goBack = async () => {
     const back = Trail.back(inspection.trail);
     const choice = ++choices;
-    const found = await read(back.entry.target);
+    const found = await fetched(back.entry.target);
     if (choice !== choices) return;
     inspection = Inspection.returned(inspection, found);
     editor.reset();
@@ -291,13 +306,21 @@ export function createQuestionDetail({ view, plan, busy, paint, fallback, operat
       focus: "question-title",
       back: trail.length ? goBack : undefined,
       content: (modal) => {
-        const { path, alerts, body } = content(modal);
-        return { path, body: [...alerts, ...body] };
+        const { path, alerts, notice, body } = content(modal);
+        return { path, body: [notice, ...alerts, ...body] };
       },
     };
   };
 
+  const due = () => {
+    const { found } = inspection;
+    if (!found || !Drawer.shows(shown, found.target.kind, found.target.id)) return null;
+    return { key: found.target.id, retry: found.retry, busy: pending > 0, run: () => { hurry(); return reload(); } };
+  };
+
   return Object.freeze({
+    hurry,
+    due,
     host(container, draw) {
       const opened = Boolean(shown.target);
       render(container, ["question-area", opened], () => (opened ? [area, drawer.element] : [area]));
@@ -320,9 +343,9 @@ export function createQuestionDetail({ view, plan, busy, paint, fallback, operat
     async restore(target, opener, trail) {
       const held = document.activeElement;
       const choice = ++choices;
-      const found = await read(target);
+      const found = await fetched(target);
       if (choice !== choices) return;
-      inspection = Inspection.restored(found, trail);
+      inspection = Inspection.restored(inspection, found, trail);
       editor.reset();
       drawer.open(found.target, opener, drawer.elsewhere(held), "quiet");
     },

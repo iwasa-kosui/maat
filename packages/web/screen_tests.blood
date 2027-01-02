@@ -234,7 +234,7 @@ globalThis.ResizeObserver = class {
   constructor(run) { this.run = run; }
   observe(target) { sizeWatchers.push({ run: this.run, target }); }
 };
-globalThis.location = { pathname: NAME.startsWith("prefixed") ? "/p/library/" : "/", search: "", hash: "", reload: () => { server.reloads++; } };
+globalThis.location = { pathname: NAME.startsWith("prefixed") || NAME.endsWith("Projects") ? "/p/library/" : "/", search: "", hash: "", reload: () => { server.reloads++; } };
 const browser = { entries: [{ url: globalThis.location.pathname, state: null }], at: 0, pushes: 0, replaces: 0 };
 const located = (url) => {
   const found = new URL(url, "http://maat.test");
@@ -250,6 +250,7 @@ globalThis.history = {
     located(url);
   },
   pushState(state, title, url) {
+    if (browser.refusing) throw new Error("SecurityError");
     browser.entries.splice(browser.at + 1, browser.entries.length, { url, state: structuredClone(state) });
     browser.at++;
     browser.pushes++;
@@ -448,7 +449,7 @@ const DECISION_PHASES = [
 ].map(([code, label]) => ({ code, label }));
 const DECISION_EMPTY = { questions: "論点と決定はありません", decided: "決定事項はありません", drafted: "決定案はありません", held: "保留事項はありません" };
 
-globalThis.fetch = async (url, options) => {
+const answerRequest = async (url, options) => {
   if (server.down) throw new TypeError("offline");
   server.requested.push(url);
   if (url === "/api/projects") return respond(server.projects.status, server.projects.data);
@@ -500,7 +501,8 @@ globalThis.fetch = async (url, options) => {
   if (route === "/api/info/detail") {
     const answer = server.answers[route]?.shift();
     if (answer?.wait) await answer.wait;
-    return respond(answer?.status || 200, answer?.data || DETAILS[new URLSearchParams(path.split("?")[1]).get("id")]);
+    const found = answer?.data || DETAILS[new URLSearchParams(path.split("?")[1]).get("id")];
+    return found ? respond(answer?.status || 200, found) : respond(404, { code: "not-found", error: "該当する内容がありません" });
   }
   if (route === "/api/question/detail") {
     const found = server.details[new URLSearchParams(path.split("?")[1]).get("id")];
@@ -521,13 +523,18 @@ globalThis.fetch = async (url, options) => {
   }
   if (route === "/api/info/list") {
     const view = new URLSearchParams(path.split("?")[1]).get("view");
-    return respond(200, { view, groups: LISTS[view] });
+    const answer = server.answers[route]?.shift();
+    if (answer?.wait) await answer.wait;
+    return respond(answer?.status || 200, answer?.data || { view, groups: LISTS[view] });
   }
   server.views.push(path);
   if (path === "/api/view?view=inconsistencies") return respond(200, { kind: "listing", title: "不整合", entries: [{ at: null, tone: "caution", title: "定義のない参照: my-page", detail: "「貸出を延長する」が参照していますが、定義がありません" }] });
   const option = new URLSearchParams(path.split("?")[1]).get("option") || "a";
   return respond(200, { kind: "drawing", title: "図", svg: "<svg/>", option, options: [{ id: "a", label: "案A" }, { id: "b", label: "案B" }], ...server.figure });
 };
+
+const aborted = (signal) => new Promise((_, reject) => signal.addEventListener("abort", () => reject(signal.reason)));
+globalThis.fetch = (url, options) => (options?.signal ? Promise.race([answerRequest(url, options), aborted(options.signal)]) : answerRequest(url, options));
 
 let source = null;
 globalThis.EventSource = class {
@@ -1118,7 +1125,47 @@ const releaseAll = async (reversed) => {
   for (const open of reversed ? held.reverse() : held) open();
   await flush();
 };
+const reached = async (url) => {
+  history.pushState(null, "", url);
+  windowListeners.fire("popstate", { state: history.state });
+  await flush();
+};
+const waited = async (delay) => {
+  await new Promise((done) => realTimeout(done, delay));
+  await flush();
+};
+const retries = [];
+const thrown = [];
+const watchThrown = () => process.on("unhandledRejection", (error) => { thrown.push(error.message); });
 const window_popstate = () => windowListeners.fire("popstate", { state: history.state });
+const missingFromQuestion = async (loading) => {
+  server.records = { ...questionRecords(), ghost: recordOf("ghost", "削除する論点", { status: "needs-review" }) };
+  await emit("applied");
+  await press("section:info");
+  await press("side:inconsistencies");
+  const link = byKey("question:ghost");
+  delete server.records.ghost;
+  const first = gate();
+  if (loading) server.drawing = first.wait;
+  await reached("/?view=question&id=renewal");
+  server.drawing = null;
+  server.version = 2;
+  server.figure = { options: [{ id: "a", label: "新しい版の案" }, { id: "b", label: "案B" }] };
+  const missing = gate();
+  const passed = globalThis.fetch;
+  globalThis.fetch = async (url, options) => {
+    if (url.includes("question=ghost")) await missing.wait;
+    return passed(url, options);
+  };
+  link.fire("click");
+  await flush();
+  first.open();
+  await flush();
+  missing.open();
+  await flush();
+  check("the earlier question is shown again", $("title").textContent === "予約が入っている本の延長を認めるか" && alerted() === "指定された論点が見つかりません");
+  check("with the figure of the newer version", $("stage").textContent.includes("新しい版の案"));
+};
 const scenarios = {
   async routeScroll() {
     await openRoadmap();
@@ -1517,6 +1564,25 @@ const scenarios = {
     await flush();
     check("and so does a move without a saved position", $("main").scrollTop === 300 && focusedOn("charter-title:in_scope"));
   },
+  async routeTopDuringRestore() {
+    const during = async (screen, act, top, label) => {
+      await goTo("plan", screen);
+      $("main").scrollTop = 15;
+      await goTo("plan", screen === "roadmap" ? "backlog" : "roadmap");
+      $("main").scrollTop = 0;
+      server.holding = true;
+      await goBack();
+      await act();
+      server.holding = false;
+      await releaseAll();
+      check(label, $("main").scrollTop === top);
+    };
+    for (const screen of ["roadmap", "tasks"]) {
+      await during(screen, async () => {}, 15, "back restores the position once the plan is read: " + screen);
+      await during(screen, () => press("side:" + screen), 0, "the menu of the shown screen keeps the top: " + screen);
+    }
+    await during("tasks", () => press("attention-filter"), 0, "a filter of the shown task list keeps the top");
+  },
   async routeRandom() {
     const quick = async () => { for (let i = 0; i < 3; i++) await new Promise((done) => setTimeout(done, 0)); };
     let seed = 20270102;
@@ -1528,8 +1594,11 @@ const scenarios = {
     const titles = { roadmap: "ロードマップ", backlog: "バックログ", records: "変更履歴", models: "図表一覧", questions: "論点一覧", decided: "決定事項", renewal: "予約が入っている本の延長を認めるか", fee: "延滞の扱い" };
     const saved = new Map();
     const typed = { value: "" };
+    const chosen = { question: "", tab: "" };
     const log = [];
-    const counted = { moved: 0, restored: 0, kept: 0, late: 0, inputs: 0 };
+    const counted = { moved: 0, restored: 0, kept: 0, late: 0, inputs: 0, broken: 0, tabs: 0 };
+    const wanted = { moved: 300, restored: 100, kept: 20, late: 20, inputs: 5, broken: 20, tabs: 10 };
+    const covered = () => Object.entries(wanted).every(([name, count]) => counted[name] > count);
     const pressing = async (key) => {
       const button = byKey(key);
       if (!button || button.disabled) return false;
@@ -1540,6 +1609,12 @@ const scenarios = {
     const reach = async (page) => {
       history.pushState(null, "", page);
       window_popstate();
+      await quick();
+    };
+    const repair = async () => {
+      server.broken = null;
+      for (const run of retries.splice(0)) run();
+      await quick();
       await quick();
     };
     const release = async () => {
@@ -1557,6 +1632,7 @@ const scenarios = {
       return url.toString();
     };
     const scroll = () => { $("main").scrollTop = 1 + random(900); };
+    const settledScreen = () => !server.holding && !server.broken;
     const moves = {
       back: () => history.back(),
       forward: () => history.forward(),
@@ -1566,6 +1642,14 @@ const scenarios = {
     const operations = {
       hold: async () => { server.holding = true; },
       release,
+      fail: async () => { server.broken = { code: "store-busy", error: "読み取れません" }; },
+      repair,
+      tab: async () => {
+        const url = new URLSearchParams(location.search);
+        const tab = ["tree", "compare", "history"][random(3)];
+        if (url.get("view") !== "question" || !await pressing("tab:" + tab)) return;
+        Object.assign(chosen, { question: url.get("id"), tab });
+      },
       open: async () => { if (!await pressing("question:reservation-limit")) await pressing("epic:online-extension"); },
       close: async () => { if (!await pressing("question-detail-close")) await pressing("detail-close"); },
       leave: async () => {
@@ -1587,7 +1671,7 @@ const scenarios = {
     };
     const names = [
       "back", "back", "back", "forward", "forward", "forward", "jumpBack", "jumpForward",
-      "hold", "hold", "release", "open", "close", "leave", "reach", "scroll", "type", "type",
+      "hold", "hold", "release", "fail", "repair", "open", "close", "leave", "reach", "scroll", "type", "type", "tab", "tab",
     ];
     const overwritten = () => browser.entries.find(({ state }) => {
       if (!state?.id) return false;
@@ -1605,18 +1689,23 @@ const scenarios = {
       if ((view === "roadmap" || view === "questions") && Boolean(url.get("detail")) !== shownDetail()) return `the panel does not follow ${address()}`;
       return "";
     };
-    for (let round = 0; round < 200 && !failures; round++) {
-      while (browser.entries.length < 6) await reach(pages[random(pages.length)]);
+    for (let round = 0; round < 800 && !failures && !(round >= 200 && covered()); round++) {
+      while (browser.entries.length < 6) {
+        await reach(pages[random(pages.length)]);
+        scroll();
+      }
       const steps = 2 + random(5);
       for (let step = 0; step < steps && !failures; step++) {
         const name = names[random(names.length)];
         log.push(name);
+        if (name === "reach" || name === "leave" || moves[name]) chosen.question = "";
         if (moves[name]) {
-          const settledBefore = !server.holding;
+          if (server.broken) counted.broken++;
+          const settledBefore = settledScreen();
           const before = { screen: screen(), top: $("main").scrollTop, entry: history.state?.id };
           moves[name]();
           await quick();
-          if (settledBefore && history.state?.id !== before.entry && screen().includes("view=")) {
+          if (settledBefore && settledScreen() && history.state?.id !== before.entry && screen().includes("view=")) {
             const page = history.state?.scroll?.page;
             if (screen() === before.screen) {
               counted.kept++;
@@ -1632,10 +1721,12 @@ const scenarios = {
         }
         const entry = overwritten();
         if (entry) check("a saved position is overwritten with the top at " + entry.url, false);
-        if (!server.holding) scroll();
+        if (settledScreen()) scroll();
       }
       log.push("release");
+      await repair();
       await release();
+      await repair();
       const found = mismatch();
       if (found) check(found, false);
       const url = new URLSearchParams(location.search);
@@ -1643,10 +1734,485 @@ const scenarios = {
         counted.inputs++;
         if (byKey("reason")?.value !== typed.value) check(`the input is lost: ${byKey("reason")?.value} instead of ${typed.value}`, false);
       }
+      if (chosen.question && url.get("view") === "question" && url.get("id") === chosen.question) {
+        counted.tabs++;
+        if ((url.get("tab") || "tree") !== chosen.tab) check(`the chosen tab ${chosen.tab} is replaced by ${url.get("tab") || "tree"} at ${address()}`, false);
+      }
+      chosen.question = "";
       if (failures) console.log(`round ${round}: ${log.slice(-30).join()}`);
       scroll();
     }
-    if (!failures) check(`the walk reaches every case: ${JSON.stringify(counted)}`, counted.moved > 300 && counted.restored > 100 && counted.kept > 20 && counted.late > 20 && counted.inputs > 5);
+    if (!failures) check(`the walk reaches every case: ${JSON.stringify(counted)}`, covered());
+  },
+  async routeReturnQuestion() {
+    const left = async () => {
+      await reached("/?view=question&id=renewal");
+      await goBack();
+      await press("back");
+    };
+    await reached("/?view=question&id=fee");
+    await press("affected:count-refusals");
+    check("a task is opened from the question", $("title").textContent === "延長を断った件数を窓口の記録から数える");
+    await left();
+    check("the way back opens the question the task was opened from", $("title").textContent === "延滞の扱い" && address() === "?view=question&id=fee");
+    drawBoxes([["mt-node", "member"]]);
+    await reached("/?view=question&id=fee&tab=impact");
+    await press("node:member");
+    check("the impact of an element is opened from the question", new URLSearchParams(location.search).get("view") === "figure");
+    await left();
+    check("the way back of a figure opens its question and tab", $("title").textContent === "延滞の扱い" && address() === "?view=question&id=fee&tab=impact");
+  },
+  async routeReloadReturn() {
+    await press("back");
+    check("the way back kept in the history opens its question after a reload", $("title").textContent === "延滞の扱い" && address() === "?view=question&id=fee&tab=history");
+  },
+  async routeLoadFailed() {
+    await reached("/?view=question&id=fee");
+    server.broken = { code: "store-busy", error: "読み取れません" };
+    await reached("/?view=question&id=renewal");
+    check("the failure is shown", alerted() === "読み取れません");
+    server.broken = null;
+    await waited(300);
+    check("a failed read after a move is read again", $("title").textContent === "予約が入っている本の延長を認めるか" && Boolean(byKey("option:x")) && alerted() === "");
+    server.broken = { code: "store-busy", error: "読み取れません" };
+    await reached("/?view=questions&list=decided");
+    check("a list that does not need the failed answer is shown at once", Boolean(byKey("question:reservation-limit")));
+    server.broken = null;
+    await waited(300);
+    server.broken = { code: "store-busy", error: "読み取れません" };
+    await press("question:reservation-limit");
+    await press("question-screen");
+    server.broken = null;
+    await waited(300);
+    check("a failed read after a link is read again", $("title").textContent === "予約できる冊数の上限を何冊にするか");
+  },
+  async routeBootFailed() {
+    server.broken = null;
+    await waited(500);
+    check("a failed first read is read again", $("title").textContent === "変更履歴");
+  },
+  async routeReadOnce() {
+    const quiet = async (label) => {
+      const read = server.loads.length;
+      await waited(300);
+      check(label, server.loads.length === read);
+    };
+    await quiet("a successful start does not read everything again");
+    await reached("/?view=question&id=renewal");
+    await quiet("a successful move to a question does not read everything again");
+    await reached("/?view=questions&list=decided");
+    await quiet("a successful move to a list of decisions does not read everything again");
+    await press("question:reservation-limit");
+    await press("question-screen");
+    await quiet("a successful move through a link does not read everything again");
+    await reached("/?view=info-list&list=businesses");
+    await quiet("a successful move to a list of the information does not read everything again");
+    answer("/api/decisions", refusedWith(503, "store-busy", "読み取れません"));
+    await reached("/?view=questions&list=held");
+    const failed = server.loads.length;
+    const listed = decisionsAsked().length;
+    check("the failure of the list is shown", $("stage").querySelector(".empty")?.textContent === "読み取れません");
+    await waited(300);
+    check("a failed read of a list is read again once without reading the state", decisionsAsked().length === listed + 1 && server.loads.length === failed && $("stage").querySelector(".empty")?.textContent !== "読み取れません");
+  },
+  async routeSlowReads() {
+    const slow = async (route, url, hold) => {
+      const held = gate();
+      hold(held.wait);
+      const asked = () => server.requested.filter((found) => found.startsWith(route)).length;
+      const before = asked();
+      await reached(url);
+      await waited(600);
+      server.drawing = null;
+      held.open();
+      await flush();
+      return () => asked() - before;
+    };
+    const drawn = () => Boolean($("stage").querySelector("svg"));
+    const listed = () => Boolean(byKey("question:reservation-limit"));
+    const outlined = () => $("stage").textContent.includes("延長を申し出る");
+    const figure = (wait) => { server.drawing = wait; };
+    const decisions = (wait) => answer("/api/decisions", { wait });
+    const information = (wait) => answer("/api/info/list", { wait });
+    let reads = await slow("/api/view?", "/?view=question&id=fee", figure);
+    check("a figure slower than the interval is shown by one read", reads() === 1 && drawn());
+    reads = await slow("/api/decisions", "/?view=questions&list=decided", decisions);
+    check("a list of decisions slower than the interval is shown by one read", reads() === 1 && listed());
+    reads = await slow("/api/info/list", "/?view=info-list&list=businesses", information);
+    check("a list of the information slower than the interval is shown by one read", reads() === 1 && outlined());
+    const failure = { status: 503, data: { code: "store-busy", error: "読み取れません" } };
+    for (const [name, route, url, hold, shown] of [
+      ["figure", "/api/view?", "/?view=question&id=renewal", (wait) => { server.drawing = wait.then(() => { throw new TypeError("offline"); }); }, drawn],
+      ["list of decisions", "/api/decisions", "/?view=questions&list=decided", (wait) => answer("/api/decisions", { wait, ...failure }), listed],
+      ["list of the information", "/api/info/list", "/?view=info-list&list=businesses", (wait) => answer("/api/info/list", { wait, ...failure }), outlined],
+    ]) {
+      reads = await slow(route, url, hold);
+      check("a slow read that fails shows no content: " + name, reads() === 1 && !shown());
+      await waited(300);
+      check("a slow read that fails is read again: " + name, reads() === 2 && shown());
+    }
+    server.busy = true;
+    reads = await slow("/api/view?", "/?view=question&id=fee", figure);
+    check("a slow figure is shown by one read while the agent answers", reads() === 1 && drawn());
+    const periodic = server.loads.length;
+    await waited(300);
+    check("the periodic read goes on while the agent answers", server.loads.length > periodic);
+    server.busy = false;
+    await waited(300);
+    const held = gate();
+    server.drawing = held.wait;
+    await reached("/?view=question&id=renewal");
+    const loads = server.loads.length;
+    await goTo("info", "changes");
+    await waited(600);
+    server.drawing = null;
+    held.open();
+    await flush();
+    check("a read overtaken by another move is not followed by a read of everything", server.loads.length === loads);
+  },
+  async routeAwaitedQuestion() {
+    await reached("/?view=question&id=fee");
+    server.holding = true;
+    await reached("/?view=question&id=renewal");
+    check("the controls of the earlier question are not shown under another address", $("title").textContent === "" && $("review").textContent === "" && $("card").textContent === "" && $("stage").textContent === "読み込み中です");
+    server.holding = false;
+    await releaseAll();
+    check("the question is shown once it arrives", $("title").textContent === "予約が入っている本の延長を認めるか" && Boolean(byKey("option:x")));
+    server.holding = true;
+    notify("applied");
+    await flush();
+    check("reading the same question again keeps it on the screen", $("title").textContent === "予約が入っている本の延長を認めるか" && Boolean(byKey("option:x")));
+    server.holding = false;
+    await releaseAll();
+    server.holding = true;
+    await emit("shown", { query: "view=decision-history&id=fee" });
+    check("a link to another question hides the shown one at once", $("title").textContent === "" && $("card").textContent === "" && questionTitles() === "history");
+    server.holding = false;
+    await releaseAll();
+    check("and shows the linked one when it arrives", $("title").textContent === "延滞の扱い");
+  },
+  async routeTabBeforeLoad() {
+    await reached("/?view=question&id=fee");
+    server.holding = true;
+    await reached("/?view=question&id=renewal");
+    await press("tab:compare");
+    server.holding = false;
+    await releaseAll();
+    check("a tab chosen before the question arrives is kept", questionTitles() === "compare" && address() === "?view=question&id=renewal&tab=compare" && $("title").textContent === "予約が入っている本の延長を認めるか");
+    await goTo("plan", "roadmap");
+    server.holding = true;
+    await emit("shown", { query: "view=decision-history&id=renewal" });
+    check("the history of the question is opening", address() === "?view=question&id=renewal&tab=history");
+    await press("tab:compare");
+    server.holding = false;
+    await releaseAll();
+    check("a tab chosen while a linked history is read is kept", questionTitles() === "compare" && address() === "?view=question&id=renewal&tab=compare");
+  },
+  async routeSameScreenDuringRestore() {
+    await reached("/?view=question&id=renewal");
+    $("main").scrollTop = 51;
+    await press("tab:compare");
+    server.holding = true;
+    await goBack();
+    await press("tab:tree");
+    server.holding = false;
+    await releaseAll();
+    check("pressing the shown tab keeps the restore that has not run", $("main").scrollTop === 51);
+    await goForward();
+    await goBack();
+    check("and the position stays in its entry", $("main").scrollTop === 51);
+  },
+  async routeStuckRead() {
+    const stops = () => $("send").dataset.mode === "stop";
+    await emit("open");
+    server.busy = true;
+    await emit("applied");
+    check("the agent is answering", stops());
+    server.drawing = gate().wait;
+    await reached("/?view=question&id=fee");
+    server.busy = false;
+    await waited(600);
+    check("the periodic read ends the response while the figure of the screen is still read", !stops());
+  },
+  async routeStuckReadAway() {
+    const stops = () => $("send").dataset.mode === "stop";
+    await emit("open");
+    server.busy = true;
+    await emit("applied");
+    server.drawing = gate().wait;
+    await reached("/?view=question&id=fee");
+    await goTo("info", "changes");
+    check("the agent is answering on the next screen", stops() && $("title").textContent === "変更履歴");
+    server.busy = false;
+    await waited(600);
+    check("the periodic read ends the response after leaving a read that does not return", !stops());
+  },
+  async routeStuckFigure() {
+    server.busy = true;
+    server.asked = chatAsked("r1", "案を選びますか", { figure: "view=figure&id=f", highlight: [] });
+    await emit("applied");
+    check("the agent is answering", waiting());
+    server.drawing = gate().wait;
+    server.asked = chatAsked("r2", "次の案を選びますか", { figure: "view=figure&id=g", highlight: [] });
+    server.busy = false;
+    await waited(900);
+    check("the periodic read shows the reply while the figure of the chat is still read", !waiting() && shown().includes("次の案を選びますか"));
+  },
+  async routeSlowWhileAnswering() {
+    const reads = () => server.requested.filter((url) => url.startsWith("/api/view?")).length;
+    const drawn = () => Boolean($("stage").querySelector("svg"));
+    const opening = async (label, move) => {
+      const held = gate();
+      server.drawing = held.wait;
+      const before = reads();
+      await move();
+      const listed = server.listings;
+      await press("toggle");
+      await press("toggle");
+      await waited(600);
+      check("the list of the chats is read again: " + label, server.listings > listed);
+      server.drawing = null;
+      held.open();
+      await flush();
+      check("a figure slower than the interval is shown by one read while the agent answers: " + label, reads() - before === 1 && drawn());
+    };
+    server.busy = true;
+    server.answering = "main";
+    await emit("applied");
+    await opening("by its address", () => reached("/?view=question&id=fee"));
+    await goTo("info", "changes");
+    await opening("by going back", async () => { history.go(-2); await flush(); });
+    await goTo("info", "changes");
+    await opening("by the menu", () => press("side:business-flow:extension-flow"));
+  },
+  async routeSlowFromAddress() {
+    const reads = () => server.requested.filter((url) => url.startsWith("/api/view?")).length;
+    await press("toggle");
+    await press("toggle");
+    await waited(600);
+    server.drawing = null;
+    server.opened.open();
+    await flush();
+    check("a figure of the opened address is shown by one read while the agent answers", reads() === 1 && Boolean($("stage").querySelector("svg")));
+  },
+  async routeUpdatedWhileReading() {
+    const retitled = (title) => { server.decisions = { decided: [decisionGroup("decided", "決定事項", listedQuestion("reservation-limit", title, "decided"))] }; };
+    const text = () => $("stage").textContent;
+    server.busy = true;
+    await emit("applied");
+    for (const [label, tell] of [["by a notice", () => emit("applied")], ["by the periodic read", () => waited(300)]]) {
+      const first = gate();
+      const second = gate();
+      retitled("更新の前の論点");
+      server.answers["/api/decisions"] = [{ wait: first.wait }, { wait: second.wait }];
+      const before = decisionsAsked().length;
+      await reached("/?view=questions&list=decided");
+      server.version++;
+      retitled("更新の後の論点");
+      await tell();
+      check("an open read is not replaced: " + label, decisionsAsked().length === before + 1);
+      first.open();
+      await flush();
+      check("the answer is shown before one more read: " + label, text().includes("更新の前の論点") && decisionsAsked().length === before + 2);
+      second.open();
+      await flush();
+      await waited(300);
+      check("the updated content is shown at last: " + label, text().includes("更新の後の論点") && decisionsAsked().length === before + 2);
+      await reached("/?view=records");
+    }
+  },
+  async routeFigureUpdatedWhileReading() {
+    const reads = () => server.requested.filter((url) => url.startsWith("/api/view?view=figure&id=f&width=")).length;
+    server.asked = chatAsked("r1", "案を選びますか", { figure: "view=figure&id=f", highlight: [] });
+    const held = gate();
+    server.drawing = held.wait;
+    notify("applied");
+    await flush();
+    server.version = 2;
+    notify("applied");
+    await flush();
+    check("an open read of the figure of the chat is not replaced", reads() === 1);
+    server.drawing = null;
+    held.open();
+    await flush();
+    check("the figure of the chat is read once more after an update", reads() === 2 && shown().includes("案を選びますか"));
+  },
+  async routeFigureTogether() {
+    const held = gate();
+    server.drawing = held.wait;
+    server.asked = chatAsked("r1", "案を選びますか", { figure: "view=figure&id=f", highlight: [] });
+    notify("applied");
+    await flush();
+    notify("applied");
+    await flush();
+    check("a notice while the figure is read does not show the question before the figure", !shown().includes("案を選びますか"));
+    server.drawing = null;
+    held.open();
+    await flush();
+    check("the question and the figure are shown together", shown().includes("案を選びますか"));
+  },
+  async routeHungFigure() {
+    const reads = () => server.requested.filter((url) => url.startsWith("/api/view?")).length;
+    const drawn = () => Boolean($("stage").querySelector("svg"));
+    server.drawing = gate().wait;
+    await reached("/?view=question&id=fee");
+    server.drawing = null;
+    check("the figure that does not return is not shown", reads() === 1 && !drawn());
+    await waited(800);
+    check("the figure of the screen is read again after the deadline", reads() === 2 && drawn() && alerted() === "");
+  },
+  async routeHungFigureAway() {
+    const reads = () => server.requested.filter((url) => url.startsWith("/api/view?")).length;
+    server.drawing = gate().wait;
+    await reached("/?view=question&id=fee");
+    await goTo("info", "changes");
+    server.drawing = null;
+    await waited(800);
+    check("an expired read of the screen that was left shows nothing", $("title").textContent === "変更履歴" && alerted() === "" && !$("stage").textContent.includes("時間内") && reads() === 1);
+    history.go(-2);
+    await flush();
+    check("the screen reads its figure again after going back", reads() === 2 && Boolean($("stage").querySelector("svg")));
+  },
+  async routeHungSideFigure() {
+    const reads = () => server.requested.filter((url) => url.startsWith("/api/view?view=figure&id=f&width=")).length;
+    const drawn = () => Boolean($("figure").querySelector("svg") || $("figure-view").querySelector("svg"));
+    server.drawing = gate().wait;
+    server.asked = chatAsked("r1", "案を選びますか", { figure: "view=figure&id=f", highlight: [] });
+    notify("applied");
+    await flush();
+    server.drawing = null;
+    check("the figure of the chat that does not return is not shown", reads() === 1 && !drawn());
+    await waited(900);
+    check("the figure of the chat is read again after the deadline", reads() === 2 && drawn() && shown().includes("案を選びますか"));
+  },
+  async routeHungState() {
+    const stops = () => $("send").dataset.mode === "stop";
+    await emit("open");
+    server.busy = true;
+    await emit("applied");
+    server.holding = true;
+    await waited(200);
+    server.holding = false;
+    server.busy = false;
+    const read = server.loads.length;
+    await waited(100);
+    check("the read of the state that does not return leaves the response shown", stops() && server.loads.length === read);
+    await waited(800);
+    check("the periodic read goes on after the deadline and ends the response", !stops() && alerted() === "");
+  },
+  async routeExpiredMessage() {
+    const held = gate();
+    server.answers["/api/messages"] = [{ status: 202, data: {}, wait: held.wait }];
+    server.drawing = gate().wait;
+    await reached("/?view=question&id=fee");
+    await waited(500);
+    check("the expired read says why", $("stage").textContent.includes("サーバーから時間内に取得できませんでした"));
+    await reached("/");
+    await type("延長を見直したい");
+    await submit();
+    await waited(500);
+    check("a write has no deadline", panel() === "" && alerted() === "");
+    held.open();
+    await flush();
+  },
+  async routeHungDetail() {
+    const text = () => $("stage").textContent;
+    await press("section:info");
+    await press("side:changes");
+    server.changes = [{ version: 2, at: 0, origin: "", reason: "会員を直した", summary: "項目を1件変更", undoable: false, undone: false, items: [{ action: "changed", kind: "アクター", name: "会員", detail: "説明を追加", open: { kind: "element", id: "member" } }] }];
+    await emit("applied");
+    await press("change:2:0");
+    server.answers["/api/info/detail"] = [{ wait: gate().wait }];
+    notify("applied");
+    await flush();
+    await emit("applied");
+    await waited(700);
+    check("an expired read of a detail does not replace the newer one", text().includes("貸出を延長する") && !text().includes("時間内"));
+  },
+  async routeMissingFromQuestion() {
+    await missingFromQuestion(false);
+  },
+  async routeMissingFromLoadingQuestion() {
+    await missingFromQuestion(true);
+  },
+  async routePushRefused() {
+    await goTo("plan", "roadmap");
+    browser.refusing = true;
+    await press("side:backlog");
+    check("a refused entry does not overwrite the earlier one", browser.entries.map((entry) => entry.url).join() === "/,/?view=roadmap" && $("title").textContent === "バックログ");
+    browser.refusing = false;
+    await waited(300);
+    check("the entry is added when it is accepted", browser.entries.map((entry) => entry.url).join() === "/,/?view=roadmap,/?view=backlog" && browser.at === 2);
+    await goBack();
+    check("back returns to the screen before it", $("title").textContent === "ロードマップ");
+  },
+  async routePushRefusedThenMoved() {
+    await openRoadmap();
+    $("main").scrollTop = 15;
+    browser.refusing = true;
+    await press("side:backlog");
+    $("main").scrollTop = 50;
+    await goTo("info", "changes");
+    browser.refusing = false;
+    await waited(300);
+    check("only the last destination is added", browser.entries.map((entry) => entry.url).join() === "/,/?view=roadmap,/?view=records");
+    await goBack();
+    check("the screens that were not added leave no position in the earlier entry", $("title").textContent === "ロードマップ" && $("main").scrollTop === 15);
+  },
+  async routePushRefusedThenBack() {
+    await goTo("plan", "roadmap");
+    browser.refusing = true;
+    await press("side:backlog");
+    await goBack();
+    browser.refusing = false;
+    await waited(300);
+    check("a move through the history drops the refused entry", browser.entries.map((entry) => entry.url).join() === "/,/?view=roadmap" && browser.at === 0 && $("screen").hidden);
+    await goForward();
+    check("forward still opens the earlier screen", $("title").textContent === "ロードマップ");
+  },
+  async routeSharedContradiction() {
+    check("a pick that does not belong to the level does not stop the screen", thrown.length === 0 && $("stage").querySelector(".rf-crumbs").textContent === "システム/業務/ユースケース" && address() === "?view=info-list&list=requirements");
+    await press("rf-node:system");
+    check("the figure still answers", $("stage").querySelector(".rf-panel h2").textContent === "図書館");
+  },
+  async routeContradictions() {
+    const usecase = "level=usecase&business=reservation-service&step=place-hold&usecase=reserve";
+    const requirements = [
+      "picked=reserve", "picked=reservation-service", "picked=member", "picked=nothing", "level=business&picked=reserve", "level=business&picked=system",
+      "level=business&group=residents&picked=lending-service", "level=business&group=reservation-service", "level=business&group=member", "level=business&group=guest&picked=reservation-service",
+      "level=usecase&business=lending-service&step=place-hold&usecase=reserve", "level=usecase&business=reservation-service&step=pick-up&usecase=reserve",
+      "level=usecase&business=reservation-service&step=place-hold&usecase=lending-service", "level=usecase&business=reserve&step=reserve&usecase=reserve",
+      `${usecase}&picked=cancel-hold`, `${usecase}&picked=residents`, `${usecase}&picked=system`, `${usecase}&shape=table`,
+      "group=residents&business=reservation-service", "shape=table&cond=delivery%3Dnothing%26g%3Dnothing%26s%3Dnothing.asc%26col%3Dnothing%26actor%3Dreserve",
+      "detail=element%3Areserve", "detail=constraint%3Amember", "detail=task%3Acount-refusals", "detail=figure-item%3Avoices%2Fnobody",
+    ].map((part) => "view=info-list&list=requirements&" + part);
+    const plan = [
+      "view=roadmap&milestone=count-refusals", "view=roadmap&theme=online-extension&epic=anytime&only-milestone=count-refusals&assignee=nobody", "view=roadmap&detail=task%3Aonline-extension",
+      "view=roadmap&detail=epic%3Acount-refusals", "view=roadmap&detail=milestone%3Acount-refusals", "view=roadmap&detail=task-concerns%3Aonline-extension", "view=roadmap&detail=epic-concerns%3Acount-refusals",
+      "view=roadmap&detail=question%3Acount-refusals", "view=roadmap&detail=element%3Asimulate-extension", "view=roadmap&detail=requirement%3Amember", "view=roadmap&detail=constraint%3Amember",
+      "view=backlog&theme=member&epic=desk-to-advice&priority=none&sort=name.asc&detail=notices", "view=backlog&only-milestone=online-extension",
+      "view=tasks&epic=count-refusals&question=member&attention=1&detail=epic%3Aanytime", "view=task&id=online-extension", "view=task&id=member&detail=task%3Acount-refusals",
+      "view=epic&id=count-refusals", "view=epic&id=anytime",
+    ];
+    const others = [
+      "chat=nobody", "chat=member&view=roadmap", "view=history&detail=element%3Amember", "view=questions&list=held&detail=question%3Acount-refusals", "view=questions&list=decided&phase=operation&detail=task%3Arenewal",
+      "view=question&id=member", "view=question&id=count-refusals&tab=history", "view=question&id=renewal&tab=impact&limit=9", "view=question&id=renewal&tab=history&detail=question%3Afee",
+      "view=phase&phase=operation", "view=charter&field=purpose&detail=element%3Amember", "view=info-list&list=businesses&detail=element%3Acount-refusals", "view=info-list&list=conditions&picked=member&level=business&shape=table",
+      "view=info-list&list=stakeholders&detail=constraint%3Arenewal", "view=info-list&list=events-timers&cond=q%3Dx", "view=info-list&list=external-systems&detail=figure-item%3Amember%2Fmember",
+      "view=constraints&audience=count-refusals&detail=element%3Arenewal", "view=models&detail=element%3Amember&milestone=anytime", "view=records&detail=requirement%3Amember",
+      "view=figure&query=view%3Dfigure%26id%3Dmember&option=renewal", "view=figure&query=view%3Dimpact%26origin%3Drenewal", "view=figure&query=view%3Dbusiness-flow%26id%3Dcount-refusals",
+      "view=figure&query=view%3Dinconsistencies&detail=element%3Amember&option=member",
+    ];
+    for (const query of [...requirements, ...plan, ...others]) {
+      await reached("/?" + query);
+      if (thrown.length) check(`${query} stops the screen: ${thrown.join()}`, false);
+      thrown.length = 0;
+    }
+    await reached("/?view=records");
+    check("the screen still moves afterwards", $("title").textContent === "変更履歴");
+    await reached("/?view=info-list&list=requirements");
+    await press("rf-node:system");
+    check("and the figure still answers", $("stage").querySelector(".rf-panel h2").textContent === "図書館" && thrown.length === 0);
   },
   async routeKinds() {
     const heading = () => ($("screen").hidden ? "" : $("title").textContent);
@@ -3198,7 +3764,7 @@ const scenarios = {
     unread();
     revise(4, () => {});
     await emit("applied");
-    check("a failure of reading without a save says nothing", !notice() && byKey("question-pin").textContent === "固定を解除");
+    check("a failure of reading without a save keeps the content and does not speak of a save", notice()?.textContent === "最新の内容を取得できませんでした。読み取れません" && byKey("question-pin").textContent === "固定を解除");
   },
   async roadmapRecordRefresh() {
     await openRoadmap();
@@ -7507,10 +8073,85 @@ const PRESETS = {
     landAt("/?view=charter&field=purpose");
   },
   routeRandom: () => {
+    globalThis.setTimeout = (run, delay) => (delay === 5000 ? (retries.push(run), 0) : realTimeout(run, delay));
     server.plan = libraryPlan();
     server.records = questionRecords();
     server.decisions = libraryDecisions();
     server.details = { "reservation-limit": detailedQuestion("reservation-limit", "予約できる冊数の上限を何冊にするか") };
+  },
+  routeReturnQuestion: () => {
+    server.records = questionRecords();
+    server.plan = libraryPlan();
+    server.plan.work = [{ question: "fee", epics: [], tasks: ["count-refusals"], unfinished: ["count-refusals"], total: 1, done: 0 }];
+    server.records.fee = { ...server.records.fee, origins: ["member"] };
+    server.elements = [{ id: "member", kind: "actor", name: "会員" }];
+  },
+  routeReloadReturn: () => {
+    server.records = questionRecords();
+    server.plan = libraryPlan();
+    landAt("/?view=task&id=count-refusals", { maat: 1, id: "reloaded", base: "", detail: "", below: [], scroll: null, extras: { from: { kind: "question", tab: "history", question: "fee" } } });
+  },
+  routeLoadFailed: () => {
+    globalThis.setTimeout = (run, delay) => realTimeout(run, delay === 5000 ? 200 : delay);
+    server.records = { ...questionRecords(), "reservation-limit": recordOf("reservation-limit", "予約できる冊数の上限を何冊にするか") };
+    server.decisions = libraryDecisions();
+    server.details = { "reservation-limit": detailedQuestion("reservation-limit", "予約できる冊数の上限を何冊にするか") };
+  },
+  routeBootFailed: () => {
+    globalThis.setTimeout = (run, delay) => realTimeout(run, delay === 5000 ? 200 : delay);
+    server.broken = { code: "store-busy", error: "読み取れません" };
+    landAt("/?view=records");
+  },
+  routeReadOnce: () => {
+    globalThis.setTimeout = (run, delay) => realTimeout(run, delay === 5000 ? 200 : delay);
+    server.records = { ...questionRecords(), "reservation-limit": recordOf("reservation-limit", "予約できる冊数の上限を何冊にするか") };
+    server.plan = libraryPlan();
+    server.decisions = libraryDecisions();
+    server.details = { "reservation-limit": detailedQuestion("reservation-limit", "予約できる冊数の上限を何冊にするか") };
+    landAt("/?view=question&id=fee");
+  },
+  routeSlowReads: () => {
+    globalThis.setTimeout = (run, delay) => realTimeout(run, delay === 5000 ? 200 : delay);
+    server.records = questionRecords();
+    server.plan = libraryPlan();
+    server.decisions = libraryDecisions();
+    landAt("/?view=records");
+  },
+  routeAwaitedQuestion: () => { server.records = questionRecords(); },
+  routeSameScreenDuringRestore: () => { server.records = questionRecords(); },
+  ...Object.fromEntries(["routeHungFigure", "routeHungFigureAway", "routeHungSideFigure", "routeHungState", "routeExpiredMessage", "routeHungDetail"].map((name) => [name, () => {
+    const periodic = name === "routeExpiredMessage" ? 100000 : 100;
+    globalThis.setTimeout = (run, delay) => realTimeout(run, delay === 30000 ? 400 : delay === 5000 ? periodic : delay);
+    server.records = questionRecords();
+    if (name === "routeHungState") server.partner = "claude";
+  }])),
+  ...Object.fromEntries(["routeStuckRead", "routeStuckReadAway", "routeStuckFigure", "routeSlowWhileAnswering", "routeSlowFromAddress", "routeUpdatedWhileReading", "routeFigureUpdatedWhileReading", "routeFigureTogether"].map((name) => [name, () => {
+    globalThis.setTimeout = (run, delay) => realTimeout(run, delay === 5000 ? 200 : delay);
+    server.records = questionRecords();
+    server.plan = libraryPlan();
+    server.decisions = libraryDecisions();
+    if (name.startsWith("routeStuckRead")) server.partner = "claude";
+    if (name !== "routeSlowFromAddress") return;
+    const held = gate();
+    Object.assign(server, { drawing: held.wait, opened: held, busy: true, answering: "main" });
+    landAt("/?view=question&id=fee");
+  }])),
+  routeTabBeforeLoad: () => { server.records = questionRecords(); server.plan = libraryPlan(); },
+  ...Object.fromEntries(["routePushRefused", "routePushRefusedThenMoved", "routePushRefusedThenBack"].map((name) => [name, () => {
+    globalThis.setTimeout = (run, delay) => realTimeout(run, delay === 1000 ? 200 : delay);
+    server.plan = libraryPlan();
+  }])),
+  routeSharedContradiction: () => {
+    watchThrown();
+    fillFigure();
+    landAt("/?view=info-list&list=requirements&picked=reserve");
+  },
+  routeContradictions: () => {
+    watchThrown();
+    fillFigure();
+    server.records = questionRecords();
+    server.plan = libraryPlan();
+    server.decisions = libraryDecisions();
   },
   routeSharedFlow: () => { landAt("/?view=figure&query=view%3Dbusiness-flow%26id%3Dextension-flow"); },
   routeKinds: () => { server.plan = libraryPlan(); server.records = questionRecords(); server.decisions = libraryDecisions(); },
@@ -7558,6 +8199,393 @@ const PRESETS = {
   backlogEmpty: () => { server.plan = emptyPlan(); },
   decisionEmpty: () => { server.plan = emptyPlan(); },
 };
+const RETRY_WAITS = [5000, 10000, 20000, 40000, 60000];
+const FAILED = /取得できません|読み取れません/;
+const outage = { path: "", status: 503, reads: 0 };
+const waits = [];
+const failingReads = () => {
+  const served = globalThis.fetch;
+  globalThis.fetch = (url, options) => {
+    if (options?.method || !outage.path || !url.includes(outage.path)) return served(url, options);
+    outage.reads++;
+    const refused = respond(outage.status, { code: "store-busy", error: "読み取れません" });
+    return outage.wait ? outage.wait.then(() => refused) : Promise.resolve(refused);
+  };
+  globalThis.setTimeout = (run, delay) => {
+    if (RETRY_WAITS.includes(delay)) waits.push(delay);
+    return realTimeout(run, delay === 30000 ? 400 : RETRY_WAITS.includes(delay) ? delay / 50 : delay);
+  };
+};
+const until = async (held) => {
+  for (let i = 0; i < 500 && !held(); i++) await waited(10);
+};
+const updated = async () => {
+  server.version++;
+  if (server.plan) revise(server.plan.version + 1, () => {});
+  await emit("applied");
+};
+const lostIn = (...ids) => ids.map((id) => $(id).querySelector(".lost")).find((node) => node && !node.hidden)?.textContent || "";
+const emptyIn = (node) => node?.querySelectorAll(".empty").map((found) => found.textContent).find((text) => FAILED.test(text)) || "";
+const drawnIn = (...ids) => ids.some((id) => $(id).querySelector(".canvas"));
+const unsaved = () => $("stage").querySelector(".item-unsaved")?.textContent || "";
+const sidebarFault = () => ($("chats-fault").hidden ? "" : $("chats-fault").textContent);
+const projectFault = () => $("project").querySelector(".menu-note")?.textContent || "";
+const stageFigure = { notice: () => lostIn("stage"), error: () => emptyIn($("stage")), leave: () => goTo("info", "changes") };
+const SURFACES = {
+  Figure: {
+    ...stageFigure, path: "/api/view?", show: () => reached("/?view=figure&query=view%3Dsystem-context"), shown: () => drawnIn("stage"),
+    other: () => reached("/?view=figure&query=view%3Dinformation-model"), indistinct: true,
+  },
+  Inconsistencies: {
+    ...stageFigure, path: "/api/view?", show: () => reached("/?view=figure&query=view%3Dinconsistencies"), shown: () => $("stage").textContent.includes("定義のない参照"),
+    other: () => reached("/?view=figure&query=view%3Dsystem-context"),
+  },
+  QuestionTab: {
+    ...stageFigure, path: "/api/view?", show: () => reached("/?view=question&id=fee"), shown: () => drawnIn("stage"),
+    other: () => press("tab:compare"), indistinct: true,
+  },
+  Decisions: {
+    ...stageFigure, path: "/api/decisions", show: () => reached("/?view=questions&list=decided"), shown: () => Boolean(byKey("question:reservation-limit")),
+    other: () => press("side:drafted"),
+  },
+  Information: {
+    ...stageFigure, path: "/api/info/list", show: () => reached("/?view=info-list&list=businesses"), shown: () => $("stage").textContent.includes("延長を申し出る"),
+    other: () => reached("/?view=info-list&list=stakeholders"),
+  },
+  Requirements: {
+    ...stageFigure, path: "/api/info/requirements", show: () => reached("/?view=info-list&list=requirements"), shown: () => $("stage").textContent.includes("会員は、来館せずに貸出を延長したい"),
+    other: () => reached("/?view=info-list&list=businesses"), otherPath: "/api/info/list",
+  },
+  SideFigure: {
+    path: "/api/view?view=figure&id=f",
+    show: async () => {
+      server.asked = chatAsked("r1", "案を選びますか", { figure: "view=figure&id=f", highlight: [] });
+      await emit("applied");
+    },
+    shown: () => drawnIn("figure", "figure-view"),
+    notice: () => lostIn("figure", "figure-view"),
+    error: () => emptyIn($("figure")) || emptyIn($("figure-view")),
+    leave: () => goTo("info", "changes"),
+    other: async () => {
+      server.asked = chatAsked("r2", "次の案を選びますか", { figure: "view=figure&id=g", highlight: [] });
+      notify("applied");
+      await flush();
+    },
+    otherPath: "/api/view?view=figure&id=g", indistinct: true,
+    consistent: () => !$("question").textContent.includes("次の案を選びますか") || !drawnIn("figure", "figure-view"),
+  },
+  State: {
+    path: "/api/workspace", boot: true, show: async () => {}, shown: () => $("question").textContent.includes("案を選びますか"), notice: () => alerted(), error: () => alerted(),
+    other: async () => {
+      addChat();
+      page.openChat("b");
+      await flush();
+    },
+  },
+  Plan: { path: "/api/plan", boot: true, show: () => openRoadmap(), shown: () => Boolean(byKey("expand:online-extension")), notice: () => alerted(), error: () => alerted() },
+  Outline: {
+    path: "/api/info/outline", boot: true,
+    show: async () => {
+      await press("section:info");
+      if (outage.path) await updated();
+    },
+    shown: () => Boolean(byKey("side:business-flow:extension-flow")),
+    notice: () => sidebarFault(), error: () => sidebarFault(), leave: () => press("section:plan"),
+  },
+  QuestionPanel: {
+    path: "/api/question/detail",
+    show: async () => {
+      await reached("/?view=questions&list=decided");
+      await press("question:reservation-limit");
+    },
+    shown: () => panelTitle() === "予約できる冊数の上限を何冊にするか",
+    notice: () => unsaved(), error: () => emptyIn(questionDialog()), leave: () => press("question-detail-close"),
+    other: () => press("question:home-delivery"),
+    consistent: () => panelTitle() === "予約できる冊数の上限を何冊にするか",
+  },
+  InfoPanel: {
+    path: "/api/info/detail",
+    show: async () => {
+      await press("section:info");
+      await press("side:changes");
+      await press("change:2:0");
+    },
+    shown: () => $("stage").querySelector(".info-name")?.textContent === "会員",
+    notice: () => unsaved(), error: () => emptyIn(detail()), leave: () => press("info-close"),
+    other: () => press("info-link:element:extend-loan"),
+    consistent: () => $("stage").querySelector(".info-name")?.textContent === "会員",
+  },
+  RecordPanel: {
+    path: "/api/info/detail",
+    show: async () => {
+      await openRoadmap();
+      await press("notice-list");
+      await press("concern:constraint:personal-data");
+    },
+    shown: () => recordName() === "個人情報の扱い",
+    notice: () => unsaved(), error: () => emptyIn(detail()), leave: () => press("detail-close"),
+    other: () => press("info-link:element:member"),
+    consistent: () => recordName() === "個人情報の扱い",
+  },
+  Projects: {
+    path: "/api/projects",
+    show: () => press("project"),
+    change: async () => {
+      await press("project");
+      await press("project");
+    },
+    shown: () => Boolean(byKey("project:archive")),
+    notice: () => projectFault(), error: () => projectFault(), leave: () => onDocument("keydown", { key: "Escape" }),
+  },
+};
+const failingData = (kind) => {
+  failingReads();
+  server.records = { ...questionRecords(), "reservation-limit": recordOf("reservation-limit", "予約できる冊数の上限を何冊にするか") };
+  server.decisions = libraryDecisions();
+  server.details = { "reservation-limit": detailedQuestion("reservation-limit", "予約できる冊数の上限を何冊にするか") };
+  server.plan = kind === "RecordPanel" ? concernedPlan() : libraryPlan();
+  if (kind === "State") server.asked = chatAsked("r1", "案を選びますか");
+  server.changes = [{ version: 2, at: 0, origin: "", reason: "会員を直した", summary: "項目を1件変更", undoable: false, undone: false, items: [{ action: "changed", kind: "アクター", name: "会員", detail: "説明を追加", open: { kind: "element", id: "member" } }] }];
+};
+const keeps = async (kind) => {
+  const surface = SURFACES[kind];
+  await surface.show();
+  check(kind + " is shown", surface.shown() && surface.notice() === "");
+  outage.path = surface.path;
+  await (surface.change || updated)();
+  await until(() => surface.notice() !== "");
+  check(kind + " keeps its content with a notice", surface.shown() && FAILED.test(surface.notice()));
+  await until(() => outage.reads >= 3);
+  check(kind + " is read again while it fails", outage.reads >= 3 && surface.shown() && FAILED.test(surface.notice()));
+  outage.path = "";
+  await until(() => surface.notice() === "");
+  check(kind + " drops the notice when it is read", surface.shown() && surface.notice() === "");
+};
+const lacks = async (kind) => {
+  const surface = SURFACES[kind];
+  outage.path = surface.path;
+  await surface.show();
+  check(kind + " shows the error instead of the content", !surface.shown() && FAILED.test(surface.error()));
+  await until(() => outage.reads >= 3);
+  check(kind + " is read again after the second failure", outage.reads >= 3 && !surface.shown());
+  outage.path = "";
+  await until(() => surface.shown() && surface.error() === "");
+  check(kind + " is shown at last", surface.shown() && surface.error() === "");
+};
+const quiet = async (label) => {
+  const reads = outage.reads;
+  await waited(1500);
+  check(label + ": " + (outage.reads - reads), outage.reads === reads);
+};
+const switches = async (kind) => {
+  const surface = SURFACES[kind];
+  await surface.show();
+  check(kind + " is shown", surface.shown());
+  const held = gate();
+  outage.wait = held.wait;
+  outage.path = surface.otherPath || surface.path;
+  await surface.other();
+  check(kind + " is not shown as the other one while it is read", surface.consistent ? surface.consistent() : !surface.shown());
+  held.open();
+  await flush();
+  check(kind + " of the former one is not kept when the other cannot be read", !surface.shown() && FAILED.test(surface.error()));
+  outage.wait = undefined;
+  outage.path = "";
+  await until(() => surface.error() === "");
+  check(kind + " of the other one is read again", surface.error() === "" && (surface.indistinct || !surface.shown()));
+};
+const leaves = async (kind) => {
+  const surface = SURFACES[kind];
+  outage.path = surface.path;
+  await surface.show();
+  await until(() => outage.reads >= 2);
+  check(kind + " is read again before leaving", outage.reads >= 2);
+  await surface.leave();
+  await quiet(kind + " is not read again after it was left");
+};
+const expires = async (kind, hang) => {
+  const surface = SURFACES[kind];
+  await surface.show();
+  check(kind + " is shown", surface.shown() && surface.notice() === "");
+  hang();
+  await updated();
+  server.drawing = null;
+  await until(() => surface.notice() !== "");
+  check(kind + " keeps its content when the read expires", surface.shown() && FAILED.test(surface.notice()));
+  await until(() => surface.notice() === "");
+  check(kind + " is read again after the expiry", surface.shown() && surface.notice() === "");
+};
+const hung = (route) => () => { server.answers[route] = [{ wait: gate().wait }]; };
+for (const kind of Object.keys(SURFACES)) {
+  const preset = () => failingData(kind);
+  Object.assign(PRESETS, {
+    ["kept" + kind]: preset,
+    ["lacked" + kind]: () => {
+      preset();
+      if (SURFACES[kind].boot) outage.path = SURFACES[kind].path;
+    },
+    ["left" + kind]: preset,
+  });
+  Object.assign(scenarios, { ["kept" + kind]: () => keeps(kind), ["lacked" + kind]: () => lacks(kind), ["left" + kind]: () => leaves(kind) });
+  if (!SURFACES[kind].other) continue;
+  PRESETS["switched" + kind] = () => {
+    preset();
+    const listed = (id, title) => listedQuestion(id, title, "decided");
+    server.decisions = { ...libraryDecisions(), decided: [decisionGroup("decided", "決定事項", listed("reservation-limit", "予約できる冊数の上限を何冊にするか"), ...(kind === "QuestionPanel" ? [listed("home-delivery", "来館が難しい会員への宅配を始めるか")] : []))] };
+    server.details["home-delivery"] = detailedQuestion("home-delivery", "来館が難しい会員への宅配を始めるか");
+  };
+  scenarios["switched" + kind] = () => switches(kind);
+}
+const FAILURES = {
+  async phaseBack() {
+    const listed = (title) => [decisionGroup("decided", "決定事項", listedQuestion("reservation-limit", title, "decided"))];
+    server.decisions = { decided: listed("すべての工程の論点"), "decided:design": listed("設計の工程の論点") };
+    const titled = (title) => $("stage").textContent.includes(title);
+    await reached("/?view=questions&list=decided");
+    await press("question:reservation-limit");
+    byKey("phase-filter").value = "design";
+    byKey("phase-filter").fire("change");
+    await flush();
+    check("the list is filtered by the phase", titled("設計の工程の論点") && address().includes("phase=design"));
+    const held = gate();
+    outage.wait = held.wait;
+    outage.path = "/api/decisions";
+    await goBack();
+    check("back removes the filter", !address().includes("phase=design") && byKey("phase-filter").value === "");
+    check("the list of the phase is not shown without the filter while the list is read", !titled("設計の工程の論点"));
+    held.open();
+    await flush();
+    check("nor after the list cannot be read", !titled("設計の工程の論点") && FAILED.test(emptyIn($("stage"))));
+    outage.wait = undefined;
+    outage.path = "";
+    await until(() => titled("すべての工程の論点"));
+    check("the list without the filter is read again", titled("すべての工程の論点"));
+  },
+  async expiredDecisions() {
+    await expires("Decisions", hung("/api/decisions"));
+  },
+  async expiredFigure() {
+    await expires("Figure", () => { server.drawing = gate().wait; });
+  },
+  async expiredPlainFigure() {
+    server.figure = { options: [] };
+    await expires("Figure", () => { server.drawing = gate().wait; });
+  },
+  async retryChoice() {
+    await SURFACES.Figure.show();
+    outage.path = "option=b";
+    await press("option:b");
+    check("a choice that cannot be read keeps the shown one", drawnIn("stage") && lostIn("stage") === "「案B」の図を取得できませんでした。再度選択してください。");
+    await quiet("a choice that was given up is not read again");
+    outage.path = "";
+    await press("option:b");
+    check("choosing it again reads it", byKey("option:b").getAttribute("aria-pressed") === "true" && lostIn("stage") === "");
+  },
+  async expiredQuestionPanel() {
+    await expires("QuestionPanel", hung("/api/question/detail"));
+  },
+  async expiredInfoPanel() {
+    await expires("InfoPanel", hung("/api/info/detail"));
+  },
+  async expiredState() {
+    await SURFACES.Decisions.show();
+    server.decisions = { decided: [decisionGroup("decided", "決定事項", listedQuestion("reservation-limit", "通知の後の論点", "decided"))] };
+    server.holding = true;
+    notify("applied");
+    await flush();
+    server.holding = false;
+    await until(() => alerted() !== "");
+    check("the read of the state expires", alerted() === "サーバーから時間内に取得できませんでした" && SURFACES.Decisions.shown());
+    await until(() => $("stage").textContent.includes("通知の後の論点"));
+    check("the state is read again and the notice of the update is carried over", $("stage").textContent.includes("通知の後の論点") && alerted() === "");
+  },
+  async expiredPlan() {
+    await openRoadmap();
+    const passed = globalThis.fetch;
+    let hanging = true;
+    globalThis.fetch = (url, options) => (hanging && url === "/api/plan" ? aborted(options.signal) : passed(url, options));
+    server.plan = withSpan("new-system", "2027-03-01", "2027-03-31", 2);
+    notify("applied");
+    await flush();
+    hanging = false;
+    await until(() => alerted() !== "");
+    check("the read of the plan expires", alerted() === "サーバーから時間内に取得できませんでした");
+    await until(() => barDates("new-system") === "3/1〜3/31");
+    check("the plan is read again", barDates("new-system") === "3/1〜3/31" && alerted() === "");
+  },
+  async retryIntervals() {
+    outage.path = "/api/view?";
+    await SURFACES.Figure.show();
+    await until(() => waits.length >= 6);
+    check("the interval grows up to a minute: " + waits.join(), waits.slice(0, 6).join() === "5000,10000,20000,40000,60000,60000");
+    outage.path = "";
+    await until(() => SURFACES.Figure.shown());
+    waits.length = 0;
+    outage.path = "/api/view?";
+    await updated();
+    await until(() => waits.length >= 1);
+    check("a success starts the interval over: " + waits.join(), waits[0] === 5000);
+  },
+  async retryWhileAnswering() {
+    server.busy = true;
+    await emit("applied");
+    outage.path = "/api/view?";
+    await SURFACES.Figure.show();
+    const loads = server.loads.length;
+    await waited(1500);
+    check("the periodic read goes on while a figure fails", server.loads.length - loads >= 8);
+    check("and does not read the figure: " + outage.reads, outage.reads >= 3 && outage.reads <= 5);
+    outage.path = "/api/workspace";
+    outage.reads = 0;
+    await waited(1500);
+    check("the periodic read goes on while the state fails: " + outage.reads, outage.reads >= 8);
+    outage.path = "";
+    await until(() => alerted() === "" && SURFACES.Figure.shown());
+    check("both recover", alerted() === "" && SURFACES.Figure.shown());
+  },
+  async retryHurried() {
+    globalThis.setTimeout = realTimeout;
+    const at = async (label, act, count) => {
+      const reads = outage.reads;
+      await act();
+      check(label + " reads without waiting: " + (outage.reads - reads), outage.reads - reads === count);
+    };
+    outage.path = "/api/decisions";
+    await SURFACES.Decisions.show();
+    await at("a notice of an update", () => emit("applied"), 1);
+    await at("choosing the list again", () => press("side:decided"), 1);
+    outage.path = "/api/view?view=figure&id=f";
+    await goTo("talk", "history");
+    await $("return").fire("click");
+    await flush();
+    await SURFACES.SideFigure.show();
+    await goTo("talk", "history");
+    await at("returning to the chat", async () => { $("return").fire("click"); await flush(); }, 1);
+    await at("a notice of an update to the figure of the chat", () => emit("applied"), 1);
+    outage.path = "/api/question/detail";
+    await SURFACES.QuestionPanel.show();
+    await at("a notice of an update to a panel", () => emit("applied"), 1);
+  },
+  async retryMissing() {
+    outage.status = 404;
+    for (const kind of ["Figure", "Decisions", "InfoPanel", "QuestionPanel", "RecordPanel"]) {
+      outage.path = "";
+      await reached("/");
+      if (kind === "RecordPanel") {
+        server.plan = { ...concernedPlan(), version: 9 };
+        await emit("applied");
+      }
+      outage.path = SURFACES[kind].path;
+      const reads = outage.reads;
+      await SURFACES[kind].show();
+      check(kind + " that does not exist says so", FAILED.test(SURFACES[kind].error()));
+      await quiet(kind + " that does not exist is not read again");
+      check(kind + " was read", outage.reads > reads);
+    }
+  },
+};
+Object.assign(scenarios, FAILURES);
+for (const name of Object.keys(FAILURES)) PRESETS[name] = () => failingData(name === "expiredPlan" ? "Plan" : "");
 PRESETS[process.argv[2]]?.();
 const page = await import("./main.js");
 await flush();
@@ -7574,6 +8602,7 @@ priv fn write_screen(root: str) needs { std.sys.Fs } fails { std.sys.IoError } {
     std.sys.write_text("$root/main.js", MAIN_JS)?
     std.sys.write_text("$root/route.js", ROUTE_JS)?
     std.sys.write_text("$root/journey.js", JOURNEY_JS)?
+    std.sys.write_text("$root/reading.js", READING_JS)?
     std.sys.write_text("$root/delivery.js", DELIVERY_JS)?
     std.sys.write_text("$root/chats.js", CHATS_JS)?
     std.sys.write_text("$root/chatlist.js", CHATLIST_JS)?
@@ -7633,7 +8662,19 @@ test "the screen keeps unsent utterances and follows the outside question the se
         let root = temp.path()
         defer std.r#test.TempDir.close_quiet(move temp)
         write_screen(root)?
-        for scenario in ["offline", "resend", "done", "confirming", "reviewing", "footer", "bulk", "closing", "reloaded", "unstored", "unreadable", "overflowing", "narrow", "discarding", "restart", "reasons", "halted", "closed", "order", "waiting", "announced", "figure", "discardedReview", "decidedReview", "discardedFooter", "decidedFooter", "replacedReview", "replacedFooter", "emptiedReview", "emptiedFooter", "dismissing", "redismissed", "unset", "redismissedUnset", "uncovering", "locked", "footerAside", "footerTyping", "footerOverReview", "vacant", "recorded", "answeredElsewhereReview", "answeredElsewhereFooter", "decidedBothReview", "decidedBothFooter", "changedChatReview", "changedChatFooter", "confirmedAfterChange", "decidedInEmptyChat", "discardedInEmptyChat", "answeredInAnotherTab", "typedToChat", "typedToOutside", "typedBesideResumption", "typedOnEmptyScreen", "typedAway", "typedBeforePaint", "repliedBesideQuestion", "repliedBesideReview", "decidedThenAsked", "decidedOnSameQuestion", "confirmedListThenAsked", "confirmedList", "reopenedList", "questionBehindFooterList", "resentToSame", "editedToSame", "closedList", "closedListReplaced", "closedListBehindOutside", "closedListOverOutside", "figureOfQuestion", "figureOfReply", "figureOfSameReply", "figuresOfReply", "figureShownWithQuestion", "figureShownWithQuestionOverLater", "gatewayFailed", "refusedResend", "startedAfterUnknown", "fetchedAfterUnknown"] {
+        for scenario in ["offline", "resend", "done", "confirming", "reviewing", "footer", "bulk", "closing", "reloaded", "unstored", "unreadable", "overflowing", "narrow", "discarding", "restart", "reasons", "halted", "closed", "order", "waiting", "announced", "figure", "discardedReview", "decidedReview", "discardedFooter", "decidedFooter", "replacedReview", "replacedFooter", "emptiedReview", "emptiedFooter", "dismissing", "redismissed", "unset", "redismissedUnset", "uncovering", "locked", "footerAside", "footerTyping", "footerOverReview", "vacant"] {
+            assert screen_output(root, scenario)? == "$scenario: passed\n"
+        }
+    }
+}
+
+test "the screen keeps the drafts and answers of outside questions apart" {
+    provide { std.sys.Host } {
+        let temp = std.r#test.TempDir.with_prefix("maat-screen")?
+        let root = temp.path()
+        defer std.r#test.TempDir.close_quiet(move temp)
+        write_screen(root)?
+        for scenario in ["recorded", "answeredElsewhereReview", "answeredElsewhereFooter", "decidedBothReview", "decidedBothFooter", "changedChatReview", "changedChatFooter", "confirmedAfterChange", "decidedInEmptyChat", "discardedInEmptyChat", "answeredInAnotherTab", "typedToChat", "typedToOutside", "typedBesideResumption", "typedOnEmptyScreen", "typedAway", "typedBeforePaint", "repliedBesideQuestion", "repliedBesideReview", "decidedThenAsked", "decidedOnSameQuestion", "confirmedListThenAsked", "confirmedList", "reopenedList", "questionBehindFooterList", "resentToSame", "editedToSame", "closedList", "closedListReplaced", "closedListBehindOutside", "closedListOverOutside", "figureOfQuestion", "figureOfReply", "figureOfSameReply", "figuresOfReply", "figureShownWithQuestion", "figureShownWithQuestionOverLater", "gatewayFailed", "refusedResend", "startedAfterUnknown", "fetchedAfterUnknown"] {
             assert screen_output(root, scenario)? == "$scenario: passed\n"
         }
     }
@@ -7681,7 +8722,19 @@ test "the screen lists the chats and restores what was left in them" {
         let root = temp.path()
         defer std.r#test.TempDir.close_quiet(move temp)
         write_screen(root)?
-        for scenario in ["listRows", "listReloaded", "listSwitch", "listNarrow", "listNarrowNotices", "listCreate", "listRename", "listUnsent", "listOrder", "listHold", "confirmKept", "heardKept", "unaskedChat", "otherProjectLeft", "otherProject", "projectReplaced", "keptReview", "keptFooterList", "keptDismissal", "keptComparison", "missedDone", "unconfirmedLeft", "unconfirmedElsewhere", "decideRefusedAway", "confirmRefusedAway", "markedRow", "renameWhileSaving", "editingLeft", "editingLeftLost", "editingRecorded", "editingLost", "typedEarlyLeft", "typedEarly", "typedEarlyEditingLeft", "typedEarlyEditing", "typedBeforeSwitchLeft", "typedBeforeSwitch"] {
+        for scenario in ["listRows", "listReloaded", "listSwitch", "listNarrow", "listNarrowNotices", "listCreate", "listRename", "listUnsent", "listOrder", "listHold", "confirmKept", "heardKept", "unaskedChat", "otherProjectLeft", "otherProject", "projectReplaced", "keptReview", "keptFooterList"] {
+            assert screen_output(root, scenario)? == "$scenario: passed\n"
+        }
+    }
+}
+
+test "the screen restores what was typed and left unsent in each chat" {
+    provide { std.sys.Host } {
+        let temp = std.r#test.TempDir.with_prefix("maat-screen-list")?
+        let root = temp.path()
+        defer std.r#test.TempDir.close_quiet(move temp)
+        write_screen(root)?
+        for scenario in ["keptDismissal", "keptComparison", "missedDone", "unconfirmedLeft", "unconfirmedElsewhere", "decideRefusedAway", "confirmRefusedAway", "markedRow", "renameWhileSaving", "editingLeft", "editingLeftLost", "editingRecorded", "editingLost", "typedEarlyLeft", "typedEarly", "typedEarlyEditingLeft", "typedEarlyEditing", "typedBeforeSwitchLeft", "typedBeforeSwitch"] {
             assert screen_output(root, scenario)? == "$scenario: passed\n"
         }
     }
@@ -7801,7 +8854,19 @@ test "the screen shows the roadmap as rows of epics that open to their tasks" {
         let root = temp.path()
         defer std.r#test.TempDir.close_quiet(move temp)
         write_screen(root)?
-        for scenario in ["roadmapOutline", "roadmapToggles", "roadmapNarrowing", "roadmapSought", "roadmapLinked", "roadmapScale", "roadmapReturn", "roadmapNotices", "roadmapFar", "roadmapAttentions", "roadmapAttentionHint", "roadmapAttentionReturn", "roadmapAttentionPanel", "roadmapAttentionUpdate", "roadmapAttentionNarrow", "roadmapAttentionLeave", "roadmapRecordDetail", "roadmapPanelFocus", "roadmapRecordRefresh", "roadmapQuestionPanel", "roadmapWarningPanel", "roadmapMilestonePanel", "roadmapMilestoneTiers", "roadmapMilestoneCancelled", "roadmapUndated", "roadmapLarge", "roadmapEmpty"] {
+        for scenario in ["roadmapOutline", "roadmapToggles", "roadmapNarrowing", "roadmapSought", "roadmapLinked", "roadmapScale", "roadmapReturn", "roadmapNotices", "roadmapFar", "roadmapAttentions", "roadmapAttentionHint", "roadmapAttentionReturn", "roadmapAttentionPanel"] {
+            assert screen_output(root, scenario)? == "$scenario: passed\n"
+        }
+    }
+}
+
+test "the screen shows the attentions and records beside the roadmap" {
+    provide { std.sys.Host } {
+        let temp = std.r#test.TempDir.with_prefix("maat-screen-roadmap")?
+        let root = temp.path()
+        defer std.r#test.TempDir.close_quiet(move temp)
+        write_screen(root)?
+        for scenario in ["roadmapAttentionUpdate", "roadmapAttentionNarrow", "roadmapAttentionLeave", "roadmapRecordDetail", "roadmapPanelFocus", "roadmapRecordRefresh", "roadmapQuestionPanel", "roadmapWarningPanel", "roadmapMilestonePanel", "roadmapMilestoneTiers", "roadmapMilestoneCancelled", "roadmapUndated", "roadmapLarge", "roadmapEmpty"] {
             assert screen_output(root, scenario)? == "$scenario: passed\n"
         }
     }
@@ -7820,7 +8885,19 @@ test "the screen changes the planned period of an epic by dragging and by keys" 
         assert PLAN_CSS.contains("cursor: ew-resize; scroll-margin-left: calc(var(--label) + 8px); }")
         assert PLAN_CSS.contains(".rm-epic-bar.short .rm-handle.from { left: auto; right: calc(100% + 1px); }")
         assert PLAN_CSS.contains(".rm-epic-bar.short .rm-handle.to { right: auto; left: calc(100% + 1px); }")
-        for scenario in ["roadmapDragMove", "roadmapDragStretch", "roadmapDragScroll", "roadmapDragScrollFromEdge", "roadmapPlace", "roadmapDraw", "roadmapTouch", "roadmapShortBar", "roadmapKeys", "roadmapDragCancel", "roadmapDragRefused", "roadmapDragQueued", "roadmapDragRepaint", "roadmapDragUnreflected", "roadmapDragWithdrawn", "roadmapKeptError", "roadmapPressRepaint"] {
+        for scenario in ["roadmapDragMove", "roadmapDragStretch", "roadmapDragScroll", "roadmapDragScrollFromEdge", "roadmapPlace", "roadmapDraw", "roadmapTouch", "roadmapShortBar"] {
+            assert screen_output(root, scenario)? == "$scenario: passed\n"
+        }
+    }
+}
+
+test "the screen keeps a dragged period through refusals and new reads of the plan" {
+    provide { std.sys.Host } {
+        let temp = std.r#test.TempDir.with_prefix("maat-screen-periods")?
+        let root = temp.path()
+        defer std.r#test.TempDir.close_quiet(move temp)
+        write_screen(root)?
+        for scenario in ["roadmapKeys", "roadmapDragCancel", "roadmapDragRefused", "roadmapDragQueued", "roadmapDragRepaint", "roadmapDragUnreflected", "roadmapDragWithdrawn", "roadmapKeptError", "roadmapPressRepaint"] {
             assert screen_output(root, scenario)? == "$scenario: passed\n"
         }
     }
@@ -7856,7 +8933,90 @@ test "the screen keeps positions and inputs when moves through the history overl
         let root = temp.path()
         defer std.r#test.TempDir.close_quiet(move temp)
         write_screen(root)?
-        for scenario in ["routeOverlapSameScreen", "routeOverlapOrder", "routeOverlapInput", "routeMissingQuestionPosition", "routeMissingChatPosition", "routeAnchorBelow", "routeCharterField", "routeOverlapPanel"] {
+        for scenario in ["routeOverlapSameScreen", "routeOverlapOrder", "routeOverlapInput", "routeMissingQuestionPosition", "routeMissingChatPosition", "routeAnchorBelow", "routeCharterField", "routeOverlapPanel", "routeTopDuringRestore"] {
+            assert screen_output(root, scenario)? == "$scenario: passed\n"
+        }
+    }
+}
+
+test "the screen recovers from failed reads and keeps the choices made before an answer" {
+    provide { std.sys.Host } {
+        let temp = std.r#test.TempDir.with_prefix("maat-screen-recovery")?
+        let root = temp.path()
+        defer std.r#test.TempDir.close_quiet(move temp)
+        write_screen(root)?
+        for scenario in ["routeReturnQuestion", "routeReloadReturn", "routeLoadFailed", "routeBootFailed", "routeReadOnce", "routeSlowReads", "routeAwaitedQuestion", "routeTabBeforeLoad", "routeSameScreenDuringRestore"] {
+            assert screen_output(root, scenario)? == "$scenario: passed\n"
+        }
+    }
+}
+
+test "the screen keeps checking the agent and reads a slow content once" {
+    provide { std.sys.Host } {
+        let temp = std.r#test.TempDir.with_prefix("maat-screen-reading")?
+        let root = temp.path()
+        defer std.r#test.TempDir.close_quiet(move temp)
+        write_screen(root)?
+        for scenario in ["routeHungFigure", "routeHungFigureAway", "routeHungSideFigure", "routeHungState", "routeExpiredMessage", "routeHungDetail", "routeMissingFromQuestion", "routeMissingFromLoadingQuestion"] {
+            assert screen_output(root, scenario)? == "$scenario: passed\n"
+        }
+        for scenario in ["routeStuckRead", "routeStuckReadAway", "routeStuckFigure", "routeSlowWhileAnswering", "routeSlowFromAddress", "routeUpdatedWhileReading", "routeFigureUpdatedWhileReading", "routeFigureTogether"] {
+            assert screen_output(root, scenario)? == "$scenario: passed\n"
+        }
+    }
+}
+
+test "the screen keeps shown content through a failed read and reads again until it succeeds" {
+    provide { std.sys.Host } {
+        let temp = std.r#test.TempDir.with_prefix("maat-screen-failures")?
+        let root = temp.path()
+        defer std.r#test.TempDir.close_quiet(move temp)
+        write_screen(root)?
+        for kind in ["Figure", "Inconsistencies", "QuestionTab", "Decisions", "Information", "Requirements", "SideFigure", "State", "Plan", "Outline", "QuestionPanel", "InfoPanel", "RecordPanel", "Projects"] {
+            for mode in ["kept", "lacked"] {
+                let scenario = "$mode$kind"
+                assert screen_output(root, scenario)? == "$scenario: passed\n"
+            }
+        }
+    }
+}
+
+test "the screen stops reading a failed content that is no longer shown" {
+    provide { std.sys.Host } {
+        let temp = std.r#test.TempDir.with_prefix("maat-screen-failures")?
+        let root = temp.path()
+        defer std.r#test.TempDir.close_quiet(move temp)
+        write_screen(root)?
+        for kind in ["Figure", "Inconsistencies", "QuestionTab", "Decisions", "Information", "Requirements", "SideFigure", "Outline", "QuestionPanel", "InfoPanel", "RecordPanel", "Projects"] {
+            let scenario = "left$kind"
+            assert screen_output(root, scenario)? == "$scenario: passed\n"
+        }
+    }
+}
+
+test "the screen keeps content when a read expires and times its retries apart from the periodic read" {
+    provide { std.sys.Host } {
+        let temp = std.r#test.TempDir.with_prefix("maat-screen-failures")?
+        let root = temp.path()
+        defer std.r#test.TempDir.close_quiet(move temp)
+        write_screen(root)?
+        for kind in ["Figure", "Inconsistencies", "QuestionTab", "Decisions", "Information", "Requirements", "SideFigure", "State", "QuestionPanel", "InfoPanel", "RecordPanel"] {
+            let scenario = "switched$kind"
+            assert screen_output(root, scenario)? == "$scenario: passed\n"
+        }
+        for scenario in ["phaseBack", "expiredDecisions", "expiredFigure", "expiredPlainFigure", "retryChoice", "expiredQuestionPanel", "expiredInfoPanel", "expiredState", "expiredPlan", "retryIntervals", "retryWhileAnswering", "retryHurried", "retryMissing"] {
+            assert screen_output(root, scenario)? == "$scenario: passed\n"
+        }
+    }
+}
+
+test "the screen survives refused entries and contradictory addresses" {
+    provide { std.sys.Host } {
+        let temp = std.r#test.TempDir.with_prefix("maat-screen-contradictions")?
+        let root = temp.path()
+        defer std.r#test.TempDir.close_quiet(move temp)
+        write_screen(root)?
+        for scenario in ["routePushRefused", "routePushRefusedThenMoved", "routePushRefusedThenBack", "routeSharedContradiction", "routeContradictions"] {
             assert screen_output(root, scenario)? == "$scenario: passed\n"
         }
     }
