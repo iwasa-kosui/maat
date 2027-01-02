@@ -42,7 +42,13 @@ const [FIRST, SECOND] = SlotId.within(config.maxParallel);
 const at = (minutes: number) => must(Instant.parse(START + minutes * 60_000));
 const text = (value: string) => must(Text.parse(value));
 
-const claimed = (role: "execute" | "review", basis: readonly unknown[] = []): SlotEvent => {
+const claimed = (
+  role: "execute" | "review",
+  basis: readonly unknown[] = [],
+  tentative: readonly unknown[] | undefined = undefined,
+  revised: boolean | undefined = undefined,
+  previous: readonly unknown[] | undefined = undefined,
+): SlotEvent => {
   const holding = {
     task: TASK,
     name: "分館へ予約の本を運ぶ曜日を決める",
@@ -58,6 +64,9 @@ const claimed = (role: "execute" | "review", basis: readonly unknown[] = []): Sl
     failed_reason: "",
     setback: "",
     basis,
+    tentative,
+    revised,
+    previous,
   };
   const found = must(Factory.claimed(JSON.stringify({ holding }))).value;
   assert.ok(found);
@@ -327,5 +336,55 @@ describe("指示文", () => {
     }
     assert.match(prompt("reviewer", []), /基準は2つです/);
     assert.match(prompt("reviewer", grounds), /基準は3つです/);
+  });
+
+  it("仮の選択肢があれば、従うことを実行者と検収者に指示する", () => {
+    const prompt = (role: "executor" | "reviewer", basis: readonly unknown[]) => {
+      const chosen = { question: "delivery-days", title: "運ぶ曜日", option: "weekly", label: "週1回", status: "considering" };
+      const event = claimed("execute", basis, [chosen]);
+      assert.ok(event.kind === "claimed");
+      return String(Prompt.of(role, event.holding, undefined, config.checks));
+    };
+    const grounds = [{ id: "pickup-hours", title: "受け取りの時間", status: "decided" }];
+    const listed = /仮の選択肢:\n- delivery-days \[considering\] 運ぶ曜日: weekly 週1回/;
+    for (const basis of [[], grounds]) {
+      assert.match(prompt("executor", basis), listed);
+      assert.match(prompt("executor", basis), /仮の選択肢に従って実装し、別の選択肢に変えないでください/);
+      assert.match(prompt("executor", basis), /summary に、仮の前提にした論点と選択肢を書いてください/);
+      assert.match(prompt("reviewer", basis), listed);
+      assert.match(prompt("reviewer", basis), /変更が仮の選択肢に従っていること/);
+    }
+    assert.match(prompt("executor", []), /仮の選択肢がある論点は自分で決めずに/);
+    assert.doesNotMatch(prompt("executor", grounds), /仮の選択肢がある論点は自分で決めずに/);
+    assert.match(prompt("reviewer", []), /基準は3つです/);
+    assert.match(prompt("reviewer", grounds), /基準は4つです/);
+  });
+
+  it("ブランチの実装が以前の仮の選択肢に従っていれば、実行者と検収者に以前の組を伝える", () => {
+    const chosen = { question: "delivery-days", title: "運ぶ曜日", option: "weekly", label: "週1回", status: "considering" };
+    const former = { question: "delivery-days", title: "運ぶ曜日", option: "daily", label: "毎日" };
+    const prompt = (role: "executor" | "reviewer", tentative: readonly unknown[], revised: boolean | undefined) => {
+      const event = claimed("execute", [], tentative, revised, revised ? [former] : undefined);
+      assert.ok(event.kind === "claimed");
+      return String(Prompt.of(role, event.holding, undefined, config.checks));
+    };
+    const stale = /今の仮の選択肢と異なる前提で書かれた可能性があります/;
+    const listed = /以前の仮の選択肢:\n- delivery-days 運ぶ曜日: daily 毎日/;
+    const removed = /タスクの仮の選択肢は削除されています/;
+    for (const role of ["executor", "reviewer"] as const) {
+      assert.match(prompt(role, [chosen], true), stale);
+      assert.match(prompt(role, [chosen], true), listed);
+      assert.doesNotMatch(prompt(role, [chosen], true), removed);
+      assert.match(prompt(role, [], true), removed);
+      assert.match(prompt(role, [], true), listed);
+      for (const unchanged of [false, undefined]) {
+        assert.doesNotMatch(prompt(role, [chosen], unchanged), stale);
+        assert.doesNotMatch(prompt(role, [chosen], unchanged), /以前の仮の選択肢/);
+      }
+    }
+    assert.match(prompt("executor", [chosen], true), /今の仮の選択肢に合わせて実装を直してください/);
+    assert.match(prompt("executor", [], true), /「以前の仮の選択肢」だけを前提にした実装を残さないでください/);
+    assert.match(prompt("reviewer", [chosen], true), /今の仮の選択肢に従っていない実装は不合格にしてください/);
+    assert.match(prompt("reviewer", [], true), /「以前の仮の選択肢」だけを前提にした実装は合格にしないでください/);
   });
 });

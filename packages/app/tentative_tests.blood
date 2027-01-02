@@ -1,0 +1,58 @@
+namespace maat.app.spec
+
+priv fn later_option() -> maat.workspace.Operation fails {
+    maat.core.InvalidId,
+    maat.core.BlankText,
+    maat.core.Violation,
+} {
+    let added = maat.core.Alternative.new(maat.core.OptionId.parse("later")?, label("後日の決定")?, [], [])?
+    .AddAlternative { question: question_id()?, alternative: added }
+}
+
+priv fn proceeding_later() -> maat.workspace.Operation fails {
+    maat.plan.InvalidPlanId,
+    maat.core.InvalidId,
+    maat.core.BlankText,
+} {
+    .AddTask(maat.plan.TaskContent {
+        id: maat.plan.TaskId.parse("guide")?,
+        name: label("案内を作る")?,
+        tentative: [maat.plan.TentativeOption.new(question_id()?, maat.core.OptionId.parse("later")?)],
+    })
+}
+
+test "adding an option that a later record refers to cannot be undone before that record" {
+    provide { Probe.Memory } {
+        let _ = maat.app.apply_change_set(at_version(0), setup()?)?
+        let _ = maat.app.apply_change_set(at_version(1), change([later_option()?])?)?
+        let _ = maat.app.apply_change_set(at_version(2), change([proceeding_later()?])?)?
+        assert refusal(try maat.app.undo(at_version(3), at_version(2)))? == .NotUndoable(.LaterChangeSet(at_version(3)))
+        let _ = maat.app.undo(at_version(3), at_version(3))?
+        let back = maat.app.undo(at_version(4), at_version(2))?
+        assert back.workspace().plan().tasks().is_empty()
+        assert !Probe.files().decisions().as_str().contains("option later")
+    }
+}
+
+test "adding an option and a record that refers to it is undone together" {
+    provide { Probe.Memory } {
+        let _ = maat.app.apply_change_set(at_version(0), setup()?)?
+        let _ = maat.app.apply_change_set(at_version(1), change([later_option()?, proceeding_later()?])?)?
+        assert Probe.files().plan().as_str().contains("tentative scope later")
+        let back = maat.app.undo(at_version(2), at_version(2))?
+        assert back.workspace().plan().tasks().is_empty()
+        assert !Probe.files().decisions().as_str().contains("option later")
+    }
+}
+
+test "a record written by hand blocks undoing the option it refers to" {
+    provide { Probe.Memory } {
+        let _ = maat.app.apply_change_set(at_version(0), setup()?)?
+        let _ = maat.app.apply_change_set(at_version(1), change([later_option()?])?)?
+        let files = Probe.files()
+        let written = maat.dsl.lexer.Source.from_str("plan\n\ntask guide \"案内を作る\" {\n  tentative scope later\n}\n")
+        Probe.edit(maat.history.Sources.new(files.decisions().to_owned(), files.rdra().to_owned(), written, files.figures().to_owned()))
+        assert maat.app.open()?.version() == at_version(3)
+        assert refusal(try maat.app.undo(at_version(3), at_version(2)))? == .NotUndoable(.ManualEditBetween(at_version(3)))
+    }
+}

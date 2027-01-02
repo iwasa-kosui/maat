@@ -1,0 +1,52 @@
+namespace maat.factory
+
+pub fn Ledger.screen_assignments(
+    move ledger: Ledger,
+    plan: maat.plan.Plan,
+    decisions: maat.core.DecisionModel,
+    session: SessionId,
+    at: maat.core.Timestamp,
+) -> Ledger {
+    let next = move ledger
+    for found in next.tasks().to_owned() {
+        let task = found.task().to_owned()
+        let .Some(run) = latest_of(found) else { continue }
+        if run.occupancy() is .Some(held) && held.session() != session { continue }
+        let .Some(open) = run.open() else { continue }
+        if contradicted(plan, decisions, task) {
+            let .Some(waiting) = open.clone().halt(at) else { continue }
+            next = with_run(move next, task, .HumanWaiting(waiting.clone()))
+        } else if run is .AwaitingMerge(merging) && superseded(plan, decisions, task, merging.acceptance().to_owned()) {
+            let .Some(reviewable) = open.clone().revoke(at) else { continue }
+            next = with_run(move next, task, .AwaitingReview(reviewable.clone()))
+        }
+    }
+    next
+}
+
+pub fn Ledger.halt_reported(
+    move ledger: Ledger,
+    move plan: maat.plan.Plan,
+    decisions: maat.core.DecisionModel,
+    task: maat.plan.TaskId,
+    at: maat.core.Timestamp,
+) -> Settled fails { maat.plan.PlanViolation } {
+    if !contradicted(plan, decisions, task) { return Settled { ledger, plan } }
+    let .Some(run) = ledger.latest(task) else { return Settled { ledger, plan } }
+    let halted: Option<HumanWaiting> = match run {
+        .Ended(state) => state.clone().halt(),
+        .Running(_)
+            | .AwaitingReview(_)
+            | .Reviewing(_)
+            | .AwaitingMerge(_)
+            | .AwaitingRerun(_)
+            | .HumanWaiting(_)
+            | .Stopped(_)
+            | .Done(_) => match run.open() {
+            .Some(open) => open.clone().halt(at),
+            .None => .None,
+        },
+    }
+    let .Some(waiting) = halted else { return Settled { ledger, plan } }
+    settled(with_run(move ledger, task, .HumanWaiting(waiting.clone())), move plan, task)?
+}

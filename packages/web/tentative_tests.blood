@@ -1,0 +1,125 @@
+namespace maat.web
+
+priv const PROCEEDING_PLAN: str = "plan\n\ntask guide \"窓口の案内を作る\" {\n  tentative extension-scope reject\n}\n"
+
+priv const EPIC_PLAN: str = "plan\n\nepic counter \"窓口の受付\"\n\ntask guide \"窓口の案内を作る\" {\n  epic counter\n  tentative extension-scope reject\n}\n"
+
+priv const CONFIRMED: str = "\ndecision extension-scope decided {\n  adopt reject\n  reason \"r\"\n  accept \"a\"\n}\n"
+
+priv fn check_recorded() needs { http.Exchange } fails { std.json.Bad } {
+    let reply = send_edit("/api/task/edit", "{\"version\":0,\"id\":\"guide\",\"name\":{\"seen\":\"窓口の案内を作る\",\"next\":\"案内板を作る\"},\"assignee\":{\"seen\":\"\",\"next\":\"開発担当\"}}")
+    assert reply.status == 200
+    let plan = std.json.decode<WirePlan>(read_plan())?
+    let work = plan.work[0].clone()
+    assert work.tasks == ["guide"]
+    assert work.unfinished == ["guide"]
+    assert work.total == 1
+}
+
+test "a person's edit of a task keeps its tentative option, and a confirmed task is work of the decision" {
+    provide { std.sys.Host } {
+        let temp = std.r#test.TempDir.with_prefix("maat-web-tentative")?
+        let root = temp.path()
+        defer std.r#test.TempDir.close_quiet(move temp)
+        seed(root, "$LIBRARY_DECISIONS$CONFIRMED", LIBRARY_RDRA)?
+        std.sys.write_text("$root/plan.maat", PROCEEDING_PLAN)?
+        provide { maat.storage.Directory(root) } {
+            provide { maat.storage.SystemTime, maat.storage.RandomIds, maat.storage.TurnLog(root), maat.storage.ShortPause } {
+                provide {
+                    maat.app.AgentDesk.Live,
+                    maat.app.HostedAgent.None(.Disabled),
+                    maat.app.HostedTurns.Live,
+                    LiveChatDesk,
+                    Outbox,
+                    HubFeed,
+                    MaatExchange(site_of(false))
+                } {
+                    check_recorded()?
+                }
+            }
+        }
+        let written = std.sys.Fs.read_text("$root/plan.maat")?
+        assert written.contains("案内板を作る")
+        assert written.contains("tentative extension-scope reject")
+    }
+}
+
+priv fn check_pending() needs { http.Exchange } fails { std.json.Bad } {
+    let plan = std.json.decode<WirePlan>(read_plan())?
+    let work = plan.work[0].clone()
+    assert work.tasks.is_empty()
+    assert work.unfinished == ["guide"]
+}
+
+test "an unfinished task on a tentative option is affected by its undecided question" {
+    provide { std.sys.Host } {
+        let temp = std.r#test.TempDir.with_prefix("maat-web-tentative-pending")?
+        let root = temp.path()
+        defer std.r#test.TempDir.close_quiet(move temp)
+        seed(root, LIBRARY_DECISIONS, LIBRARY_RDRA)?
+        std.sys.write_text("$root/plan.maat", PROCEEDING_PLAN)?
+        provide { maat.storage.Directory(root) } {
+            provide { maat.storage.SystemTime, maat.storage.RandomIds, maat.storage.TurnLog(root), maat.storage.ShortPause } {
+                provide {
+                    maat.app.AgentDesk.Live,
+                    maat.app.HostedAgent.None(.Disabled),
+                    maat.app.HostedTurns.Live,
+                    LiveChatDesk,
+                    Outbox,
+                    HubFeed,
+                    MaatExchange(site_of(false))
+                } {
+                    check_pending()?
+                }
+            }
+        }
+    }
+}
+
+test "a basis added to an epic is refused with the task that holds the tentative option" {
+    provide { std.sys.Host } {
+        let temp = std.r#test.TempDir.with_prefix("maat-web-tentative-epic")?
+        let root = temp.path()
+        defer std.r#test.TempDir.close_quiet(move temp)
+        seed(root, LIBRARY_DECISIONS, LIBRARY_RDRA)?
+        std.sys.write_text("$root/plan.maat", EPIC_PLAN)?
+        provide { maat.storage.Directory(root) } {
+            provide { maat.storage.SystemTime, maat.storage.RandomIds, maat.storage.TurnLog(root), maat.storage.ShortPause } {
+                provide {
+                    maat.app.AgentDesk.Live,
+                    maat.app.HostedAgent.None(.Disabled),
+                    maat.app.HostedTurns.Live,
+                    LiveChatDesk,
+                    Outbox,
+                    HubFeed,
+                    MaatExchange(site_of(false))
+                } {
+                    reject_edit("/api/epic/edit", "{\"version\":0,\"id\":\"counter\",\"based_on\":{\"seen\":[],\"next\":[\"extension-scope\"]}}", 422, "論点 extension-scope は、タスク guide の仮の選択肢に指定されています")
+                }
+            }
+        }
+    }
+}
+
+test "the screen names a tentative option that was added to a task" {
+    let after = REFERRED_PLAN.replace("task c \"先行\"\n", "task c \"先行\" {\n  tentative q1 o1\n}\n")
+    let found = listed_changes(REFERRED_CORE, REFERRED_RDRA, after)?
+    assert found == ["changed タスク 先行: 仮の選択肢「論点（案）」を追加"]
+}
+
+test "the refusals of a tentative option are told in the words of the screen" {
+    let task = maat.plan.TaskId.parse("a")?
+    let question = maat.core.QuestionId.parse("q")?
+    let alternative = maat.core.OptionId.parse("o")?
+    let cases: Vec<(maat.plan.PlanViolation, str)> = [
+        (.TentativeOnBasis { task: task.clone(), question: question.clone() }, "タスク a の根拠の論点と仮の選択肢の両方に、論点 q を指定することはできません。どちらか一方を削除してください"),
+        (.TentativeOnEpicBasis { task: task.clone(), question: question.clone() }, "論点 q は、タスク a の仮の選択肢に指定されています。エピックの根拠の論点と同時には指定できません。どちらか一方を削除してください"),
+        (
+            .InUse { subject: .Alternative { question: question.clone(), alternative: alternative.clone() }, by: .Task(task.clone()) },
+            "論点 q の選択肢 o は タスク a が参照しているため削除できません",
+        ),
+    ]
+    for (violation, message) in cases {
+        assert plan_violation_message(violation) == message
+    }
+}
