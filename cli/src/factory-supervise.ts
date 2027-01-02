@@ -6,6 +6,7 @@ import { fileURLToPath } from "node:url";
 import { preventSleep } from "./adapter/caffeinate.ts";
 import { createClaude } from "./adapter/claude.ts";
 import { accessToken } from "./adapter/cloudflared.ts";
+import { withoutToken } from "./adapter/credentials.ts";
 import { createGit } from "./adapter/git.ts";
 import { createGitHub } from "./adapter/github.ts";
 import { createApi } from "./adapter/http.ts";
@@ -20,6 +21,7 @@ import { Failure, Message } from "./domain/failure.ts";
 import { Instant } from "./domain/instant.ts";
 import type { ProjectId } from "./domain/project-id.ts";
 import { Result } from "./domain/result.ts";
+import { bearerFor } from "./usecase/bearer.ts";
 import { supervise } from "./usecase/supervise.ts";
 
 const CYCLE_MS = 5_000;
@@ -66,7 +68,8 @@ export async function superviseFactory(project: ProjectId, path: string): Promis
   if (unlock === undefined) {
     return Result.err(Failure.of("failed", Message.of(`別の監督プロセスが動いているので起動しません: ${base}`)));
   }
-  const env = process.env;
+  const env = withoutToken(process.env);
+  const bearer = bearerFor({ flag: config.target.origin, environment: undefined }, process.env);
   const controller = new AbortController();
   const { signal } = controller;
   for (const name of ["SIGTERM", "SIGINT"] as const) process.on(name, () => controller.abort());
@@ -77,7 +80,7 @@ export async function superviseFactory(project: ProjectId, path: string): Promis
     await supervise(
       config,
       {
-        maat: createMaat(createApi({ target: config.target, fetch, token: accessToken, timeoutMs: TIMEOUT_MS }), project),
+        maat: createMaat(createApi({ target: config.target, fetch, token: accessToken, bearer, timeoutMs: TIMEOUT_MS }), project),
         git: createGit({ layout, env, signal }),
         github: createGitHub({ cwd: base, env, signal }),
         claude: createClaude({ layout, command: config.claude, env, signal }),

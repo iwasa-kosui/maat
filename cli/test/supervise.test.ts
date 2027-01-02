@@ -247,7 +247,7 @@ const config = () => {
 function ports(controller: AbortController, journal = createJournal(base), wait = () => sleep(10)): Ports {
   const layout = layoutOf(base);
   const { signal } = controller;
-  const env = { PATH: process.env["PATH"], HOME: root, LANG: "ja_JP.UTF-8", SECRET_VALUE: "x" };
+  const env = { PATH: process.env["PATH"], HOME: root, LANG: "ja_JP.UTF-8", SECRET_VALUE: "x", MAAT_TOKEN: `maat_pat_${"s".repeat(43)}` };
   return {
     maat,
     git: createGit({ layout, env, signal, globalConfig: join(root, "gitconfig") }),
@@ -379,6 +379,7 @@ describe("実行の一連", () => {
       Object.keys(call.env).filter((name) => !["FAKE_NODE_OPTIONS", "PWD", "SHLVL", "_", "__CF_USER_TEXT_ENCODING", "OLDPWD"].includes(name)).sort(),
       ["DISABLE_AUTOUPDATER", "HOME", "LANG", "NODE_OPTIONS", "PATH"],
     );
+    assert.ok(!JSON.stringify(call).includes("maat_pat_"));
     assert.equal(call.env.FAKE_NODE_OPTIONS, `--permission --allow-fs-read=${tree} --allow-fs-write=${tree} --test-isolation=none`);
     assert.equal(call.prompt.split("</依頼>").length, 2);
     assert.ok(call.prompt.includes("delivery-days [decided] 運ぶ曜日"));

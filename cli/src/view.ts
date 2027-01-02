@@ -1,10 +1,11 @@
 import type { Project, Question, QuestionSummary, Resolution, Task } from "./domain/catalog.ts";
 import type { Comparison, VersionCheck } from "./domain/comparison.ts";
+import type { Holder } from "./domain/credentials.ts";
 import type { Manifest } from "./domain/manifest.ts";
 import type { PullPlan } from "./domain/pull.ts";
 import type { PushPlan, Settlement } from "./domain/push.ts";
 import type { SourceFile, SourceName } from "./domain/sources.ts";
-import type { Target } from "./domain/target.ts";
+import type { Origin, Target } from "./domain/target.ts";
 import { DisplayText } from "./domain/text.ts";
 
 export const DECISION_STATUS: Readonly<Record<string, string>> = {
@@ -31,6 +32,16 @@ const fileNames = (files: readonly SourceFile[]) => names(files.map((file) => fi
 export function time(epoch: number) {
   const date = new Date(epoch);
   return Number.isNaN(date.getTime()) ? "-" : date.toISOString();
+}
+
+export function savedText(origin: Origin, holder: Holder) {
+  const kind = holder.kind === "agent" ? `エージェント用、対象: ${cell(holder.project)}` : "本人用";
+  return `${origin} のアクセストークンを保存しました（${kind}）\n`;
+}
+
+export function removedText(origin: Origin, removed: "removed" | "absent") {
+  if (removed === "absent") return `${origin} に保存したアクセストークンはありません\n`;
+  return `${origin} に保存したアクセストークンを削除しました。サーバーで無効にするには ${origin}/tokens で失効させてください\n`;
 }
 
 export function projectsText(projects: readonly Project[]) {

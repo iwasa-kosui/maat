@@ -1,4 +1,5 @@
 import { plain, SECURITY } from "./reply.js";
+import { TOKENS_PAGE, TOKENS_SCRIPT } from "./tokens-page.js";
 
 const PAGE_SECURITY = Object.freeze({
   ...SECURITY,
@@ -80,13 +81,19 @@ h2 { padding: 6px 12px 8px; font-size: 14px; font-weight: 500; }
 .list b { font-weight: 500; }
 .list li > .quiet { flex: none; margin-right: 8px; }
 .list form { flex: 1; min-width: 0; flex-direction: row; flex-wrap: wrap; align-items: center; gap: 8px; padding: 12px 16px; }
+.entry, .confirm { flex: 1; min-width: 0; padding: 12px 16px; overflow-wrap: anywhere; }
+.entry { display: flex; flex-direction: column; }
+.confirm, .secret { display: flex; flex-wrap: wrap; align-items: center; gap: 8px; }
+.confirm p, .secret p { flex-basis: 100%; }
+.secret { padding: 14px 16px; }
+.secret input { flex: 1 1 240px; min-width: 0; font-family: ui-monospace, SFMono-Regular, Menlo, monospace; }
 .list input { flex: 1 1 220px; min-width: 0; }
 .fault { flex-basis: 100%; font-size: 13px; color: var(--alert); overflow-wrap: anywhere; }
 small, .note { font-size: 12px; color: var(--muted); }
 .empty { padding: 16px; color: var(--muted); }
 form { padding: 14px 16px; display: flex; flex-direction: column; gap: 12px; }
 label { display: flex; flex-direction: column; gap: 6px; font-size: 13px; color: var(--muted); }
-input { font: inherit; min-height: 36px; padding: 6px 10px; color: var(--ink); background: var(--card); border: 0; border-radius: 9px; box-shadow: 0 0 0 1px var(--edge), var(--shadow); }
+input, select { font: inherit; min-height: 36px; padding: 6px 10px; color: var(--ink); background: var(--card); border: 0; border-radius: 9px; box-shadow: 0 0 0 1px var(--edge), var(--shadow); }
 .button { font: inherit; font-size: 13px; font-weight: 500; min-height: 36px; padding: 5px 18px; border: 0; border-radius: 9px; cursor: pointer; background: var(--main); color: var(--on-main); }
 .quiet { font: inherit; font-size: 13px; min-height: 36px; padding: 5px 10px; border: 0; border-radius: 9px; cursor: pointer; background: none; color: var(--muted); }
 .quiet:hover:not(:disabled) { background: var(--wash); color: var(--ink); }
@@ -94,7 +101,7 @@ input { font: inherit; min-height: 36px; padding: 6px 10px; color: var(--ink); b
 .alert { background: var(--alert-soft); color: var(--alert); border-radius: 12px; padding: 10px 14px; overflow-wrap: anywhere; }
 @media (max-width: 560px) {
   .list input { flex-basis: 100%; }
-  input, .button, .quiet { min-height: 40px; }
+  input, select, .button, .quiet { min-height: 40px; }
 }
 `;
 
@@ -290,7 +297,8 @@ function signedIn(login) {
     alert.textContent = "ログアウトできませんでした";
     alert.hidden = false;
   });
-  return [name, logout];
+  const tokens = element("a", { className: "quiet", href: "/tokens", textContent: "アクセストークン" });
+  return location.pathname === "/tokens" ? [name, logout] : [name, logout, tokens];
 }
 
 async function load() {
@@ -298,7 +306,8 @@ async function load() {
   if (!response.ok) return;
   const session = await response.json();
   if (!session.configured) return;
-  const signIn = () => [element("a", { className: "quiet", href: "${START}%2F", textContent: "GitHub でログイン" })];
+  const back = location.pathname === "/tokens" ? "%2Ftokens" : "%2F";
+  const signIn = () => [element("a", { className: "quiet", href: "${START}" + back, textContent: "GitHub でログイン" })];
   account.append(...(session.status === "signed_in" ? signedIn(session.user.login) : signIn()));
   account.hidden = false;
 }
@@ -339,6 +348,8 @@ const SERVED = Object.freeze({
   "/assets/home.js": ["text/javascript; charset=utf-8", SCRIPT],
   "/assets/home.css": ["text/css; charset=utf-8", STYLE],
   "/assets/account.js": ["text/javascript; charset=utf-8", ACCOUNT_SCRIPT],
+  "/tokens": ["text/html; charset=utf-8", TOKENS_PAGE],
+  "/assets/tokens.js": ["text/javascript; charset=utf-8", TOKENS_SCRIPT],
 });
 
 export function homeReply(method, path) {

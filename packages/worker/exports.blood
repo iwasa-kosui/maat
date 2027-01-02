@@ -51,6 +51,13 @@ priv struct WireRoster {
     members: Vec<WireMember>
 }
 
+@derive(std.Json)
+priv struct WireAccount {
+    user: Option<u64>
+    credential: str
+    project: Option<str>
+}
+
 priv struct Setting {
     site: maat.web.Site
     agent: Option<maat.litellm.Settings>
@@ -210,6 +217,43 @@ priv fn answer_roster(found: Option<maat.core.Roster>) needs { Host } {
     let members: Vec<WireMember> = [WireMember { user: member.user.to_u64(), role: name_of_role(member.role) } for member in roster.memberships()]
     let body = std.json.encode(WireRoster { members })
     Host.respond(200, std.bytes.of_str("[]"), std.bytes.of_str(body))
+}
+
+priv fn credential_of(name: str, project: Option<str>) -> Option<maat.core.Credential> {
+    if name == "browser" { return .Some(.Browser) }
+    if name == "person" { return .Some(.PersonToken) }
+    if name != "agent" { return .None }
+    let .Some(raw) = project else { return .None }
+    let parsed = try maat.core.ProjectKey.parse(raw)
+    let .Some(key) = (move parsed).ok() else { return .None }
+    .Some(.AgentToken(key))
+}
+
+priv fn account_of(given: [u8]) -> Option<maat.core.Account> {
+    let decoded = try std.json.decode<WireAccount>(std.bytes.to_str(given) ?? "")
+    let .Some(wire) = (move decoded).ok() else { return .None }
+    let .Some(raw) = wire.user else { return .Some(.Visitor) }
+    let .Some(user) = user_of(raw) else { return .None }
+    let .Some(credential) = credential_of(wire.credential, wire.project) else { return .None }
+    .Some(.User { user, credential })
+}
+
+priv fn token_management_status(given: [u8]) -> u32 {
+    let .Some(account) = account_of(given) else { return 422 }
+    let permitted = try account.permit_token_management()
+    match move permitted {
+        .Ok(_) => 204,
+        .Err(denial) => match denial {
+            .SignInRequired => 401,
+            .Forbidden => 403,
+            .Unseen => 404,
+        },
+    }
+}
+
+@export("maat_token_management")
+pub fn maat_token_management(given: [u8]) {
+    provide { Host } { answer_without_body(token_management_status(given)) }
 }
 
 @export("maat_found")

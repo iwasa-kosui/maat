@@ -3,6 +3,7 @@ import type { Brand } from "./brand.ts";
 export type DisplayText = Brand<string, "DisplayText">;
 
 const JWT = /eyJ[A-Za-z0-9_-]*\.[A-Za-z0-9_-]+\.[A-Za-z0-9_-]*/g;
+const MAAT_TOKEN = /maat_pat_[A-Za-z0-9_-]+/g;
 const C0_PICTURES = 0x2400;
 const DELETE_PICTURE = "\u2421";
 
@@ -13,7 +14,8 @@ export const DisplayText = {
     return String(value)
       .replace(/[\r\n\t\u2028\u2029]+/g, " ")
       .replace(/[\p{Cc}\p{Bidi_Control}]/gu, "")
-      .replace(JWT, "[省略]") as DisplayText;
+      .replace(JWT, "[省略]")
+      .replace(MAAT_TOKEN, "[省略]") as DisplayText;
   },
 
   // 差分では制御文字だけの違いも見える必要があるので、除去せず記号に置き換える

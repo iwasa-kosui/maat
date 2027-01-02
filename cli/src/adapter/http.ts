@@ -1,6 +1,7 @@
 import { randomUUID } from "node:crypto";
 import { AccessToken } from "../domain/auth.ts";
 import { Catalog } from "../domain/catalog.ts";
+import { Holder, type MaatToken } from "../domain/credentials.ts";
 import { Factory, type HaltAction, type RunAction, type SessionId, type SettingsChange, type TaskAction } from "../domain/factory.ts";
 import { Failure, Message, type Duration, type FailureCategory } from "../domain/failure.ts";
 import { Json, type Malformed } from "../domain/json.ts";
@@ -18,6 +19,7 @@ export type ApiOptions = Readonly<{
   target: Target;
   fetch: typeof fetch;
   token: (origin: Origin) => Promise<Result<AccessToken, Failure>>;
+  bearer?: ((origin: Origin) => Promise<Result<MaatToken | undefined, Failure>>) | undefined;
   timeoutMs: number;
 }>;
 
@@ -91,6 +93,9 @@ export function createApi(options: ApiOptions) {
       token = found.value;
       headers.set("cf-access-token", token);
     }
+    const held = await options.bearer?.(target.origin);
+    if (held && !held.ok) return held;
+    if (held?.value !== undefined) headers.set("Authorization", `Bearer ${held.value}`);
     if (spec.method !== "GET") {
       headers.set("Origin", target.origin);
       headers.set("Content-Type", "application/json");
@@ -164,6 +169,8 @@ export function createApi(options: ApiOptions) {
 
     configure: (project: ProjectId, change: SettingsChange) =>
       read(post(project, "settings", change, checkSettings(project)), Factory.configured),
+
+    session: () => read({ method: "GET", path: "/api/session", expected: 200 }, Holder.confirmed),
 
     projects: () => read({ method: "GET", path: "/api/projects", expected: 200 }, Catalog.projects),
 
