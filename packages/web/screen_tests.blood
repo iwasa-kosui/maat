@@ -523,7 +523,9 @@ globalThis.fetch = async (url, options) => {
   }
   if (route === "/api/info/list") {
     const view = new URLSearchParams(path.split("?")[1]).get("view");
-    return respond(200, { view, groups: LISTS[view] });
+    const answer = server.answers[route]?.shift();
+    if (answer?.wait) await answer.wait;
+    return respond(answer?.status || 200, answer?.data || { view, groups: LISTS[view] });
   }
   server.views.push(path);
   if (path === "/api/view?view=inconsistencies") return respond(200, { kind: "listing", title: "不整合", entries: [{ at: null, tone: "caution", title: "定義のない参照: my-page", detail: "「貸出を延長する」が参照していますが、定義がありません" }] });
@@ -1531,6 +1533,25 @@ const scenarios = {
     await flush();
     check("and so does a move without a saved position", $("main").scrollTop === 300 && focusedOn("charter-title:in_scope"));
   },
+  async routeTopDuringRestore() {
+    const during = async (screen, act, top, label) => {
+      await goTo("plan", screen);
+      $("main").scrollTop = 15;
+      await goTo("plan", screen === "roadmap" ? "backlog" : "roadmap");
+      $("main").scrollTop = 0;
+      server.holding = true;
+      await goBack();
+      await act();
+      server.holding = false;
+      await releaseAll();
+      check(label, $("main").scrollTop === top);
+    };
+    for (const screen of ["roadmap", "tasks"]) {
+      await during(screen, async () => {}, 15, "back restores the position once the plan is read: " + screen);
+      await during(screen, () => press("side:" + screen), 0, "the menu of the shown screen keeps the top: " + screen);
+    }
+    await during("tasks", () => press("attention-filter"), 0, "a filter of the shown task list keeps the top");
+  },
   async routeRandom() {
     const quick = async () => { for (let i = 0; i < 3; i++) await new Promise((done) => setTimeout(done, 0)); };
     let seed = 20270102;
@@ -1761,6 +1782,61 @@ const scenarios = {
     check("the failure of the list is shown", $("stage").querySelector(".empty")?.textContent === "読み取れません");
     await waited(300);
     check("a failed read of a list is read again once", server.loads.length === failed + 1 && $("stage").querySelector(".empty")?.textContent !== "読み取れません");
+  },
+  async routeSlowReads() {
+    const slow = async (route, url, hold) => {
+      const held = gate();
+      hold(held.wait);
+      const asked = () => server.requested.filter((found) => found.startsWith(route)).length;
+      const before = asked();
+      await reached(url);
+      await waited(600);
+      server.drawing = null;
+      held.open();
+      await flush();
+      return () => asked() - before;
+    };
+    const drawn = () => Boolean($("stage").querySelector("svg"));
+    const listed = () => Boolean(byKey("question:reservation-limit"));
+    const outlined = () => $("stage").textContent.includes("延長を申し出る");
+    const figure = (wait) => { server.drawing = wait; };
+    const decisions = (wait) => answer("/api/decisions", { wait });
+    const information = (wait) => answer("/api/info/list", { wait });
+    let reads = await slow("/api/view?", "/?view=question&id=fee", figure);
+    check("a figure slower than the interval is shown by one read", reads() === 1 && drawn());
+    reads = await slow("/api/decisions", "/?view=questions&list=decided", decisions);
+    check("a list of decisions slower than the interval is shown by one read", reads() === 1 && listed());
+    reads = await slow("/api/info/list", "/?view=info-list&list=businesses", information);
+    check("a list of the information slower than the interval is shown by one read", reads() === 1 && outlined());
+    const failure = { status: 503, data: { code: "store-busy", error: "読み取れません" } };
+    for (const [name, route, url, hold, shown] of [
+      ["figure", "/api/view?", "/?view=question&id=renewal", (wait) => { server.drawing = wait.then(() => { throw new TypeError("offline"); }); }, drawn],
+      ["list of decisions", "/api/decisions", "/?view=questions&list=decided", (wait) => answer("/api/decisions", { wait, ...failure }), listed],
+      ["list of the information", "/api/info/list", "/?view=info-list&list=businesses", (wait) => answer("/api/info/list", { wait, ...failure }), outlined],
+    ]) {
+      reads = await slow(route, url, hold);
+      check("a slow read that fails shows no content: " + name, reads() === 1 && !shown());
+      await waited(300);
+      check("a slow read that fails is read again: " + name, reads() === 2 && shown());
+    }
+    server.busy = true;
+    reads = await slow("/api/view?", "/?view=question&id=fee", figure);
+    check("a slow figure is shown by one read while the agent answers", reads() === 1 && drawn());
+    const periodic = server.loads.length;
+    await waited(300);
+    check("the periodic read goes on while the agent answers", server.loads.length > periodic);
+    server.busy = false;
+    await waited(300);
+    const held = gate();
+    server.drawing = held.wait;
+    await reached("/?view=question&id=renewal");
+    const loads = server.loads.length;
+    await goTo("info", "changes");
+    await waited(600);
+    server.drawing = null;
+    held.open();
+    await flush();
+    check("a read overtaken by another move is not followed by a read of everything", server.loads.length === loads);
   },
   async routeAwaitedQuestion() {
     await reached("/?view=question&id=fee");
@@ -7789,6 +7865,13 @@ const PRESETS = {
     server.details = { "reservation-limit": detailedQuestion("reservation-limit", "予約できる冊数の上限を何冊にするか") };
     landAt("/?view=question&id=fee");
   },
+  routeSlowReads: () => {
+    globalThis.setTimeout = (run, delay) => realTimeout(run, delay === 5000 ? 200 : delay);
+    server.records = questionRecords();
+    server.plan = libraryPlan();
+    server.decisions = libraryDecisions();
+    landAt("/?view=records");
+  },
   routeAwaitedQuestion: () => { server.records = questionRecords(); },
   routeSameScreenDuringRestore: () => { server.records = questionRecords(); },
   routeTabBeforeLoad: () => { server.records = questionRecords(); server.plan = libraryPlan(); },
@@ -8200,7 +8283,7 @@ test "the screen keeps positions and inputs when moves through the history overl
         let root = temp.path()
         defer std.r#test.TempDir.close_quiet(move temp)
         write_screen(root)?
-        for scenario in ["routeOverlapSameScreen", "routeOverlapOrder", "routeOverlapInput", "routeMissingQuestionPosition", "routeMissingChatPosition", "routeAnchorBelow", "routeCharterField", "routeOverlapPanel"] {
+        for scenario in ["routeOverlapSameScreen", "routeOverlapOrder", "routeOverlapInput", "routeMissingQuestionPosition", "routeMissingChatPosition", "routeAnchorBelow", "routeCharterField", "routeOverlapPanel", "routeTopDuringRestore"] {
             assert screen_output(root, scenario)? == "$scenario: passed\n"
         }
     }
@@ -8212,7 +8295,7 @@ test "the screen recovers from failed reads and keeps the choices made before an
         let root = temp.path()
         defer std.r#test.TempDir.close_quiet(move temp)
         write_screen(root)?
-        for scenario in ["routeReturnQuestion", "routeReloadReturn", "routeLoadFailed", "routeBootFailed", "routeReadOnce", "routeAwaitedQuestion", "routeTabBeforeLoad", "routeSameScreenDuringRestore"] {
+        for scenario in ["routeReturnQuestion", "routeReloadReturn", "routeLoadFailed", "routeBootFailed", "routeReadOnce", "routeSlowReads", "routeAwaitedQuestion", "routeTabBeforeLoad", "routeSameScreenDuringRestore"] {
             assert screen_output(root, scenario)? == "$scenario: passed\n"
         }
     }
