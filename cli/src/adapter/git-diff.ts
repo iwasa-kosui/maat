@@ -1,4 +1,3 @@
-import { execFile } from "node:child_process";
 import { mkdir, mkdtemp, rm, writeFile } from "node:fs/promises";
 import { devNull, tmpdir } from "node:os";
 import { dirname, join } from "node:path";
@@ -6,6 +5,7 @@ import { Failure, Message } from "../domain/failure.ts";
 import { Result } from "../domain/result.ts";
 import type { SourceName, SourceText } from "../domain/sources.ts";
 import { DisplayText } from "../domain/text.ts";
+import { run } from "./child.ts";
 
 export type DiffEntry = Readonly<{ name: SourceName; before: SourceText | undefined; after: SourceText }>;
 export type Color = "always" | "never";
@@ -29,7 +29,7 @@ function compare(root: string, before: string, after: string, color: Color): Pro
   args.push(color === "always" ? "--color=always" : "--no-color", "--", before, after);
   const options = { cwd: root, env: environment(root), maxBuffer: MAX_OUTPUT_BYTES, timeout: TIMEOUT_MS };
   return new Promise((resolve) => {
-    execFile("git", args, options, (error, stdout) => {
+    run("git", args, options, (error, stdout) => {
       if (!error || error.code === 1) return resolve(Result.ok(stdout));
       resolve(failed(error.code === "ENOENT" ? "git が見つかりません" : "git diff の実行に失敗しました"));
     });

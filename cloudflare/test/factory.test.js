@@ -1,5 +1,8 @@
 import assert from "node:assert/strict";
 import { execFile } from "node:child_process";
+import { mkdtemp, rm } from "node:fs/promises";
+import { tmpdir } from "node:os";
+import { join } from "node:path";
 import { after, before, test } from "node:test";
 import { fileURLToPath } from "node:url";
 import { promisify } from "node:util";
@@ -11,7 +14,10 @@ const HEAD = "0123456789abcdef0123456789abcdef01234567";
 
 const cleanup = cleanups();
 let worker;
+let home;
 before(async () => {
+  home = await mkdtemp(join(tmpdir(), "maatctl-home-"));
+  cleanup.add(() => rm(home, { recursive: true, force: true }));
   worker = await startWorker();
   cleanup.add(worker.stop);
   const taken = await worker.put("/api/sources", await librarySources());
@@ -21,7 +27,8 @@ after(cleanup.run);
 
 async function factory(action, ...args) {
   const given = [cli, "factory", action, "library", ...args, "--url", worker.origin];
-  const { stdout } = await promisify(execFile)(process.execPath, given, { timeout: 30_000 });
+  const env = { PATH: process.env.PATH, HOME: home };
+  const { stdout } = await promisify(execFile)(process.execPath, given, { env, timeout: 30_000 });
   return stdout;
 }
 

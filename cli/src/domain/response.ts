@@ -1,4 +1,5 @@
 import type { Brand } from "./brand.ts";
+import type { Bearer } from "./credentials.ts";
 import { Fields, Json, Text } from "./json.ts";
 import { DisplayText } from "./text.ts";
 import type { Target } from "./target.ts";
@@ -7,6 +8,7 @@ export type HttpStatus = Brand<number, "HttpStatus">;
 export type Verdict = Brand<
   | Readonly<{ kind: "accepted" }>
   | Readonly<{ kind: "login-required" }>
+  | Readonly<{ kind: "token-rejected"; bearer: Bearer }>
   | Readonly<{ kind: "forbidden"; detail: DisplayText }>
   | Readonly<{ kind: "redirected"; status: HttpStatus }>
   | Readonly<{ kind: "conflict"; detail: DisplayText }>
@@ -22,6 +24,7 @@ export type Answer = Readonly<{
   location: unknown;
   contentType: unknown;
   body: unknown;
+  bearer?: Bearer | undefined;
 }>;
 
 const LOGIN_PATH = "/cdn-cgi/access/login";
@@ -58,8 +61,9 @@ function explanation(contentType: unknown, body: unknown) {
 
 export const Verdict = {
   of(answer: Answer): Verdict {
-    const { target, expected, status, location, contentType, body } = answer;
+    const { target, expected, status, location, contentType, body, bearer } = answer;
     if (status === expected) return { kind: "accepted" } as Verdict;
+    if (status === 401 && bearer !== undefined) return { kind: "token-rejected", bearer } as Verdict;
     if (status === 401 || (status === 302 && toLoginPage(location, target))) return { kind: "login-required" } as Verdict;
     if (status >= 300 && status < 400) return { kind: "redirected", status } as Verdict;
     const { code, detail } = explanation(contentType, body);

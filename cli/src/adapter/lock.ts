@@ -1,4 +1,5 @@
-import { readFileSync, rmSync, writeFileSync } from "node:fs";
+import { randomUUID } from "node:crypto";
+import { linkSync, readFileSync, rmSync, writeFileSync } from "node:fs";
 import { join } from "node:path";
 import { Fields, Json, Natural } from "../domain/json.ts";
 import { startedNear, startOf } from "./process.ts";
@@ -25,22 +26,29 @@ async function running(held: string) {
   return found !== undefined && startedNear(found, startedAt.value);
 }
 
-export async function acquireLock(base: string): Promise<(() => void) | undefined> {
-  const path = join(base, "supervisor.lock");
-  const own = JSON.stringify({ pid: process.pid, startedAt: await startOf(process.pid) });
+export async function acquireFileLock(path: string): Promise<(() => void) | undefined> {
+  const own = JSON.stringify({ pid: process.pid, startedAt: await startOf(process.pid), nonce: randomUUID() });
   const release = () => {
     if (read(path) === own) rmSync(path, { force: true });
   };
-  for (;;) {
-    try {
-      writeFileSync(path, own, { flag: "wx" });
-      return release;
-    } catch (error) {
-      if (codeOf(error) !== "EEXIST") throw error;
+  const staged = `${path}.${randomUUID()}.tmp`;
+  writeFileSync(staged, own, { flag: "wx", mode: 0o600 });
+  try {
+    for (;;) {
+      try {
+        linkSync(staged, path);
+        return release;
+      } catch (error) {
+        if (codeOf(error) !== "EEXIST") throw error;
+      }
+      const held = read(path);
+      if (held !== undefined && (await running(held))) return undefined;
+      // 確認の間に別のプロセスが取り直したロックは消さない
+      if (read(path) === held) rmSync(path, { force: true });
     }
-    const held = read(path);
-    if (held !== undefined && (await running(held))) return undefined;
-    // 確認の間に別のプロセスが取り直したロックは消さない
-    if (read(path) === held) rmSync(path, { force: true });
+  } finally {
+    rmSync(staged, { force: true });
   }
 }
+
+export const acquireLock = (base: string) => acquireFileLock(join(base, "supervisor.lock"));

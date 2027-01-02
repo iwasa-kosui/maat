@@ -5,21 +5,27 @@ import { Result } from "./result.ts";
 import { Target, type Origin } from "./target.ts";
 
 export type MaatToken = Brand<string, "MaatToken">;
-export type Credentials = Brand<Readonly<{ tokens: ReadonlyMap<Origin, MaatToken> }>, "Credentials">;
+export type Purpose = "user" | "supervisor";
+export type TokenSource = "environment" | "saved";
+export type Bearer = Brand<Readonly<{ token: MaatToken; source: TokenSource; purpose: Purpose }>, "Bearer">;
+export type Held = Readonly<Partial<Record<Purpose, MaatToken>>>;
+export type Credentials = Brand<Readonly<{ tokens: ReadonlyMap<Origin, Held> }>, "Credentials">;
 export type CredentialsRecord = Brand<
-  Readonly<{ version: 1; tokens: Readonly<Partial<Record<Origin, MaatToken>>> }>,
+  Readonly<{ version: 1; tokens: Readonly<Partial<Record<Origin, Held>>> }>,
   "CredentialsRecord"
 >;
 export type Holder = Brand<
   Readonly<{ kind: "person" }> | Readonly<{ kind: "agent"; project: ProjectId }>,
   "Holder"
 >;
+export type Fit = "fits" | "limited" | "unfit";
 
 const VALUE = /^maat_pat_[A-Za-z0-9_-]{43}$/;
 const VERSION = 1;
+const PURPOSES: readonly Purpose[] = ["user", "supervisor"];
 const malformed = Result.err<Malformed>("malformed");
 
-const of = (tokens: ReadonlyMap<Origin, MaatToken>) => ({ tokens }) as Credentials;
+const of = (tokens: ReadonlyMap<Origin, Held>) => ({ tokens }) as Credentials;
 
 export const MaatToken = {
   parse(input: unknown): Result<MaatToken, Malformed> {
@@ -33,15 +39,35 @@ export const MaatToken = {
   },
 };
 
+export const Bearer = {
+  of(token: MaatToken, source: TokenSource, purpose: Purpose): Bearer {
+    return { token, source, purpose } as Bearer;
+  },
+};
+
+function parseHeld(input: unknown): Result<Held, Malformed> {
+  const fields = Fields.parse(input);
+  if (!fields.ok) return fields;
+  const entries = Object.entries(fields.value);
+  const held: [Purpose, MaatToken][] = [];
+  for (const [name, value] of entries) {
+    const purpose = PURPOSES.find((known) => known === name);
+    const token = MaatToken.parse(value);
+    if (purpose === undefined || !token.ok) return malformed;
+    held.push([purpose, token.value]);
+  }
+  return held.length === 0 ? malformed : Result.ok(Object.fromEntries(held) as Held);
+}
+
 function parseTokens(input: unknown): Result<Credentials, Malformed> {
   const fields = Fields.parse(input);
   if (!fields.ok) return fields;
-  const tokens = new Map<Origin, MaatToken>();
+  const tokens = new Map<Origin, Held>();
   for (const [origin, value] of Object.entries(fields.value)) {
     const target = Target.parse(origin);
-    const token = MaatToken.parse(value);
-    if (!target.ok || target.value.origin !== origin || !token.ok) return malformed;
-    tokens.set(target.value.origin, token.value);
+    const held = parseHeld(value);
+    if (!target.ok || target.value.origin !== origin || !held.ok) return malformed;
+    tokens.set(target.value.origin, held.value);
   }
   return Result.ok(of(tokens));
 }
@@ -58,16 +84,20 @@ export const Credentials = {
     return parseTokens(fields.value.tokens);
   },
 
-  tokenFor(credentials: Credentials, origin: Origin): MaatToken | undefined {
-    return credentials.tokens.get(origin);
+  tokenFor(credentials: Credentials, origin: Origin, purpose: Purpose): MaatToken | undefined {
+    return credentials.tokens.get(origin)?.[purpose];
   },
 
-  remember(credentials: Credentials, origin: Origin, token: MaatToken): Credentials {
-    return of(new Map([...credentials.tokens, [origin, token]]));
+  remember(credentials: Credentials, origin: Origin, purpose: Purpose, token: MaatToken): Credentials {
+    const held = { ...credentials.tokens.get(origin), [purpose]: token } as Held;
+    return of(new Map([...credentials.tokens, [origin, held]]));
   },
 
-  forget(credentials: Credentials, origin: Origin): Credentials {
-    return of(new Map([...credentials.tokens].filter(([held]) => held !== origin)));
+  forget(credentials: Credentials, origin: Origin, purpose: Purpose): Credentials {
+    const kept = Object.entries(credentials.tokens.get(origin) ?? {}).filter(([name]) => name !== purpose);
+    const others = [...credentials.tokens].filter(([held]) => held !== origin);
+    if (kept.length === 0) return of(new Map(others));
+    return of(new Map([...others, [origin, Object.fromEntries(kept) as Held]]));
   },
 
   toRecord(credentials: Credentials): CredentialsRecord {
@@ -87,5 +117,10 @@ export const Holder = {
     return credential.value.kind === "agent" && project.ok
       ? Result.ok({ kind: "agent", project: project.value } as Holder)
       : malformed;
+  },
+
+  admits(holder: Holder, purpose: Purpose): Fit {
+    if (purpose === "supervisor") return holder.kind === "agent" ? "fits" : "unfit";
+    return holder.kind === "person" ? "fits" : "limited";
   },
 };

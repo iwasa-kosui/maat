@@ -2,9 +2,9 @@
 import { setTimeout as sleep } from "node:timers/promises";
 import pkg from "../package.json" with { type: "json" };
 import { accessLogin, accessToken } from "./adapter/cloudflared.ts";
-import { credentialsPath, TOKEN_VARIABLE } from "./adapter/credentials.ts";
+import { TOKEN_VARIABLE } from "./adapter/child.ts";
+import { credentialsPath } from "./adapter/credentials.ts";
 import { createApi, type Api } from "./adapter/http.ts";
-import { readHidden, readPiped } from "./adapter/terminal.ts";
 import { HELP, parseCommand, type Command } from "./args.ts";
 import type { Received } from "./domain/catalog.ts";
 import { Comparison } from "./domain/comparison.ts";
@@ -19,6 +19,7 @@ import { superviseFactory } from "./factory-supervise.ts";
 import * as factoryView from "./factory-view.ts";
 import { bearerFor } from "./usecase/bearer.ts";
 import { connectionTo, type Locator } from "./usecase/connection.ts";
+import { entryFrom } from "./usecase/enter.ts";
 import { keep } from "./usecase/keep.ts";
 import { login } from "./usecase/login.ts";
 import { logout } from "./usecase/logout.ts";
@@ -45,25 +46,12 @@ function locatorOf(url: string | undefined): Locator {
 }
 
 const connectWith = (locator: Locator) => (target: Target) =>
-  createApi({ target, fetch, token: accessToken, bearer: bearerFor(locator, process.env), timeoutMs: TIMEOUT_MS });
+  createApi({ target, fetch, token: accessToken, bearer: bearerFor(locator, process.env, "user"), timeoutMs: TIMEOUT_MS });
 
 function connected(url: string | undefined): Result<Readonly<{ target: Target; api: Api }>, Failure> {
   const locator = locatorOf(url);
   const target = connectionTo(locator);
   return target.ok ? Result.ok({ target: target.value, api: connectWith(locator)(target.value) }) : target;
-}
-
-async function entered(input: "terminal" | "stdin", page: string): Promise<Result<string | undefined, Failure>> {
-  if (input === "stdin") {
-    const text = (await readPiped(process.stdin)).trim();
-    return text === "" ? refused("usage", "標準入力にアクセストークンがありません") : Result.ok(text);
-  }
-  if (!process.stdin.isTTY) return Result.ok(undefined);
-  note(`アクセストークンを発行する画面: ${page}\nアクセストークン（入力は表示しません。Enter で省略します）: `);
-  const typed = await readHidden(process.stdin);
-  note("\n");
-  if (!typed.ok) return typed;
-  return Result.ok(typed.value.trim() === "" ? undefined : typed.value);
 }
 
 const reviewRequest = (command: Readonly<{ url: string | undefined; directory: string }>): ReviewRequest => ({
@@ -152,18 +140,23 @@ async function execute(command: Command): Promise<Result<void, Failure>> {
       out(`${pkg.version}\n`);
       return done;
     case "login": {
-      const target = connectionTo(locatorOf(command.url));
+      const { purpose } = command;
+      const locator = locatorOf(command.url);
+      const target = connectionTo(locator);
       if (!target.ok) return target;
+      const enter = entryFrom(command.input, process.stdin, note);
+      if (!enter.ok) return enter;
       const { origin, kind } = target.value;
-      const result = await login(target.value, {
+      const result = await login(target.value, purpose, {
         access: (to) => accessLogin(to, (url) => note(`ブラウザが開かない場合は次の URL を開いてください\n${url}\n`)),
-        enter: (page) => entered(command.input, page),
-        api: (token) =>
+        enter: enter.value,
+        current: bearerFor(locator, process.env, purpose),
+        api: (bearer) =>
           createApi({
             target: target.value,
             fetch,
             token: accessToken,
-            bearer: token === undefined ? undefined : async () => Result.ok(token),
+            bearer: bearer === undefined ? undefined : async () => Result.ok(bearer),
             timeoutMs: TIMEOUT_MS,
           }),
         path: credentialsPath(process.env),
@@ -173,16 +166,17 @@ async function execute(command: Command): Promise<Result<void, Failure>> {
         out(kind === "access" ? `${origin} にログインしました\n` : `${origin} は認証なしで接続できます\n`);
         return done;
       }
-      out(view.savedText(origin, result.value.holder));
+      out(view.savedText(origin, purpose, result.value.holder));
+      if (result.value.limited) note(view.limitedText(origin));
       if (process.env[TOKEN_VARIABLE]) note(`環境変数 ${TOKEN_VARIABLE} がある場合は、保存したトークンより優先します\n`);
       return done;
     }
     case "logout": {
       const target = connectionTo(locatorOf(command.url));
       if (!target.ok) return target;
-      const removed = await logout(target.value, credentialsPath(process.env));
+      const removed = await logout(target.value, command.purpose, credentialsPath(process.env));
       if (!removed.ok) return removed;
-      out(view.removedText(target.value.origin, removed.value));
+      out(view.removedText(target.value.origin, command.purpose, removed.value));
       if (process.env[TOKEN_VARIABLE]) note(`環境変数 ${TOKEN_VARIABLE} は削除していません\n`);
       return done;
     }

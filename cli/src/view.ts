@@ -1,6 +1,6 @@
 import type { Project, Question, QuestionSummary, Resolution, Task } from "./domain/catalog.ts";
 import type { Comparison, VersionCheck } from "./domain/comparison.ts";
-import type { Holder } from "./domain/credentials.ts";
+import type { Holder, Purpose } from "./domain/credentials.ts";
 import type { Manifest } from "./domain/manifest.ts";
 import type { PullPlan } from "./domain/pull.ts";
 import type { PushPlan, Settlement } from "./domain/push.ts";
@@ -34,14 +34,20 @@ export function time(epoch: number) {
   return Number.isNaN(date.getTime()) ? "-" : date.toISOString();
 }
 
-export function savedText(origin: Origin, holder: Holder) {
+const usage = (purpose: Purpose) => (purpose === "supervisor" ? "監督プロセス用の" : "");
+
+export function savedText(origin: Origin, purpose: Purpose, holder: Holder) {
   const kind = holder.kind === "agent" ? `エージェント用、対象: ${cell(holder.project)}` : "本人用";
-  return `${origin} のアクセストークンを保存しました（${kind}）\n`;
+  return `${origin} の${usage(purpose)}アクセストークンを保存しました（${kind}）\n`;
 }
 
-export function removedText(origin: Origin, removed: "removed" | "absent") {
-  if (removed === "absent") return `${origin} に保存したアクセストークンはありません\n`;
-  return `${origin} に保存したアクセストークンを削除しました。サーバーで無効にするには ${origin}/tokens で失効させてください\n`;
+export function limitedText(origin: Origin) {
+  return `このトークンはエージェント用です。プロジェクトの一覧・作成と実行の停止・再開は実行できません。監督プロセスで使う値であれば、maatctl logout --url ${origin} で削除して maatctl login --supervisor --url ${origin} で保存してください\n`;
+}
+
+export function removedText(origin: Origin, purpose: Purpose, removed: "removed" | "absent") {
+  if (removed === "absent") return `${origin} に保存した${usage(purpose)}アクセストークンはありません\n`;
+  return `${origin} に保存した${usage(purpose)}アクセストークンを削除しました。サーバーで無効にするには ${origin}/tokens で失効させてください\n`;
 }
 
 export function projectsText(projects: readonly Project[]) {

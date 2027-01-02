@@ -6,15 +6,21 @@ import { PassThrough } from "node:stream";
 import { afterEach, beforeEach, describe, it } from "node:test";
 import { setTimeout as sleep } from "node:timers/promises";
 import { fileURLToPath } from "node:url";
-import { withoutToken } from "../src/adapter/credentials.ts";
+import { childEnvironment } from "../src/adapter/child.ts";
+import { acquireFileLock } from "../src/adapter/lock.ts";
+import { createMaat } from "../src/adapter/maat.ts";
 import { createApi } from "../src/adapter/http.ts";
 import { readHidden } from "../src/adapter/terminal.ts";
 import { AccessToken, LoginUrl } from "../src/domain/auth.ts";
-import { Credentials, MaatToken } from "../src/domain/credentials.ts";
+import { Bearer, Credentials, Holder, MaatToken, type Purpose } from "../src/domain/credentials.ts";
+import { SessionId } from "../src/domain/factory.ts";
 import { Failure, Message } from "../src/domain/failure.ts";
+import { ProjectId } from "../src/domain/project-id.ts";
 import { Result } from "../src/domain/result.ts";
 import { Target } from "../src/domain/target.ts";
 import { DisplayText } from "../src/domain/text.ts";
+import { supervisorBearer, type BearerSource } from "../src/usecase/bearer.ts";
+import { entryFrom } from "../src/usecase/enter.ts";
 import { login, type LoginPorts } from "../src/usecase/login.ts";
 import { FakeMaat, sandbox, TOKEN, type Sandbox } from "./support.ts";
 
@@ -68,14 +74,14 @@ describe("login", () => {
     assert.equal(result.code, 0, result.stderr);
     assert.equal(result.stdout, `${server.url} のアクセストークンを保存しました（本人用）\n`);
     assert.ok(!printed(result).includes(PERSON));
-    assert.deepEqual(await saved(), { version: 1, tokens: { [server.url]: PERSON } });
+    assert.deepEqual(await saved(), { version: 1, tokens: { [server.url]: { user: PERSON } } });
     assert.equal((await stat(credentials())).mode & 0o777, 0o600);
     assert.equal((await stat(dirname(credentials()))).mode & 0o777, 0o700);
     assert.deepEqual(authorizations(server), [`Bearer ${PERSON}`]);
 
     accepting(other, { kind: "agent", project: "demo" });
     assert.match((await signIn(other, AGENT)).stdout, /エージェント用、対象: demo/);
-    assert.deepEqual((await saved()).tokens, { [server.url]: PERSON, [other.url]: AGENT });
+    assert.deepEqual((await saved()).tokens, { [server.url]: { user: PERSON }, [other.url]: { user: AGENT } });
   });
 
   it("確認できなければ保存せず、保存済みの内容も変えない", async () => {
@@ -124,6 +130,8 @@ describe("login", () => {
     const target = must(Target.parse("https://maat.invalid"));
     const path = join(box.root, "config", "credentials.json");
     const calls: string[] = [];
+    let held: Bearer | undefined;
+    let status = 200;
     const ports = (entry: string | undefined, loggedIn = true): LoginPorts => ({
       access: async () => {
         calls.push("access");
@@ -133,15 +141,17 @@ describe("login", () => {
         calls.push(page);
         return Result.ok(entry);
       },
-      api: (token) =>
+      current: async () => Result.ok(held),
+      api: (bearer) =>
         createApi({
           target,
           timeoutMs: 1000,
           token: async () => Result.ok(must(AccessToken.parse(TOKEN))),
-          bearer: token === undefined ? undefined : async () => Result.ok(token),
+          bearer: bearer === undefined ? undefined : async () => Result.ok(bearer),
           fetch: async (url, init) => {
             const headers = new Headers(init?.headers);
             calls.push(`${String(url)} ${headers.get("cf-access-token")} ${headers.get("Authorization")}`);
+            if (status !== 200) return new Response("", { status });
             return String(url).endsWith("/api/session")
               ? Response.json({ status: "signed_in", credential: { kind: "person" } })
               : Response.json({ projects: [] });
@@ -150,15 +160,24 @@ describe("login", () => {
       path,
     });
 
-    assert.deepEqual(must(await login(target, ports(PERSON))), { kind: "saved", holder: { kind: "person" } });
+    assert.deepEqual(must(await login(target, "user", ports(PERSON))), { kind: "saved", holder: { kind: "person" }, limited: false });
     assert.deepEqual(calls, ["access", "https://maat.invalid/tokens", `https://maat.invalid/api/session ${TOKEN} Bearer ${PERSON}`]);
     calls.length = 0;
-    assert.deepEqual(must(await login(target, ports(undefined))), { kind: "unchanged" });
+    assert.deepEqual(must(await login(target, "user", ports(undefined))), { kind: "unchanged" });
     assert.deepEqual(calls.at(-1), `https://maat.invalid/api/projects ${TOKEN} null`);
     calls.length = 0;
-    assert.equal((await login(target, ports(AGENT, false))).ok, false);
+    held = Bearer.of(must(MaatToken.parse(AGENT)), "saved", "user");
+    assert.deepEqual(must(await login(target, "user", ports(undefined))), { kind: "unchanged" });
+    assert.deepEqual(calls.at(-1), `https://maat.invalid/api/session ${TOKEN} Bearer ${AGENT}`);
+    status = 401;
+    const rejected = await login(target, "user", ports(undefined));
+    assert.ok(!rejected.ok);
+    assert.equal(rejected.error.category, "token-rejected");
+    assert.match(rejected.error.message, /使った値は保存した値です/);
+    calls.length = 0;
+    assert.equal((await login(target, "user", ports(AGENT, false))).ok, false);
     assert.deepEqual(calls, ["access"]);
-    assert.deepEqual(JSON.parse(await readFile(path, "utf8")).tokens, { "https://maat.invalid": PERSON });
+    assert.deepEqual(JSON.parse(await readFile(path, "utf8")).tokens, { "https://maat.invalid": { user: PERSON } });
   });
 });
 
@@ -234,7 +253,7 @@ describe("保存したトークンの送り先", () => {
     const removed = await box.run(["logout", "--url", server.url]);
     assert.equal(removed.code, 0, removed.stderr);
     assert.match(removed.stdout, /削除しました/);
-    assert.deepEqual((await saved()).tokens, { [other.url]: AGENT });
+    assert.deepEqual((await saved()).tokens, { [other.url]: { user: AGENT } });
     assert.match((await box.run(["logout", "--url", server.url])).stdout, /保存したアクセストークンはありません/);
     assert.equal(server.requests.length, 0);
     await box.run(["projects", "--url", server.url]);
@@ -266,6 +285,7 @@ describe("トークンがない場合", () => {
 });
 
 class FakeTerminal extends PassThrough {
+  isTTY = false;
   readonly modes: boolean[] = [];
   setRawMode(raw: boolean) {
     this.modes.push(raw);
@@ -294,63 +314,372 @@ describe("入力と伏せ字", () => {
     assert.equal(LoginUrl.parse(`https://maat.invalid/?t=${PERSON}`).ok, false);
     const origin = must(Target.parse("https://maat.invalid")).origin;
     const token = must(MaatToken.parse(PERSON));
-    const held = Credentials.remember(Credentials.empty(), origin, token);
-    assert.equal(Credentials.tokenFor(held, origin), token);
-    assert.equal(Credentials.tokenFor(Credentials.forget(held, origin), origin), undefined);
-    assert.equal(Credentials.tokenFor(held, origin), token);
+    const held = Credentials.remember(Credentials.empty(), origin, "user", token);
+    assert.equal(Credentials.tokenFor(held, origin, "user"), token);
+    assert.equal(Credentials.tokenFor(held, origin, "supervisor"), undefined);
+    assert.equal(Credentials.tokenFor(Credentials.forget(held, origin, "user"), origin, "user"), undefined);
+    assert.equal(Credentials.tokenFor(held, origin, "user"), token);
   });
 
-  it("監督プロセスが起動する子プロセスの環境から MAAT_TOKEN を除く", () => {
-    assert.deepEqual(withoutToken({ PATH: "/bin", MAAT_TOKEN: AGENT }), { PATH: "/bin" });
+  it("子プロセスの環境から MAAT_TOKEN を除く", () => {
+    assert.deepEqual(childEnvironment({ PATH: "/bin", MAAT_TOKEN: AGENT }), { PATH: "/bin" });
   });
 });
 
 describe("監督プロセス", () => {
   const MAIN = fileURLToPath(new URL("../src/main.ts", import.meta.url));
 
-  for (const source of ["MAAT_TOKEN", "保存したトークン"] as const) {
+  async function configured() {
+    const base = join(await realpath(box.root), "factory");
+    await mkdir(base);
+    const model = { model: "claude-sonnet-5-6", effort: "medium" };
+    const config = join(base, "config.json");
+    await writeFile(
+      config,
+      JSON.stringify({
+        url: server.url,
+        project: "library",
+        repository: "https://github.com/iwasa-kosui/maat-factory-sandbox",
+        maxParallel: 1,
+        checks: ["node --test"],
+        claude: "/nonexistent/claude",
+        executor: model,
+        reviewer: model,
+      }),
+    );
+    return config;
+  }
+
+  const factoryRequests = () => server.requests.filter((seen) => seen.path.startsWith("/p/library/api/factory/"));
+
+  async function supervised(extra: Record<string, string>) {
+    const config = await configured();
+    const env: Record<string, string> = { PATH: "/usr/bin:/bin", HOME: dirname(box.root) };
+    for (const [name, value] of Object.entries(extra)) env[name] = value;
+    const child = spawn(process.execPath, [MAIN, "factory", "supervise", "library", "--config", config], { env });
+    let output = "";
+    for (const stream of [child.stdout, child.stderr]) stream.on("data", (data) => (output += String(data)));
+    let code: number | null | undefined;
+    const closed = new Promise<void>((resolve) =>
+      child.once("close", (status) => {
+        code = status;
+        resolve();
+      }),
+    );
+    try {
+      for (let attempt = 0; attempt < 200 && code === undefined && factoryRequests().length === 0; attempt += 1) {
+        await sleep(50);
+      }
+    } finally {
+      child.kill("SIGTERM");
+      await closed;
+    }
+    return { code, output };
+  }
+
+  const agent = { kind: "agent", project: "library" };
+  const store = (token: string, ...options: readonly string[]) =>
+    box.run(["login", "--url", server.url, "--token-stdin", ...options], {}, token);
+
+  for (const source of ["MAAT_TOKEN", "監督プロセス用に保存したトークン"] as const) {
     it(`${source} で割り当てを要求する`, async () => {
-      if (source === "保存したトークン") {
-        accepting(server, { kind: "agent", project: "library" });
-        assert.equal((await signIn(server, AGENT)).code, 0);
-        server.requests.length = 0;
-        server.intercept = () => false;
-      }
-      const base = join(await realpath(box.root), "factory");
-      await mkdir(base);
-      const model = { model: "claude-sonnet-5-6", effort: "medium" };
-      const config = join(base, "config.json");
-      await writeFile(
-        config,
-        JSON.stringify({
-          url: server.url,
-          project: "library",
-          repository: "https://github.com/iwasa-kosui/maat-factory-sandbox",
-          maxParallel: 1,
-          checks: ["node --test"],
-          claude: "/nonexistent/claude",
-          executor: model,
-          reviewer: model,
-        }),
-      );
-      const env: Record<string, string> = { PATH: "/usr/bin:/bin", HOME: dirname(box.root) };
-      if (source === "MAAT_TOKEN") env["MAAT_TOKEN"] = AGENT;
-      const child = spawn(process.execPath, [MAIN, "factory", "supervise", "library", "--config", config], { env });
-      let output = "";
-      for (const stream of [child.stdout, child.stderr]) stream.on("data", (data) => (output += String(data)));
-      const closed = new Promise((resolve) => child.once("close", resolve));
-      try {
-        for (let attempt = 0; attempt < 200 && !server.requests.some((seen) => seen.path.includes("/api/factory/")); attempt += 1) {
-          await sleep(50);
-        }
-      } finally {
-        child.kill("SIGTERM");
-        await closed;
-      }
-      const sent = server.requests.filter((seen) => seen.path.startsWith("/p/library/api/factory/"));
-      assert.ok(sent.length > 0, output);
-      assert.ok(sent.every((seen) => seen.headers.authorization === `Bearer ${AGENT}`), output);
+      accepting(server, agent);
+      if (source !== "MAAT_TOKEN") assert.equal((await store(AGENT, "--supervisor")).code, 0);
+      server.requests.length = 0;
+      const { output } = await supervised(source === "MAAT_TOKEN" ? { MAAT_TOKEN: AGENT } : {});
+      assert.ok(factoryRequests().length > 0, output);
+      assert.ok(factoryRequests().every((seen) => seen.headers.authorization === `Bearer ${AGENT}`), output);
       assert.ok(!output.includes(AGENT));
     });
   }
+
+  it("利用者用に保存したトークンは使わない", async () => {
+    accepting(server, { kind: "person" });
+    assert.equal((await store(PERSON)).code, 0);
+    server.requests.length = 0;
+    const { output } = await supervised({});
+    assert.ok(factoryRequests().length > 0, output);
+    assert.ok(server.requests.every((seen) => seen.headers.authorization === undefined), output);
+  });
+
+  it("本人用のトークンを受け取った場合は、起動時の確認で拒否する", async () => {
+    accepting(server, { kind: "person" });
+    const { code, output } = await supervised({ MAAT_TOKEN: PERSON });
+    assert.equal(code, 2, output);
+    assert.match(output, /エージェント用のアクセストークンを指定してください/);
+    assert.equal(factoryRequests().length, 0);
+    assert.ok(!output.includes(PERSON));
+  });
+});
+
+describe("保存した値を使わない login の確認", () => {
+  const refusing = () => {
+    server.intercept = (_seen, response) => {
+      response.writeHead(401, { "Content-Type": "text/plain" }).end("アクセストークンを確認できません");
+      return true;
+    };
+  };
+
+  it("保存した値が期限切れなら成功にせず、出どころと直し方を示す", async () => {
+    accepting(server);
+    assert.equal((await signIn(server, PERSON)).code, 0);
+    refusing();
+    const result = await box.run(["login", "--url", server.url]);
+    assert.equal(result.code, 3);
+    assert.equal(result.stdout, "");
+    assert.match(result.stderr, /使った値は保存した値です/);
+    assert.match(result.stderr, new RegExp(`maatctl login --url ${server.url} を実行するか、maatctl logout --url ${server.url} で削除`));
+    assert.ok(!printed(result).includes(PERSON));
+  });
+
+  it("MAAT_TOKEN が無効なら、環境変数の値であることを示す", async () => {
+    refusing();
+    const result = await box.run(["login", "--url", server.url], { MAAT_TOKEN: AGENT });
+    assert.equal(result.code, 3);
+    assert.match(result.stderr, /使った値は環境変数 MAAT_TOKEN の値です/);
+    assert.ok(!printed(result).includes(AGENT));
+  });
+
+  it("使えるトークンがあれば、その値で確認して成功する", async () => {
+    accepting(server);
+    assert.equal((await signIn(server, PERSON)).code, 0);
+    server.requests.length = 0;
+    const result = await box.run(["login", "--url", server.url]);
+    assert.equal(result.code, 0, result.stderr);
+    assert.deepEqual(server.requests.map((seen) => [seen.path, seen.headers.authorization]), [["/api/session", `Bearer ${PERSON}`]]);
+  });
+});
+
+describe("利用者用と監督プロセス用の保存", () => {
+  const agent = { kind: "agent", project: "library" };
+
+  it("監督プロセス用の値は、利用者のコマンドに使わない", async () => {
+    accepting(server, agent);
+    const stored = await box.run(["login", "--url", server.url, "--supervisor", "--token-stdin"], {}, AGENT);
+    assert.equal(stored.code, 0, stored.stderr);
+    assert.match(stored.stdout, /監督プロセス用のアクセストークンを保存しました（エージェント用、対象: library）/);
+    assert.deepEqual((await saved()).tokens, { [server.url]: { supervisor: AGENT } });
+    server.requests.length = 0;
+    server.intercept = () => false;
+    await box.run(["projects", "--url", server.url]);
+    await box.run(["factory", "stop", "library", "task", "--url", server.url]);
+    assert.equal(server.requests.length, 2);
+    assert.deepEqual(authorizations(server), [undefined, undefined]);
+
+    accepting(server);
+    assert.equal((await signIn(server, PERSON)).code, 0);
+    server.requests.length = 0;
+    server.intercept = () => false;
+    await box.run(["factory", "stop", "library", "task", "--url", server.url]);
+    assert.deepEqual(authorizations(server), [`Bearer ${PERSON}`]);
+
+    assert.equal((await box.run(["logout", "--url", server.url, "--supervisor"])).code, 0);
+    assert.deepEqual((await saved()).tokens, { [server.url]: { user: PERSON } });
+  });
+
+  it("本人用のトークンは、監督プロセス用に保存しない", async () => {
+    accepting(server, { kind: "person" });
+    const result = await box.run(["login", "--url", server.url, "--supervisor", "--token-stdin"], {}, PERSON);
+    assert.equal(result.code, 2);
+    assert.match(result.stderr, /エージェント用のアクセストークンを指定してください.*保存していません/);
+    await assert.rejects(stat(credentials()));
+  });
+
+  it("エージェント用のトークンを利用者用に保存すると、できない操作と確認を示す", async () => {
+    accepting(server, agent);
+    const result = await signIn(server, AGENT);
+    assert.equal(result.code, 0, result.stderr);
+    assert.match(result.stderr, /実行の停止・再開は実行できません/);
+    assert.match(result.stderr, /maatctl login --supervisor/);
+    assert.ok(!printed(result).includes(AGENT));
+  });
+
+  it("--supervisor は login と logout だけが受け付ける", async () => {
+    assert.equal((await box.run(["projects", "--url", server.url, "--supervisor"])).code, 2);
+    assert.equal((await box.run(["factory", "runs", "library", "--url", server.url, "--supervisor"])).code, 2);
+    assert.equal(server.requests.length, 0);
+  });
+});
+
+describe("保存ファイルの同時の更新", () => {
+  const lockPath = () => `${credentials()}.lock`;
+
+  it("確認の間に別のプロセスが実行した logout を失わない", async () => {
+    accepting(other);
+    assert.equal((await signIn(other, AGENT)).code, 0);
+    let removed: Readonly<{ code: number }> | undefined;
+    server.intercept = async (_seen, response) => {
+      removed = await box.run(["logout", "--url", other.url]);
+      response.writeHead(200, { "Content-Type": "application/json" });
+      response.end(JSON.stringify({ status: "signed_in", credential: { kind: "person" } }));
+      return true;
+    };
+    assert.equal((await signIn(server, PERSON)).code, 0);
+    assert.equal(removed?.code, 0);
+    assert.deepEqual((await saved()).tokens, { [server.url]: { user: PERSON } });
+  });
+
+  it("同時に実行した複数の login と logout の変更が、すべて残る", async () => {
+    const agent = { kind: "agent", project: "library" };
+    accepting(server, agent);
+    accepting(other, agent);
+    const urls = [server.url, server.url.replace("127.0.0.1", "localhost"), other.url, other.url.replace("127.0.0.1", "localhost")];
+    const run = (command: string, url: string, purpose: Purpose) => {
+      const options = purpose === "supervisor" ? ["--supervisor"] : [];
+      return command === "login"
+        ? box.run(["login", "--url", url, "--token-stdin", ...options], {}, AGENT)
+        : box.run(["logout", "--url", url, ...options]);
+    };
+    const purposes = ["user", "supervisor"] as const;
+    const logins = await Promise.all(urls.flatMap((url) => purposes.map((purpose) => run("login", url, purpose))));
+    assert.deepEqual(logins.map((result) => result.code), Array(8).fill(0), logins.map((result) => result.stderr).join(""));
+    const both = { user: AGENT, supervisor: AGENT };
+    assert.deepEqual((await saved()).tokens, Object.fromEntries(urls.map((url) => [url, both])));
+    const mixed = await Promise.all(urls.map((url, at) => run("logout", url, at % 2 === 0 ? "user" : "supervisor")));
+    assert.deepEqual(mixed.map((result) => result.code), [0, 0, 0, 0]);
+    assert.deepEqual(
+      (await saved()).tokens,
+      Object.fromEntries(urls.map((url, at) => [url, at % 2 === 0 ? { supervisor: AGENT } : { user: AGENT }])),
+    );
+    await assert.rejects(stat(lockPath()));
+  });
+
+  it("異常終了したプロセスのロックが残っていても保存できる", async () => {
+    accepting(server);
+    await mkdir(dirname(credentials()), { recursive: true });
+    for (const left of [JSON.stringify({ pid: 2 ** 22 + 1, startedAt: Date.now() }), ""]) {
+      await writeFile(lockPath(), left);
+      const result = await signIn(server, PERSON);
+      assert.equal(result.code, 0, result.stderr);
+      await assert.rejects(stat(lockPath()));
+    }
+  });
+
+  it("別のプロセスがロックを持つ間は書き込まず、解放の後に書き込む", async () => {
+    accepting(server);
+    await mkdir(dirname(credentials()), { recursive: true });
+    const release = await acquireFileLock(lockPath());
+    assert.ok(release);
+    const pending = signIn(server, PERSON);
+    await sleep(1_000);
+    await assert.rejects(stat(credentials()));
+    release();
+    assert.equal((await pending).code, 0);
+    assert.deepEqual((await saved()).tokens, { [server.url]: { user: PERSON } });
+  });
+});
+
+describe("子プロセスに渡す環境", () => {
+  it("cloudflared と git に MAAT_TOKEN を渡さない", async () => {
+    const bin = join(dirname(box.root), "bin");
+    const log = join(dirname(box.root), "children.log");
+    const recording = (name: string, body: string) =>
+      writeFile(join(bin, name), `#!/bin/sh\necho "${name} $1 $2" >> "${log}"\n/usr/bin/env >> "${log}"\n${body}\n`, { mode: 0o755 });
+    assert.equal((await box.run(["pull", "demo", "--url", server.url])).code, 0);
+    await box.write("demo/plan.maat", "changed\n");
+    await recording("git", "exit 0");
+    await recording("cloudflared", 'if [ "$2" = "token" ]; then printf %s "$FAKE_JWT"; fi\nexit 0');
+    await box.run(["diff", "demo"], { MAAT_TOKEN: AGENT, MAAT_URL: server.url });
+    await box.run(["projects", "--url", "https://maat.invalid"], { MAAT_TOKEN: AGENT, FAKE_JWT: TOKEN });
+    await box.run(["login", "--url", "https://maat.invalid"], { MAAT_TOKEN: AGENT, FAKE_JWT: TOKEN });
+    const recorded = await readFile(log, "utf8");
+    for (const called of ["git -c", "cloudflared access token", "cloudflared access login"]) assert.ok(recorded.includes(called), called);
+    assert.ok(recorded.includes("HOME="));
+    assert.ok(!recorded.includes("MAAT_TOKEN") && !recorded.includes(AGENT));
+  });
+});
+
+describe("端末での --token-stdin", () => {
+  const terminal = (interactive: boolean) => {
+    const input = new FakeTerminal();
+    input.isTTY = interactive;
+    return input;
+  };
+
+  it("標準入力が端末なら、読み取らずに拒否する", async () => {
+    const input = terminal(true);
+    const refused = entryFrom("stdin", input, () => {});
+    assert.ok(!refused.ok);
+    assert.equal(refused.error.category, "usage");
+    assert.match(refused.error.message, /値が画面に表示されます/);
+    assert.match(refused.error.message, /パイプで渡してください/);
+    assert.deepEqual(input.modes, []);
+    assert.equal(input.listenerCount("data"), 0);
+  });
+
+  it("パイプは読み、端末は非表示で読み、どちらでもない場合は読まない", async () => {
+    const piped = terminal(false);
+    const pipe = entryFrom("stdin", piped, () => {});
+    assert.ok(pipe.ok);
+    piped.end(`${PERSON}\n`);
+    assert.deepEqual(await pipe.value("page"), Result.ok(PERSON));
+
+    const typed = terminal(true);
+    const notes: string[] = [];
+    const prompt = entryFrom("terminal", typed, (text) => notes.push(text));
+    assert.ok(prompt.ok);
+    const reading = prompt.value("https://maat.invalid/tokens");
+    typed.write(`${PERSON}\r`);
+    assert.deepEqual(await reading, Result.ok(PERSON));
+    assert.deepEqual(typed.modes, [true, false]);
+    assert.ok(notes.join("").includes("https://maat.invalid/tokens") && !notes.join("").includes(PERSON));
+
+    const skipped = entryFrom("terminal", terminal(false), () => {});
+    assert.ok(skipped.ok);
+    assert.deepEqual(await skipped.value("page"), Result.ok(undefined));
+  });
+});
+
+describe("監督プロセスの認証の状態", () => {
+  const origin = must(Target.parse("http://127.0.0.1:8787")).origin;
+  const bearer = (token: string) => Bearer.of(must(MaatToken.parse(token)), "saved", "supervisor");
+  const holder = (kind: string) =>
+    must(Holder.confirmed(JSON.stringify({ status: "signed_in", credential: { kind, project: "library" } })));
+
+  it("要求のたびにトークンを読み直し、値が変わったら種類を確認し直す", async () => {
+    let current: Bearer | undefined = bearer(AGENT);
+    const confirmed: Bearer[] = [];
+    const source: BearerSource = async () => Result.ok(current);
+    const gate = supervisorBearer(source, async (candidate) => {
+      confirmed.push(candidate);
+      return Result.ok(holder(candidate.token === must(MaatToken.parse(PERSON)) ? "person" : "agent"));
+    });
+    await gate(origin);
+    await gate(origin);
+    const renewed = bearer(`maat_pat_${"b".repeat(43)}`);
+    current = renewed;
+    assert.deepEqual(await gate(origin), Result.ok(renewed));
+    assert.equal(confirmed.length, 2);
+    for (const [next, category] of [
+      [bearer(PERSON), "token-unsuitable"],
+      [undefined, "token-rejected"],
+    ] as const) {
+      current = next;
+      const refused = await gate(origin);
+      assert.ok(!refused.ok);
+      assert.equal(refused.error.category, category);
+    }
+  });
+
+  it("401 と読み取りの失敗を、占有の拒否と通信の失敗から区別する", async () => {
+    const target = must(Target.parse("http://127.0.0.1:8787"));
+    const project = must(ProjectId.parse("library"));
+    const session = must(SessionId.parse("factory-1"));
+    const cause = async (answer: () => Response, source: BearerSource = async () => Result.ok(bearer(AGENT))) => {
+      const api = createApi({
+        target,
+        timeoutMs: 1000,
+        token: async () => Result.ok(must(AccessToken.parse(TOKEN))),
+        bearer: source,
+        fetch: async () => answer(),
+      });
+      const claimed = await createMaat(api, project).claim(session);
+      return claimed.ok ? "ok" : claimed.error.cause;
+    };
+    assert.equal(await cause(() => new Response("", { status: 401 })), "login-required");
+    assert.equal(await cause(() => new Response("", { status: 403 })), "refused");
+    assert.equal(await cause(() => new Response("", { status: 500 })), "unreachable");
+    const unreadable: BearerSource = async () => Result.err(Failure.of("token-unreadable", Message.of("読み取れません")));
+    assert.equal(await cause(() => Response.json({}), unreadable), "login-required");
+  });
 });

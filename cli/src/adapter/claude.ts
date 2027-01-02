@@ -1,4 +1,3 @@
-import { spawn } from "node:child_process";
 import { closeSync, existsSync, openSync, readFileSync, renameSync, writeFileSync } from "node:fs";
 import { readFile, stat } from "node:fs/promises";
 import { dirname, join } from "node:path";
@@ -10,6 +9,7 @@ import { Json, Text } from "../domain/json.ts";
 import { Result } from "../domain/result.ts";
 import { AgentProcess } from "../domain/supervisor.ts";
 import type { Claude, Launch, Trouble } from "../usecase/supervise.ts";
+import { launch as spawnAgent } from "./child.ts";
 import { signalGroup, startedNear, startOf } from "./process.ts";
 import type { Layout } from "./workspace.ts";
 
@@ -114,7 +114,7 @@ export function createClaude(options: ClaudeOptions): Claude {
     rotate(errors);
     if (signal.aborted) return broken("停止の要求を受け取りました");
     const files = [openSync(prompt, "r"), openSync(streamOf(launch.slot), "w"), openSync(errors, "w")] as const;
-    const child = spawn(command, argumentsOf(launch), {
+    const child = spawnAgent(command, argumentsOf(launch), {
       cwd: layout.tree(launch.slot),
       env: childEnv(launch),
       detached: true,

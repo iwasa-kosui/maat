@@ -1,43 +1,68 @@
-import { readCredentials, writeCredentials } from "../adapter/credentials.ts";
+import { updateCredentials } from "../adapter/credentials.ts";
 import type { Api } from "../adapter/http.ts";
-import { Credentials, MaatToken, type Holder } from "../domain/credentials.ts";
+import { Bearer, Credentials, Holder, MaatToken, type Purpose } from "../domain/credentials.ts";
 import { Failure, Message } from "../domain/failure.ts";
 import { Result } from "../domain/result.ts";
 import type { Origin, Target } from "../domain/target.ts";
+import { NOT_FOR_SUPERVISOR, type BearerSource } from "./bearer.ts";
+import type { Enter } from "./enter.ts";
 
 export type LoginPorts = Readonly<{
   access: (origin: Origin) => Promise<Result<void, Failure>>;
-  enter: (page: string) => Promise<Result<string | undefined, Failure>>;
-  api: (token: MaatToken | undefined) => Api;
+  enter: Enter;
+  current: BearerSource;
+  api: (bearer: Bearer | undefined) => Api;
   path: string;
 }>;
 
-export type LoggedIn = Readonly<{ kind: "unchanged" }> | Readonly<{ kind: "saved"; holder: Holder }>;
+export type LoggedIn =
+  | Readonly<{ kind: "unchanged" }>
+  | Readonly<{ kind: "saved"; holder: Holder; limited: boolean }>;
+
+const UNCHANGED = { kind: "unchanged" } as const;
 
 const unsaved = (cause: Failure) => {
-  const reason = cause.category === "login-required" ? "トークンが無効か期限切れか失効しています" : cause.message;
+  const reason = cause.category === "token-rejected" ? "トークンが無効か期限切れか失効しています" : cause.message;
   return Result.err(Failure.of(cause.category, Message.of(`アクセストークンを確認できないので保存していません。\n${reason}`)));
 };
 
-export async function login(target: Target, ports: LoginPorts): Promise<Result<LoggedIn, Failure>> {
+const unsuitable = (text: string) => Result.err(Failure.of("token-unsuitable", Message.of(text)));
+
+async function verified(target: Target, purpose: Purpose, ports: LoginPorts): Promise<Result<LoggedIn, Failure>> {
+  const held = await ports.current(target.origin);
+  if (!held.ok) return held;
+  const api = ports.api(held.value);
+  if (held.value === undefined) {
+    const readable = await api.projects();
+    return readable.ok ? Result.ok(UNCHANGED) : readable;
+  }
+  if (purpose === "user") {
+    const answered = await api.reachable();
+    return answered.ok ? Result.ok(UNCHANGED) : answered;
+  }
+  const holder = await api.session();
+  if (!holder.ok) return holder;
+  return Holder.admits(holder.value, purpose) === "unfit" ? unsuitable(NOT_FOR_SUPERVISOR) : Result.ok(UNCHANGED);
+}
+
+export async function login(target: Target, purpose: Purpose, ports: LoginPorts): Promise<Result<LoggedIn, Failure>> {
   if (target.kind === "access") {
     const done = await ports.access(target.origin);
     if (!done.ok) return done;
   }
   const entered = await ports.enter(`${target.origin}/tokens`);
   if (!entered.ok) return entered;
-  if (entered.value === undefined) {
-    const readable = await ports.api(undefined).projects();
-    return readable.ok ? Result.ok({ kind: "unchanged" }) : readable;
-  }
+  if (entered.value === undefined) return verified(target, purpose, ports);
   const token = MaatToken.parse(entered.value);
   if (!token.ok) {
     return Result.err(Failure.of("usage", Message.of("アクセストークンの形式が正しくありません。保存していません")));
   }
-  const saved = await readCredentials(ports.path);
-  if (!saved.ok) return saved;
-  const confirmed = await ports.api(token.value).session();
+  const confirmed = await ports.api(Bearer.of(token.value, "saved", purpose)).session();
   if (!confirmed.ok) return unsaved(confirmed.error);
-  const written = await writeCredentials(ports.path, Credentials.remember(saved.value, target.origin, token.value));
-  return written.ok ? Result.ok({ kind: "saved", holder: confirmed.value }) : written;
+  const fit = Holder.admits(confirmed.value, purpose);
+  if (fit === "unfit") return unsuitable(`${NOT_FOR_SUPERVISOR}。保存していません`);
+  const written = await updateCredentials(ports.path, (current) =>
+    Credentials.remember(current, target.origin, purpose, token.value),
+  );
+  return written.ok ? Result.ok({ kind: "saved", holder: confirmed.value, limited: fit === "limited" }) : written;
 }

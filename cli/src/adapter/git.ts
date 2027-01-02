@@ -7,7 +7,8 @@ import type { SlotId } from "../domain/factory-config.ts";
 import type { AssignmentKind } from "../domain/factory.ts";
 import { Result } from "../domain/result.ts";
 import type { Git, Trouble } from "../usecase/supervise.ts";
-import { execute, firstLines, inherited } from "./process.ts";
+import { inherited } from "./child.ts";
+import { execute, firstLines } from "./process.ts";
 import type { Layout } from "./workspace.ts";
 
 export type GitOptions = Readonly<{

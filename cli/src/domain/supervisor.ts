@@ -42,8 +42,13 @@ export type Claimed = Brand<
     pullRequest: PullRequestUrl | undefined;
     head: CommitSha | undefined;
     holding: Holding;
+    lease?: "unverified" | undefined;
   }>,
   "Claimed"
+>;
+export type Access = Brand<
+  Readonly<{ kind: "granted" } | { kind: "required"; retryAt: Instant; remindAt: Instant }>,
+  "Access"
 >;
 export type Outcome = Readonly<
   | { kind: "branch"; branch: FactoryBranch; pullRequest: PullRequestUrl }
@@ -107,6 +112,7 @@ export type SlotEvent = Readonly<
   | { kind: "lease-extended"; expiresAt: Instant }
   | { kind: "lease-refused"; state: Text | undefined }
   | { kind: "unreachable"; command: Command["kind"] }
+  | { kind: "login-required" }
   | { kind: "closed" }
   | { kind: "tick" }
   | { kind: "shutdown-requested" }
@@ -126,6 +132,8 @@ const USAGE_PAUSE = Span.minutes(30);
 const TIME_OUT_REPORT_LIMIT = Span.minutes(10);
 const PUBLISH_RETRY_AFTER = Span.minutes(0.5);
 const MERGE_RETRY_LIMIT = 5;
+const PROBE_AFTER = Span.minutes(0.5);
+const REMIND_EVERY = Span.minutes(10);
 const KEPT_STATES = new Set<unknown>(["human-waiting", "stopped"]);
 const CLOSED_STATES = new Set<unknown>(["done", "ended"]);
 
@@ -138,6 +146,13 @@ const roleOf = (base: Claimed): AgentRole => (base.role === "review" ? "reviewer
 const exitOf = (base: Claimed, stream: Text) => AgentExit.of(roleOf(base), stream);
 
 const slotIdOf = (current: Slot): SlotId => ("base" in current ? current.base.slot : current.slot);
+
+const unverified = (current: Slot) => "base" in current && current.base.lease === "unverified";
+const verified = (base: Claimed) => (base.lease === undefined ? base : claimed({ ...base, lease: undefined }));
+const verifiedSlot = (current: Slot) =>
+  "base" in current && unverified(current) ? slot({ ...current, base: verified(current.base) }) : current;
+const doubted = (current: Slot) =>
+  "base" in current ? slot({ ...current, base: claimed({ ...current.base, lease: "unverified" }) }) : current;
 
 const record = (base: Claimed, outcome: Outcome): Command => ({
   kind: "record",
@@ -219,22 +234,27 @@ function overdue(current: Slot, now: Instant): Decision | undefined {
   if (!("base" in current)) return undefined;
   const { base } = current;
   if (current.kind === "reporting") {
+    if (unverified(current)) return undefined;
     const limit = timingOut(current) ? Instant.after(base.deadline, TIME_OUT_REPORT_LIMIT) : base.expiresAt;
     if (!Instant.reached(now, limit)) return undefined;
     return close(base.slot, keepTree(timingOut(current) ? "keep" : "keep-week"));
   }
   if (Instant.reached(now, base.deadline)) return report(base, { kind: "time-out" }, stopping(current));
-  if (Instant.reached(now, base.expiresAt)) return close(base.slot, keepTree("keep-week"), stopping(current));
+  if (!unverified(current) && Instant.reached(now, base.expiresAt)) {
+    return close(base.slot, keepTree("keep-week"), stopping(current));
+  }
   return undefined;
 }
 
-function tick(current: Slot, now: Instant): Decision {
+function tick(current: Slot, now: Instant, access: Access): Decision {
   const late = overdue(current, now);
   if (late !== undefined) return late;
   if (!("base" in current)) return stay(current);
   const { base } = current;
+  const offline = access.kind === "required";
+  const checking = !offline && unverified(current);
   const renew: readonly Command[] =
-    !timingOut(current) && Instant.reached(now, base.renewAt)
+    !offline && !timingOut(current) && (checking || Instant.reached(now, base.renewAt))
       ? [extension("extend", base)]
       : [];
   switch (current.kind) {
@@ -247,11 +267,16 @@ function tick(current: Slot, now: Instant): Decision {
         ? fail(base, "CI が20分以内に完了しません")
         : stay(current, [...renew, ...pending(current)]);
     case "merging":
-      return stay(current, [...renew, ...pending(current)]);
+      return offline ? stay(current) : stay(current, [...renew, ...pending(current)]);
     case "publishing":
+      if (offline) return stay(current);
+      if (checking) return stay(current, pending(current));
       return current.retryAt !== undefined && Instant.reached(now, current.retryAt)
         ? stay(current, [...renew, ...pending(current)])
         : stay(current, renew);
+    case "judging":
+    case "reporting":
+      return checking ? stay(current, redo(current)) : stay(current, renew);
     default:
       return stay(current, renew);
   }
@@ -379,7 +404,8 @@ function observed(current: Slot, pull: PullRequest, now: Instant): Decision {
   }
 }
 
-function recorded(current: Slot, state: Text): Decision {
+function recorded(before: Slot, state: Text): Decision {
+  const current = verifiedSlot(before);
   const kept = KEPT_STATES.has(state);
   if (current.kind === "judging") {
     const { base, pullRequest, head } = current;
@@ -418,7 +444,7 @@ export const Slot = {
     return current.kind === "starting" || current.kind === "working";
   },
 
-  decide(current: Slot, event: SlotEvent, now: Instant): Decision {
+  decide(current: Slot, event: SlotEvent, now: Instant, access: Access): Decision {
     switch (event.kind) {
       case "claimed":
         return current.kind === "claiming" ? assigned(current, event.holding, now) : stay(current);
@@ -496,8 +522,8 @@ export const Slot = {
         return "base" in current ? close(current.base.slot, keepTree("keep"), stopping(current)) : stay(current);
       case "lease-extended": {
         if (!("base" in current)) return stay(current);
-        const base = claimed({ ...current.base, expiresAt: event.expiresAt, renewAt: Instant.after(now, RENEW_EVERY) });
-        return stay(slot({ ...current, base }));
+        const renewed = claimed({ ...current.base, expiresAt: event.expiresAt, renewAt: Instant.after(now, RENEW_EVERY) });
+        return stay(slot({ ...current, base: verified(renewed) }));
       }
       case "runs-observed":
         // runs は slot の状態より古いことがあるので、停止とは判断せずに延長の応答で確かめる
@@ -507,16 +533,23 @@ export const Slot = {
           : stay(current);
       case "lease-refused": {
         if (!("base" in current) || timingOut(current)) return stay(current);
-        if (Instant.reached(now, current.base.deadline)) return overdue(current, now) ?? stay(current);
+        const answered = verifiedSlot(current);
+        if (Instant.reached(now, current.base.deadline)) return overdue(answered, now) ?? stay(answered);
         const keep = keepTree(CLOSED_STATES.has(event.state) ? "remove" : "keep");
         return close(current.base.slot, keep, stopping(current));
+      }
+      case "login-required": {
+        if (current.kind === "claiming") return released(current);
+        if (current.kind !== "publishing") return stay(current);
+        const { base, report } = current;
+        return stay(slot({ kind: "publishing", base, report, retryAt: undefined }));
       }
       case "unreachable":
         return unreachable(current, event.command, now);
       case "closed":
         return current.kind === "closing" ? released(current) : stay(current);
       case "tick":
-        return tick(current, now);
+        return tick(current, now, access);
       case "shutdown-requested":
         return stay(current, stopping(current));
     }
@@ -524,14 +557,19 @@ export const Slot = {
 };
 
 export type Fleet = Brand<
-  Readonly<{ repository: Repository; limit: Parallel; slots: readonly Slot[]; halted: Flag; pause: Pause }>,
+  Readonly<{ repository: Repository; limit: Parallel; slots: readonly Slot[]; halted: Flag; pause: Pause; access: Access }>,
   "Fleet"
 >;
 export type FleetDecision = Readonly<{ next: Fleet; commands: readonly Command[] }>;
-export type FleetSnapshot = Brand<Readonly<{ pause: Pause; slots: readonly Slot[] }>, "FleetSnapshot">;
+export type FleetSnapshot = Brand<
+  Readonly<{ pause: Pause; slots: readonly Slot[]; access?: "login-required" }>,
+  "FleetSnapshot"
+>;
 
-const fleetWith = (fleet: Fleet, change: Partial<Pick<Fleet, "slots" | "halted" | "pause">>) =>
+const fleetWith = (fleet: Fleet, change: Partial<Pick<Fleet, "slots" | "halted" | "pause" | "access">>) =>
   ({ ...fleet, ...change }) as Fleet;
+
+const granted = () => ({ kind: "granted" }) as Access;
 
 const isPaused = (pause: Pause, now: Instant) =>
   pause.kind === "manual" || (pause.kind === "until" && !Instant.reached(now, pause.until));
@@ -550,11 +588,35 @@ export const Fleet = {
       slots: [] as readonly Slot[],
       halted: false as unknown as Flag,
       pause: { kind: "none" } as Pause,
+      access: granted(),
     } as Fleet;
   },
 
   snapshot(fleet: Fleet): FleetSnapshot {
-    return { pause: fleet.pause, slots: fleet.slots } as FleetSnapshot;
+    const { pause, slots, access } = fleet;
+    return (access.kind === "granted" ? { pause, slots } : { pause, slots, access: "login-required" }) as FleetSnapshot;
+  },
+
+  lose(fleet: Fleet, now: Instant): Fleet {
+    const remindAt = fleet.access.kind === "required" ? fleet.access.remindAt : Instant.after(now, REMIND_EVERY);
+    const access = { kind: "required", retryAt: Instant.after(now, PROBE_AFTER), remindAt } as Access;
+    return fleetWith(fleet, { access, slots: fleet.slots.map(doubted) });
+  },
+
+  regain(fleet: Fleet): Fleet {
+    return fleetWith(fleet, { access: granted() });
+  },
+
+  asks(fleet: Fleet, now: Instant): Flag {
+    const { access } = fleet;
+    return (access.kind === "granted" || Instant.reached(now, access.retryAt)) as unknown as Flag;
+  },
+
+  remind(fleet: Fleet, now: Instant): Readonly<{ next: Fleet; due: Flag }> {
+    const { access } = fleet;
+    if (access.kind === "granted" || !Instant.reached(now, access.remindAt)) return { next: fleet, due: false as unknown as Flag };
+    const next = { kind: "required", retryAt: access.retryAt, remindAt: Instant.after(now, REMIND_EVERY) } as Access;
+    return { next: fleetWith(fleet, { access: next }), due: true as unknown as Flag };
   },
 
   restore(config: FactoryConfig, body: unknown): Result<Fleet, Malformed> {
@@ -572,6 +634,7 @@ export const Fleet = {
 
   admit(fleet: Fleet, session: SessionId, now: Instant): FleetDecision {
     const idle = { next: fleet, commands: [] };
+    if (fleet.access.kind === "required") return idle;
     if (fleet.halted || isPaused(fleet.pause, now) || fleet.slots.some((found) => found.kind === "claiming")) return idle;
     const taken = new Set(fleet.slots.map(slotIdOf));
     const free = SlotId.within(fleet.limit).find((id) => !taken.has(id));
@@ -580,10 +643,11 @@ export const Fleet = {
     return { next: fleetWith(fleet, { slots: [...fleet.slots, added] }), commands: pending(added) };
   },
 
-  step(fleet: Fleet, id: SlotId, event: SlotEvent, now: Instant): FleetDecision {
+  step(before: Fleet, id: SlotId, event: SlotEvent, now: Instant): FleetDecision {
+    const fleet = event.kind === "login-required" ? Fleet.lose(before, now) : before;
     const current = fleet.slots.find((found) => slotIdOf(found) === id);
     if (current === undefined) return { next: fleet, commands: [] };
-    const { next, commands } = Slot.decide(current, event, now);
+    const { next, commands } = Slot.decide(current, event, now, fleet.access);
     const slots = fleet.slots.flatMap((found) => (found !== current ? [found] : next.kind === "released" ? [] : [next]));
     const pause = commands.reduce((held, command) => (command.kind === "pause" ? longer(held, command.pause) : held), fleet.pause);
     return { next: fleetWith(fleet, { slots, pause }), commands: commands.filter((command) => command.kind !== "pause") };

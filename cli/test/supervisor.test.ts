@@ -121,6 +121,9 @@ function supervising() {
     halt: () => {
       fleet = Fleet.halt(fleet, must(Flag.parse(true)));
     },
+    regain: () => {
+      fleet = Fleet.regain(fleet);
+    },
     saved: () => JSON.stringify(Fleet.snapshot(fleet)),
   };
 }
@@ -320,6 +323,74 @@ describe("実行中の監視", () => {
     const alive: SlotEvent = { kind: "restarted", observation: { kind: "alive", outputAt: at(1) } };
     assert.deepEqual(names(factory.send(alive, 1)), []);
     assert.deepEqual(names(factory.send({ kind: "restarted", observation: undefined }, 1)), ["start-agent"]);
+  });
+});
+
+describe("認証の失敗の状態", () => {
+  const refused: SlotEvent = { kind: "login-required" };
+  const closing = (commands: readonly Command[]) => commands.some((command) => command.kind === "close");
+
+  it("実行中は子を停止せず、期限を過ぎても閉じず、サーバーへの要求と新しい割り当てを止める", () => {
+    const factory = working();
+    assert.deepEqual(names(factory.send(refused, 2)), []);
+    assert.deepEqual(names(factory.admit("exec-2")), []);
+    for (const minute of [3, 9]) assert.deepEqual(names(factory.send({ kind: "tick" }, minute)), ["observe-agent"]);
+    factory.send({ kind: "agent-observed", observation: { kind: "alive", outputAt: at(12) } }, 12);
+    assert.deepEqual(names(factory.send({ kind: "tick" }, 13)), ["observe-agent"]);
+    assert.equal(JSON.parse(factory.saved()).access, "login-required");
+
+    factory.regain();
+    assert.deepEqual(names(factory.send({ kind: "tick" }, 14)), ["extend", "observe-agent"]);
+    factory.send({ kind: "lease-extended", expiresAt: at(24) }, 14);
+    assert.deepEqual(names(factory.send({ kind: "tick" }, 15)), ["observe-agent"]);
+    assert.doesNotMatch(factory.saved(), /unverified|login-required/);
+  });
+
+  it("回復の後の延長が拒否されたら、子を停止する", () => {
+    const factory = working();
+    factory.send(refused, 2);
+    factory.regain();
+    assert.deepEqual(names(factory.send({ kind: "tick" }, 9)), ["extend", "observe-agent"]);
+    assert.deepEqual(names(factory.send({ kind: "lease-refused", state: undefined }, 9)), ["stop-agent", "close"]);
+  });
+
+  it("結果の記録は期限を過ぎても保持し、回復の後に同じ記録を送る", () => {
+    const factory = reviewing();
+    factory.send(pulled("FAILURE"));
+    assert.deepEqual(names(factory.send(refused, 1)), []);
+    for (const minute of [5, 30, 90]) {
+      const commands = factory.send({ kind: "tick" }, minute);
+      assert.ok(!closing(commands));
+      assert.deepEqual(names(commands), []);
+    }
+    factory.regain();
+    assert.deepEqual(names(factory.send({ kind: "tick" }, 91)), ["record:send-back"]);
+    assert.deepEqual(names(factory.send(recorded("awaiting-rerun"), 91)), ["close"]);
+  });
+
+  it("publish の前の確認で失敗したら、回復の後に変更の確認からやり直す", () => {
+    const factory = working();
+    factory.send(done);
+    factory.send(refused, 1);
+    assert.deepEqual(names(factory.send({ kind: "tick" }, 15)), []);
+    factory.regain();
+    assert.deepEqual(names(factory.send({ kind: "tick" }, 16)), ["inspect-changes"]);
+  });
+
+  it("保持している印は、保存と読み込みで失われない", () => {
+    const factory = working();
+    factory.send(refused, 1);
+    const { slots } = must(FleetRecord.parse(factory.saved(), config.repository));
+    const [slot] = slots;
+    assert.ok(slot !== undefined && "base" in slot);
+    assert.equal(slot.base.lease, "unverified");
+  });
+
+  it("割り当ての要求で失敗したら、枠を解放する", () => {
+    const factory = supervising();
+    factory.admit();
+    assert.deepEqual(names(factory.send(refused)), []);
+    assert.deepEqual(JSON.parse(factory.saved()).slots, []);
   });
 });
 

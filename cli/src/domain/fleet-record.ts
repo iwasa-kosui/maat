@@ -69,6 +69,7 @@ const claimed = (repository: Repository) =>
     pullRequest: optional(pullRequest(repository)),
     head: optional(CommitSha.parse),
     holding,
+    lease: optional(one<"unverified">(["unverified"])),
   });
 
 function outcome(repository: Repository) {

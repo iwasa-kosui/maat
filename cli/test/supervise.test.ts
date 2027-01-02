@@ -16,7 +16,7 @@ import { FactoryConfig } from "../src/domain/factory-config.ts";
 import { Factory, SessionId } from "../src/domain/factory.ts";
 import { Instant, Span } from "../src/domain/instant.ts";
 import { Result } from "../src/domain/result.ts";
-import { createSupervisor, supervise, type Maat, type Ports } from "../src/usecase/supervise.ts";
+import { createSupervisor, supervise, type Maat, type Ports, type Trouble } from "../src/usecase/supervise.ts";
 import { sandbox } from "./support.ts";
 
 function must<T>(result: Readonly<{ ok: true; value: T }> | Readonly<{ ok: false }>): T {
@@ -97,6 +97,13 @@ let submissionApplied: boolean;
 let staleRuns: boolean;
 let claimedOccupancy: string | undefined;
 let sessions: number;
+let signedOut: boolean;
+let signsOutAtRecord: boolean;
+let signsOutAtExtend: boolean;
+let refusesRecord: boolean;
+let accepted: string[];
+let requests: string[];
+let logs: string[];
 let holdings: unknown[];
 let controllers: AbortController[];
 
@@ -190,8 +197,12 @@ const STATES = {
   "head-change": "reviewing",
 };
 
+const unsigned = (): Result<never, Trouble> => Result.err({ cause: "login-required", detail: "ログインが必要です。テスト" });
+
 const maat: Maat = {
   async claim() {
+    requests.push("claim");
+    if (signedOut) return unsigned();
     const next = holdings.shift();
     if (next === undefined) return Result.ok(undefined);
     note("claim");
@@ -200,6 +211,8 @@ const maat: Maat = {
     return Result.ok(claimed);
   },
   async runs() {
+    requests.push("runs");
+    if (signedOut) return unsigned();
     const listed =
       claimedOccupancy === undefined || staleRuns
         ? []
@@ -209,12 +222,26 @@ const maat: Maat = {
     return Result.ok(must(Factory.runs(JSON.stringify({ halted: stopped, runs: listed }))).value);
   },
   async extend() {
+    requests.push("extend");
+    if (signsOutAtExtend) {
+      signsOutAtExtend = false;
+      signedOut = true;
+    }
+    if (signedOut) return unsigned();
     note("extend");
     if (extensionOutage) return Result.err({ cause: "unreachable", detail: "通信に失敗しました" });
     if (refuseExtension || stopped || submissionApplied) return Result.err({ cause: "refused", detail: "占有は終了しています" });
     return Result.ok(run("running", now() + Span.minutes(10)));
   },
   async record(_task, _occupancy, outcome) {
+    requests.push(`record:${outcome.kind}`);
+    if (signsOutAtRecord) {
+      signsOutAtRecord = false;
+      signedOut = true;
+    }
+    if (signedOut) return unsigned();
+    if (refusesRecord) return Result.err({ cause: "refused", detail: "占有は終了しています" });
+    accepted.push(outcome.kind);
     note(`record:${outcome.kind}`);
     if (outcome.kind === "submit" && losesSubmitResponse) {
       losesSubmitResponse = false;
@@ -259,7 +286,7 @@ function ports(controller: AbortController, journal = createJournal(base), wait 
     now,
     newSession: () => must(SessionId.parse(`session-${(sessions += 1)}`)),
     wait,
-    log: () => {},
+    log: (message) => void logs.push(message),
   };
 }
 
@@ -305,6 +332,13 @@ beforeEach(async () => {
   staleRuns = false;
   claimedOccupancy = undefined;
   sessions = 0;
+  signedOut = false;
+  signsOutAtRecord = false;
+  signsOutAtExtend = false;
+  refusesRecord = false;
+  accepted = [];
+  requests = [];
+  logs = [];
   holdings = [];
   controllers = [];
   await mkdir(bin);
@@ -526,6 +560,191 @@ describe("実行の停止の反映", () => {
     assert.deepEqual(events().slice(before), ["extend", "extend"]);
     assert.ok(running(call.pid));
     assert.equal(JSON.parse(savedState()).slots[0].kind, "working");
+  });
+});
+
+describe("認証の失敗", () => {
+  const pushed = () => remoteBranches().includes(BRANCH);
+  const slot = () => JSON.parse(savedState()).slots[0];
+  const access = () => JSON.parse(savedState()).access;
+  const waiting = () => logs.filter((line) => line.includes("認証")).length;
+
+  async function passes(created: Supervisor, ...times: readonly number[]) {
+    const stream = join(base, "runs", "1", "stream.jsonl");
+    for (const minute of times) {
+      minutes = minute;
+      if (existsSync(stream)) await utimes(stream, new Date(now()), new Date(now()));
+      await cycle(created);
+    }
+  }
+
+  async function signedOutBeforePush() {
+    holdings.push(holding("execute"), holding("execute"));
+    behave({ files: { "docs/delivery.md": "火曜と金曜\n" }, output: done });
+    signsOutAtExtend = true;
+    const { created } = supervisor();
+    await until(created, () => signedOut);
+    return created;
+  }
+
+  it("実行中に認証できなくなっても、エージェントと作業を保持し、新しいタスクを取らない", async () => {
+    const { created } = await working();
+    const [call] = claudeCalls();
+    holdings.push(holding("execute"));
+    signedOut = true;
+    await passes(created, 1, 3, 9, 12, 20, 28);
+    assert.ok(running(call.pid));
+    assert.equal(slot().kind, "working");
+    assert.equal(slot().base.lease, "unverified");
+    assert.equal(access(), "login-required");
+    assert.equal(holdings.length, 1);
+    assert.deepEqual(accepted, []);
+    assert.ok(!existsSync(join(base, "kept")) && !existsSync(join(base, "kept-week")));
+
+    holdings = [];
+    signedOut = false;
+    await passes(created, 30, 32);
+    assert.ok(running(call.pid));
+    assert.equal(slot().kind, "working");
+    assert.equal(slot().base.lease, undefined);
+    assert.equal(access(), undefined);
+    assert.ok(logs.includes("認証を確認できたので再開します"));
+  });
+
+  it("認証を待つ間は、間隔を空けて一覧の取得だけで確認し、ログを繰り返さない", async () => {
+    const { created } = await working();
+    signedOut = true;
+    minutes = 1;
+    await cycle(created);
+    const from = requests.length;
+    for (let turn = 0; turn < 5; turn += 1) await cycle(created);
+    assert.deepEqual(requests.slice(from), []);
+    assert.equal(waiting(), 1);
+    await passes(created, 1.5, 2, 2.5);
+    assert.deepEqual(requests.slice(from), ["runs", "runs", "runs"]);
+    assert.equal(waiting(), 1);
+    await passes(created, 11.5, 12, 12.5);
+    assert.equal(waiting(), 2);
+    assert.ok(logs.some((line) => line.includes("ログインが必要です")));
+  });
+
+  it("push の直前に認証できなければ保持し、回復の後に結果を1回だけ記録する", async () => {
+    const created = await signedOutBeforePush();
+    await passes(created, 1, 5, 15, 25);
+    assert.ok(!pushed());
+    assert.equal(slot().kind, "publishing");
+    assert.deepEqual(accepted, []);
+    assert.equal(claudeCalls().length, 1);
+
+    holdings = [];
+    signedOut = false;
+    minutes = 26;
+    await until(created, () => accepted.includes("submit"));
+    for (let turn = 0; turn < 3; turn += 1) await cycle(created);
+    assert.ok(pushed());
+    assert.deepEqual(accepted, ["branch", "submit"]);
+    assert.equal(claudeCalls().length, 1);
+    assert.ok(!existsSync(join(base, "runs", "1")));
+  });
+
+  it("結果の記録の直前に認証できなくなっても、回復の後に1回だけ記録する", async () => {
+    holdings.push(holding("execute"));
+    behave({ files: { "docs/delivery.md": "火曜と金曜\n" }, output: done });
+    signsOutAtRecord = true;
+    const { created } = supervisor();
+    await until(created, () => signedOut);
+    await passes(created, 1, 5, 15, 25);
+    assert.equal(slot().kind, "reporting");
+    assert.equal(slot().outcome.kind, "submit");
+    assert.deepEqual(accepted, []);
+    assert.equal(requests.filter((request) => request.startsWith("record:")).length, 1);
+
+    signedOut = false;
+    minutes = 26;
+    await until(created, () => accepted.length > 0);
+    for (let turn = 0; turn < 3; turn += 1) await cycle(created);
+    assert.deepEqual(accepted, ["submit"]);
+    assert.ok(!existsSync(join(base, "runs", "1")));
+    assert.equal(readdirSync(join(base, "logs")).length, 1);
+  });
+
+  it("回復の後にサーバーが延長を拒否したら、占有を失った既存の扱いにする", async () => {
+    const { created } = await working();
+    const [call] = claudeCalls();
+    signedOut = true;
+    await passes(created, 5, 12);
+    assert.ok(running(call.pid));
+    signedOut = false;
+    refuseExtension = true;
+    minutes = 14;
+    await until(created, () => existsSync(join(base, "kept")));
+    assert.ok(!running(call.pid));
+    assert.equal(readdirSync(join(base, "kept")).length, 1);
+    assert.deepEqual(accepted, []);
+    assert.ok(!pushed());
+  });
+
+  it("回復の後にサーバーが結果の記録を拒否したら、作業場所を残して終える", async () => {
+    holdings.push(holding("execute"));
+    behave({ files: { "docs/delivery.md": "火曜\n" }, output: done });
+    signsOutAtRecord = true;
+    const { created } = supervisor();
+    await until(created, () => signedOut);
+    await passes(created, 15);
+    assert.equal(slot().kind, "reporting");
+    signedOut = false;
+    refusesRecord = true;
+    minutes = 16;
+    await until(created, () => existsSync(join(base, "kept")));
+    assert.deepEqual(accepted, []);
+    assert.equal(readdirSync(join(base, "kept")).length, 1);
+  });
+
+  it("認証を待つ間の時間の超過は保持し、回復の後に記録する", async () => {
+    const { created } = await working();
+    const [call] = claudeCalls();
+    signedOut = true;
+    await passes(created, 9, 18, 27, 36, 45, 54, 60);
+    assert.ok(!running(call.pid));
+    await passes(created, 80, 120);
+    assert.equal(slot().outcome.kind, "time-out");
+    signedOut = false;
+    minutes = 121;
+    await until(created, () => accepted.length > 0);
+    assert.deepEqual(accepted, ["time-out"]);
+  });
+
+  it("認証を待つ間に再起動しても、期限で作業を破棄しない", async () => {
+    const first = await working();
+    signedOut = true;
+    await passes(first.created, 5);
+    first.controller.abort();
+    await first.created.shutdown();
+    behave({ files: { "docs/delivery.md": "火曜\n" }, output: done });
+    minutes = 30;
+    const second = supervisor();
+    await until(second.created, () => claudeCalls().length === 2);
+    await cycle(second.created);
+    await cycle(second.created);
+    assert.ok(!existsSync(join(base, "kept-week")));
+    signedOut = false;
+    minutes = 31;
+    await until(second.created, () => accepted.includes("submit"));
+    assert.deepEqual(accepted, ["branch", "submit"]);
+  });
+
+  it("割り当ての要求で認証できなければ、タスクを取らず、回復の後に取る", async () => {
+    holdings.push(holding("execute"));
+    behave({});
+    signedOut = true;
+    const { created } = supervisor();
+    await passes(created, 0, 0.1, 0.2);
+    assert.equal(claudeCalls().length, 0);
+    assert.equal(holdings.length, 1);
+    assert.deepEqual(requests, ["runs"]);
+    signedOut = false;
+    minutes = 1;
+    await until(created, () => claudeCalls().length === 1);
   });
 });
 
