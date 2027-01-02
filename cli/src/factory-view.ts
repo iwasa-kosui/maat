@@ -67,6 +67,7 @@ export function claimText(holding: Holding | undefined, project: ProjectId, orig
     ...given("直前の検収か merge の失敗の理由", holding.setback),
     ...(basis.length === 0 ? ["根拠の論点: -"] : ["根拠の論点:", ...basis]),
     ...(tentative.length === 0 ? [] : ["仮の選択肢:", ...tentative]),
+    ...(holding.revised ? ["実装の後に仮の選択肢が変更されています"] : []),
     "次の操作:",
     ...nextCommands(holding, project, origin),
   ];

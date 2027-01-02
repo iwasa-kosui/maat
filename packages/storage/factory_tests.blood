@@ -99,6 +99,7 @@ priv fn settled_floor(settled: maat.factory.Settled) -> Floor {
 
 priv fn every_floor() -> Vec<Floor> fails {
     maat.core.BlankText,
+    maat.core.InvalidId,
     maat.dsl.lexer.SyntaxError,
     maat.dsl.assembler.PlanRejection,
     maat.factory.InvalidValue,
@@ -131,16 +132,19 @@ priv fn every_floor() -> Vec<Floor> fails {
     )?
     let reviewing = moved(waiting, assigned.ledger.clone())
     let merging = moved(reviewing, reviewing.ledger.clone().accept(
-        tid(name)?, holding("review-1")?, commit()?, .Passed, .Decided, minute(3),
+        tid(name)?, holding("review-1")?, commit()?, .Passed, .Decided, maat.factory.Premise.none(), minute(3),
     )?)
     let undecided = moved(reviewing, reviewing.ledger.clone().accept(
-        tid(name)?, holding("review-1")?, commit()?, .Passed, .Undecided, minute(3),
+        tid(name)?, holding("review-1")?, commit()?, .Passed, .Undecided, maat.factory.Premise.none(), minute(3),
     )?)
     let contradicted = moved(reviewing, reviewing.ledger.clone().accept(
-        tid(name)?, holding("review-1")?, commit()?, .Passed, .Contradicted, minute(3),
+        tid(name)?, holding("review-1")?, commit()?, .Passed, .Contradicted, maat.factory.Premise.none(), minute(3),
+    )?)
+    let revised = moved(reviewing, reviewing.ledger.clone().accept(
+        tid(name)?, holding("review-1")?, commit()?, .Passed, .Decided, chosen()?, minute(3),
     )?)
     let unchecked = moved(reviewing, reviewing.ledger.clone().accept(
-        tid(name)?, holding("review-1")?, commit()?, .Missing, .Decided, minute(3),
+        tid(name)?, holding("review-1")?, commit()?, .Missing, .Decided, maat.factory.Premise.none(), minute(3),
     )?)
     let returned = moved(reviewing, reviewing.ledger.clone().send_back(
         tid(name)?, holding("review-1")?, words("予約の順番の扱いが違います")?, minute(3),
@@ -188,7 +192,7 @@ priv fn every_floor() -> Vec<Floor> fails {
     )?)
     [
         blocked,
-        running, cloud, branch_only, opened, waiting, reviewing, merging, undecided, contradicted, unchecked, returned, unmerged,
+        running, cloud, branch_only, opened, waiting, reviewing, merging, undecided, contradicted, revised, unchecked, returned, unmerged,
         conflicted, done, unattended, lapsed, failed, exhausted, timed_out, stopped_start, stopped_review,
         stopped_merge, halted, closed, cancelled, removed,
     ]
@@ -271,6 +275,7 @@ test "factory: every run state, outcome and cause is read back unchanged" {
     for outcome in [
         "submitted", "returned", "conflicted", "completed", "basis-undecided", "checks-missing", "merge-failed", "failed",
         "timed-out", "expired", "stopped", "user-completed", "user-cancelled", "removed", "permission-required",
+        "tentative-contradicted", "tentative-revised",
     ] {
         assert written.contains("\"outcome\":\"$outcome\"")
     }
@@ -282,6 +287,57 @@ test "factory: every run state, outcome and cause is read back unchanged" {
     for status in ["not-started", "in-progress", "done", "cancelled"] { assert written.contains("\"status\":\"$status\"") }
     for intake in ["accepting", "halted"] { assert written.contains("\"intake\":\"$intake\"") }
     for environment in ["local", "cloudflare"] { assert written.contains("\"environment\":\"$environment\"") }
+}
+
+priv const LINE_WITHOUT_TENTATIVE: str = "{\"format\":1,\"check\":\"1e112c5b84379e25b62bec19112264a7ae05e3ff0526ef341cf80637587a36b3\",\"kind\":\"ledger\",\"ledger\":{\"intake\":\"accepting\",\"tasks\":[{\"task\":\"reserve-api\",\"runs\":[{\"id\":\"run-exec-1\",\"repository\":\"https://github.com/example/library\",\"past\":[{\"occupancy\":{\"id\":\"exec-1\",\"role\":\"executor\",\"session\":\"executor\",\"environment\":\"local\",\"acquired_at\":0,\"expires_at\":600000},\"ended_at\":60000,\"outcome\":\"submitted\",\"submission\":{\"branch\":\"feat/reserve\",\"pull_request\":\"https://github.com/example/library/pull/1\",\"verification\":\"全ての検査が成功しました\"}}],\"state\":\"merging\",\"occupancy\":{\"id\":\"review-1\",\"role\":\"reviewer\",\"session\":\"reviewer\",\"environment\":\"local\",\"acquired_at\":120000,\"expires_at\":720000},\"acceptance\":{\"submission\":{\"branch\":\"feat/reserve\",\"pull_request\":\"https://github.com/example/library/pull/1\",\"verification\":\"全ての検査が成功しました\"},\"head\":\"0123456789abcdef0123456789abcdef01234567\",\"reviewer\":\"reviewer\",\"at\":180000}}],\"attempts\":0,\"progress\":{\"status\":\"in-progress\"},\"work\":{\"repository\":\"https://github.com/example/library\",\"branch\":\"feat/reserve\",\"pull_request\":\"https://github.com/example/library/pull/1\"}}]}}"
+
+priv fn chosen() -> maat.factory.Premise fails { maat.core.InvalidId } {
+    maat.factory.Premise.restore([
+        maat.plan.TentativeOption.new(
+            maat.core.QuestionId.parse("extension-scope")?,
+            maat.core.OptionId.parse("reject")?,
+        ),
+    ])
+}
+
+priv fn accepted_ledger(plan: str) -> maat.factory.Ledger fails {
+    maat.core.BlankText,
+    maat.dsl.lexer.SyntaxError,
+    maat.dsl.assembler.PlanRejection,
+    maat.factory.InvalidValue,
+    maat.factory.Refusal,
+    maat.plan.InvalidDate,
+    maat.plan.InvalidPlanId,
+    maat.plan.PlanViolation,
+} {
+    let name = "reserve-api"
+    let floor = Floor { ledger: maat.factory.Ledger.empty(), plan: reservation_plan(plan)? }
+    let running = started_at(floor, name, "exec-1", "executor", .Local, minute(0))?
+    let waiting = running.ledger.clone().submit(tid(name)?, holding("exec-1")?, result_of_work()?, minute(1))?
+    let assigned = waiting.claim_review(
+        running.plan.clone(), maat.core.DecisionModel.empty(), designated(3)?, tid(name)?, claiming("review-1", "reviewer", .Local)?, minute(2),
+    )?
+    let current = maat.factory.Premise.of(running.plan.clone(), tid(name)?)
+    assigned.ledger.clone().accept(tid(name)?, holding("review-1")?, commit()?, .Passed, .Decided, current, minute(3))?
+}
+
+test "factory: a line written without tentative options is read, and matches a task without them" {
+    let found = replayed([LINE_WITHOUT_TENTATIVE.clone()])?
+    let plan = reservation_floor()?.plan.clone()
+    assert found.ledger().to_owned() == accepted_ledger("plan\ntask reserve-api \"予約の処理を追加する\" { priority highest }\n")?
+    let kept = found.ledger().to_owned().screen_assignments(
+        plan, maat.core.DecisionModel.empty(), maat.factory.SessionId.parse("reviewer")?, minute(4),
+    )
+    assert kept == found.ledger().to_owned()
+}
+
+test "factory: the tentative options of an occupancy and an acceptance are read back unchanged" {
+    let ledger = accepted_ledger(
+        "plan\ntask reserve-api \"予約の処理を追加する\" {\n  tentative extension-scope reject\n  priority highest\n}\n",
+    )?
+    let lines = journal_of([.Ledger(ledger.clone())])?
+    assert lines[0].split("\"tentative\":[{\"question\":\"extension-scope\",\"option\":\"reject\"}]").len() == 4
+    assert replayed(lines)?.ledger().to_owned() == ledger
 }
 
 test "factory: the settings are read back unchanged" {

@@ -122,7 +122,8 @@ priv fn applied(
         } else {
             let checks: maat.factory.Checks = if choice % 16 == 1 { .Missing } else { .Passed }
             let basis: maat.factory.Basis = if choice % 16 == 2 { .Undecided } else { .Decided }
-            with_ledger(world, ledger.accept(target, held, head()?, checks, basis, at)?)
+            let current = maat.factory.Premise.of(plan, target.clone())
+            with_ledger(world, ledger.accept(target, held, head()?, checks, basis, current, at)?)
         }
     } else if operation == 6 {
         with_ledger(world, ledger.send_back(target, held, prose("直してください")?, at)?)
@@ -230,7 +231,8 @@ priv fn attempted(walk: Walk, fix: Fixed, operation: u64, choice: u64, links: ma
             | maat.factory.Refusal.RecordedTaskId
             | maat.factory.Refusal.NotStoppable
             | maat.factory.Refusal.NotResumable
-            | maat.factory.Refusal.TentativeContradicted => return .None,
+            | maat.factory.Refusal.TentativeContradicted
+            | maat.factory.Refusal.TentativeRevised => return .None,
         _ => ?,
     }
     .Some(next)
@@ -416,11 +418,21 @@ priv const NEED_PERSON: u64 = 30
 priv const TENTATIVE_OPERATIONS: u64 = 31
 priv const TENTATIVE_SEEDS: u64 = 120
 
-priv fn tentative_library() -> str {
-    "plan\nepic online-extension \"貸出の延長をオンラインで受け付ける\"\ntask extend-api \"延長の処理を追加する\" {\n  epic online-extension\n  tentative extension-scope reject\n  priority highest\n}\ntask notify \"延長の結果を会員に案内する\" { priority high }\n"
+priv fn tentative_records() -> Vec<str> {
+    [
+        "  tentative extension-scope reject\n",
+        "",
+        "  tentative extension-scope allow-once\n",
+        "  tentative extension-scope reject\n  tentative pickup-hours yes\n",
+        "  tentative pickup-hours yes\n  tentative extension-scope reject\n",
+    ]
 }
 
-priv fn tentative_fixed(model: maat.core.DecisionModel) -> Fixed fails {
+priv fn tentative_library(record: str) -> str {
+    "plan\nepic online-extension \"貸出の延長をオンラインで受け付ける\"\ntask extend-api \"延長の処理を追加する\" {\n  epic online-extension\n$record  priority highest\n}\ntask notify \"延長の結果を会員に案内する\" { priority high }\n"
+}
+
+priv fn tentative_fixed(model: maat.core.DecisionModel, record: str) -> Fixed fails {
     maat.dsl.lexer.SyntaxError,
     maat.dsl.assembler.PlanRejection,
     maat.factory.InvalidValue,
@@ -432,7 +444,7 @@ priv fn tentative_fixed(model: maat.core.DecisionModel) -> Fixed fails {
         decisions: model.clone(),
         linked,
         unlinked,
-        full: plan_of(tentative_library())?,
+        full: plan_of(tentative_library(record))?,
         removed: plan_of("plan\ntask notify \"延長の結果を会員に案内する\"\n")?,
     }
 }
@@ -470,6 +482,42 @@ priv fn source_of(found: Option<maat.factory.Run>) -> str {
         .Done(_) => "done",
         .Ended(_) => "ended",
     }.clone()
+}
+
+priv fn pairs(premise: maat.factory.Premise) -> str {
+    let found = ["${chosen.question().as_str()} ${chosen.option().as_str()}" for chosen in premise.options()]
+    found.sort()
+    std.text.join(found, ",")
+}
+
+priv fn accepted_premise(found: Option<maat.factory.Run>) -> Option<str> {
+    let .Some(run) = found else { return .None }
+    let .AwaitingMerge(waiting) = run else { return .None }
+    .Some(pairs(waiting.acceptance().premise().to_owned()))
+}
+
+priv fn revoked(before: Option<maat.factory.Run>, after: Option<maat.factory.Run>) -> bool {
+    let .Some(run) = before else { return false }
+    let .Some(next) = after else { return false }
+    run is .AwaitingMerge(_) && next is .AwaitingReview(_)
+}
+
+priv fn resumed_from_merge(before: Option<maat.factory.Run>, after: Option<maat.factory.Run>) -> bool {
+    let .Some(run) = before else { return false }
+    let .Some(next) = after else { return false }
+    if !(next is .AwaitingReview(_)) { return false }
+    match run {
+        .HumanWaiting(state) => state.stage().to_owned() is .Merge(_),
+        .Stopped(state) => state.stage().to_owned() is .Merge(_),
+        .Running(_) | .AwaitingReview(_) | .Reviewing(_) | .AwaitingMerge(_) | .AwaitingRerun(_) | .Done(_) | .Ended(_) => false,
+    }
+}
+
+priv fn merging_occupancy(found: Option<maat.factory.Run>) -> Option<str> {
+    let .Some(run) = found else { return .None }
+    let .AwaitingMerge(waiting) = run else { return .None }
+    let .Merging(state) = waiting else { return .None }
+    .Some(state.occupancy().id().as_str().to_owned())
 }
 
 priv fn held_by_halt(found: Option<maat.factory.Run>) -> bool {
@@ -531,18 +579,24 @@ priv fn claimed_next(
     }
 }
 
-test "no order of operations and decision changes leaves a ledger that cannot be restored" {
+test "no order of operations, decision changes and record changes merges what was not passed" {
     let models = states()?
     let sources: Vec<str> = []
     for seed in 0..TENTATIVE_SEEDS {
-        let walk = Walk { world: World { ledger: maat.factory.Ledger.empty(), plan: plan_of(tentative_library())? }, now: 0, issued: 0, started: 0, accepted: .None }
+        let walk = Walk { world: World { ledger: maat.factory.Ledger.empty(), plan: plan_of(tentative_library(tentative_records()[0]))? }, now: 0, issued: 0, started: 0, accepted: .None }
         let chosen_model: u64 = 0
+        let chosen_record: u64 = 0
         for step in 0..STEPS {
-            let draw = step * 8
+            let draw = step * 10
             let target = task("extend-api")?
+            if drawn(seed, draw + 8, 10) == 0 && walk.world.plan.task(target.clone()) is .Some(_) {
+                chosen_record = drawn(seed, draw + 9, tentative_records().len())
+                let changed = plan_of(tentative_library(tentative_records()[chosen_record]))?
+                walk.world = settled_world(walk.world.ledger.clone().reconcile(changed, minutes(walk.now))?)
+            }
             if drawn(seed, draw + 7, 6) == 0 { chosen_model = drawn(seed, draw + 6, models.len()) }
-            let (model, course) = models[chosen_model].clone()
-            let fix = tentative_fixed(model.clone())?
+            let (model, _) = models[chosen_model].clone()
+            let fix = tentative_fixed(model.clone(), tentative_records()[chosen_record])?
             let found = walk.world.ledger.latest(target.clone())
             let choice = drawn(seed, draw + 2, 64)
             let kind = drawn(seed, draw, 10)
@@ -565,22 +619,26 @@ test "no order of operations and decision changes leaves a ledger that cannot be
             let links: view maat.factory.Settings = if drawn(seed, draw + 3, 8) == 0 { fix.unlinked } else { fix.linked }
             let before = walk.world.clone()
             let world = walk.world.clone()
-            let trace = "seed $seed step $step operation $operation choice $choice model $chosen_model from ${source_of(found)}"
+            let trace = "seed $seed step $step operation $operation choice $choice model $chosen_model record $chosen_record from ${source_of(found)}"
 
             if operation == CLAIM_NEXT {
                 let reclaimed_world = reclaimed(world, at)?
                 let session = session_of(reclaimed_world.ledger.clone(), choice, walk.issued)?
-                let swept = reclaimed_world.ledger.clone().halt_assignments(reclaimed_world.plan.clone(), model.clone(), session.clone(), at)
+                let swept = reclaimed_world.ledger.clone().screen_assignments(reclaimed_world.plan.clone(), model.clone(), session.clone(), at)
                 if held_by_halt(swept.latest(target.clone())) && !held_by_halt(reclaimed_world.ledger.latest(target.clone())) {
                     sources.push(source_of(reclaimed_world.ledger.latest(target.clone())))
+                }
+                if revoked(reclaimed_world.ledger.latest(target.clone()), swept.latest(target.clone())) {
+                    sources.push("revoked-${source_of(reclaimed_world.ledger.latest(target.clone()))}")
                 }
                 let broken = if restorable(swept.clone()) { "" } else { trace.clone() }
                 assert broken == ""
                 world = claimed_next(with_ledger(reclaimed_world, swept), fix, session, walk.issued, at)?
             } else if operation == SWEEP {
                 let session = session_of(world.ledger.clone(), choice, walk.issued)?
-                let swept = world.ledger.clone().halt_assignments(world.plan.clone(), model.clone(), session, at)
+                let swept = world.ledger.clone().screen_assignments(world.plan.clone(), model.clone(), session, at)
                 if held_by_halt(swept.latest(target.clone())) && !held_by_halt(found) { sources.push(source_of(found)) }
+                if revoked(found, swept.latest(target.clone())) { sources.push("revoked-${source_of(found)}") }
                 world = with_ledger(world, swept)
             } else if operation == REPORTED {
                 world = settled_world(world.ledger.clone().halt_reported(world.plan.clone(), model.clone(), target.clone(), at)?)
@@ -591,8 +649,12 @@ test "no order of operations and decision changes leaves a ledger that cannot be
             } else if operation == 5 && choice % 4 != 0 {
                 let held = if found is .Some(run) && run.occupancy() is .Some(occupied) { occupied.id().to_owned() } else { occupancy("occupancy-none")? }
                 let basis = maat.factory.Basis.of(world.plan.clone(), model.clone(), target.clone())
-                let judged_ledger = try world.ledger.clone().accept(target.clone(), held, head()?, .Passed, basis, at)
-                if judged_ledger is .Ok(ledger) { world = with_ledger(world, ledger.clone()) }
+                let current = maat.factory.Premise.of(world.plan.clone(), target.clone())
+                let judged_ledger = try world.ledger.clone().accept(target.clone(), held, head()?, .Passed, basis, current, at)
+                if judged_ledger is .Ok(ledger) {
+                    world = with_ledger(world, ledger.clone())
+                    if world.ledger.latest(target.clone()) is .Some(.AwaitingReview(_)) { sources.push("revoked-accept") }
+                }
             } else {
                 let applied_world = attempted(Walk { world: world.clone(), now: walk.now, issued: walk.issued, started: 0, accepted: .None }, fix, operation, choice, links.clone())?
                 if applied_world is .Some(next) {
@@ -614,10 +676,39 @@ test "no order of operations and decision changes leaves a ledger that cannot be
 
             let broken = if restorable(world.ledger.clone()) { "" } else { trace.clone() }
             assert broken == ""
+            let after_step = world.ledger.latest(target.clone())
+            if resumed_from_merge(before.ledger.latest(target.clone()), after_step.clone()) { sources.push("revoked-resume") }
+            if world.plan.task(target.clone()) is .Some(_) {
+                let current = pairs(maat.factory.Premise.of(world.plan.clone(), target.clone()))
+                let merged = maat.factory.Basis.of(world.plan.clone(), model.clone(), target.clone()) != .Contradicted
+                let assigned = merging_occupancy(after_step.clone()) is .Some(id)
+                    && (operation == CLAIM_NEXT || merging_occupancy(before.ledger.latest(target.clone())) != .Some(id.clone()))
+                let held = if operation == CLAIM_NEXT {
+                    let found_again = world.ledger.latest(target.clone())
+                    assigned && found_again is .Some(run) && run.occupancy() is .Some(occupied)
+                        && occupied.session() == session_of(before.ledger.clone(), choice, walk.issued)?
+                } else {
+                    assigned
+                }
+                if held {
+                    let unpassed = if accepted_premise(after_step.clone()) == .Some(current.clone()) && merged { "" } else { trace.clone() }
+                    assert unpassed == ""
+                }
+                let next = world.ledger.clone().next_assignment(world.plan.clone(), model.clone(), fix.linked.clone(), today()?)
+                if next == .Some(.Merge(target.clone())) {
+                    let offered = if accepted_premise(after_step.clone()) == .Some(current.clone()) && merged { "" } else { trace.clone() }
+                    assert offered == ""
+                }
+                if operation == 16 && after_step.clone() is .Some(.AwaitingMerge(_)) {
+                    let resumed_stale = if accepted_premise(after_step.clone()) == .Some(current.clone()) { "" } else { trace.clone() }
+                    assert resumed_stale == ""
+                }
+            }
             if before.ledger.latest(target.clone()) is .Some(run) && run is .HumanWaiting(_) && (operation == SWEEP || operation == REPORTED) {
                 assert world.ledger == before.ledger
             }
-            if course == .Halts && (operation == SWEEP || operation == CLAIM_NEXT) {
+            let halting = maat.factory.Basis.of(world.plan.clone(), model.clone(), target.clone()) == .Contradicted
+            if halting && (operation == SWEEP || operation == CLAIM_NEXT) {
                 let after = world.ledger.latest(target.clone())
                 if after is .Some(left) {
                     assert !(left is .AwaitingRerun(_))
@@ -625,7 +716,7 @@ test "no order of operations and decision changes leaves a ledger that cannot be
                     assert !(left is .AwaitingMerge(.Unattended(_)))
                 }
             }
-            if course == .Halts {
+            if halting {
                 let chosen = world.ledger.clone().next_assignment(world.plan.clone(), model.clone(), fix.linked.clone(), today()?)
                 assert chosen != .Some(.Start(target.clone()))
                 assert chosen != .Some(.Rerun(target.clone()))
@@ -638,6 +729,7 @@ test "no order of operations and decision changes leaves a ledger that cannot be
     for source in [
         "running", "awaiting-review", "reviewing", "merging", "unattended", "unattended-after-stop", "awaiting-rerun",
         "report-running", "report-reviewing", "report-merging",
+        "revoked-merging", "revoked-unattended", "revoked-unattended-after-stop", "revoked-accept", "revoked-resume",
     ] {
         let missing = if sources.contains(source.clone()) { "" } else { source.clone() }
         assert missing == ""

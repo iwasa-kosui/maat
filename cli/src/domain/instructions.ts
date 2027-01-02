@@ -90,6 +90,9 @@ const ROLES: Readonly<Record<AgentRole, (holding: Holding, head: CommitSha | und
     ...(provisional(holding)
       ? ["- 仮の選択肢がある論点は、実行者が自分で決める対象ではありません。実装が仮の選択肢と異なる場合は不合格にしてください。"]
       : []),
+    ...(holding.revised
+      ? ["- 実行者が実装した後に、タスクの仮の選択肢が変更されています。実装が今の仮の選択肢に従っていない場合は不合格にしてください。"]
+      : []),
     "- 合格は pass、不合格は fail で報告し、reason に理由を書いてください。",
   ],
 };

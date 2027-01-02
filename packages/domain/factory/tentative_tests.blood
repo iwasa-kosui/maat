@@ -255,7 +255,7 @@ priv fn check_waiting(
 } {
     let next = world.ledger.clone().next_assignment(world.plan.clone(), model.clone(), settings()?, today()?)
     let session = maat.factory.SessionId.parse("newcomer")?
-    let found = world.ledger.clone().halt_assignments(world.plan.clone(), model.clone(), session, minutes(13))
+    let found = world.ledger.clone().screen_assignments(world.plan.clone(), model.clone(), session, minutes(13))
     match course {
         .Proceeds => {
             assert next == .Some(assignment.clone())
@@ -422,9 +422,9 @@ test "an occupied run is held when its own session asks again, and left to its r
     for (world, holder) in [(started()?, "executor"), (inspected()?, "reviewer"), (passed_shelf()?, "reviewer")] {
         let own = maat.factory.SessionId.parse(holder)?
         let other = maat.factory.SessionId.parse("newcomer")?
-        let untouched = world.ledger.clone().halt_assignments(world.plan.clone(), other_option()?, other, minutes(4))
+        let untouched = world.ledger.clone().screen_assignments(world.plan.clone(), other_option()?, other, minutes(4))
         assert untouched == world.ledger
-        let held = world.ledger.clone().halt_assignments(world.plan.clone(), other_option()?, own.clone(), minutes(4))
+        let held = world.ledger.clone().screen_assignments(world.plan.clone(), other_option()?, own.clone(), minutes(4))
         assert latest(World { ledger: held.clone(), plan: world.plan.clone() }, "shelf")? is .HumanWaiting(_)
         assert held.holding(own, minutes(4)) == .None
         assert_restorable(held)?
@@ -442,10 +442,10 @@ priv fn next_review(ledger: maat.factory.Ledger, plan: maat.plan.Plan, model: ma
 test "a held run is assigned again once the record or the decision is changed and the run is resumed" {
     let world = submitted_shelf()?
     let session = maat.factory.SessionId.parse("newcomer")?
-    let held = world.ledger.clone().halt_assignments(world.plan.clone(), other_option()?, session.clone(), minutes(4))
+    let held = world.ledger.clone().screen_assignments(world.plan.clone(), other_option()?, session.clone(), minutes(4))
     let resumed = held.resume(world.plan.clone(), task("shelf")?, minutes(5))?
     let review: maat.factory.Assignment = .Review(task("shelf")?)
-    let still = resumed.ledger.clone().halt_assignments(resumed.plan.clone(), other_option()?, session.clone(), minutes(6))
+    let still = resumed.ledger.clone().screen_assignments(resumed.plan.clone(), other_option()?, session.clone(), minutes(6))
     assert halted_stage(still)? == submitted_stage()?
     let expected: Option<maat.factory.Assignment> = .Some(review)
     for (plan, model) in [
@@ -482,7 +482,7 @@ test "a run held for its tentative option does not show the reason of an earlier
     let inspecting = reviewed(submitted_again, "shelf", "review-1", "reviewer", minutes(5))?
     let blocked = inspecting.ledger.clone().require_person(task("shelf")?, occupancy("review-1")?, prose("別の許可が必要です")?, minutes(6))?
     let cleared = blocked.resume(inspecting.plan.clone(), task("shelf")?, minutes(7))?
-    let held = cleared.ledger.clone().halt_assignments(
+    let held = cleared.ledger.clone().screen_assignments(
         cleared.plan.clone(), other_option()?, maat.factory.SessionId.parse("newcomer")?, minutes(8),
     )
     assert halted_stage(held.clone())? == submitted_stage()?
@@ -494,7 +494,7 @@ test "a run held at the merge after a stop and a resume can be restored" {
     let stopped = merging_world.ledger.clone().stop(task("shelf")?, minutes(4))?
     let resumed = stopped.resume(merging_world.plan.clone(), task("shelf")?, minutes(5))?
     assert latest(settled_shelf(resumed), "shelf")? is .AwaitingMerge(.Unattended(_))
-    let held = resumed.ledger.clone().halt_assignments(
+    let held = resumed.ledger.clone().screen_assignments(
         resumed.plan.clone(), other_option()?, maat.factory.SessionId.parse("newcomer")?, minutes(6),
     )
     assert halted_stage(held.clone())? == accepted_stage()?
@@ -512,12 +512,12 @@ test "a run ended by other than a failure report is not held by a later report" 
 test "a run resumed from the start while the option is contradicted is not assigned again and draws attention" {
     let running = started()?
     let session = maat.factory.SessionId.parse("executor")?
-    let held = running.ledger.clone().halt_assignments(running.plan.clone(), other_option()?, session.clone(), minutes(1))
+    let held = running.ledger.clone().screen_assignments(running.plan.clone(), other_option()?, session.clone(), minutes(1))
     assert halted_stage(held.clone())? == .Start
     let resumed = held.resume(running.plan.clone(), task("shelf")?, minutes(2))?
     assert latest(settled_shelf(resumed), "shelf")? is .Ended(_)
     assert status(settled_shelf(resumed), "shelf")? == .NotStarted
-    let swept = resumed.ledger.clone().halt_assignments(resumed.plan.clone(), other_option()?, session, minutes(3))
+    let swept = resumed.ledger.clone().screen_assignments(resumed.plan.clone(), other_option()?, session, minutes(3))
     assert swept == resumed.ledger
     assert swept.next_assignment(resumed.plan.clone(), other_option()?, settings()?, today()?) == .None
     assert resumed.plan.clone().attentions(other_option()?, today()?).contains(
@@ -527,4 +527,232 @@ test "a run resumed from the start while the option is contradicted is not assig
 
 priv fn settled_shelf(settled: maat.factory.Settled) -> World {
     World { ledger: settled.ledger.clone(), plan: settled.plan.clone() }
+}
+
+priv fn recorded_as(world: World, record: str) -> World fails { maat.dsl.lexer.SyntaxError, maat.dsl.assembler.PlanRejection, maat.plan.PlanViolation } {
+    let next = plan_of("plan\ntask shelf \"返却棚の表示を直す\" {\n$record}\n")?
+    let settled = world.ledger.clone().reconcile(next, minutes(0))?
+    World { ledger: settled.ledger.clone(), plan: settled.plan.clone() }
+}
+
+priv const CHANGED: str = "  tentative extension-scope allow-once\n"
+
+priv const PAIRED: str = "  tentative extension-scope reject\n  tentative pickup-hours yes\n"
+
+priv const REORDERED: str = "  tentative pickup-hours yes\n  tentative extension-scope reject\n"
+
+priv fn newcomer() -> maat.factory.SessionId fails { maat.factory.InvalidValue } { maat.factory.SessionId.parse("newcomer")? }
+
+priv fn screened_by(world: World, model: maat.core.DecisionModel, session: maat.factory.SessionId, at: maat.core.Timestamp) -> World {
+    World { ledger: world.ledger.clone().screen_assignments(world.plan.clone(), model.clone(), session.clone(), at), plan: world.plan.clone() }
+}
+
+priv fn resumed_shelf(world: World, at: maat.core.Timestamp) -> World fails {
+    maat.factory.Refusal,
+    maat.plan.InvalidPlanId,
+    maat.plan.PlanViolation,
+} {
+    settled_shelf(world.ledger.clone().resume(world.plan.clone(), task("shelf")?, at)?)
+}
+
+priv fn assert_back_to_review(world: World, counted: u64) fails {
+    maat.core.BlankText,
+    maat.dsl.lexer.SyntaxError,
+    maat.dsl.assembler.PlanRejection,
+    maat.dsl.assembler.Rejection,
+    maat.factory.BrokenLedger,
+    maat.factory.InvalidValue,
+    maat.factory.Refusal,
+    maat.plan.InvalidDate,
+    maat.plan.InvalidPlanId,
+    maat.plan.PlanViolation,
+    NotFound,
+} {
+    let .AwaitingReview(state) = latest(world, "shelf")? else { fail NotFound {} }
+    assert maat.factory.Stage.Review(state.submission().to_owned()) == submitted_stage()?
+    assert attempts(world, "shelf")? == counted
+    assert status(world, "shelf")? == .InProgress
+    assert_restorable(world.ledger.clone())?
+}
+
+priv fn held_premise(world: World) -> maat.factory.Premise fails { maat.plan.InvalidPlanId, NotFound } {
+    let .Some(held) = latest(world, "shelf")?.occupancy() else { fail NotFound {} }
+    held.premise().to_owned()
+}
+
+test "a record changed before the next assignment sends the passed run back to review" {
+    let waiting = recorded_as(reclaimed(passed_shelf()?, minutes(12))?, CHANGED)?
+    let model = other_option()?
+    assert waiting.ledger.clone().next_assignment(waiting.plan.clone(), model.clone(), settings()?, today()?) == .None
+    let refused = try waiting.ledger.clone().claim_merge(
+        waiting.plan.clone(), model.clone(), settings()?, task("shelf")?, claimant("merge-9", "newcomer")?, minutes(13),
+    )
+    assert refused.err() == .Some(.TentativeRevised)
+    let next = screened_by(waiting, model.clone(), newcomer()?, minutes(13))
+    assert_back_to_review(next.clone(), 1)?
+    assert next.ledger.clone().next_assignment(next.plan.clone(), model.clone(), settings()?, today()?) == .Some(.Review(task("shelf")?))
+    let assigned = next.ledger.clone().claim_review(
+        next.plan.clone(), model, settings()?, task("shelf")?, claimant("review-9", "newcomer")?, minutes(14),
+    )?
+    assert assigned.handover.drift == .Revised
+    let again = World { ledger: assigned.ledger.clone(), plan: next.plan.clone() }
+    assert held_premise(again.clone())? == maat.factory.Premise.of(next.plan.clone(), task("shelf")?)
+    let passed = judged(again, "shelf", "review-9", .Passed, .Decided, minutes(15))?
+    assert latest(passed, "shelf")? is .AwaitingMerge(.Merging(_))
+}
+
+priv fn check_held_merge(start: World, model: maat.core.DecisionModel) fails {
+    maat.core.BlankText,
+    maat.dsl.lexer.SyntaxError,
+    maat.dsl.assembler.PlanRejection,
+    maat.dsl.assembler.Rejection,
+    maat.factory.BrokenLedger,
+    maat.factory.InvalidValue,
+    maat.factory.Refusal,
+    maat.plan.InvalidDate,
+    maat.plan.InvalidPlanId,
+    maat.plan.PlanViolation,
+    NotFound,
+} {
+    let held = screened_by(start, model, maat.factory.SessionId.parse("reviewer")?, minutes(4))
+    assert halted_stage(held.ledger.clone())? == accepted_stage()?
+    assert latest(resumed_shelf(held.clone(), minutes(5))?, "shelf")? is .AwaitingMerge(.Unattended(_))
+    assert_back_to_review(resumed_shelf(recorded_as(held, CHANGED)?, minutes(5))?, 0)?
+}
+
+test "a merge held for a different decision goes back to review when the record is changed to match" {
+    let model = other_option()?
+    check_held_merge(passed_shelf()?, model)?
+    let unattended_world = reclaimed(passed_shelf()?, minutes(12))?
+    let held = screened_by(unattended_world, model, maat.factory.SessionId.parse("reviewer")?, minutes(13))
+    assert halted_stage(held.ledger.clone())? == accepted_stage()?
+    assert_back_to_review(resumed_shelf(recorded_as(held, CHANGED)?, minutes(14))?, 0)?
+}
+
+test "a pass on a record changed during the review waits for another review" {
+    for record in [CHANGED, "", PAIRED] {
+        let changed = recorded_as(inspected()?, record)?
+        let judged_world = judged(changed, "shelf", "review-1", .Passed, .Decided, minutes(3))?
+        assert_back_to_review(judged_world.clone(), 0)?
+        assert latest(judged_world.clone(), "shelf")?.history()[1].outcome() == .TentativeRevised
+    }
+}
+
+test "a contradiction is judged before a changed record" {
+    let changed = recorded_as(inspected()?, CHANGED)?
+    let basis = maat.factory.Basis.of(changed.plan.clone(), decisions()?, task("shelf")?)
+    assert basis == .Contradicted
+    let judged_world = judged(changed, "shelf", "review-1", .Passed, basis, minutes(3))?
+    assert halted_stage(judged_world.ledger.clone())? == submitted_stage()?
+}
+
+test "a merger asking again after the record is changed is sent back to review, and another session leaves it" {
+    let changed = recorded_as(passed_shelf()?, CHANGED)?
+    let untouched = screened_by(changed.clone(), other_option()?, newcomer()?, minutes(4))
+    assert untouched.ledger == changed.ledger
+    let sent = screened_by(changed, other_option()?, maat.factory.SessionId.parse("reviewer")?, minutes(4))
+    assert_back_to_review(sent, 0)?
+}
+
+test "a stopped merge resumes to review when the record is changed" {
+    let stopped = stopped_shelf(passed_shelf()?, minutes(4))?
+    assert latest(resumed_shelf(stopped.clone(), minutes(5))?, "shelf")? is .AwaitingMerge(.Unattended(_))
+    assert_back_to_review(resumed_shelf(recorded_as(stopped, CHANGED)?, minutes(5))?, 0)?
+}
+
+test "a failed merge resumed with a changed record goes back to review and can be held or stopped there" {
+    let world = passed_shelf()?
+    let failed = world.ledger.clone().fail_merge(task("shelf")?, occupancy("review-1")?, prose("競合しています")?, minutes(4))?
+    let resumed = resumed_shelf(recorded_as(World { ledger: failed, plan: world.plan.clone() }, CHANGED)?, minutes(5))?
+    assert_back_to_review(resumed.clone(), 0)?
+    let held = screened_by(resumed.clone(), decisions()?, newcomer()?, minutes(6))
+    assert halted_stage(held.ledger.clone())? == submitted_stage()?
+    assert_restorable(held.ledger)?
+    assert_restorable(stopped_shelf(resumed, minutes(6))?.ledger)?
+}
+
+@derive(Copy, std.Eq, std.Show)
+priv enum Acceptance {
+    Kept,
+    Revoked,
+}
+
+priv fn check_record(
+    waiting: World,
+    model: maat.core.DecisionModel,
+    record: str,
+    expected: Acceptance,
+) fails {
+    maat.dsl.lexer.SyntaxError,
+    maat.dsl.assembler.PlanRejection,
+    maat.factory.InvalidValue,
+    maat.plan.InvalidDate,
+    maat.plan.InvalidPlanId,
+    maat.plan.PlanViolation,
+} {
+    let changed = recorded_as(waiting.clone(), record)?
+    let next = changed.ledger.clone().next_assignment(changed.plan.clone(), model.clone(), settings()?, today()?)
+    let screened = screened_by(changed.clone(), model, newcomer()?, minutes(13))
+    match expected {
+        .Kept => {
+            assert next == .Some(.Merge(task("shelf")?))
+            assert screened.ledger == changed.ledger
+        },
+        .Revoked => {
+            assert next == .None
+            assert screened.ledger != changed.ledger
+        },
+    }
+}
+
+test "the order of the records does not matter, and an added or removed one does" {
+    let started = maat.factory.Ledger.empty().claim_new(
+        plan_of("plan\ntask shelf \"返却棚の表示を直す\" {\n$PAIRED}\n")?,
+        maat.spec.model(maat.spec.undecided())?,
+        settings()?,
+        task("shelf")?,
+        run_id("run-1")?,
+        claimant("exec-1", "executor")?,
+        today()?,
+        minutes(0),
+    )?
+    let submitted_pair = submitted(World { ledger: started.ledger.clone(), plan: started.plan.clone() }, "shelf", "exec-1", minutes(1))?
+    let inspecting = reviewed(submitted_pair, "shelf", "review-1", "reviewer", minutes(2))?
+    let passed = judged(recorded_as(inspecting, REORDERED)?, "shelf", "review-1", .Passed, .Decided, minutes(3))?
+    assert latest(passed.clone(), "shelf")? is .AwaitingMerge(.Merging(_))
+    let waiting = reclaimed(passed, minutes(12))?
+    let model = maat.spec.model(maat.spec.undecided())?
+    check_record(waiting, model, PAIRED, .Kept)?
+    check_record(waiting, model, REORDERED, .Kept)?
+    check_record(waiting, model, "  tentative extension-scope reject\n", .Revoked)?
+    check_record(waiting, model, "  tentative extension-scope reject\n  tentative pickup-hours no\n", .Revoked)?
+    check_record(waiting, model, "", .Revoked)?
+}
+
+test "a rerun and a review are told the record of the time they are assigned" {
+    let model = other_option()?
+    let sent = recorded_as(returned(inspected()?, "shelf", "review-1", minutes(3))?, CHANGED)?
+    let again = sent.ledger.clone().claim_rerun(
+        sent.plan.clone(), model.clone(), settings()?, task("shelf")?, claimant("exec-2", "second")?, minutes(4),
+    )?
+    assert held_premise(World { ledger: again.ledger.clone(), plan: sent.plan.clone() })? == maat.factory.Premise.of(sent.plan.clone(), task("shelf")?)
+    check_drift(submitted_shelf()?, maat.spec.model(maat.spec.undecided())?, .Unchanged)?
+    check_drift(recorded_as(submitted_shelf()?, CHANGED)?, model, .Revised)?
+}
+
+priv fn check_drift(world: World, model: maat.core.DecisionModel, drift: maat.factory.Drift) fails {
+    maat.factory.InvalidValue,
+    maat.factory.Refusal,
+    maat.plan.InvalidPlanId,
+} {
+    let assigned = world.ledger.clone().claim_review(
+        world.plan.clone(), model.clone(), settings()?, task("shelf")?, claimant("review-9", "newcomer")?, minutes(4),
+    )?
+    assert assigned.handover.drift == drift
+    let .Some(holding) = assigned.ledger.holding(newcomer()?, minutes(4)) else { assert false; return }
+    assert holding.brief == .Review(assigned.handover.clone())
+}
+
+priv fn stopped_shelf(world: World, at: maat.core.Timestamp) -> World fails { maat.factory.Refusal, maat.plan.InvalidPlanId } {
+    World { ledger: world.ledger.clone().stop(task("shelf")?, at)?, plan: world.plan.clone() }
 }

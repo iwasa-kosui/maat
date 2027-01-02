@@ -50,6 +50,7 @@ type HoldingShape = Readonly<{
   setback: Text;
   basis: readonly Basis[];
   tentative: readonly Tentative[];
+  revised: Flag;
 }>;
 type OccupancyShape = Readonly<{
   id: Text;
@@ -133,6 +134,7 @@ const holding = record<HoldingShape, Holding>({
   setback: Text.parse,
   basis: list(basis),
   tentative: (value: unknown) => list(tentative)(value === undefined ? [] : value),
+  revised: (value: unknown) => Flag.parse(value === undefined ? false : value),
 });
 const occupancy = record<OccupancyShape, Occupancy>({
   id: Text.parse,

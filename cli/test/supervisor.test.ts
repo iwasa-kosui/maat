@@ -46,6 +46,7 @@ const claimed = (
   role: "execute" | "review",
   basis: readonly unknown[] = [],
   tentative: readonly unknown[] | undefined = undefined,
+  revised: boolean | undefined = undefined,
 ): SlotEvent => {
   const holding = {
     task: TASK,
@@ -63,6 +64,7 @@ const claimed = (
     setback: "",
     basis,
     tentative,
+    revised,
   };
   const found = must(Factory.claimed(JSON.stringify({ holding }))).value;
   assert.ok(found);
@@ -354,5 +356,18 @@ describe("指示文", () => {
     assert.doesNotMatch(prompt("executor", grounds), /仮の選択肢がある論点は自分で決めずに/);
     assert.match(prompt("reviewer", []), /基準は3つです/);
     assert.match(prompt("reviewer", grounds), /基準は4つです/);
+  });
+
+  it("実装の後に仮の選択肢が変わっていれば、検収者に伝える", () => {
+    const prompt = (revised: boolean | undefined) => {
+      const chosen = { question: "delivery-days", title: "運ぶ曜日", option: "weekly", label: "週1回", status: "considering" };
+      const event = claimed("review", [], [chosen], revised);
+      assert.ok(event.kind === "claimed");
+      return String(Prompt.of("reviewer", event.holding, undefined, config.checks));
+    };
+    const changed = /実行者が実装した後に、タスクの仮の選択肢が変更されています/;
+    assert.match(prompt(true), changed);
+    assert.doesNotMatch(prompt(false), changed);
+    assert.doesNotMatch(prompt(undefined), changed);
   });
 });
