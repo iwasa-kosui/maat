@@ -1,0 +1,155 @@
+namespace maat.core
+
+@derive(Copy, std.Eq, std.Show)
+pub enum Means {
+    Browser,
+    PersonToken,
+    AgentToken,
+}
+
+@derive(Copy, std.Eq, std.Show)
+pub enum Affiliation {
+    Outsider,
+    Member,
+    Admin,
+}
+
+@derive(Copy, std.Eq, std.Show)
+pub enum Viewer {
+    Anonymous,
+    SignedIn { means: Means, affiliation: Affiliation },
+}
+
+@derive(Copy, std.Eq, std.Show)
+pub enum Denial {
+    Unseen,
+    SignInRequired,
+    Forbidden,
+}
+
+@derive(Copy, std.Eq, std.Show)
+pub enum Surface {
+    Workbench,
+    Published,
+    Unseen,
+}
+
+@derive(Copy, std.Eq, std.Show)
+pub struct InvalidProjectKey {}
+
+@derive(std.Eq, std.Show)
+pub struct ProjectKey { priv value: str }
+
+pub fn ProjectKey.parse(raw: str) -> ProjectKey fails { InvalidProjectKey } {
+    if raw.is_empty() { fail InvalidProjectKey {} }
+    ProjectKey { value: raw.clone() }
+}
+
+pub fn ProjectKey.as_str(key: ProjectKey) -> view str { key.value }
+
+@derive(Copy, std.Eq, std.Show)
+pub enum Account {
+    Visitor,
+    User { user: UserId, means: Means },
+}
+
+@derive(std.Eq, std.Show)
+pub struct CreatorList { priv users: Vec<UserId> }
+
+pub fn CreatorList.new(move users: Vec<UserId>) -> CreatorList { CreatorList { users } }
+
+pub fn Viewer.signed_in(means: Means, bound: Option<ProjectKey>, target: ProjectKey, role: Option<ProjectRole>) -> Viewer {
+    match means {
+        .Browser => {},
+        .PersonToken => {},
+        .AgentToken => {
+            let .Some(key) = bound else { return .Anonymous }
+            if key != target { return .Anonymous }
+        },
+    }
+    let affiliation: Affiliation = match role {
+        .None => .Outsider,
+        .Some(.Member) => .Member,
+        .Some(.Admin) => .Admin,
+    }
+    .SignedIn { means, affiliation }
+}
+
+pub fn Viewer.local() -> Viewer { .SignedIn { means: .Browser, affiliation: .Admin } }
+
+pub fn Viewer.permit(viewer: Viewer, visibility: Visibility, operation: OperationKind) fails { Denial } {
+    match viewer {
+        .Anonymous => permit_outside(visibility, operation, .SignInRequired)?,
+        .SignedIn { means, affiliation } => match affiliation {
+            .Outsider => permit_outside(visibility, operation, .Forbidden)?,
+            .Member => permit_inside(means, affiliation, operation)?,
+            .Admin => permit_inside(means, affiliation, operation)?,
+        },
+    }
+}
+
+pub fn Viewer.surface(viewer: Viewer, visibility: Visibility) -> Surface {
+    if (try viewer.permit(visibility, .View)).is_ok() { return .Workbench }
+    if (try viewer.permit(visibility, .ViewPublished)).is_ok() { return .Published }
+    .Unseen
+}
+
+pub fn Account.permit_creation(account: Account, creators: CreatorList) fails { Denial } {
+    match account {
+        .Visitor => fail .SignInRequired,
+        .User { user, means } => {
+            match means {
+                .Browser => {},
+                .PersonToken => {},
+                .AgentToken => fail .Forbidden,
+            }
+            if !creators.users.contains(user) { fail .Forbidden }
+        },
+    }
+}
+
+pub fn Account.permit_token_management(account: Account) fails { Denial } {
+    match account {
+        .Visitor => fail .SignInRequired,
+        .User { means, .. } => match means {
+            .Browser => {},
+            .PersonToken => fail .Forbidden,
+            .AgentToken => fail .Forbidden,
+        },
+    }
+}
+
+priv fn permit_outside(visibility: Visibility, operation: OperationKind, refusal: Denial) fails { Denial } {
+    match visibility {
+        .Private => fail .Unseen,
+        .Public => match operation {
+            .ViewPublished => {},
+            .View | .ConnectAgent | .Converse | .Judge | .ExportFiles | .ImportFiles | .Work | .Administer => fail refusal,
+        },
+    }
+}
+
+priv fn permit_inside(means: Means, affiliation: Affiliation, operation: OperationKind) fails { Denial } {
+    match operation {
+        .Administer => {
+            match affiliation {
+                .Admin => {},
+                .Member => fail .Forbidden,
+                .Outsider => fail .Forbidden,
+            }
+            match means {
+                .Browser => {},
+                .PersonToken => fail .Forbidden,
+                .AgentToken => fail .Forbidden,
+            }
+        },
+        .View | .ViewPublished | .ConnectAgent | .Converse | .Judge | .ExportFiles | .ImportFiles | .Work => {
+            let principal: Principal = match means {
+                .Browser => .Person,
+                .PersonToken => .Person,
+                .AgentToken => .Service,
+            }
+            principal.permit(operation) catch { NotPermitted { .. } => fail .Forbidden }
+        },
+    }
+}
