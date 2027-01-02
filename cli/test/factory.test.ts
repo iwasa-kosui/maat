@@ -36,7 +36,7 @@ const holdingWith = (tentative: unknown, revised: unknown = undefined, previous:
   returned_reason: "",
   failed_reason: "",
   setback: "",
-  basis: [],
+  basis: new Array<unknown>(),
   tentative,
   revised,
   previous,
@@ -129,7 +129,7 @@ describe("factory claim", () => {
     const former = { question: "delivery-days", title: "運ぶ曜日", option: "daily", label: "毎日" };
     answer(200, { holding: holdingWith([chosen("週1回")], true, [former]) });
     const revised = await factory(["claim", "library", "--session", "exec-1"]);
-    assert.match(revised.stdout, /今の仮の選択肢と異なる前提で書かれた可能性があります\n以前の仮の選択肢:\n  delivery-days 運ぶ曜日: daily 毎日\n/);
+    assert.match(revised.stdout, /今とは異なる前提で書かれた可能性があります\n以前の仮の選択肢:\n  delivery-days 運ぶ曜日: daily 毎日 → 今の前提: 不明です\n/);
     assert.doesNotMatch(claimed.stdout, /異なる前提/);
     for (const malformed of [holdingWith([], "yes"), holdingWith([], true, [{ question: "delivery-days" }])]) {
       answer(200, { holding: malformed });
@@ -138,6 +138,37 @@ describe("factory claim", () => {
 
     for (const tentative of [null, "weekly", [chosen(1)]]) {
       answer(200, { holding: holdingWith(tentative) });
+      const refused = await factory(["claim", "library", "--session", "exec-1"]);
+      assert.notEqual(refused.code, 0);
+      assert.equal(refused.stdout, "");
+    }
+  });
+
+  it("採用された選択肢と今の前提を表示し、区分と今の選択肢が対応しない応答は拒否する", async () => {
+    const former = { question: "pickup-hours", title: "受け取りの時間", option: "night", label: "夜間" };
+    const morning = { option: "morning", label: "午前" };
+    const ground = { id: "pickup-hours", title: "受け取りの時間", status: "decided", adopted: morning };
+    const { question, title, option, label } = former;
+    const answered = (change: unknown, current: unknown) => {
+      const held = holdingWith([], true, [{ question, title, option, label, change, current }]);
+      held.basis.push(ground);
+      answer(200, { holding: held });
+    };
+    answered("overruled", morning);
+    const claimed = await factory(["claim", "library", "--session", "exec-1"]);
+    assert.equal(claimed.code, 0, claimed.stderr);
+    assert.match(claimed.stdout, /根拠の論点:\n  pickup-hours \[決定済み\] 受け取りの時間: 採用された選択肢は morning 午前\n/);
+    assert.match(claimed.stdout, /night 夜間 → 今の前提: 根拠の論点に移り、別の選択肢 morning 午前 に決定しました\n/);
+    assert.doesNotMatch(claimed.stdout, /今の仮の選択肢/);
+    const mismatched = [
+      ["overruled", null],
+      ["switched", undefined],
+      ["settled", morning],
+      [undefined, morning],
+      ["moved", null],
+    ];
+    for (const [change, current] of mismatched) {
+      answered(change, current);
       const refused = await factory(["claim", "library", "--session", "exec-1"]);
       assert.notEqual(refused.code, 0);
       assert.equal(refused.stdout, "");

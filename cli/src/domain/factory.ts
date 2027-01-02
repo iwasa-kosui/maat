@@ -31,9 +31,20 @@ export type SettingsChange = Readonly<
   | { kind: "unlink-task"; task: TaskId }
 >;
 
-type BasisShape = Readonly<{ id: Text; title: Text; status: Text }>;
+type ChoiceShape = Readonly<{ option: Text; label: Text }>;
+type BasisShape = Readonly<{ id: Text; title: Text; status: Text; adopted: Choice | undefined }>;
 type TentativeShape = Readonly<{ question: Text; title: Text; option: Text; label: Text; status: Text }>;
-type PreviousTentativeShape = Readonly<{ question: Text; title: Text; option: Text; label: Text }>;
+type Replaced = "switched" | "overruled";
+type Unreplaced = "kept" | "settled" | "unsettled" | "dropped";
+export type PremiseChange = Replaced | Unreplaced;
+type FormerShape = Readonly<{ question: Text; title: Text; option: Text; label: Text }>;
+type ReadFormerShape = FormerShape & Readonly<{ change: PremiseChange | undefined; current: Choice | undefined }>;
+type PreviousTentativeShape = FormerShape &
+  Readonly<
+    | { change: Replaced; current: Choice }
+    | { change: Unreplaced; current: undefined }
+    | { change: undefined; current: undefined }
+  >;
 type ClaimedOccupancyShape = Readonly<{ id: OccupancyId; expires_at: Natural }>;
 type HoldingShape = Readonly<{
   task: TaskId;
@@ -79,6 +90,7 @@ type RunShape = Readonly<{
 type RunListShape = Readonly<{ halted: Flag; runs: readonly Run[] }>;
 type IntakeShape = Readonly<{ halted: Flag }>;
 
+export type Choice = Brand<ChoiceShape, "Choice">;
 export type Basis = Brand<BasisShape, "Basis">;
 export type Tentative = Brand<TentativeShape, "Tentative">;
 export type PreviousTentative = Brand<PreviousTentativeShape, "PreviousTentative">;
@@ -91,6 +103,8 @@ export type Intake = Brand<IntakeShape, "Intake">;
 
 const SLUG = /^[a-z0-9]+(?:-[a-z0-9]+)*$/;
 const ASSIGNMENTS = new Set<unknown>(["execute", "review", "merge"]);
+const REPLACED = new Set<unknown>(["switched", "overruled"]);
+const UNREPLACED = new Set<unknown>(["kept", "settled", "unsettled", "dropped"]);
 
 const slug = <T>(input: unknown): Result<T, Malformed> =>
   typeof input === "string" && SLUG.test(input) ? Result.ok(input as T) : Result.err("malformed");
@@ -112,7 +126,11 @@ export const SessionId = {
 const assignmentKind = (value: unknown): Result<AssignmentKind, Malformed> =>
   ASSIGNMENTS.has(value) ? Result.ok(value as AssignmentKind) : Result.err("malformed");
 
-const basis = record<BasisShape, Basis>({ id: Text.parse, title: Text.parse, status: Text.parse });
+const premiseChange = (value: unknown): Result<PremiseChange, Malformed> =>
+  REPLACED.has(value) || UNREPLACED.has(value) ? Result.ok(value as PremiseChange) : Result.err("malformed");
+
+const choice = record<ChoiceShape, Choice>({ option: Text.parse, label: Text.parse });
+const basis = record<BasisShape, Basis>({ id: Text.parse, title: Text.parse, status: Text.parse, adopted: optional(choice) });
 const tentative = record<TentativeShape, Tentative>({
   question: Text.parse,
   title: Text.parse,
@@ -120,12 +138,21 @@ const tentative = record<TentativeShape, Tentative>({
   label: Text.parse,
   status: Text.parse,
 });
-const previousTentative = record<PreviousTentativeShape, PreviousTentative>({
+const former = record<ReadFormerShape, ReadFormerShape>({
   question: Text.parse,
   title: Text.parse,
   option: Text.parse,
   label: Text.parse,
+  change: optional(premiseChange),
+  current: optional(choice),
 });
+const previousTentative = (value: unknown): Result<PreviousTentative, Malformed> => {
+  const parsed = former(value);
+  if (!parsed.ok) return parsed;
+  return REPLACED.has(parsed.value.change) === (parsed.value.current !== undefined)
+    ? Result.ok(parsed.value as PreviousTentative)
+    : Result.err("malformed");
+};
 const claimedOccupancy = record<ClaimedOccupancyShape, ClaimedOccupancy>({ id: OccupancyId.parse, expires_at: Natural.parse });
 const holding = record<HoldingShape, Holding>({
   task: TaskId.parse,

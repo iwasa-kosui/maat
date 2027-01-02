@@ -996,3 +996,104 @@ test "a renamed option or question sends the result back to review" {
         assert assigned.handover.drift is .Revised(_)
     }
 }
+
+priv fn based() -> maat.plan.Plan fails { maat.dsl.lexer.SyntaxError, maat.dsl.assembler.PlanRejection } {
+    plan_of("plan\ntask shelf \"返却棚の表示を直す\" {\n  based-on extension-scope\n}\n")?
+}
+
+priv fn unrelated() -> maat.plan.Plan fails { maat.dsl.lexer.SyntaxError, maat.dsl.assembler.PlanRejection } {
+    plan_of("plan\ntask shelf \"返却棚の表示を直す\" { priority medium }\n")?
+}
+
+priv fn former_option(option: str, label: str) -> maat.factory.PremiseOption fails {
+    maat.dsl.lexer.SyntaxError,
+    maat.dsl.assembler.PlanRejection,
+    maat.dsl.assembler.Rejection,
+    maat.plan.InvalidPlanId,
+    NotFound,
+} {
+    let named = maat.spec.undecided().replace("option reject \"$LABEL\"", "option reject \"$label\"")
+    let premise = maat.factory.Premise.of(sole(option)?, maat.spec.model(named)?, task("shelf")?)
+    if premise.options().len() != 1 { fail NotFound {} }
+    premise.options()[0].clone()
+}
+
+priv fn change_of(
+    former: maat.factory.PremiseOption,
+    told: maat.factory.Premise,
+    plan: maat.plan.Plan,
+    model: maat.core.DecisionModel,
+) -> maat.factory.PremiseChange fails { maat.plan.InvalidPlanId } {
+    maat.factory.PremiseChange.of(former, told, plan, model, task("shelf")?)
+}
+
+priv fn withdrawn_model() -> maat.core.DecisionModel fails { maat.dsl.lexer.SyntaxError, maat.dsl.assembler.Rejection } {
+    maat.spec.model("${maat.spec.undecided()}\ndecision extension-scope withdrawn {\n  reason \"中止\"\n}\n")?
+}
+
+test "a former tentative option that is still told is switched or kept" {
+    let undecided = maat.spec.model(maat.spec.undecided())?
+    let told = maat.factory.Premise.restore([former_option("allow-once", LABEL.clone())?])
+    assert change_of(former_option("reject", LABEL.clone())?, told.clone(), sole("allow-once")?, undecided)?
+        == .Switched(former_option("allow-once", LABEL.clone())?)
+    let renamed = maat.factory.Premise.restore([former_option("reject", "延長しない")?])
+    assert change_of(former_option("reject", LABEL.clone())?, renamed, sole("reject")?, undecided)? == .Kept
+}
+
+test "a former tentative option moved to the basis is settled or overruled by the decision" {
+    let decided = maat.spec.model(maat.spec.example())?
+    let none = maat.factory.Premise.none()
+    assert change_of(former_option("reject", LABEL.clone())?, none.clone(), based()?, decided)? == .Settled
+    assert change_of(former_option("allow-once", LABEL.clone())?, none, based()?, decided)?
+        == .Overruled(former_option("reject", LABEL.clone())?)
+}
+
+test "a former tentative option moved to a basis that is not decided is unsettled" {
+    let undecided = maat.spec.model(maat.spec.undecided())?
+    let drafted = maat.spec.model(maat.spec.undecided())?.draft(maat.spec.question_id()?, proposed("reject")?)?
+    let stale = maat.spec.stale(maat.spec.model(maat.spec.example())?)?
+    for model in [undecided, drafted, stale, withdrawn_model()?] {
+        assert change_of(former_option("reject", LABEL.clone())?, maat.factory.Premise.none(), based()?, model)? == .Unsettled
+    }
+}
+
+test "a former tentative option that is neither told nor in the basis is dropped" {
+    let decided = maat.spec.model(maat.spec.example())?
+    let former = former_option("reject", LABEL.clone())?
+    assert change_of(former.clone(), maat.factory.Premise.none(), unrelated()?, decided)? == .Dropped
+    assert change_of(former, maat.factory.Premise.none(), plan_of("plan\n")?, decided)? == .Dropped
+}
+
+test "several former options of one question are each classified" {
+    let decided = maat.spec.model(maat.spec.example())?
+    let formers = [former_option("reject", LABEL.clone())?, former_option("allow-once", LABEL.clone())?]
+    let told = maat.factory.Premise.restore([former_option("allow-once", LABEL.clone())?])
+    let while_told = [change_of(f, told, sole("allow-once")?, decided)? for f in formers]
+    assert while_told == [.Switched(former_option("allow-once", LABEL.clone())?), .Kept]
+    let once_moved = [change_of(f, maat.factory.Premise.none(), based()?, decided)? for f in formers]
+    assert once_moved == [.Settled, .Overruled(former_option("reject", LABEL.clone())?)]
+}
+
+test "the told tentative option comes before the basis of the plan" {
+    let decided = maat.spec.model(maat.spec.example())?
+    let told = maat.factory.Premise.restore([former_option("allow-once", LABEL.clone())?])
+    assert change_of(former_option("reject", LABEL.clone())?, told.clone(), based()?, decided)?
+        == .Switched(former_option("allow-once", LABEL.clone())?)
+    assert change_of(former_option("allow-once", LABEL.clone())?, told, based()?, decided)? == .Kept
+}
+
+test "the adopted option of a question follows the record of the decision" {
+    let decided = maat.spec.model(maat.spec.example())?
+    let reviewing = maat.spec.stale(maat.spec.model(maat.spec.example())?)?
+    let redrafted = maat.spec.stale(maat.spec.model(maat.spec.example())?)?
+        .draft(maat.spec.question_id()?, proposed("allow-once")?)?
+    for model in [decided, reviewing, redrafted] {
+        assert maat.factory.PremiseOption.adopted(model, maat.spec.question_id()?)
+            == .Some(former_option("reject", LABEL.clone())?)
+    }
+    let undecided = maat.spec.model(maat.spec.undecided())?
+    let drafted = maat.spec.model(maat.spec.undecided())?.draft(maat.spec.question_id()?, proposed("reject")?)?
+    for model in [undecided, drafted, withdrawn_model()?] {
+        assert maat.factory.PremiseOption.adopted(model, maat.spec.question_id()?).is_none()
+    }
+}
