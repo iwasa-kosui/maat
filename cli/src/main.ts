@@ -159,6 +159,7 @@ async function execute(command: Command): Promise<Result<void, Failure>> {
             bearer: bearer === undefined ? undefined : async () => Result.ok(bearer),
             timeoutMs: TIMEOUT_MS,
           }),
+        announce: (holder) => out(view.scopeText(holder)),
         path: credentialsPath(process.env),
       });
       if (!result.ok) return result;
@@ -168,7 +169,9 @@ async function execute(command: Command): Promise<Result<void, Failure>> {
       }
       out(view.savedText(origin, purpose, result.value.holder));
       if (result.value.limited) note(view.limitedText(origin));
-      if (process.env[TOKEN_VARIABLE]) note(`環境変数 ${TOKEN_VARIABLE} がある場合は、保存したトークンより優先します\n`);
+      if (purpose === "user" && process.env[TOKEN_VARIABLE]) {
+        note(`環境変数 ${TOKEN_VARIABLE} がある場合は、保存したトークンより優先します\n`);
+      }
       return done;
     }
     case "logout": {

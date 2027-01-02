@@ -12,6 +12,7 @@ export type LoginPorts = Readonly<{
   enter: Enter;
   current: BearerSource;
   api: (bearer: Bearer | undefined) => Api;
+  announce: (holder: Holder) => void;
   path: string;
 }>;
 
@@ -61,6 +62,7 @@ export async function login(target: Target, purpose: Purpose, ports: LoginPorts)
   if (!confirmed.ok) return unsaved(confirmed.error);
   const fit = Holder.admits(confirmed.value, purpose);
   if (fit === "unfit") return unsuitable(`${NOT_FOR_SUPERVISOR}。保存していません`);
+  if (purpose === "supervisor") ports.announce(confirmed.value);
   const written = await updateCredentials(ports.path, (current) =>
     Credentials.remember(current, target.origin, purpose, token.value),
   );

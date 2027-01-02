@@ -139,9 +139,14 @@ export function createSupervisor(config: FactoryConfig, ports: Ports, signal: Ab
     return commands;
   }
 
+  function awaitSignIn(detail: string) {
+    if (fleet.access.kind === "required" && detail !== signIn) ports.log(`認証を待っています: ${detail}`);
+    signIn = detail;
+  }
+
   function troubled(command: Command["kind"], trouble: Trouble): SlotEvent {
     if (trouble.cause === "login-required") {
-      signIn = trouble.detail;
+      awaitSignIn(trouble.detail);
       return { kind: "login-required" };
     }
     ports.log(`${command}: ${trouble.detail}`);
@@ -319,7 +324,7 @@ export function createSupervisor(config: FactoryConfig, ports: Ports, signal: Ab
 
   function observeRuns(runs: Result<RunList, Trouble>) {
     if (!runs.ok && runs.error.cause === "login-required") {
-      signIn = runs.error.detail;
+      awaitSignIn(runs.error.detail);
       settle(Fleet.lose(fleet, ports.now()));
       return;
     }

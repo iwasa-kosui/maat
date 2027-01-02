@@ -1,7 +1,7 @@
 import { randomUUID } from "node:crypto";
 import { AccessToken } from "../domain/auth.ts";
 import { Catalog } from "../domain/catalog.ts";
-import { Holder, type Bearer } from "../domain/credentials.ts";
+import { Demand, Holder, type Bearer } from "../domain/credentials.ts";
 import { Factory, type HaltAction, type RunAction, type SessionId, type SettingsChange, type TaskAction } from "../domain/factory.ts";
 import { Failure, Message, type Duration, type FailureCategory } from "../domain/failure.ts";
 import { Json, type Malformed } from "../domain/json.ts";
@@ -60,7 +60,7 @@ function transportFailure(error: unknown, spec: Call, origin: Origin) {
 function remedy(bearer: Bearer, origin: Origin) {
   const option = bearer.purpose === "supervisor" ? " --supervisor" : "";
   if (bearer.source === "environment") {
-    return `使った値は環境変数 MAAT_TOKEN の値です。発行し直した値を指定するか、MAAT_TOKEN を削除して maatctl login${option} --url ${origin} を実行してください`;
+    return `使った値は環境変数 MAAT_TOKEN の値です。発行し直した値を指定するか、MAAT_TOKEN を削除して maatctl login --url ${origin} を実行してください`;
   }
   return `使った値は保存した値です。発行し直して maatctl login${option} --url ${origin} を実行するか、maatctl logout${option} --url ${origin} で削除してください`;
 }
@@ -186,6 +186,8 @@ export function createApi(options: ApiOptions) {
       read(post(project, "settings", change, checkSettings(project)), Factory.configured),
 
     session: () => read({ method: "GET", path: "/api/session", expected: 200 }, Holder.confirmed),
+
+    demand: () => read({ method: "GET", path: "/api/session", expected: 200 }, Demand.announced),
 
     reachable: () => read({ method: "GET", path: "/api/session", expected: 200 }, () => Result.ok(undefined)),
 

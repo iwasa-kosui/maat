@@ -1,5 +1,5 @@
 import type { Brand } from "./brand.ts";
-import { Fields, Json, type Malformed } from "./json.ts";
+import { Fields, Flag, Json, type Malformed } from "./json.ts";
 import { ProjectId } from "./project-id.ts";
 import { Result } from "./result.ts";
 import { Target, type Origin } from "./target.ts";
@@ -19,6 +19,25 @@ export type Holder = Brand<
   "Holder"
 >;
 export type Fit = "fits" | "limited" | "unfit";
+export type Demand = Brand<"required" | "open", "Demand">;
+export type Evidence = Brand<
+  Readonly<
+    | { kind: "unreadable" }
+    | { kind: "absent"; demand: Demand }
+    | { kind: "rejected" }
+    | { kind: "accepted"; holder: Holder }
+  >,
+  "Evidence"
+>;
+export type Usability = Brand<
+  Readonly<
+    | { kind: "usable" }
+    | { kind: "unusable"; reason: "unsaved" | "unreadable" | "rejected" | "person" }
+    | { kind: "unusable"; reason: "other-project"; project: ProjectId }
+  >,
+  "Usability"
+>;
+export type Trust = Brand<Readonly<{ kind: "unjudged" } | { kind: "judged"; token: MaatToken | undefined }>, "Trust">;
 
 const VALUE = /^maat_pat_[A-Za-z0-9_-]{43}$/;
 const VERSION = 1;
@@ -33,8 +52,13 @@ export const MaatToken = {
     return VALUE.test(value) ? Result.ok(value as MaatToken) : malformed;
   },
 
-  fromEnvironment(value: unknown, target: Origin, named: Origin | undefined): Result<MaatToken | undefined, Malformed> {
-    if (value === undefined || value === "" || named !== target) return Result.ok(undefined);
+  fromEnvironment(
+    value: unknown,
+    purpose: Purpose,
+    target: Origin,
+    named: Origin | undefined,
+  ): Result<MaatToken | undefined, Malformed> {
+    if (purpose === "supervisor" || value === undefined || value === "" || named !== target) return Result.ok(undefined);
     return MaatToken.parse(value);
   },
 };
@@ -122,5 +146,68 @@ export const Holder = {
   admits(holder: Holder, purpose: Purpose): Fit {
     if (purpose === "supervisor") return holder.kind === "agent" ? "fits" : "unfit";
     return holder.kind === "person" ? "fits" : "limited";
+  },
+};
+
+export const Demand = {
+  required(): Demand {
+    return "required" as Demand;
+  },
+
+  announced(body: unknown): Result<Demand, Malformed> {
+    const json = Json.parse(body);
+    const fields = json.ok ? Fields.parse(json.value) : json;
+    if (!fields.ok || fields.value.status !== "signed_out") return malformed;
+    const configured = Flag.parse(fields.value.configured);
+    return configured.ok ? Result.ok((configured.value ? "required" : "open") as Demand) : configured;
+  },
+};
+
+export const Evidence = {
+  unreadable(): Evidence {
+    return { kind: "unreadable" } as Evidence;
+  },
+  absent(demand: Demand): Evidence {
+    return { kind: "absent", demand } as Evidence;
+  },
+  rejected(): Evidence {
+    return { kind: "rejected" } as Evidence;
+  },
+  accepted(holder: Holder): Evidence {
+    return { kind: "accepted", holder } as Evidence;
+  },
+};
+
+const usable = () => ({ kind: "usable" }) as Usability;
+const unusable = (reason: "unsaved" | "unreadable" | "rejected" | "person") => ({ kind: "unusable", reason }) as Usability;
+
+export const Usability = {
+  judge(evidence: Evidence, project: ProjectId): Usability {
+    switch (evidence.kind) {
+      case "unreadable":
+        return unusable("unreadable");
+      case "absent":
+        return evidence.demand === "open" ? usable() : unusable("unsaved");
+      case "rejected":
+        return unusable("rejected");
+      case "accepted": {
+        const { holder } = evidence;
+        if (holder.kind === "person") return unusable("person");
+        if (holder.project === project) return usable();
+        return { kind: "unusable", reason: "other-project", project: holder.project } as Usability;
+      }
+    }
+  },
+};
+
+export const Trust = {
+  none(): Trust {
+    return { kind: "unjudged" } as Trust;
+  },
+  judged(token: MaatToken | undefined): Trust {
+    return { kind: "judged", token } as Trust;
+  },
+  covers(trust: Trust, token: MaatToken | undefined): Flag {
+    return (trust.kind === "judged" && trust.token === token) as unknown as Flag;
   },
 };

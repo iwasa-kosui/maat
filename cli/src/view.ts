@@ -41,6 +41,11 @@ export function savedText(origin: Origin, purpose: Purpose, holder: Holder) {
   return `${origin} の${usage(purpose)}アクセストークンを保存しました（${kind}）\n`;
 }
 
+export function scopeText(holder: Holder) {
+  if (holder.kind !== "agent") return "";
+  return `このトークンの対象のプロジェクトは ${cell(holder.project)} です。監督プロセスは、設定の project が異なる場合はこのトークンを使いません\n`;
+}
+
 export function limitedText(origin: Origin) {
   return `このトークンはエージェント用です。プロジェクトの一覧・作成と実行の停止・再開は実行できません。監督プロセスで使う値であれば、maatctl logout --url ${origin} で削除して maatctl login --supervisor --url ${origin} で保存してください\n`;
 }
