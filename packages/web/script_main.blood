@@ -5,7 +5,7 @@ import { icon, render } from "./dom.js";
 import { fit, highlight, renderHead, renderReview, renderStage } from "./center.js";
 import { renderCard, renderHistory, renderRecords } from "./chat.js";
 import { renderUnsent } from "./unsent.js";
-import { anchorOf, confirms, focusModel, holding, identityOf, INLINE, outsideOf, place, priorOf, rearrange, remember, renderDrafts, renderFocus, renderHeld, retain, revisit, subjectOf, superseded, tracked, unplace } from "./focus.js";
+import { anchorOf, confirms, focusModel, holding, identityOf, INLINE, outsideOf, place, placementOf, priorOf, rearrange, remember, renderDrafts, renderFocus, renderHeld, retain, revisit, subjectOf, superseded, tracked, unplace } from "./focus.js";
 import { accept, addresseeOf, addresseeOfList, addresseeShown, addresseeTyped, baselineOf, canCancel, canDecide, canSend, canType, discard, dispatch, factsOf, finish, followOn, halt, idle, reconcile, reject, resend, startEdit, stillLatest, stopEdit, unsettled } from "./delivery.js";
 import { chatOf, cleared, dropChat, enterChat, FIRST_CHAT, joined, keepChat, kept, packBook, recall, recallOf, recovered, refusal, resumedConfirm, SENT, silent, stillDrafted, unpackBook, unreadIn, withTyped } from "./chats.js";
 import { holdOf, listOf, markOf, nameIn, noChats, refusedTitle, retitle, rowsOf, savingTitle, startRename, titleIn, unchangedTitle, unlisted, withTitle } from "./chatlist.js";
@@ -28,6 +28,7 @@ import { createInfoDetail, detailBody, read as readDetail } from "./info-detail.
 import { createQuestionDetail, createQuestionEditor, questionView, read as readQuestion } from "./question-detail.js";
 import { requirementViews } from "./info-list.js";
 import { createRouter, Route } from "./route.js";
+import { Journey, Screen } from "./journey.js";
 import { renderProblems } from "./info-problems.js";
 
 const $ = (id) => document.getElementById(id);
@@ -64,13 +65,7 @@ let told = "";
 let spoken = null;
 let width = 0;
 let alerted = { source: null, at: 0 };
-let arrivals = 0;
-let wanted = null;
-let arrival = null;
-let parking = false;
-let keptTab = "";
-let restoring = "";
-let pinned = false;
+let journey = Journey.initial;
 
 function stored(key) {
   try {
@@ -188,7 +183,6 @@ const ui = {
   audience: null,
   importForm: { source: "", preview: null, choices: new Map() },
   figure: { key: "", option: "", query: "", content: null },
-  parked: new Map(),
   compare: { query: "", option: "" },
   sliders: untouched,
 };
@@ -213,19 +207,26 @@ function takeDraft(draft) {
 
 const edited = () => ui.pick !== (ui.taken?.option ?? null) || ui.reason !== (ui.taken?.reason ?? "") || ui.accepted !== (ui.taken?.accepted ?? "");
 
-function park(question) {
-  const held = edited() || ui.withdrawing || [...ui.deviations.keys()].some((key) => key.startsWith(question + ":"));
-  if (!held) return forgetReasons(ui, question);
+function formInput(question) {
+  const deviations = [...ui.deviations].filter(([key]) => key.startsWith(question + ":"));
+  if (!edited() && !ui.withdrawing && !deviations.length) return null;
   const { pick, reason, accepted, withdrawing, withdrawReason, taken, redrafted } = ui;
-  ui.parked.set(question, Object.freeze({ pick, reason, accepted, withdrawing, withdrawReason, taken, redrafted }));
+  return { pick, reason, accepted, withdrawing, withdrawReason, taken, redrafted, deviations };
 }
 
-function unpark(question) {
-  const found = ui.parked.get(question);
-  if (!found) return;
-  ui.parked.delete(question);
-  Object.assign(ui, found);
+function resumeInput(question) {
+  const input = Journey.input(journey, question);
+  if (!input) return;
+  journey = Journey.keeping(journey, question, null);
+  const { deviations, ...form } = input;
+  Object.assign(ui, form);
+  for (const [key, reason] of deviations) ui.deviations.set(key, reason);
   followDraft(state.question.draft);
+}
+
+function forgetInput(question) {
+  forgetReasons(ui, question);
+  journey = Journey.keeping(journey, question, null);
 }
 
 // 案が差し替わった場合は、利用者が直していない入力だけを入れ替える
@@ -475,7 +476,7 @@ function paint() {
   paintComposer();
   signalBeyond();
   paintNarrow();
-  settleArrival();
+  settleJourney();
   router.settle();
 }
 
@@ -821,19 +822,17 @@ async function load() {
   adopt(state.agent);
   if (!state.agent.busy) ui.announced = null;
   if (state.question?.id !== previous) {
-    if (previous && parking) park(previous);
-    else if (previous) forgetReasons(ui, previous);
+    if (previous && Journey.keeps(journey, previous)) journey = Journey.keeping(journey, previous, formInput(previous));
+    if (previous) forgetReasons(ui, previous);
     resetForm();
     takeDraft(state.question?.draft);
     ui.questionId = state.question?.id || "";
-    unpark(ui.questionId);
-    if (ui.view.kind === "question" && keptTab !== ui.questionId) ui.view.tab = state.question?.status === "needs-review" ? "history" : "tree";
+    resumeInput(ui.questionId);
+    if (ui.view.kind === "question" && !Journey.asks(journey, ui.questionId)) ui.view.tab = state.question?.status === "needs-review" ? "history" : "tree";
   } else {
     followDraft(state.question?.draft);
   }
-  parking = false;
-  keptTab = "";
-  restoring = "";
+  journey = Journey.loaded(journey);
   if (entering) resumeScreen(chat);
   report(state.agent);
   const reconciled = reconcile(ui.delivery, state.conversation, state.agent.busy, !state.unreadable);
@@ -845,8 +844,12 @@ async function load() {
 
 async function forget(asked, error) {
   fail(error);
-  if (keptTab === asked && ui.view.kind === "question") ui.view = { kind: "focus" };
-  keptTab = "";
+  if (Journey.asks(journey, asked) && ui.view.kind === "question") {
+    ui.view = { kind: "focus" };
+    unplace();
+    journey = Journey.replaced(journey, shownScreen(), Screen.fallback(ui.view));
+  }
+  journey = Journey.untabbed(journey);
   const shown = state?.question?.id;
   ui.questionId = shown && asked !== shown ? shown : "";
   await load();
@@ -858,8 +861,8 @@ function restoreProject(identity) {
   const typed = $("message").value;
   book = withTyped(unpackBook(stored(projectKey(CHATS))), dropChat(book, ui.conversation));
   const opened = stored(projectKey(OPENED_CHAT)) || FIRST_CHAT;
-  const redirected = !pinned && ui.conversation === FIRST_CHAT && opened !== FIRST_CHAT;
-  if (redirected && restoring === ui.conversation) restoring = opened;
+  const redirected = !journey.pinned && ui.conversation === FIRST_CHAT && opened !== FIRST_CHAT;
+  if (redirected) journey = Journey.rehomed(journey, opened);
   take(redirected ? opened : ui.conversation);
   $("message").value = joined($("message").value, typed);
   return redirected;
@@ -938,9 +941,10 @@ function abandon(chat, error) {
   book = dropChat(book, chat);
   storeBook();
   save(projectKey(OPENED_CHAT), "");
-  const view = restoring === chat ? ui.view : null;
+  const view = Journey.restores(journey, chat) ? ui.view : null;
   enter(FIRST_CHAT);
   if (view) ui.view = view;
+  journey = Journey.rehomed(journey, FIRST_CHAT);
   fail(error);
   return load();
 }
@@ -954,10 +958,10 @@ async function visit(id, view, keeps) {
   ui.view = view;
   content = { kind: "loading" };
   travel("move");
-  if (keeps) keptTab = id;
-  const trip = arrivals;
+  if (keeps) journey = Journey.followed(journey, shownScreen(), id);
+  const trip = journey.serial;
   const missing = (await load()) === "missing";
-  if (chat !== ui.conversation || trip !== arrivals) return false;
+  if (chat !== ui.conversation || trip !== journey.serial) return false;
   if (!missing) return true;
   if (id !== state.question?.id) {
     ui.view = before.view;
@@ -1105,38 +1109,38 @@ function openPanel() {
 
 function snapshot() {
   return Route.of({
-    chat: ui.conversation, view: ui.view, question: ui.questionId, detail: (wanted || openPanel()).detail,
+    chat: ui.conversation, view: ui.view, question: ui.questionId, detail: (Journey.panel(journey) || openPanel()).detail,
     narrowing: ui.narrowing, unfinishedOnly: ui.outline.unfinishedOnly, unit: ui.scale.unit,
     decisionPhase: ui.decisionPhase, audience: ui.audience, sort: ui.backlog.sort, ...requirementViews.read(),
   });
 }
 
 function extras() {
-  const { opener, trail } = wanted || openPanel();
+  const { opener, trail } = Journey.panel(journey) || openPanel();
   const { from, held, title, scroll } = ui.view;
   return { from, held, title, pane: scroll, opener, trail };
 }
 
-const router = createRouter({ snapshot, extras, position: () => (arrival || !drawn() ? null : scrolled()) });
+const router = createRouter({ snapshot, extras, position: () => (Journey.holds(journey) || !drawn() ? null : scrolled()) });
 
 const scrolled = () => Object.freeze({
   pane: actions.captured().scroll || null,
   page: $("main").scrollTop,
   anchor: ui.view.kind === "focus" ? anchorOf($("main"), $("now")) : null,
+  shown: ui.view.kind === "focus" ? placementOf() : null,
 });
 
 function travel(how) {
   if (router.quiet()) return;
-  wanted = null;
-  arrival = null;
-  parking = false;
-  keptTab = "";
+  journey = Journey.cancelled(journey);
   router[how]();
 }
 
 function travelWithin(how) {
+  if (router.quiet()) return;
   router.leaving();
-  travel(how);
+  journey = Journey.stayed(journey);
+  router[how]();
 }
 
 const drawn = () => ready() && (ui.view.kind !== "plan" || Boolean(plan)) && (ui.view.kind !== "charter" || !charterPending())
@@ -1148,21 +1152,42 @@ function restorePanel({ detail, opener, trail }) {
   return informs() ? infoDetail.restore(detail, opener, trail) : Promise.resolve();
 }
 
-const arriving = (view, scroll) => Object.freeze({ from: null, restore: screenScroll(view, scroll) });
+const shownScreen = () => Screen.of(ui.conversation, ui.view, ui.questionId);
 
-function settleArrival() {
-  if (arrival && arrival.from === null) arrival = Object.freeze({ ...arrival, from: $("main").scrollTop });
-  if (!drawn()) return;
-  if (arrival) {
-    const { from, restore } = arrival;
-    arrival = null;
-    if ($("main").scrollTop === from) restore();
+const DEFAULT_POSITIONS = Object.freeze({
+  current: () => {},
+  top: () => { $("main").scrollTop = 0; },
+  today: () => actions.today(),
+  milestone: (view) => revealMilestone($("stage"), view.milestone),
+  charter: (view) => aimCharter(view.field),
+});
+
+function restoreScroll(view, { saved, fallback }) {
+  if (view.kind === "focus") {
+    if (saved && saved.anchor !== null && saved.shown === placementOf()) $("main").scrollTop = $("now").offsetTop + saved.anchor;
+    return;
   }
-  if (!wanted || wanted.opening) return;
-  const pending = (wanted = Object.freeze({ ...wanted, opening: true }));
+  if (view.scroll) return;
+  if (saved) $("main").scrollTop = saved.page || 0;
+  else DEFAULT_POSITIONS[fallback](view);
+}
+
+function settleJourney() {
+  if (router.quiet()) return;
+  journey = Journey.observed(journey, $("main").scrollTop);
+  if (!drawn()) return;
+  const due = Journey.due(journey, shownScreen());
+  if (due) {
+    journey = Journey.restored(journey);
+    restoreScroll(ui.view, due);
+  }
+  const panel = Journey.panel(journey);
+  if (!panel || panel.opening) return;
+  journey = Journey.opening(journey);
+  const pending = Journey.panel(journey);
   restorePanel(pending).then(() => {
-    if (wanted !== pending) return;
-    wanted = null;
+    if (Journey.panel(journey) !== pending) return;
+    journey = Journey.opened(journey);
     router.settle();
   });
 }
@@ -1194,26 +1219,19 @@ function applyFilters(route) {
   if (list === "requirements") requirementViews.restore(route);
 }
 
-function apply(route, view, held) {
-  const { opener = "", trail = [] } = held?.extras || {};
+function apply(route, view) {
   ui.view = view;
-  if (view.kind === "question") ui.questionId = keptTab = route.question;
+  if (view.kind === "question") ui.questionId = route.question;
   applyFilters(route);
-  wanted = route.detail ? Object.freeze({ detail: route.detail, opener, trail }) : null;
 }
 
-function screenScroll(view, scroll) {
-  return () => {
-    if (view.kind === "focus") {
-      if (scroll?.anchor < 0) $("main").scrollTop = $("now").offsetTop + scroll.anchor;
-      return;
-    }
-    if (view.kind === "charter" && !scroll) aimCharter(view.field);
-    if (view.kind === "plan" && view.screen === "roadmap" && !view.scroll) {
-      if (view.milestone) revealMilestone($("stage"), view.milestone);
-      else actions.today();
-    }
-    if (!view.scroll) $("main").scrollTop = scroll?.page || 0;
+function movement(route, view, held) {
+  const { opener = "", trail = [] } = held?.extras || {};
+  return {
+    saved: held?.scroll || null,
+    fallback: Screen.fallback(view),
+    tab: view.kind === "question" ? route.question : "",
+    panel: route.detail ? { detail: route.detail, opener, trail } : null,
   };
 }
 
@@ -1224,11 +1242,6 @@ function dismissOverlays() {
   $("zoom").close();
   requirementViews.dismiss();
 }
-
-const subject = (view) => JSON.stringify([
-  view.kind, view.screen, view.id, view.tab, view.kind === "questions" ? view.list || "questions" : view.list, view.phase, view.field,
-  view.query?.replace(/&limit=\d+/, ""), view.option,
-]);
 
 function closePanels(next, { detail }) {
   const differs = (shown) => Boolean(shown) && !(shown.kind === detail?.kind && shown.id === detail.id);
@@ -1241,42 +1254,37 @@ function closePanels(next, { detail }) {
 }
 
 async function arrive(route, held) {
-  const trip = ++arrivals;
   const chat = route.chat || FIRST_CHAT;
   const view = routedView(route, held);
   let returns = false;
   router.silently(() => {
-    wanted = null;
-    arrival = null;
-    keptTab = "";
+    if (state?.question) journey = Journey.keeping(journey, state.question.id, formInput(state.question.id));
     if (!ui.delivery.halted) fail(null);
     dismissOverlays();
     closePanels(view, route);
     returns = view.kind === "focus" && ui.view.kind !== "focus";
     if (returns) (ui.view.held ? revisit : unplace)();
-    const moved = subject(ui.view) !== subject(view) || (view.kind === "question" && route.question !== ui.questionId);
+    const target = Screen.of(chat, view, route.question);
+    const stays = Screen.same(target, shownScreen());
     leaveView(view);
-    const switched = chat !== ui.conversation;
-    if (switched) {
+    if (chat !== ui.conversation) {
       leave();
       persist();
       enter(chat);
-      restoring = chat;
     }
-    parking = switched || (view.kind === "question" && route.question !== ui.questionId);
-    apply(route, view, held);
-    if (switched || moved) {
-      content = { kind: "loading" };
-      views++;
-      if (view.kind !== "focus") $("main").scrollTop = 0;
-      if (view.kind === "charter" && held?.scroll) aimCharter("");
-      arrival = arriving(view, held?.scroll);
-    }
+    journey = Journey.begun(journey, { target, stays, ...movement(route, view, held) });
+    apply(route, view);
+    if (stays) return;
+    content = { kind: "loading" };
+    views++;
+    if (view.kind !== "focus") $("main").scrollTop = 0;
+    if (view.kind === "charter" && held?.scroll) aimCharter("");
   });
+  const trip = journey.serial;
   paint();
   dismissHint();
   await load();
-  if (trip === arrivals && returns && ready()) figurePanel.refocus();
+  if (trip === journey.serial && returns && ready()) figurePanel.refocus();
 }
 
 function boot() {
@@ -1285,15 +1293,15 @@ function boot() {
   if (charter) history.replaceState(held, "", location.pathname + location.search);
   const route = Route.parse(location.search);
   ui.conversation = route.chat || FIRST_CHAT;
-  pinned = Boolean(route.chat || held);
-  restoring = ui.conversation;
-  if (charter) {
-    ui.view = { kind: "charter" };
-    return;
-  }
-  const view = routedView(route, held);
-  apply(route, view, held);
-  if (location.search || held?.scroll) arrival = arriving(view, held?.scroll);
+  const view = charter ? { kind: "charter" } : routedView(route, held);
+  if (charter) ui.view = view;
+  else apply(route, view);
+  journey = Journey.begun(journey, {
+    target: shownScreen(),
+    stays: charter || !(location.search || held?.scroll),
+    pinned: Boolean(route.chat || held),
+    ...(charter ? {} : movement(route, view, held)),
+  });
 }
 
 const figurePanel = createFigures({
@@ -1499,9 +1507,9 @@ const actions = {
     if (section === Side.sectionOf(ui.view)) return;
     const { view, question, anchor } = Side.destination(ui.side, section);
     fail(null);
-    const trip = arrivals;
+    const trip = journey.serial;
     if (view.kind === "question") {
-      if (!(await visit(question, { ...view })) && trip === arrivals) ui.side = Side.forgotten(ui.side, section);
+      if (!(await visit(question, { ...view })) && trip === journey.serial) ui.side = Side.forgotten(ui.side, section);
       return;
     }
     show({ ...view });
@@ -1511,7 +1519,7 @@ const actions = {
     if (view.kind !== "focus") return;
     unplace();
     await refresh();
-    if (trip !== arrivals) return;
+    if (trip !== journey.serial) return;
     if (anchor < 0) $("main").scrollTop = $("now").offsetTop + anchor;
     figurePanel.refocus();
   },
@@ -1646,13 +1654,16 @@ const actions = {
     const question = state.question.id;
     const deviations = deviationsOf(ui, state, question, ui.pick);
     operate("/api/decide", { question, option: ui.pick, reason: ui.reason, accepted: ui.accepted, deviations })
-      .then((done) => done && forgetReasons(ui, question));
+      .then((done) => done && forgetInput(question));
   },
-  withdraw: () => operate("/api/withdraw", { question: state.question.id, reason: ui.withdrawReason }),
+  withdraw() {
+    const question = state.question.id;
+    return operate("/api/withdraw", { question, reason: ui.withdrawReason }).then((done) => done && forgetInput(question));
+  },
   async reaffirm() {
     const question = state.question.id;
     const deviations = deviationsOf(ui, state, question, state.question.resolution.option);
-    if (await operate("/api/reaffirm", { question, deviations })) forgetReasons(ui, question);
+    if (await operate("/api/reaffirm", { question, deviations })) forgetInput(question);
   },
   verifyConstraint: (constraint) => operate("/api/constraint/verify", { constraint }, false),
   async removeConstraint(constraint) {
@@ -1743,7 +1754,7 @@ const actions = {
     ui.heard = true;
     const deviations = deviationsOf(ui, state, asked.topic, choice.draft.option);
     await operate("/api/decide", { question: asked.topic, option: choice.draft.option, reason, accepted, deviations }, false, undefined, () => {
-      forgetReasons(ui, asked.topic);
+      forgetInput(asked.topic);
       memory = recall(memory, chat, { confirm: null });
       if (chat === ui.conversation) ui.confirm = null;
       return state.agent.configured ? followUp(chat, message, addressed, asked) : null;
@@ -1824,7 +1835,7 @@ const actions = {
     }, () => {
       for (const draft of drafts) {
         ui.edits.delete(draft.question);
-        forgetReasons(ui, draft.question);
+        forgetInput(draft.question);
       }
       if (review.key) closeQuestion(review.key);
       if (chat === ui.conversation) {
