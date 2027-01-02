@@ -250,6 +250,7 @@ globalThis.history = {
     located(url);
   },
   pushState(state, title, url) {
+    if (browser.refusing) throw new Error("SecurityError");
     browser.entries.splice(browser.at + 1, browser.entries.length, { url, state: structuredClone(state) });
     browser.at++;
     browser.pushes++;
@@ -500,7 +501,8 @@ globalThis.fetch = async (url, options) => {
   if (route === "/api/info/detail") {
     const answer = server.answers[route]?.shift();
     if (answer?.wait) await answer.wait;
-    return respond(answer?.status || 200, answer?.data || DETAILS[new URLSearchParams(path.split("?")[1]).get("id")]);
+    const found = answer?.data || DETAILS[new URLSearchParams(path.split("?")[1]).get("id")];
+    return found ? respond(answer?.status || 200, found) : respond(404, { code: "not-found", error: "該当する内容がありません" });
   }
   if (route === "/api/question/detail") {
     const found = server.details[new URLSearchParams(path.split("?")[1]).get("id")];
@@ -1118,6 +1120,18 @@ const releaseAll = async (reversed) => {
   for (const open of reversed ? held.reverse() : held) open();
   await flush();
 };
+const reached = async (url) => {
+  history.pushState(null, "", url);
+  windowListeners.fire("popstate", { state: history.state });
+  await flush();
+};
+const waited = async (delay) => {
+  await new Promise((done) => realTimeout(done, delay));
+  await flush();
+};
+const retries = [];
+const thrown = [];
+const watchThrown = () => process.on("unhandledRejection", (error) => { thrown.push(error.message); });
 const window_popstate = () => windowListeners.fire("popstate", { state: history.state });
 const scenarios = {
   async routeScroll() {
@@ -1528,8 +1542,11 @@ const scenarios = {
     const titles = { roadmap: "ロードマップ", backlog: "バックログ", records: "変更履歴", models: "図表一覧", questions: "論点一覧", decided: "決定事項", renewal: "予約が入っている本の延長を認めるか", fee: "延滞の扱い" };
     const saved = new Map();
     const typed = { value: "" };
+    const chosen = { question: "", tab: "" };
     const log = [];
-    const counted = { moved: 0, restored: 0, kept: 0, late: 0, inputs: 0 };
+    const counted = { moved: 0, restored: 0, kept: 0, late: 0, inputs: 0, broken: 0, tabs: 0 };
+    const wanted = { moved: 300, restored: 100, kept: 20, late: 20, inputs: 5, broken: 20, tabs: 10 };
+    const covered = () => Object.entries(wanted).every(([name, count]) => counted[name] > count);
     const pressing = async (key) => {
       const button = byKey(key);
       if (!button || button.disabled) return false;
@@ -1540,6 +1557,12 @@ const scenarios = {
     const reach = async (page) => {
       history.pushState(null, "", page);
       window_popstate();
+      await quick();
+    };
+    const repair = async () => {
+      server.broken = null;
+      for (const run of retries.splice(0)) run();
+      await quick();
       await quick();
     };
     const release = async () => {
@@ -1557,6 +1580,7 @@ const scenarios = {
       return url.toString();
     };
     const scroll = () => { $("main").scrollTop = 1 + random(900); };
+    const settledScreen = () => !server.holding && !server.broken;
     const moves = {
       back: () => history.back(),
       forward: () => history.forward(),
@@ -1566,6 +1590,14 @@ const scenarios = {
     const operations = {
       hold: async () => { server.holding = true; },
       release,
+      fail: async () => { server.broken = { code: "store-busy", error: "読み取れません" }; },
+      repair,
+      tab: async () => {
+        const url = new URLSearchParams(location.search);
+        const tab = ["tree", "compare", "history"][random(3)];
+        if (url.get("view") !== "question" || !await pressing("tab:" + tab)) return;
+        Object.assign(chosen, { question: url.get("id"), tab });
+      },
       open: async () => { if (!await pressing("question:reservation-limit")) await pressing("epic:online-extension"); },
       close: async () => { if (!await pressing("question-detail-close")) await pressing("detail-close"); },
       leave: async () => {
@@ -1587,7 +1619,7 @@ const scenarios = {
     };
     const names = [
       "back", "back", "back", "forward", "forward", "forward", "jumpBack", "jumpForward",
-      "hold", "hold", "release", "open", "close", "leave", "reach", "scroll", "type", "type",
+      "hold", "hold", "release", "fail", "repair", "open", "close", "leave", "reach", "scroll", "type", "type", "tab", "tab",
     ];
     const overwritten = () => browser.entries.find(({ state }) => {
       if (!state?.id) return false;
@@ -1605,18 +1637,23 @@ const scenarios = {
       if ((view === "roadmap" || view === "questions") && Boolean(url.get("detail")) !== shownDetail()) return `the panel does not follow ${address()}`;
       return "";
     };
-    for (let round = 0; round < 200 && !failures; round++) {
-      while (browser.entries.length < 6) await reach(pages[random(pages.length)]);
+    for (let round = 0; round < 800 && !failures && !(round >= 200 && covered()); round++) {
+      while (browser.entries.length < 6) {
+        await reach(pages[random(pages.length)]);
+        scroll();
+      }
       const steps = 2 + random(5);
       for (let step = 0; step < steps && !failures; step++) {
         const name = names[random(names.length)];
         log.push(name);
+        if (name === "reach" || name === "leave" || moves[name]) chosen.question = "";
         if (moves[name]) {
-          const settledBefore = !server.holding;
+          if (server.broken) counted.broken++;
+          const settledBefore = settledScreen();
           const before = { screen: screen(), top: $("main").scrollTop, entry: history.state?.id };
           moves[name]();
           await quick();
-          if (settledBefore && history.state?.id !== before.entry && screen().includes("view=")) {
+          if (settledBefore && settledScreen() && history.state?.id !== before.entry && screen().includes("view=")) {
             const page = history.state?.scroll?.page;
             if (screen() === before.screen) {
               counted.kept++;
@@ -1632,10 +1669,12 @@ const scenarios = {
         }
         const entry = overwritten();
         if (entry) check("a saved position is overwritten with the top at " + entry.url, false);
-        if (!server.holding) scroll();
+        if (settledScreen()) scroll();
       }
       log.push("release");
+      await repair();
       await release();
+      await repair();
       const found = mismatch();
       if (found) check(found, false);
       const url = new URLSearchParams(location.search);
@@ -1643,10 +1682,193 @@ const scenarios = {
         counted.inputs++;
         if (byKey("reason")?.value !== typed.value) check(`the input is lost: ${byKey("reason")?.value} instead of ${typed.value}`, false);
       }
+      if (chosen.question && url.get("view") === "question" && url.get("id") === chosen.question) {
+        counted.tabs++;
+        if ((url.get("tab") || "tree") !== chosen.tab) check(`the chosen tab ${chosen.tab} is replaced by ${url.get("tab") || "tree"} at ${address()}`, false);
+      }
+      chosen.question = "";
       if (failures) console.log(`round ${round}: ${log.slice(-30).join()}`);
       scroll();
     }
-    if (!failures) check(`the walk reaches every case: ${JSON.stringify(counted)}`, counted.moved > 300 && counted.restored > 100 && counted.kept > 20 && counted.late > 20 && counted.inputs > 5);
+    if (!failures) check(`the walk reaches every case: ${JSON.stringify(counted)}`, covered());
+  },
+  async routeReturnQuestion() {
+    const left = async () => {
+      await reached("/?view=question&id=renewal");
+      await goBack();
+      await press("back");
+    };
+    await reached("/?view=question&id=fee");
+    await press("affected:count-refusals");
+    check("a task is opened from the question", $("title").textContent === "延長を断った件数を窓口の記録から数える");
+    await left();
+    check("the way back opens the question the task was opened from", $("title").textContent === "延滞の扱い" && address() === "?view=question&id=fee");
+    drawBoxes([["mt-node", "member"]]);
+    await reached("/?view=question&id=fee&tab=impact");
+    await press("node:member");
+    check("the impact of an element is opened from the question", new URLSearchParams(location.search).get("view") === "figure");
+    await left();
+    check("the way back of a figure opens its question and tab", $("title").textContent === "延滞の扱い" && address() === "?view=question&id=fee&tab=impact");
+  },
+  async routeReloadReturn() {
+    await press("back");
+    check("the way back kept in the history opens its question after a reload", $("title").textContent === "延滞の扱い" && address() === "?view=question&id=fee&tab=history");
+  },
+  async routeLoadFailed() {
+    await reached("/?view=question&id=fee");
+    server.broken = { code: "store-busy", error: "読み取れません" };
+    await reached("/?view=question&id=renewal");
+    check("the failure is shown", alerted() === "読み取れません");
+    server.broken = null;
+    await waited(300);
+    check("a failed read after a move is read again", $("title").textContent === "予約が入っている本の延長を認めるか" && Boolean(byKey("option:x")) && alerted() === "");
+    server.broken = { code: "store-busy", error: "読み取れません" };
+    await reached("/?view=questions&list=decided");
+    check("a list that does not need the failed answer is shown at once", Boolean(byKey("question:reservation-limit")));
+    server.broken = null;
+    await waited(300);
+    server.broken = { code: "store-busy", error: "読み取れません" };
+    await press("question:reservation-limit");
+    await press("question-screen");
+    server.broken = null;
+    await waited(300);
+    check("a failed read after a link is read again", $("title").textContent === "予約できる冊数の上限を何冊にするか");
+  },
+  async routeBootFailed() {
+    server.broken = null;
+    await waited(500);
+    check("a failed first read is read again", $("title").textContent === "変更履歴");
+  },
+  async routeAwaitedQuestion() {
+    await reached("/?view=question&id=fee");
+    server.holding = true;
+    await reached("/?view=question&id=renewal");
+    check("the controls of the earlier question are not shown under another address", $("title").textContent === "" && $("review").textContent === "" && $("card").textContent === "" && $("stage").textContent === "読み込み中です");
+    server.holding = false;
+    await releaseAll();
+    check("the question is shown once it arrives", $("title").textContent === "予約が入っている本の延長を認めるか" && Boolean(byKey("option:x")));
+    server.holding = true;
+    notify("applied");
+    await flush();
+    check("reading the same question again keeps it on the screen", $("title").textContent === "予約が入っている本の延長を認めるか" && Boolean(byKey("option:x")));
+    server.holding = false;
+    await releaseAll();
+    server.holding = true;
+    await emit("shown", { query: "view=decision-history&id=fee" });
+    check("a link to another question hides the shown one at once", $("title").textContent === "" && $("card").textContent === "" && questionTitles() === "history");
+    server.holding = false;
+    await releaseAll();
+    check("and shows the linked one when it arrives", $("title").textContent === "延滞の扱い");
+  },
+  async routeTabBeforeLoad() {
+    await reached("/?view=question&id=fee");
+    server.holding = true;
+    await reached("/?view=question&id=renewal");
+    await press("tab:compare");
+    server.holding = false;
+    await releaseAll();
+    check("a tab chosen before the question arrives is kept", questionTitles() === "compare" && address() === "?view=question&id=renewal&tab=compare" && $("title").textContent === "予約が入っている本の延長を認めるか");
+    await goTo("plan", "roadmap");
+    server.holding = true;
+    await emit("shown", { query: "view=decision-history&id=renewal" });
+    check("the history of the question is opening", address() === "?view=question&id=renewal&tab=history");
+    await press("tab:compare");
+    server.holding = false;
+    await releaseAll();
+    check("a tab chosen while a linked history is read is kept", questionTitles() === "compare" && address() === "?view=question&id=renewal&tab=compare");
+  },
+  async routeSameScreenDuringRestore() {
+    await reached("/?view=question&id=renewal");
+    $("main").scrollTop = 51;
+    await press("tab:compare");
+    server.holding = true;
+    await goBack();
+    await press("tab:tree");
+    server.holding = false;
+    await releaseAll();
+    check("pressing the shown tab keeps the restore that has not run", $("main").scrollTop === 51);
+    await goForward();
+    await goBack();
+    check("and the position stays in its entry", $("main").scrollTop === 51);
+  },
+  async routePushRefused() {
+    await goTo("plan", "roadmap");
+    browser.refusing = true;
+    await press("side:backlog");
+    check("a refused entry does not overwrite the earlier one", browser.entries.map((entry) => entry.url).join() === "/,/?view=roadmap" && $("title").textContent === "バックログ");
+    browser.refusing = false;
+    await waited(300);
+    check("the entry is added when it is accepted", browser.entries.map((entry) => entry.url).join() === "/,/?view=roadmap,/?view=backlog" && browser.at === 2);
+    await goBack();
+    check("back returns to the screen before it", $("title").textContent === "ロードマップ");
+  },
+  async routePushRefusedThenMoved() {
+    await openRoadmap();
+    $("main").scrollTop = 15;
+    browser.refusing = true;
+    await press("side:backlog");
+    $("main").scrollTop = 50;
+    await goTo("info", "changes");
+    browser.refusing = false;
+    await waited(300);
+    check("only the last destination is added", browser.entries.map((entry) => entry.url).join() === "/,/?view=roadmap,/?view=records");
+    await goBack();
+    check("the screens that were not added leave no position in the earlier entry", $("title").textContent === "ロードマップ" && $("main").scrollTop === 15);
+  },
+  async routePushRefusedThenBack() {
+    await goTo("plan", "roadmap");
+    browser.refusing = true;
+    await press("side:backlog");
+    await goBack();
+    browser.refusing = false;
+    await waited(300);
+    check("a move through the history drops the refused entry", browser.entries.map((entry) => entry.url).join() === "/,/?view=roadmap" && browser.at === 0 && $("screen").hidden);
+    await goForward();
+    check("forward still opens the earlier screen", $("title").textContent === "ロードマップ");
+  },
+  async routeSharedContradiction() {
+    check("a pick that does not belong to the level does not stop the screen", thrown.length === 0 && $("stage").querySelector(".rf-crumbs").textContent === "システム/業務/ユースケース" && address() === "?view=info-list&list=requirements");
+    await press("rf-node:system");
+    check("the figure still answers", $("stage").querySelector(".rf-panel h2").textContent === "図書館");
+  },
+  async routeContradictions() {
+    const usecase = "level=usecase&business=reservation-service&step=place-hold&usecase=reserve";
+    const requirements = [
+      "picked=reserve", "picked=reservation-service", "picked=member", "picked=nothing", "level=business&picked=reserve", "level=business&picked=system",
+      "level=business&group=residents&picked=lending-service", "level=business&group=reservation-service", "level=business&group=member", "level=business&group=guest&picked=reservation-service",
+      "level=usecase&business=lending-service&step=place-hold&usecase=reserve", "level=usecase&business=reservation-service&step=pick-up&usecase=reserve",
+      "level=usecase&business=reservation-service&step=place-hold&usecase=lending-service", "level=usecase&business=reserve&step=reserve&usecase=reserve",
+      `${usecase}&picked=cancel-hold`, `${usecase}&picked=residents`, `${usecase}&picked=system`, `${usecase}&shape=table`,
+      "group=residents&business=reservation-service", "shape=table&cond=delivery%3Dnothing%26g%3Dnothing%26s%3Dnothing.asc%26col%3Dnothing%26actor%3Dreserve",
+      "detail=element%3Areserve", "detail=constraint%3Amember", "detail=task%3Acount-refusals", "detail=figure-item%3Avoices%2Fnobody",
+    ].map((part) => "view=info-list&list=requirements&" + part);
+    const plan = [
+      "view=roadmap&milestone=count-refusals", "view=roadmap&theme=online-extension&epic=anytime&only-milestone=count-refusals&assignee=nobody", "view=roadmap&detail=task%3Aonline-extension",
+      "view=roadmap&detail=epic%3Acount-refusals", "view=roadmap&detail=milestone%3Acount-refusals", "view=roadmap&detail=task-concerns%3Aonline-extension", "view=roadmap&detail=epic-concerns%3Acount-refusals",
+      "view=roadmap&detail=question%3Acount-refusals", "view=roadmap&detail=element%3Asimulate-extension", "view=roadmap&detail=requirement%3Amember", "view=roadmap&detail=constraint%3Amember",
+      "view=backlog&theme=member&epic=desk-to-advice&priority=none&sort=name.asc&detail=notices", "view=backlog&only-milestone=online-extension",
+      "view=tasks&epic=count-refusals&question=member&attention=1&detail=epic%3Aanytime", "view=task&id=online-extension", "view=task&id=member&detail=task%3Acount-refusals",
+      "view=epic&id=count-refusals", "view=epic&id=anytime",
+    ];
+    const others = [
+      "chat=nobody", "chat=member&view=roadmap", "view=history&detail=element%3Amember", "view=questions&list=held&detail=question%3Acount-refusals", "view=questions&list=decided&phase=operation&detail=task%3Arenewal",
+      "view=question&id=member", "view=question&id=count-refusals&tab=history", "view=question&id=renewal&tab=impact&limit=9", "view=question&id=renewal&tab=history&detail=question%3Afee",
+      "view=phase&phase=operation", "view=charter&field=purpose&detail=element%3Amember", "view=info-list&list=businesses&detail=element%3Acount-refusals", "view=info-list&list=conditions&picked=member&level=business&shape=table",
+      "view=info-list&list=stakeholders&detail=constraint%3Arenewal", "view=info-list&list=events-timers&cond=q%3Dx", "view=info-list&list=external-systems&detail=figure-item%3Amember%2Fmember",
+      "view=constraints&audience=count-refusals&detail=element%3Arenewal", "view=models&detail=element%3Amember&milestone=anytime", "view=records&detail=requirement%3Amember",
+      "view=figure&query=view%3Dfigure%26id%3Dmember&option=renewal", "view=figure&query=view%3Dimpact%26origin%3Drenewal", "view=figure&query=view%3Dbusiness-flow%26id%3Dcount-refusals",
+      "view=figure&query=view%3Dinconsistencies&detail=element%3Amember&option=member",
+    ];
+    for (const query of [...requirements, ...plan, ...others]) {
+      await reached("/?" + query);
+      if (thrown.length) check(`${query} stops the screen: ${thrown.join()}`, false);
+      thrown.length = 0;
+    }
+    await reached("/?view=records");
+    check("the screen still moves afterwards", $("title").textContent === "変更履歴");
+    await reached("/?view=info-list&list=requirements");
+    await press("rf-node:system");
+    check("and the figure still answers", $("stage").querySelector(".rf-panel h2").textContent === "図書館" && thrown.length === 0);
   },
   async routeKinds() {
     const heading = () => ($("screen").hidden ? "" : $("title").textContent);
@@ -7507,10 +7729,53 @@ const PRESETS = {
     landAt("/?view=charter&field=purpose");
   },
   routeRandom: () => {
+    globalThis.setTimeout = (run, delay) => (delay === 5000 ? (retries.push(run), 0) : realTimeout(run, delay));
     server.plan = libraryPlan();
     server.records = questionRecords();
     server.decisions = libraryDecisions();
     server.details = { "reservation-limit": detailedQuestion("reservation-limit", "予約できる冊数の上限を何冊にするか") };
+  },
+  routeReturnQuestion: () => {
+    server.records = questionRecords();
+    server.plan = libraryPlan();
+    server.plan.work = [{ question: "fee", epics: [], tasks: ["count-refusals"], unfinished: ["count-refusals"], total: 1, done: 0 }];
+    server.records.fee = { ...server.records.fee, origins: ["member"] };
+    server.elements = [{ id: "member", kind: "actor", name: "会員" }];
+  },
+  routeReloadReturn: () => {
+    server.records = questionRecords();
+    server.plan = libraryPlan();
+    landAt("/?view=task&id=count-refusals", { maat: 1, id: "reloaded", base: "", detail: "", below: [], scroll: null, extras: { from: { kind: "question", tab: "history", question: "fee" } } });
+  },
+  routeLoadFailed: () => {
+    globalThis.setTimeout = (run, delay) => realTimeout(run, delay === 5000 ? 200 : delay);
+    server.records = { ...questionRecords(), "reservation-limit": recordOf("reservation-limit", "予約できる冊数の上限を何冊にするか") };
+    server.decisions = libraryDecisions();
+    server.details = { "reservation-limit": detailedQuestion("reservation-limit", "予約できる冊数の上限を何冊にするか") };
+  },
+  routeBootFailed: () => {
+    globalThis.setTimeout = (run, delay) => realTimeout(run, delay === 5000 ? 200 : delay);
+    server.broken = { code: "store-busy", error: "読み取れません" };
+    landAt("/?view=records");
+  },
+  routeAwaitedQuestion: () => { server.records = questionRecords(); },
+  routeSameScreenDuringRestore: () => { server.records = questionRecords(); },
+  routeTabBeforeLoad: () => { server.records = questionRecords(); server.plan = libraryPlan(); },
+  ...Object.fromEntries(["routePushRefused", "routePushRefusedThenMoved", "routePushRefusedThenBack"].map((name) => [name, () => {
+    globalThis.setTimeout = (run, delay) => realTimeout(run, delay === 1000 ? 200 : delay);
+    server.plan = libraryPlan();
+  }])),
+  routeSharedContradiction: () => {
+    watchThrown();
+    fillFigure();
+    landAt("/?view=info-list&list=requirements&picked=reserve");
+  },
+  routeContradictions: () => {
+    watchThrown();
+    fillFigure();
+    server.records = questionRecords();
+    server.plan = libraryPlan();
+    server.decisions = libraryDecisions();
   },
   routeSharedFlow: () => { landAt("/?view=figure&query=view%3Dbusiness-flow%26id%3Dextension-flow"); },
   routeKinds: () => { server.plan = libraryPlan(); server.records = questionRecords(); server.decisions = libraryDecisions(); },
@@ -7633,7 +7898,19 @@ test "the screen keeps unsent utterances and follows the outside question the se
         let root = temp.path()
         defer std.r#test.TempDir.close_quiet(move temp)
         write_screen(root)?
-        for scenario in ["offline", "resend", "done", "confirming", "reviewing", "footer", "bulk", "closing", "reloaded", "unstored", "unreadable", "overflowing", "narrow", "discarding", "restart", "reasons", "halted", "closed", "order", "waiting", "announced", "figure", "discardedReview", "decidedReview", "discardedFooter", "decidedFooter", "replacedReview", "replacedFooter", "emptiedReview", "emptiedFooter", "dismissing", "redismissed", "unset", "redismissedUnset", "uncovering", "locked", "footerAside", "footerTyping", "footerOverReview", "vacant", "recorded", "answeredElsewhereReview", "answeredElsewhereFooter", "decidedBothReview", "decidedBothFooter", "changedChatReview", "changedChatFooter", "confirmedAfterChange", "decidedInEmptyChat", "discardedInEmptyChat", "answeredInAnotherTab", "typedToChat", "typedToOutside", "typedBesideResumption", "typedOnEmptyScreen", "typedAway", "typedBeforePaint", "repliedBesideQuestion", "repliedBesideReview", "decidedThenAsked", "decidedOnSameQuestion", "confirmedListThenAsked", "confirmedList", "reopenedList", "questionBehindFooterList", "resentToSame", "editedToSame", "closedList", "closedListReplaced", "closedListBehindOutside", "closedListOverOutside", "figureOfQuestion", "figureOfReply", "figureOfSameReply", "figuresOfReply", "figureShownWithQuestion", "figureShownWithQuestionOverLater", "gatewayFailed", "refusedResend", "startedAfterUnknown", "fetchedAfterUnknown"] {
+        for scenario in ["offline", "resend", "done", "confirming", "reviewing", "footer", "bulk", "closing", "reloaded", "unstored", "unreadable", "overflowing", "narrow", "discarding", "restart", "reasons", "halted", "closed", "order", "waiting", "announced", "figure", "discardedReview", "decidedReview", "discardedFooter", "decidedFooter", "replacedReview", "replacedFooter", "emptiedReview", "emptiedFooter", "dismissing", "redismissed", "unset", "redismissedUnset", "uncovering", "locked", "footerAside", "footerTyping", "footerOverReview", "vacant"] {
+            assert screen_output(root, scenario)? == "$scenario: passed\n"
+        }
+    }
+}
+
+test "the screen keeps the drafts and answers of outside questions apart" {
+    provide { std.sys.Host } {
+        let temp = std.r#test.TempDir.with_prefix("maat-screen")?
+        let root = temp.path()
+        defer std.r#test.TempDir.close_quiet(move temp)
+        write_screen(root)?
+        for scenario in ["recorded", "answeredElsewhereReview", "answeredElsewhereFooter", "decidedBothReview", "decidedBothFooter", "changedChatReview", "changedChatFooter", "confirmedAfterChange", "decidedInEmptyChat", "discardedInEmptyChat", "answeredInAnotherTab", "typedToChat", "typedToOutside", "typedBesideResumption", "typedOnEmptyScreen", "typedAway", "typedBeforePaint", "repliedBesideQuestion", "repliedBesideReview", "decidedThenAsked", "decidedOnSameQuestion", "confirmedListThenAsked", "confirmedList", "reopenedList", "questionBehindFooterList", "resentToSame", "editedToSame", "closedList", "closedListReplaced", "closedListBehindOutside", "closedListOverOutside", "figureOfQuestion", "figureOfReply", "figureOfSameReply", "figuresOfReply", "figureShownWithQuestion", "figureShownWithQuestionOverLater", "gatewayFailed", "refusedResend", "startedAfterUnknown", "fetchedAfterUnknown"] {
             assert screen_output(root, scenario)? == "$scenario: passed\n"
         }
     }
@@ -7681,7 +7958,19 @@ test "the screen lists the chats and restores what was left in them" {
         let root = temp.path()
         defer std.r#test.TempDir.close_quiet(move temp)
         write_screen(root)?
-        for scenario in ["listRows", "listReloaded", "listSwitch", "listNarrow", "listNarrowNotices", "listCreate", "listRename", "listUnsent", "listOrder", "listHold", "confirmKept", "heardKept", "unaskedChat", "otherProjectLeft", "otherProject", "projectReplaced", "keptReview", "keptFooterList", "keptDismissal", "keptComparison", "missedDone", "unconfirmedLeft", "unconfirmedElsewhere", "decideRefusedAway", "confirmRefusedAway", "markedRow", "renameWhileSaving", "editingLeft", "editingLeftLost", "editingRecorded", "editingLost", "typedEarlyLeft", "typedEarly", "typedEarlyEditingLeft", "typedEarlyEditing", "typedBeforeSwitchLeft", "typedBeforeSwitch"] {
+        for scenario in ["listRows", "listReloaded", "listSwitch", "listNarrow", "listNarrowNotices", "listCreate", "listRename", "listUnsent", "listOrder", "listHold", "confirmKept", "heardKept", "unaskedChat", "otherProjectLeft", "otherProject", "projectReplaced", "keptReview", "keptFooterList"] {
+            assert screen_output(root, scenario)? == "$scenario: passed\n"
+        }
+    }
+}
+
+test "the screen restores what was typed and left unsent in each chat" {
+    provide { std.sys.Host } {
+        let temp = std.r#test.TempDir.with_prefix("maat-screen-list")?
+        let root = temp.path()
+        defer std.r#test.TempDir.close_quiet(move temp)
+        write_screen(root)?
+        for scenario in ["keptDismissal", "keptComparison", "missedDone", "unconfirmedLeft", "unconfirmedElsewhere", "decideRefusedAway", "confirmRefusedAway", "markedRow", "renameWhileSaving", "editingLeft", "editingLeftLost", "editingRecorded", "editingLost", "typedEarlyLeft", "typedEarly", "typedEarlyEditingLeft", "typedEarlyEditing", "typedBeforeSwitchLeft", "typedBeforeSwitch"] {
             assert screen_output(root, scenario)? == "$scenario: passed\n"
         }
     }
@@ -7801,7 +8090,19 @@ test "the screen shows the roadmap as rows of epics that open to their tasks" {
         let root = temp.path()
         defer std.r#test.TempDir.close_quiet(move temp)
         write_screen(root)?
-        for scenario in ["roadmapOutline", "roadmapToggles", "roadmapNarrowing", "roadmapSought", "roadmapLinked", "roadmapScale", "roadmapReturn", "roadmapNotices", "roadmapFar", "roadmapAttentions", "roadmapAttentionHint", "roadmapAttentionReturn", "roadmapAttentionPanel", "roadmapAttentionUpdate", "roadmapAttentionNarrow", "roadmapAttentionLeave", "roadmapRecordDetail", "roadmapPanelFocus", "roadmapRecordRefresh", "roadmapQuestionPanel", "roadmapWarningPanel", "roadmapMilestonePanel", "roadmapMilestoneTiers", "roadmapMilestoneCancelled", "roadmapUndated", "roadmapLarge", "roadmapEmpty"] {
+        for scenario in ["roadmapOutline", "roadmapToggles", "roadmapNarrowing", "roadmapSought", "roadmapLinked", "roadmapScale", "roadmapReturn", "roadmapNotices", "roadmapFar", "roadmapAttentions", "roadmapAttentionHint", "roadmapAttentionReturn", "roadmapAttentionPanel"] {
+            assert screen_output(root, scenario)? == "$scenario: passed\n"
+        }
+    }
+}
+
+test "the screen shows the attentions and records beside the roadmap" {
+    provide { std.sys.Host } {
+        let temp = std.r#test.TempDir.with_prefix("maat-screen-roadmap")?
+        let root = temp.path()
+        defer std.r#test.TempDir.close_quiet(move temp)
+        write_screen(root)?
+        for scenario in ["roadmapAttentionUpdate", "roadmapAttentionNarrow", "roadmapAttentionLeave", "roadmapRecordDetail", "roadmapPanelFocus", "roadmapRecordRefresh", "roadmapQuestionPanel", "roadmapWarningPanel", "roadmapMilestonePanel", "roadmapMilestoneTiers", "roadmapMilestoneCancelled", "roadmapUndated", "roadmapLarge", "roadmapEmpty"] {
             assert screen_output(root, scenario)? == "$scenario: passed\n"
         }
     }
@@ -7820,7 +8121,19 @@ test "the screen changes the planned period of an epic by dragging and by keys" 
         assert PLAN_CSS.contains("cursor: ew-resize; scroll-margin-left: calc(var(--label) + 8px); }")
         assert PLAN_CSS.contains(".rm-epic-bar.short .rm-handle.from { left: auto; right: calc(100% + 1px); }")
         assert PLAN_CSS.contains(".rm-epic-bar.short .rm-handle.to { right: auto; left: calc(100% + 1px); }")
-        for scenario in ["roadmapDragMove", "roadmapDragStretch", "roadmapDragScroll", "roadmapDragScrollFromEdge", "roadmapPlace", "roadmapDraw", "roadmapTouch", "roadmapShortBar", "roadmapKeys", "roadmapDragCancel", "roadmapDragRefused", "roadmapDragQueued", "roadmapDragRepaint", "roadmapDragUnreflected", "roadmapDragWithdrawn", "roadmapKeptError", "roadmapPressRepaint"] {
+        for scenario in ["roadmapDragMove", "roadmapDragStretch", "roadmapDragScroll", "roadmapDragScrollFromEdge", "roadmapPlace", "roadmapDraw", "roadmapTouch", "roadmapShortBar"] {
+            assert screen_output(root, scenario)? == "$scenario: passed\n"
+        }
+    }
+}
+
+test "the screen keeps a dragged period through refusals and new reads of the plan" {
+    provide { std.sys.Host } {
+        let temp = std.r#test.TempDir.with_prefix("maat-screen-periods")?
+        let root = temp.path()
+        defer std.r#test.TempDir.close_quiet(move temp)
+        write_screen(root)?
+        for scenario in ["roadmapKeys", "roadmapDragCancel", "roadmapDragRefused", "roadmapDragQueued", "roadmapDragRepaint", "roadmapDragUnreflected", "roadmapDragWithdrawn", "roadmapKeptError", "roadmapPressRepaint"] {
             assert screen_output(root, scenario)? == "$scenario: passed\n"
         }
     }
@@ -7857,6 +8170,30 @@ test "the screen keeps positions and inputs when moves through the history overl
         defer std.r#test.TempDir.close_quiet(move temp)
         write_screen(root)?
         for scenario in ["routeOverlapSameScreen", "routeOverlapOrder", "routeOverlapInput", "routeMissingQuestionPosition", "routeMissingChatPosition", "routeAnchorBelow", "routeCharterField", "routeOverlapPanel"] {
+            assert screen_output(root, scenario)? == "$scenario: passed\n"
+        }
+    }
+}
+
+test "the screen recovers from failed reads and keeps the choices made before an answer" {
+    provide { std.sys.Host } {
+        let temp = std.r#test.TempDir.with_prefix("maat-screen-recovery")?
+        let root = temp.path()
+        defer std.r#test.TempDir.close_quiet(move temp)
+        write_screen(root)?
+        for scenario in ["routeReturnQuestion", "routeReloadReturn", "routeLoadFailed", "routeBootFailed", "routeAwaitedQuestion", "routeTabBeforeLoad", "routeSameScreenDuringRestore"] {
+            assert screen_output(root, scenario)? == "$scenario: passed\n"
+        }
+    }
+}
+
+test "the screen survives refused entries and contradictory addresses" {
+    provide { std.sys.Host } {
+        let temp = std.r#test.TempDir.with_prefix("maat-screen-contradictions")?
+        let root = temp.path()
+        defer std.r#test.TempDir.close_quiet(move temp)
+        write_screen(root)?
+        for scenario in ["routePushRefused", "routePushRefusedThenMoved", "routePushRefusedThenBack", "routeSharedContradiction", "routeContradictions"] {
             assert screen_output(root, scenario)? == "$scenario: passed\n"
         }
     }
