@@ -34,12 +34,29 @@ let revealed = null;
 
 const textOf = (node) => (typeof node === "string" ? node : node.children.map(textOf).join(""));
 
+const watchers = new Set();
+const mutated = () => { for (const run of watchers) queueMicrotask(run); };
+globalThis.MutationObserver = class {
+  constructor(run) { this.run = run; }
+  observe() { watchers.add(this.run); }
+  disconnect() { watchers.delete(this.run); }
+};
+const local = new Map();
+Object.defineProperty(globalThis, "localStorage", {
+  configurable: true,
+  get: () => {
+    if (NAME === "panelWidthUnstored") throw new Error("SecurityError");
+    return { getItem: (key) => local.get(key) ?? null, setItem: (key, value) => { local.set(key, String(value)); } };
+  },
+});
+
 function matchesOne(node, selector) {
   const parts = selector.match(/^[a-z0-9]+|\.[\w-]+|#[\w-]+|\[[^\]]+\]|:[\w-]+/g) || [];
   return parts.every((part) => {
     if (part.startsWith(".")) return node.classList.contains(part.slice(1));
     if (part.startsWith("#")) return node.id === part.slice(1);
     if (part === ":modal") return Boolean(node.modal);
+    if (part === ":focus-visible") return !node.pointerFocused;
     if (part.startsWith(":")) return true;
     if (part.startsWith("[")) {
       const [, name, op, value] = part.match(/^\[([\w-]+)(?:(\^?=)"?([^"\]]*)"?)?\]$/);
@@ -98,12 +115,14 @@ class Element {
     for (const child of this.elements) child.parentElement = null;
     this.children = [];
     this.append(...children);
+    mutated();
   }
   remove() {
     const parent = this.parentElement;
     if (!parent) return;
     parent.children.splice(parent.children.indexOf(this), 1);
     this.parentElement = null;
+    mutated();
   }
   contains(node) { return node === this || this.elements.some((child) => child.contains(node)); }
   matches(selector) { return selector.split(",").some((one) => matchesOne(this, one.trim())); }
@@ -202,13 +221,19 @@ let narrowNow = narrowed;
 const widthListeners = [];
 const widen = async () => { narrowNow = false; for (const run of widthListeners) run(); await flush(); };
 globalThis.window = {
+  innerWidth: 1280,
+  innerHeight: 800,
   matchMedia: (query) => ({
     get matches() { return query === "(min-width: 1100px)" ? !narrowNow : narrowNow; },
     addEventListener(name, listener) { if (query === "(max-width: 760px)") widthListeners.push(listener); },
   }),
   addEventListener: (name, listener) => windowListeners.addEventListener(name, listener),
 };
-globalThis.ResizeObserver = class { observe() {} };
+const sizeWatchers = [];
+globalThis.ResizeObserver = class {
+  constructor(run) { this.run = run; }
+  observe(target) { sizeWatchers.push({ run: this.run, target }); }
+};
 globalThis.location = { pathname: NAME.startsWith("prefixed") ? "/p/library/" : "/", reload: () => { server.reloads++; } };
 globalThis.CSS = { escape: (text) => text };
 globalThis.requestAnimationFrame = (run) => run();
@@ -952,6 +977,26 @@ const backlogPlan = () => {
     })).reverse(),
   };
 };
+const sortPlan = () => {
+  const task = (id, rank, name, extra) => planned(id, name, null, { rank, ...extra });
+  const under = (id, name) => ({ epic: { id, name } });
+  return {
+    ...libraryPlan(),
+    sprints: [
+      { id: "s2", name: "スプリント 2", start: "2027-01-11", end: "2027-02-05", status: "active" },
+      { id: "s4", name: "スプリント 3", start: "2027-02-08", end: "2027-03-05", status: "planned" },
+    ],
+    tasks: [
+      task("a", 0, "か", { status: "done", disclosure: "settled", priority: "low", assignee: "さとう", ...under("online-extension", "う") }),
+      task("b", 1, "あ"),
+      task("c", 2, "う", { status: "in-progress", priority: "highest", assignee: "いとう", attentions: ["期限の1月10日を超過しています"], ...under("new-system", "あ") }),
+      task("d", 3, "い", { priority: "high", assignee: "さとう", ...under("self-loan", "い") }),
+      task("e", 4, "え", { priority: "medium" }),
+      task("f", 5, "き", { sprint: "s2" }),
+      task("g", 6, "お", { sprint: "s2" }),
+    ],
+  };
+};
 const openBacklog = async () => {
   await goTo("plan", "backlog");
 };
@@ -1562,13 +1607,259 @@ const scenarios = {
     check("an epic with its own attention is marked", marked("epic:branch-pickup") === "決定事項を実行するタスクがありません");
     check("an epic without attentions is not marked", !marks("epic:self-loan").length);
     check("a task outside epics is marked", marked("task:summarize-first-quarter") === "期限の1月10日を超過しています");
-    check("the mark shows its content on hover", marks("task:summarize-first-quarter")[0].getAttribute("title") === "期限の1月10日を超過しています");
+    marks("task:summarize-first-quarter")[0].fire("pointerenter");
+    check("the mark shows its content on hover without a native tooltip", body.querySelector(".rm-hint")?.textContent === "期限の1月10日を超過しています" && !marks("task:summarize-first-quarter")[0].getAttribute("title"));
+    marks("task:summarize-first-quarter")[0].fire("pointerleave");
     await press("unfinished-only");
     check("a hidden task is not gathered", !marked("epic:online-extension").includes("要見直し") && marked("epic:online-extension").includes("超過"));
     await press("unfinished-only");
     await press("expand-all");
     check("an opened epic leaves the attentions to the rows of its tasks", !marks("epic:online-extension").length && marked("epic:new-system") === "予定期間の外の日付のタスクがあります");
     check("the row of a task is marked", marked("task:simulate-extension") === "期限の1月10日を超過しています\n先行タスク「延長の受付の画面を用意する」が完了していません" && marked("task:count-refusals") === "決定事項「延長の範囲」は要見直しです" && !marks("task:extension-screen").length);
+  },
+  async roadmapAttentionHint() {
+    await openRoadmap();
+    const mark = () => marks("task:summarize-first-quarter")[0];
+    const gathered = () => marks("epic:online-extension")[0];
+    const bubble = () => body.querySelector(".rm-hint");
+    const reasons = () => bubble()?.querySelectorAll("span").map((node) => node.textContent).join("\n");
+    check("no reason is shown at first", !bubble());
+    gathered().fire("pointerenter");
+    check("every reason takes its own line on hover", reasons() === gathered().getAttribute("aria-label") && bubble().querySelectorAll("span").length === 3);
+    check("the bubble is outside the scrolled rows and hidden from assistive technology", bubble().parentElement === body && bubble().getAttribute("aria-hidden") === "true");
+    gathered().fire("pointerleave");
+    check("leaving the mark closes", !bubble());
+    gathered().fire("pointerenter", { buttons: 1 });
+    check("a drag over the mark shows nothing", !bubble());
+    mark().fire("focus");
+    check("the keyboard focus shows the reason", reasons() === "期限の1月10日を超過しています");
+    mark().fire("blur");
+    check("leaving the focus closes", !bubble());
+    mark().pointerFocused = true;
+    mark().fire("focus");
+    check("the focus given by a pointer shows nothing", !bubble());
+    mark().pointerFocused = false;
+    await press("epic:new-system");
+    mark().fire("pointerenter");
+    await escape();
+    check("Escape closes the reason and keeps the panel", !bubble() && shownDetail());
+    mark().fire("pointerenter");
+    check("a dismissed reason stays closed while the pointer stays", !bubble());
+    mark().fire("pointerleave");
+    mark().fire("pointerenter");
+    check("and opens again after the pointer left", Boolean(bubble()));
+    await escape();
+    await escape();
+    check("the next Escape closes the panel", !shownDetail());
+    mark().fire("pointerleave");
+    mark().fire("pointerenter");
+    await onDocument("click", { target: $("main") });
+    check("a click closes", !bubble());
+    mark().fire("pointerleave");
+    mark().fire("pointerenter");
+    await onDocument("scroll", {});
+    check("a scroll that leaves the mark in place keeps it", Boolean(bubble()));
+    mark().getBoundingClientRect = () => ({ top: -40, bottom: -26, left: 0, right: 14 });
+    await onDocument("scroll", {});
+    check("a scroll that moves the mark closes", !bubble());
+    gathered().fire("pointerenter");
+    await press("expand:online-extension");
+    check("a mark that is drawn again takes its reason away", !gathered() && !bubble());
+    const { Hint } = await import("./roadmap.js");
+    const at = (left, top) => JSON.stringify(Hint.placed({ left, right: left + 14, top, bottom: top + 14 }, { width: 320, height: 60 }, { width: 1000, height: 600 }));
+    check("the bubble opens under the mark and stays inside the window", at(500, 100) === '{"left":347,"top":120}' && at(0, 100) === '{"left":8,"top":120}' && at(980, 100) === '{"left":672,"top":120}');
+    check("and over the mark when there is no room below", at(500, 570) === '{"left":347,"top":504}');
+  },
+  async roadmapAttentionReturn() {
+    await openRoadmap();
+    const key = "warn:task:summarize-first-quarter";
+    const mark = () => byKey(key);
+    const bubble = () => body.querySelector(".rm-hint");
+    const moveOver = (target) => onDocument("pointermove", { target });
+    const clickMark = async () => {
+      mark().fire("pointerenter");
+      await onDocument("click", { target: mark() });
+      await press(key);
+    };
+    const first = mark();
+    await clickMark();
+    check("the click draws the row again without the pointer leaving", shownDetail() && mark() !== first && !bubble());
+    await moveOver(mark());
+    mark().fire("pointerenter");
+    check("the reason does not come back while the pointer rests on the mark", !bubble());
+    await moveOver($("main"));
+    mark().fire("pointerenter");
+    check("the reason opens at once after the pointer was off the mark", Boolean(bubble()));
+    mark().fire("pointerleave");
+    await clickMark();
+    await moveOver($("main"));
+    mark().fire("pointerenter");
+    check("also when the drawn mark never had the pointer", Boolean(bubble()));
+  },
+  async panelWidthShortcut() {
+    $("stage").clientWidth = 1600;
+    await openRoadmap();
+    await press("epic:new-system");
+    let prevented = 0;
+    for (const modifier of ["ctrlKey", "metaKey", "altKey", "shiftKey"]) {
+      for (const key of ["ArrowLeft", "ArrowRight"]) {
+        byKey("detail-resize").fire("keydown", { key, [modifier]: true, preventDefault: () => { prevented++; } });
+        check(modifier + " with " + key + " leaves the width", body.style["--detail-width"] === "420px" && localStorage.getItem("maat.detailWidth") === null);
+      }
+    }
+    check("the shortcuts of the browser are not taken", prevented === 0);
+    byKey("detail-resize").fire("keydown", { key: "ArrowLeft", preventDefault: () => { prevented++; } });
+    check("the arrow alone still widens", prevented === 1 && body.style["--detail-width"] === "444px");
+  },
+  async infoFigureResize() {
+    drawBoxes([["mt-node", "request-extension"]]);
+    await press("section:info");
+    await press("side:business-flow:extension-flow");
+    const canvas = () => $("stage").querySelector(".canvas");
+    const drawing = () => canvas().querySelector("svg");
+    const size = () => drawing().getAttribute("width") + "x" + drawing().getAttribute("height");
+    const hosted = $("stage").querySelector(".hosted-area");
+    const resized = async () => { for (const { run } of sizeWatchers.filter((found) => found.target === hosted)) run(); await flush(); };
+    await press("node:request-extension");
+    drawing().setAttribute("viewBox", "0 0 1000 500");
+    const shrunk = async (width) => {
+      hosted.clientWidth = canvas().clientWidth = width;
+      canvas().scrollWidth = Number(drawing().getAttribute("width") || 1000);
+      await resized();
+    };
+    await shrunk(1000);
+    check("the figure fills the room beside the panel", shownDetail() && size() === "1000x500");
+    await shrunk(900);
+    check("a narrower room beside the panel draws the figure smaller", size() === "900x450");
+    canvas().scrollWidth = 900;
+    await shrunk(400);
+    check("the figure that no longer fits can be scrolled by keys and is shaded", size() === "850x425" && canvas().getAttribute("tabindex") === "0" && canvas().parentElement.getAttribute("data-more-right") === "");
+    drawing().setAttribute("width", "1");
+    await resized();
+    check("the same width is not measured again", drawing().getAttribute("width") === "1");
+  },
+  async panelWidth() {
+    $("stage").clientWidth = 1600;
+    await openRoadmap();
+    await press("epic:new-system");
+    const grip = () => byKey("detail-resize");
+    const width = () => body.style["--detail-width"];
+    const said = () => ["aria-valuenow", "aria-valuemin", "aria-valuemax"].map((name) => grip().getAttribute(name)).join();
+    const stored = () => localStorage.getItem("maat.detailWidth");
+    const hold = (x) => grip().fire("pointerdown", pointer(x));
+    const pull = (x) => moveTo(x, { buttons: 1 });
+    check("the left edge of the panel is a separator with a name", detail().elements[0] === grip() && grip().getAttribute("role") === "separator" && grip().getAttribute("aria-orientation") === "vertical" && grip().getAttribute("aria-label") === "詳細パネルの幅" && grip().getAttribute("tabindex") === "0");
+    check("the width starts at the default inside its range", width() === "420px" && said() === "420,320,1240" && stored() === null);
+    hold(1000);
+    pull(900);
+    check("dragging to the left widens without selecting the text", width() === "520px" && body.classList.contains("plan-resizing"));
+    pull(2000);
+    check("the width stops at the least", width() === "320px");
+    pull(-2000);
+    check("and at the room left for the plan", width() === "1240px");
+    pull(900);
+    await letGo();
+    check("releasing keeps the width for next time", stored() === "520" && !body.classList.contains("plan-resizing"));
+    pull(100);
+    check("a released grip no longer follows", width() === "520px");
+    await arrow(grip(), "Left");
+    check("the left arrow widens by 24px", width() === "544px" && said() === "544,320,1240" && stored() === "544");
+    await arrow(grip(), "Right");
+    await arrow(grip(), "Right");
+    check("the right arrow narrows by 24px", width() === "496px" && stored() === "496");
+    grip().fire("dblclick");
+    check("a double click returns to the default", width() === "420px" && stored() === "420");
+    hold(1000);
+    pull(950);
+    documentListeners.fire("pointercancel", pointer(950));
+    pull(800);
+    check("a cancelled drag ends where it was", width() === "470px" && stored() === "470" && !body.classList.contains("plan-resizing"));
+    const held = grip();
+    hold(1000);
+    revise(2, (plan) => { epicIn(plan, "new-system").name = "図書館システムを更新する"; });
+    await emit("applied");
+    pull(900);
+    check("drawing the panel again keeps the grip and the drag", detailName() === "図書館システムを更新する" && grip() === held && width() === "570px");
+    await letGo();
+    $("stage").clientWidth = 900;
+    windowListeners.fire("resize");
+    check("a narrow window holds the shown width in its range", width() === "540px" && said() === "540,320,540" && stored() === "570");
+    $("stage").clientWidth = 600;
+    windowListeners.fire("resize");
+    check("the range never falls under the least", width() === "320px" && said() === "320,320,320");
+    $("stage").clientWidth = 1600;
+    windowListeners.fire("resize");
+    check("the chosen width returns with the room", width() === "570px");
+    hold(1000);
+    detail().remove();
+    windowListeners.fire("resize");
+    pull(900);
+    check("a panel taken off the screen is neither measured nor dragged", width() === "570px" && !body.classList.contains("plan-resizing"));
+  },
+  async panelWidthKept() {
+    $("stage").clientWidth = 1600;
+    await openRoadmap();
+    await press("epic:new-system");
+    check("the stored width is used again", body.style["--detail-width"] === "600px" && byKey("detail-resize").getAttribute("aria-valuenow") === "600");
+  },
+  async panelWidthInvalid() {
+    $("stage").clientWidth = 1600;
+    await openRoadmap();
+    await press("epic:new-system");
+    check("a stored value that is not a width is replaced by the default", body.style["--detail-width"] === "420px");
+    const { Breadth } = await import("./drawer.js");
+    check("only whole numbers from the least are read", [null, "", "-1", "200", "420px", "1e3", "NaN"].every((text) => Breadth.read(text) === 420) && Breadth.read("320") === 320 && Breadth.read("900") === 900);
+  },
+  async panelWidthUnstored() {
+    $("stage").clientWidth = 1600;
+    await openRoadmap();
+    await press("epic:new-system");
+    await arrow(byKey("detail-resize"), "Left");
+    check("the width changes where it cannot be stored", body.style["--detail-width"] === "444px");
+  },
+  async backlogSort() {
+    await openBacklog();
+    const heads = (section) => byKey("section:" + section).querySelector(".bl-columns");
+    const head = (key, section = "") => byKey(`sort:${section}:${key}`);
+    const order = () => inSection("");
+    const marked = () => heads("").querySelectorAll("button").filter((node) => node.querySelector("svg")).map((node) => node.getAttribute("data-column")).join();
+    check("a section with rows names its columns", heads("").querySelectorAll("button").map((node) => node.textContent).join() === "状態,タスク,エピック,優先度,担当者,要注意");
+    check("a section without rows has no headings", !heads("s4") && Boolean(heads("s2")));
+    check("the rows start in the order of the plan", order() === "a,b,c,d,e" && !marked() && head("priority").getAttribute("aria-label") === "優先度で並べ替え");
+    head("priority").focus();
+    await press("sort::priority");
+    check("the first press sorts ascending, with no priority last", order() === "c,d,e,a,b" && marked() === "priority" && head("priority").getAttribute("aria-label") === "優先度（昇順）");
+    check("the pressed heading keeps the focus", document.activeElement === head("priority"));
+    await press("sort::priority");
+    check("the second press sorts descending, with no priority still last", order() === "a,e,d,c,b" && head("priority").getAttribute("aria-label") === "優先度（降順）");
+    await press("sort::priority");
+    check("the third press returns to the order of the plan", order() === "a,b,c,d,e" && !marked() && head("priority").getAttribute("aria-label") === "優先度で並べ替え");
+    for (const [key, up, down] of [
+      ["status", "b,d,e,c,a", "a,c,b,d,e"],
+      ["name", "b,d,c,e,a", "a,e,c,d,b"],
+      ["epic", "c,d,a,b,e", "a,d,c,b,e"],
+      ["assignee", "c,a,d,b,e", "a,d,c,b,e"],
+      ["attention", "c,a,b,d,e", "a,b,d,e,c"],
+    ]) {
+      await press("sort::" + key);
+      check(key + " ascending", order() === up);
+      await press("sort::" + key);
+      check(key + " descending", order() === down);
+    }
+    await press("sort::name");
+    check("another column starts ascending and every section follows it", order() === "b,d,c,e,a" && marked() === "name" && inSection("s2") === "g,f" && head("name", "s2").getAttribute("aria-label") === "タスク（昇順）");
+    await press("fold:s2");
+    check("a folded section has no headings", !heads("s2"));
+    await openRoadmap();
+    await openBacklog();
+    check("the order is kept across the screens", order() === "b,d,c,e,a");
+    const { Backlog, Sorting } = await import("./backlog.js");
+    const down = Sorting.cycled(Sorting.cycled(null, "priority"), "priority");
+    check("a sort is one frozen value", Object.isFrozen(down) && Sorting.cycled(down, "priority") === null && Backlog.initial.sort === null && Backlog.arranged(Backlog.initial, down).sort === down);
+    check("a sort is written as one string and read back", Sorting.written(down) === "priority.desc" && Sorting.written(null) === "" && JSON.stringify(Sorting.read("priority.desc")) === JSON.stringify(down));
+    check("a string that names no sort reads as none", [null, "", "priority", "priority.up", "rank.asc", "priority.desc.x", "toString.asc", "priority.toString"].every((text) => Sorting.read(text) === null));
+    const given = Object.freeze(server.plan.tasks.slice(0, 5).reverse());
+    check("sorting leaves the given tasks as they were", Sorting.ordered(down, given).map((task) => task.id).join() === "a,e,d,c,b" && given.map((task) => task.id).join() === "e,d,c,b,a");
   },
   async roadmapNotices() {
     await openRoadmap();
@@ -5935,6 +6226,21 @@ const PRESETS = {
   },
   roadmapFar: () => { server.plan = farPlan(); },
   roadmapAttentions: () => { server.plan = attendedPlan(); },
+  roadmapAttentionHint: () => { server.plan = attendedPlan(); },
+  panelWidth: () => { server.plan = libraryPlan(); },
+  panelWidthKept: () => {
+    server.plan = libraryPlan();
+    localStorage.setItem("maat.detailWidth", "600");
+  },
+  panelWidthInvalid: () => {
+    server.plan = libraryPlan();
+    localStorage.setItem("maat.detailWidth", "wide");
+  },
+  panelWidthUnstored: () => { server.plan = libraryPlan(); },
+  panelWidthShortcut: () => { server.plan = libraryPlan(); },
+  roadmapAttentionReturn: () => { server.plan = attendedPlan(); },
+  infoFigureResize: () => { server.elements = [{ id: "request-extension", kind: "activity", name: "延長を申し出る" }]; },
+  backlogSort: () => { server.plan = sortPlan(); },
   roadmapUndated: () => { server.plan = undatedPlan(); },
   roadmapLarge: () => { server.plan = largePlan(); },
   roadmapEmpty: () => { server.plan = emptyPlan(); },
@@ -6213,7 +6519,7 @@ test "the screen opens the detail of a box of a figure opened from the sidebar" 
         let root = temp.path()
         defer std.r#test.TempDir.close_quiet(move temp)
         write_screen(root)?
-        for scenario in ["infoFigureDetail", "infoFigureItems", "figureItemsInTalk"] {
+        for scenario in ["infoFigureDetail", "infoFigureItems", "figureItemsInTalk", "infoFigureResize"] {
             assert screen_output(root, scenario)? == "$scenario: passed\n"
         }
     }
@@ -6249,7 +6555,7 @@ test "the screen shows the roadmap as rows of epics that open to their tasks" {
         let root = temp.path()
         defer std.r#test.TempDir.close_quiet(move temp)
         write_screen(root)?
-        for scenario in ["roadmapOutline", "roadmapToggles", "roadmapNarrowing", "roadmapSought", "roadmapLinked", "roadmapScale", "roadmapReturn", "roadmapNotices", "roadmapFar", "roadmapAttentions", "roadmapAttentionPanel", "roadmapAttentionUpdate", "roadmapAttentionNarrow", "roadmapAttentionLeave", "roadmapRecordDetail", "roadmapRecordRefresh", "roadmapQuestionPanel", "roadmapWarningPanel", "roadmapMilestonePanel", "roadmapMilestoneTiers", "roadmapMilestoneCancelled", "roadmapUndated", "roadmapLarge", "roadmapEmpty"] {
+        for scenario in ["roadmapOutline", "roadmapToggles", "roadmapNarrowing", "roadmapSought", "roadmapLinked", "roadmapScale", "roadmapReturn", "roadmapNotices", "roadmapFar", "roadmapAttentions", "roadmapAttentionHint", "roadmapAttentionReturn", "roadmapAttentionPanel", "roadmapAttentionUpdate", "roadmapAttentionNarrow", "roadmapAttentionLeave", "roadmapRecordDetail", "roadmapRecordRefresh", "roadmapQuestionPanel", "roadmapWarningPanel", "roadmapMilestonePanel", "roadmapMilestoneTiers", "roadmapMilestoneCancelled", "roadmapUndated", "roadmapLarge", "roadmapEmpty"] {
             assert screen_output(root, scenario)? == "$scenario: passed\n"
         }
     }
@@ -6261,7 +6567,8 @@ test "the screen changes the planned period of an epic by dragging and by keys" 
         let root = temp.path()
         defer std.r#test.TempDir.close_quiet(move temp)
         write_screen(root)?
-        assert !PLAN_CSS.contains("touch-action")
+        assert PLAN_CSS.contains("cursor: col-resize; touch-action: none; }")
+        assert !PLAN_CSS.replace("cursor: col-resize; touch-action: none; }", "").contains("touch-action")
         assert PLAN_CSS.contains("@media (pointer: coarse) {\n  .rm-epic-bar, .rm-unset li, .rm-drawable { cursor: auto; }")
         assert !PLAN_CSS.contains(".rm-handle { pointer-events: none; }")
         assert PLAN_CSS.contains("cursor: ew-resize; scroll-margin-left: calc(var(--label) + 8px); }")
@@ -6291,9 +6598,11 @@ test "the screen opens the epics and tasks of the roadmap in a side panel and sa
         let root = temp.path()
         defer std.r#test.TempDir.close_quiet(move temp)
         write_screen(root)?
-        assert PLAN_CSS.contains("@container stage (max-width: 1300px) {\n  .plan-detail { margin-left: -404px;")
+        assert PLAN_CSS.contains("@container stage (max-width: 1300px) {\n  .plan-detail { margin-left: calc(-8px - var(--detail-width, 420px));")
         assert PLAN_CSS.contains(".plan-detail:modal { position: fixed; inset: 0; width: 100%; height: 100dvh;")
-        for scenario in ["panelOpen", "panelMove", "panelEscape", "panelScroll", "panelUndated", "panelUnplan", "panelTask", "panelCancel", "panelClash", "panelRefused", "panelQueued", "panelHeld", "panelBar", "panelBandClash", "panelBandMoved", "panelPartialDate", "panelHiddenFailure", "panelReopen", "panelChoose", "panelBandAfterDate", "panelBandBeforeDate", "panelBandDuringRefusal", "panelBandAfterRefusal", "panelTyping", "panelTrim", "panelHalted", "panelOvertaken", "panelStalled", "panelDialog", "panelLabels", "panelBack", "panelFocus", "panelPair"] {
+        assert PLAN_CSS.contains("width: var(--detail-width, 420px);")
+        assert PLAN_CSS.contains(".plan-detail:modal > .plan-resize { display: none; }")
+        for scenario in ["panelOpen", "panelMove", "panelEscape", "panelScroll", "panelUndated", "panelUnplan", "panelTask", "panelCancel", "panelClash", "panelRefused", "panelQueued", "panelHeld", "panelBar", "panelBandClash", "panelBandMoved", "panelPartialDate", "panelHiddenFailure", "panelReopen", "panelChoose", "panelBandAfterDate", "panelBandBeforeDate", "panelBandDuringRefusal", "panelBandAfterRefusal", "panelTyping", "panelTrim", "panelHalted", "panelOvertaken", "panelStalled", "panelDialog", "panelLabels", "panelBack", "panelFocus", "panelPair", "panelWidth", "panelWidthKept", "panelWidthInvalid", "panelWidthUnstored", "panelWidthShortcut"] {
             assert screen_output(root, scenario)? == "$scenario: passed\n"
         }
     }
@@ -6319,7 +6628,7 @@ test "the screen lists the backlog by sprint and changes and adds tasks in it" {
         let root = temp.path()
         defer std.r#test.TempDir.close_quiet(move temp)
         write_screen(root)?
-        for scenario in ["backlogEntry", "backlogMenuCloses", "backlogAddHidden", "backlogAddWhileSaving", "backlogSections", "backlogAttention", "backlogUndated", "backlogEmpty", "backlogStatus", "backlogCancel", "backlogClash", "backlogRefused", "backlogAdd", "backlogAddRefused", "backlogComposingRepaint", "backlogNarrowing", "backlogPanel", "backlogWarningPanel"] {
+        for scenario in ["backlogEntry", "backlogMenuCloses", "backlogAddHidden", "backlogAddWhileSaving", "backlogSections", "backlogAttention", "backlogUndated", "backlogEmpty", "backlogStatus", "backlogCancel", "backlogClash", "backlogRefused", "backlogAdd", "backlogAddRefused", "backlogComposingRepaint", "backlogNarrowing", "backlogPanel", "backlogWarningPanel", "backlogSort"] {
             assert screen_output(root, scenario)? == "$scenario: passed\n"
         }
     }
