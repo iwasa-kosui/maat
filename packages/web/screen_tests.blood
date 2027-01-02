@@ -449,7 +449,7 @@ const DECISION_PHASES = [
 ].map(([code, label]) => ({ code, label }));
 const DECISION_EMPTY = { questions: "論点と決定はありません", decided: "決定事項はありません", drafted: "決定案はありません", held: "保留事項はありません" };
 
-globalThis.fetch = async (url, options) => {
+const answerRequest = async (url, options) => {
   if (server.down) throw new TypeError("offline");
   server.requested.push(url);
   if (url === "/api/projects") return respond(server.projects.status, server.projects.data);
@@ -532,6 +532,9 @@ globalThis.fetch = async (url, options) => {
   const option = new URLSearchParams(path.split("?")[1]).get("option") || "a";
   return respond(200, { kind: "drawing", title: "図", svg: "<svg/>", option, options: [{ id: "a", label: "案A" }, { id: "b", label: "案B" }], ...server.figure });
 };
+
+const aborted = (signal) => new Promise((_, reject) => signal.addEventListener("abort", () => reject(signal.reason)));
+globalThis.fetch = (url, options) => (options?.signal ? Promise.race([answerRequest(url, options), aborted(options.signal)]) : answerRequest(url, options));
 
 let source = null;
 globalThis.EventSource = class {
@@ -1135,6 +1138,34 @@ const retries = [];
 const thrown = [];
 const watchThrown = () => process.on("unhandledRejection", (error) => { thrown.push(error.message); });
 const window_popstate = () => windowListeners.fire("popstate", { state: history.state });
+const missingFromQuestion = async (loading) => {
+  server.records = { ...questionRecords(), ghost: recordOf("ghost", "削除する論点", { status: "needs-review" }) };
+  await emit("applied");
+  await press("section:info");
+  await press("side:inconsistencies");
+  const link = byKey("question:ghost");
+  delete server.records.ghost;
+  const first = gate();
+  if (loading) server.drawing = first.wait;
+  await reached("/?view=question&id=renewal");
+  server.drawing = null;
+  server.version = 2;
+  server.figure = { options: [{ id: "a", label: "新しい版の案" }, { id: "b", label: "案B" }] };
+  const missing = gate();
+  const passed = globalThis.fetch;
+  globalThis.fetch = async (url, options) => {
+    if (url.includes("question=ghost")) await missing.wait;
+    return passed(url, options);
+  };
+  link.fire("click");
+  await flush();
+  first.open();
+  await flush();
+  missing.open();
+  await flush();
+  check("the earlier question is shown again", $("title").textContent === "予約が入っている本の延長を認めるか" && alerted() === "指定された論点が見つかりません");
+  check("with the figure of the newer version", $("stage").textContent.includes("新しい版の案"));
+};
 const scenarios = {
   async routeScroll() {
     await openRoadmap();
@@ -2018,6 +2049,90 @@ const scenarios = {
     held.open();
     await flush();
     check("the question and the figure are shown together", shown().includes("案を選びますか"));
+  },
+  async routeHungFigure() {
+    const reads = () => server.requested.filter((url) => url.startsWith("/api/view?")).length;
+    const drawn = () => Boolean($("stage").querySelector("svg"));
+    server.drawing = gate().wait;
+    await reached("/?view=question&id=fee");
+    server.drawing = null;
+    check("the figure that does not return is not shown", reads() === 1 && !drawn());
+    await waited(800);
+    check("the figure of the screen is read again after the deadline", reads() === 2 && drawn() && alerted() === "");
+  },
+  async routeHungFigureAway() {
+    const reads = () => server.requested.filter((url) => url.startsWith("/api/view?")).length;
+    server.drawing = gate().wait;
+    await reached("/?view=question&id=fee");
+    await goTo("info", "changes");
+    server.drawing = null;
+    await waited(800);
+    check("an expired read of the screen that was left shows nothing", $("title").textContent === "変更履歴" && alerted() === "" && !$("stage").textContent.includes("時間内") && reads() === 1);
+    history.go(-2);
+    await flush();
+    check("the screen reads its figure again after going back", reads() === 2 && Boolean($("stage").querySelector("svg")));
+  },
+  async routeHungSideFigure() {
+    const reads = () => server.requested.filter((url) => url.startsWith("/api/view?view=figure&id=f&width=")).length;
+    const drawn = () => Boolean($("figure").querySelector("svg") || $("figure-view").querySelector("svg"));
+    server.drawing = gate().wait;
+    server.asked = chatAsked("r1", "案を選びますか", { figure: "view=figure&id=f", highlight: [] });
+    notify("applied");
+    await flush();
+    server.drawing = null;
+    check("the figure of the chat that does not return is not shown", reads() === 1 && !drawn());
+    await waited(900);
+    check("the figure of the chat is read again after the deadline", reads() === 2 && drawn() && shown().includes("案を選びますか"));
+  },
+  async routeHungState() {
+    const stops = () => $("send").dataset.mode === "stop";
+    await emit("open");
+    server.busy = true;
+    await emit("applied");
+    server.holding = true;
+    await waited(200);
+    server.holding = false;
+    server.busy = false;
+    const read = server.loads.length;
+    await waited(100);
+    check("the read of the state that does not return leaves the response shown", stops() && server.loads.length === read);
+    await waited(800);
+    check("the periodic read goes on after the deadline and ends the response", !stops() && alerted() === "");
+  },
+  async routeExpiredMessage() {
+    const held = gate();
+    server.answers["/api/messages"] = [{ status: 202, data: {}, wait: held.wait }];
+    server.drawing = gate().wait;
+    await reached("/?view=question&id=fee");
+    await waited(500);
+    check("the expired read says why", $("stage").textContent.includes("サーバーから時間内に取得できませんでした"));
+    await reached("/");
+    await type("延長を見直したい");
+    await submit();
+    await waited(500);
+    check("a write has no deadline", panel() === "" && alerted() === "");
+    held.open();
+    await flush();
+  },
+  async routeHungDetail() {
+    const text = () => $("stage").textContent;
+    await press("section:info");
+    await press("side:changes");
+    server.changes = [{ version: 2, at: 0, origin: "", reason: "会員を直した", summary: "項目を1件変更", undoable: false, undone: false, items: [{ action: "changed", kind: "アクター", name: "会員", detail: "説明を追加", open: { kind: "element", id: "member" } }] }];
+    await emit("applied");
+    await press("change:2:0");
+    server.answers["/api/info/detail"] = [{ wait: gate().wait }];
+    notify("applied");
+    await flush();
+    await emit("applied");
+    await waited(700);
+    check("an expired read of a detail does not replace the newer one", text().includes("貸出を延長する") && !text().includes("時間内"));
+  },
+  async routeMissingFromQuestion() {
+    await missingFromQuestion(false);
+  },
+  async routeMissingFromLoadingQuestion() {
+    await missingFromQuestion(true);
   },
   async routePushRefused() {
     await goTo("plan", "roadmap");
@@ -8003,6 +8118,12 @@ const PRESETS = {
   },
   routeAwaitedQuestion: () => { server.records = questionRecords(); },
   routeSameScreenDuringRestore: () => { server.records = questionRecords(); },
+  ...Object.fromEntries(["routeHungFigure", "routeHungFigureAway", "routeHungSideFigure", "routeHungState", "routeExpiredMessage", "routeHungDetail"].map((name) => [name, () => {
+    const periodic = name === "routeExpiredMessage" ? 100000 : 100;
+    globalThis.setTimeout = (run, delay) => realTimeout(run, delay === 30000 ? 400 : delay === 5000 ? periodic : delay);
+    server.records = questionRecords();
+    if (name === "routeHungState") server.partner = "claude";
+  }])),
   ...Object.fromEntries(["routeStuckRead", "routeStuckReadAway", "routeStuckFigure", "routeSlowWhileAnswering", "routeSlowFromAddress", "routeUpdatedWhileReading", "routeFigureUpdatedWhileReading", "routeFigureTogether"].map((name) => [name, () => {
     globalThis.setTimeout = (run, delay) => realTimeout(run, delay === 5000 ? 200 : delay);
     server.records = questionRecords();
@@ -8448,6 +8569,9 @@ test "the screen keeps checking the agent and reads a slow content once" {
         let root = temp.path()
         defer std.r#test.TempDir.close_quiet(move temp)
         write_screen(root)?
+        for scenario in ["routeHungFigure", "routeHungFigureAway", "routeHungSideFigure", "routeHungState", "routeExpiredMessage", "routeHungDetail", "routeMissingFromQuestion", "routeMissingFromLoadingQuestion"] {
+            assert screen_output(root, scenario)? == "$scenario: passed\n"
+        }
         for scenario in ["routeStuckRead", "routeStuckReadAway", "routeStuckFigure", "routeSlowWhileAnswering", "routeSlowFromAddress", "routeUpdatedWhileReading", "routeFigureUpdatedWhileReading", "routeFigureTogether"] {
             assert screen_output(root, scenario)? == "$scenario: passed\n"
         }
