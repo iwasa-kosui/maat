@@ -7,6 +7,7 @@ const LOCAL_PERSON = { email: "local@localhost", sub: "local" };
 const LOCAL_SERVICE = { common_name: "local" };
 
 export const CLAIMS_HEADER = "X-Maat-Claims";
+export const isLocal = (url) => LOCAL.has(url.hostname);
 
 const Certs = {
   none: () => ({ at: -Infinity, keys: new Map(), failedAt: -Infinity }),
@@ -65,7 +66,7 @@ async function verified(token, team, audience, now) {
 
 /** 通してよければ claims、だめなら refused に理由と状態を返す。設定がなければ誰も通さない */
 export async function admit(request, env, now = Date.now()) {
-  if (env.MAAT_LOCAL_WITHOUT_ACCESS === "1" && LOCAL.has(new URL(request.url).hostname)) {
+  if (env.MAAT_LOCAL_WITHOUT_ACCESS === "1" && isLocal(new URL(request.url))) {
     return { claims: env.MAAT_LOCAL_AS_SERVICE === "1" ? LOCAL_SERVICE : LOCAL_PERSON };
   }
   const refused = (status, message) => ({ refused: { status, message } });

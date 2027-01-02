@@ -79,6 +79,8 @@ export function instantiate(module, host) {
       free();
     },
     admit: (head) => call("maat_admit", head),
+    found: (given) => call("maat_found", given),
+    adopt: (given) => call("maat_adopt", given),
     version: () => call("maat_version"),
     expect: (expected) => call("maat_expect", expected),
     abandon: (reason) => call("maat_abandon", reason),

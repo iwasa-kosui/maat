@@ -29,6 +29,28 @@ priv struct WireFailure {
     code: str
 }
 
+@derive(std.Json)
+priv struct WireMember {
+    user: u64
+    role: str
+}
+
+@derive(Copy, std.Json)
+priv struct WireFounding {
+    creator: u64
+}
+
+@derive(std.Json)
+priv struct WireAdoption {
+    recorded: Option<Vec<WireMember>>
+    owner: u64
+}
+
+@derive(std.Json)
+priv struct WireRoster {
+    members: Vec<WireMember>
+}
+
 priv struct Setting {
     site: maat.web.Site
     agent: Option<maat.litellm.Settings>
@@ -130,6 +152,74 @@ priv fn admitted(head: [u8]) -> bool {
     let .Some(principal) = (move recognized).ok() else { return false }
     let permitted = try principal.permit(edge_operation(wire.method, wire.target))
     permitted.is_ok()
+}
+
+priv fn user_of(raw: u64) -> Option<maat.core.UserId> {
+    let parsed = try maat.core.UserId.parse(raw)
+    (move parsed).ok()
+}
+
+priv fn role_of_name(name: str) -> Option<maat.core.ProjectRole> {
+    if name == "admin" { return .Some(.Admin) }
+    if name == "member" { return .Some(.Member) }
+    .None
+}
+
+priv fn name_of_role(role: maat.core.ProjectRole) -> str {
+    match role {
+        .Admin => "admin",
+        .Member => "member",
+    }
+}
+
+priv fn memberships_of(found: Vec<WireMember>) -> Option<Vec<maat.core.Membership>> {
+    let members: Vec<maat.core.Membership> = []
+    for wire in found {
+        let .Some(user) = user_of(wire.user) else { return .None }
+        let .Some(role) = role_of_name(wire.role) else { return .None }
+        members.push(maat.core.Membership { user, role })
+    }
+    .Some(members)
+}
+
+priv fn founded_of(given: [u8]) -> Option<maat.core.Roster> {
+    let decoded = try std.json.decode<WireFounding>(std.bytes.to_str(given) ?? "")
+    let .Some(wire) = (move decoded).ok() else { return .None }
+    let .Some(creator) = user_of(wire.creator) else { return .None }
+    .Some(maat.core.Roster.founded(creator))
+}
+
+priv fn adopted_of(given: [u8]) -> Option<maat.core.Roster> {
+    let decoded = try std.json.decode<WireAdoption>(std.bytes.to_str(given) ?? "")
+    let .Some(wire) = (move decoded).ok() else { return .None }
+    let .Some(owner) = user_of(wire.owner) else { return .None }
+    let recorded: Option<Vec<maat.core.Membership>> = .None
+    if wire.recorded is .Some(found) {
+        let .Some(members) = memberships_of(found) else { return .None }
+        recorded = .Some(members)
+    }
+    let adopted = try maat.core.Roster.adopted(move recorded, owner)
+    (move adopted).ok()
+}
+
+priv fn answer_roster(found: Option<maat.core.Roster>) needs { Host } {
+    let .Some(roster) = found else {
+        answer_without_body(422)
+        return
+    }
+    let members: Vec<WireMember> = [WireMember { user: member.user.to_u64(), role: name_of_role(member.role) } for member in roster.memberships()]
+    let body = std.json.encode(WireRoster { members })
+    Host.respond(200, std.bytes.of_str("[]"), std.bytes.of_str(body))
+}
+
+@export("maat_found")
+pub fn maat_found(given: [u8]) {
+    provide { Host } { answer_roster(founded_of(given)) }
+}
+
+@export("maat_adopt")
+pub fn maat_adopt(given: [u8]) {
+    provide { Host } { answer_roster(adopted_of(given)) }
 }
 
 @export("maat_admit")

@@ -2,11 +2,14 @@ import { Project } from "./project.js";
 
 const AMBIGUOUS = /\/\/|\\|%2f|%5c/i;
 const MISSING = Object.freeze({ kind: "missing" });
-const ASSETS = Object.freeze(["/assets/home.js", "/assets/home.css"]);
+const ASSETS = Object.freeze(["/assets/home.js", "/assets/home.css", "/assets/account.js"]);
+const AUTH = Object.freeze({ "/auth/github/start": "start", "/auth/github/callback": "callback", "/auth/logout": "logout" });
 
 export function routeOf(path) {
   if (path === "/") return { kind: "home", path };
   if (ASSETS.includes(path)) return { kind: "home", path };
+  if (Object.hasOwn(AUTH, path)) return { kind: "auth", action: AUTH[path] };
+  if (path === "/api/session") return { kind: "session" };
   if (path === "/api/projects") return { kind: "projects" };
   const named = /^\/api\/projects\/([^/]+)$/.exec(path);
   if (named) {

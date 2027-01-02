@@ -3,6 +3,7 @@
 この Worker は、手元で動かす maat と同じ画面と API を Cloudflare で提供します。
 図の閲覧・決定の操作・エージェントとの対話・MCP サーバーを利用できます。
 利用者は、複数のプロジェクトを別々に管理できます。
+利用者は、[GitHub でログイン](#github-でのログイン)できます。
 Claude Code を子プロセスとして起動する対話だけは利用できません。
 
 ## 構成
@@ -13,8 +14,17 @@ Claude Code を子プロセスとして起動する対話だけは利用でき�
 - `src/project.js`: プロジェクトの ID と名称の検証・作成・名称の変更です。
 - `src/projects.js`: プロジェクトの一覧・作成・名称の変更の API です。
 - `src/permit.js`: 操作の権限を wasm に確認します。
-- `src/registry.js`: プロジェクトの登録簿を持つ Durable Object です。
-- `src/home.js`: プロジェクトの一覧と作成の画面です。
+- `src/registry.js`: プロジェクトの登録簿を持つ Durable Object です。利用者と所属とセッションも保存します。
+- `src/schema.js`: 登録簿の表の移行です。
+- `src/auth.js`: ログインとログアウトと現在の利用者の API です。
+- `src/github.js`: GitHub との通信です。
+- `src/cookies.js`: ログインに使う Cookie です。
+- `src/digest.js`: 乱数の値とハッシュです。
+- `src/login.js`: ログインの試みと戻り先の検証です。
+- `src/session.js`: セッションの期限です。
+- `src/user.js`: 利用者の ID とログイン名の検証です。
+- `src/roster.js`: 所属の規則を wasm に確認します。
+- `src/home.js`: プロジェクトの一覧と作成の画面と、ログインの表示です。
 - `src/workshop.js`: 1つのプロジェクトの内容を持つ Durable Object です。
 - `src/shelf.js`: SQLite への保存です。
 - `src/upstream.js`: 接続先のAIへの接続です。
@@ -73,8 +83,83 @@ Worker は、`ACCESS_TEAM_DOMAIN` か `ACCESS_AUD` が空の間は全ての要�
 | `MAAT_LITELLM_MODEL` | 対話に使うモデル名です。空の場合、対話は無効です。 |
 | `ACCESS_TEAM_DOMAIN` | Cloudflare Access のチームのドメインです。例は `example.cloudflareaccess.com` です。 |
 | `ACCESS_AUD` | Cloudflare Access のアプリケーションの AUD です。 |
+| `GITHUB_CLIENT_ID` | GitHub の OAuth App の Client ID です。空の場合、ログインは無効です。 |
+| `MAAT_OWNER_GITHUB_ID` | 最初の管理者にする利用者の、GitHub の数値の ID です。空の場合、maat は最初の管理者を登録しません。 |
 
-API キーは変数に書かず、`pnpm exec wrangler secret put MAAT_LITELLM_API_KEY` で登録します。
+API キーは変数に書かず、`pnpm exec wrangler secret put MAAT_LITELLM_API_KEY` で登録します。GitHub の OAuth App のクライアントシークレットも変数に書かず、秘密情報 `MAAT_GITHUB_CLIENT_SECRET` に登録します。
+
+## GitHub でのログイン
+
+### 目的と制約
+
+ログインは、プロジェクトごとの公開範囲とメンバーを導入するための準備です。maat は、ログインした利用者と所属と公開範囲を登録簿に保存します。
+
+maat は、保存した内容をまだアクセス制御に使っていません。ログインしていてもいなくても、画面と API と CLI と MCP の動作は同じです。操作の可否は、[権限](#権限)の節のとおり Cloudflare Access のクレームで判定します。Cloudflare Access は、ログインの経路を含む全ての経路の手前に残します。
+
+ホーム画面は、ログインの設定がある場合に「GitHub でログイン」を表示します。ログイン中は、ログイン名と「ログアウト」を表示します。
+
+| 経路 | 内容 |
+| --- | --- |
+| `GET /auth/github/start?return_to=<戻り先>` | GitHub の認可画面への移動 |
+| `GET /auth/github/callback` | GitHub からの戻り先 |
+| `POST /auth/logout` | ログアウト。`Origin` ヘッダーの一致が必要です |
+| `GET /api/session` | ログイン中の利用者の ID とログイン名と、ログインの設定の有無 |
+
+ログインの設定がない場合、`/auth/github/start` と `/auth/github/callback` と `/auth/logout` は 503 を返します。
+
+ログインの期限は14日で、延長しません。maat は、GitHub のアクセストークンを保存しません。利用者は、14日が過ぎたら GitHub でログインし直します。
+
+maat は、次の場合に所属を登録します。
+
+- ログイン中の利用者がプロジェクトを作成すると、maat はその利用者を管理者として登録します。
+- だれかがログインすると、maat は所属の記録がまだないプロジェクトに、`MAAT_OWNER_GITHUB_ID` の利用者を管理者として登録します。所属を登録済みのプロジェクトは変更しません。
+
+### 導入の手順
+
+利用者は、次の手順を上から順に実行します。手順のコマンドは、`cloudflare` ディレクトリで実行します。
+
+1. 利用者は、Cloudflare の Zero Trust の画面で maat の Access のアプリケーションを開き、Cookie の SameSite 属性が Strict でないことを確認します。Strict の場合は、Lax に変更します。Strict のままだと、ブラウザは GitHub から戻る要求に Access の Cookie を付けないので、ログインを完了できません。
+2. 利用者は、GitHub の Settings の Developer settings にある OAuth Apps で、OAuth App を作成します。`<本番のホスト名>` は、maat を公開しているホスト名に置き換えます。
+
+   | 項目 | 値 |
+   | --- | --- |
+   | Application name | `maat` |
+   | Homepage URL | `https://<本番のホスト名>/` |
+   | Application description | 空欄 |
+   | Authorization callback URL | `https://<本番のホスト名>/auth/github/callback` |
+   | Enable Device Flow | 無効 |
+
+   コールバック URL のワイルドカード一致の設定は、無効にします。
+3. 利用者は、作成した OAuth App の Client ID を控え、「Generate a new client secret」でクライアントシークレットを生成します。クライアントシークレットは、生成した直後にだけ表示されます。ファイルには書きません。
+4. 利用者は、ブラウザで `https://api.github.com/users/<自分のログイン名>` を開き、`id` の数値を控えます。
+5. 利用者は、`wrangler.jsonc` の `vars` の `GITHUB_CLIENT_ID` に Client ID を、`MAAT_OWNER_GITHUB_ID` に手順4の数値を、文字列として指定します。
+6. 利用者は、次のコマンドを実行します。2つ目のコマンドが値の入力を求めたら、手順3のクライアントシークレットを入力します。
+
+   ```sh
+   pnpm install --frozen-lockfile
+   pnpm exec wrangler secret put MAAT_GITHUB_CLIENT_SECRET
+   pnpm build
+   pnpm exec wrangler deploy
+   ```
+
+### 確認の手順
+
+利用者は、デプロイの後で、次の手順を上から順に実行します。
+
+1. 利用者は `https://<本番のホスト名>/` を開き、Access でログインした後に、プロジェクトの一覧と「GitHub でログイン」が表示されることを確認します。
+2. 利用者は「GitHub でログイン」を選択し、GitHub の画面で認可します。一覧の画面に戻り、`@<ログイン名> でログインしています` と「ログアウト」が表示されることを確認します。
+3. GitHub から戻るときに Access のログイン画面かエラーが表示された場合は、導入の手順1の SameSite 属性を確認します。
+4. 利用者は `https://<本番のホスト名>/api/session` を開き、`status` が `signed_in` で、`user.id` が自分の GitHub の数値の ID であることを確認します。
+5. 利用者は「ログアウト」を選択し、「GitHub でログイン」の表示に戻ることを確認します。
+6. 利用者は、ログアウトした状態で、プロジェクトの画面と `maatctl` と MCP の接続が、デプロイの前と同じように動作することを確認します。
+
+### 切り戻しの手順
+
+ログインだけを無効にする場合は、利用者は `wrangler.jsonc` の `GITHUB_CLIENT_ID` を空にして、`pnpm build` と `pnpm exec wrangler deploy` を実行します。ログインの経路は 503 を返し、ホーム画面はログインの表示を出しません。
+
+Worker を以前の版に戻す場合は、利用者は `pnpm exec wrangler deployments list` で戻し先の版の ID を確認し、`pnpm exec wrangler rollback <版の ID>` を実行します。登録簿の移行は列と表の追加だけなので、以前の版も登録簿を読み書きできます。追加した列と表と内容は残ります。戻した後で、利用者はホーム画面を開き、プロジェクトの一覧が表示されることを確認します。
+
+クライアントシークレットを破棄する場合は、利用者は GitHub の OAuth App の画面でクライアントシークレットを削除し、`pnpm exec wrangler secret delete MAAT_GITHUB_CLIENT_SECRET` を実行します。
 
 ## 権限
 
@@ -104,6 +189,8 @@ Worker は、サービスによる次の操作を 403 で拒否します。
 MCP に接続したサービスは、`propose_changes` で要件の変更と決定案の作成を実行できます。サービスは、決定を確定できません。
 
 MCP の接続と書き出しと Software Factory の API には、サービストークンを使えます。[`maatctl`](../cli/README.md) はサービストークンに対応していません。利用者は、`CF-Access-Client-Id` と `CF-Access-Client-Secret` のヘッダーにサービストークンの値を指定します。
+
+GitHub のログインは、この判定に影響しません。
 
 認証を通った全員は、すべてのプロジェクトとその会話履歴を共有します。maat は、決定した人を区別する情報を記録しません。
 

@@ -8,7 +8,7 @@ const METHODS = Object.freeze({ projects: ["GET", "POST"], named: ["PATCH"] });
 const reply = (body, status = 200) => Response.json(body, { status, headers: SECURITY });
 const failed = (status, code, error) => reply({ error, code }, status);
 
-export async function projectsApi(request, route, registry, claims) {
+export async function projectsApi(request, route, registry, claims, signedIn) {
   const url = new URL(request.url);
   const { method } = request;
   const origin = request.headers.get("Origin");
@@ -28,7 +28,9 @@ export async function projectsApi(request, route, registry, claims) {
     return failed(400, "malformed", "要求の形式が正しくありません");
   }
   const given = { id: input?.id, name: input?.name };
-  const done = method === "POST" ? await registry.create(given) : await registry.rename(route.id, given);
+  const done = method === "POST"
+    ? await registry.create(given, (await signedIn())?.id ?? null)
+    : await registry.rename(route.id, given);
   if (!done.ok) return failed(STATUS[done.reason], done.reason, done.message);
   return reply({ project: done.project }, method === "POST" ? 201 : 200);
 }
