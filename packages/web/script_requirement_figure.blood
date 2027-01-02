@@ -1,0 +1,551 @@
+namespace maat.web
+
+priv const REQUIREMENT_FIGURE_JS: str = r##"import { h, icon, render } from "./dom.js";
+import { Conditions, matching } from "./requirement-conditions.js";
+import { colorIcon } from "./requirement-icons.js";
+import { businessSpots, downward, lanes, pack, sideways, systemSpots, usecaseSpots } from "./requirement-layout.js";
+
+const MANY = 4;
+const LANE_MIN = 150;
+const KINDS = Object.freeze({ actor: "アクター", external: "外部システム", screen: "画面", event: "イベント", timer: "タイマー", condition: "条件", information: "データ" });
+const MARKS = Object.freeze({ screen: "screen", event: "voices", timer: "clock", condition: "condition", information: "information" });
+const DELIVERIES = Object.freeze([["delivered", "提供済み"], ["partial", "一部提供"], ["undelivered", "未提供"], ["unset", "未登録"]]);
+
+const place = (level, rest) => Object.freeze({ level, group: null, picked: null, ...rest });
+
+export const Place = Object.freeze({
+  system: place("system"),
+  businesses: (group) => place("business", { group: group || null }),
+  usecase: (business, step, usecase) => place("usecase", { business, step, usecase, picked: usecase }),
+  picked: (current, id) => Object.freeze({ ...current, picked: id }),
+  released: (current) => Object.freeze({ ...current, picked: null }),
+  returned: (current) => place("business", { picked: current.business }),
+});
+
+export function readFigure(content) {
+  const { figure } = content;
+  const parts = new Map(figure.parts.map((part) => [part.id, part]));
+  const groupOf = new Map(figure.groups.flatMap((group) => group.members.map((member) => [member, group])));
+  const businesses = new Map(figure.businesses.map((business) => [business.id, business]));
+  const groups = new Map(figure.groups.map((group) => [group.id, {
+    ...group,
+    businesses: figure.businesses.filter((business) => [...business.actors, ...business.externals].some((id) => group.members.includes(id))).map((business) => business.id),
+  }]));
+  const places = new Map();
+  for (const business of figure.businesses) {
+    for (const flow of business.flows) {
+      for (const step of flow.steps) {
+        for (const usecase of step.usecases) places.set(usecase, [...(places.get(usecase) || []), { business, flow, step }]);
+      }
+    }
+  }
+  return Object.freeze({
+    ...figure, parts, groupOf, businesses, groups, places,
+    usecases: new Map(figure.usecases.map((usecase) => [usecase.id, usecase])),
+    questions: new Map(figure.questions.map((question) => [question.id, question])),
+    sides: ["actor", "external"].map((side) => figure.groups.filter((group) => group.side === side).map((group) => groups.get(group.id))),
+  });
+}
+
+const relates = (row, scope) => (scope.side
+  ? (scope.side === "actor" ? row.actors : row.externals).some((item) => scope.members.includes(item.id))
+  : row.businesses.some((item) => item.id === scope.id));
+
+export function tally(figure, rows, scope) {
+  const usecase = scope && figure.usecases.get(scope.id);
+  const asked = usecase && new Set(usecase.questions);
+  const ids = new Set(rows.map((row) => row.id));
+  const questions = figure.questions;
+  const found = usecase
+    ? rows.filter((row) => usecase.questions.some((id) => questions.get(id).requirement === row.id))
+    : scope ? rows.filter((row) => relates(row, scope)) : rows;
+  const chosen = new Set(found.map((row) => row.id));
+  const open = [...questions.values()].filter((question) => question.open && ids.has(question.requirement) && chosen.has(question.requirement) && (!asked || asked.has(question.id)));
+  return { rows: found, open, deliveries: Object.fromEntries(DELIVERIES.map(([key]) => [key, found.filter((row) => row.delivery.state === key).length])) };
+}
+
+const drawing = (width, height, content) => {
+  const source = `<svg xmlns="http://www.w3.org/2000/svg" width="${width}" height="${height}" aria-hidden="true">${content}</svg>`;
+  return document.importNode(new DOMParser().parseFromString(source, "image/svg+xml").documentElement, true);
+};
+
+const wire = (ends, path, points) => `<path data-ends="${ends}" d="${path}"/>` + points.map(({ x, y }) => `<circle data-ends="${ends}" cx="${x}" cy="${y}" r="3.5"/>`).join("");
+const at = (x, y, width, height) => `left:${x}px;top:${y}px` + (width ? `;width:${width}px` : "") + (height ? `;height:${height}px` : "");
+const button = (attributes, ...children) => h("button", { type: "button", ...attributes }, ...children);
+const muted = (text) => h("p", { class: "muted" }, text);
+const nameLines = (text, width) => Math.ceil((text.length * 13.5) / width);
+
+export function createRequirementFigure({ read, write }) {
+  let current = Place.system;
+  let content = null;
+  let figure = null;
+  let rows = [];
+  let choose = null;
+  let hovered = null;
+  let links = new Map();
+  let returning = null;
+  let expanded = new Set();
+  let size = "";
+  let moved = false;
+
+  const crumbs = h("nav", { class: "rf-crumbs", "aria-label": "図の階層" });
+  const filters = h("div", { class: "rf-filters" });
+  const stage = h("div", { class: "rf-stage" });
+  const panel = h("aside", { class: "rf-panel", "aria-label": "解説" });
+  const work = h("div", { class: "rf-work" }, stage, panel);
+  const element = h("div", { class: "rf", onkeydown: keys }, h("div", { class: "rf-head" }, crumbs, filters), work);
+
+  const names = (ids) => ids.map((id) => (figure.parts.get(id) || figure.businesses.get(id))?.name || id).join("、");
+  const count = (scope) => tally(figure, rows, scope);
+  const described = (name, { rows: found, open }) => `${name}、要求${found.length}件、未決の論点${open.length}件`;
+
+  function go(next) {
+    moved = next.level !== current.level || next.picked !== current.picked;
+    current = next;
+    hovered = null;
+    expanded = new Set();
+    draw();
+  }
+
+  function pick(id) {
+    if (current.picked !== id) return go(Place.picked(current, id));
+    if (current.level === "system") enter(id);
+  }
+
+  function enter(id) {
+    const group = figure.groups.get(id);
+    if (group && !group.businesses.length) return;
+    go(Place.businesses(group?.id));
+  }
+
+  function enterStep(business, step, usecase) {
+    if (current.level === "business") returning = { step: step.id, top: panel.scrollTop };
+    go(Place.usecase(business.id, step.id, usecase || step.usecases[0]));
+  }
+
+  function leaveUsecase() {
+    const step = returning?.step || current.step;
+    const top = returning?.top;
+    returning = null;
+    go(Place.returned(current));
+    const origin = panel.querySelector(`[data-key="rf-step:${CSS.escape(step)}"]`);
+    if (top === undefined) origin?.scrollIntoView({ block: "center" });
+    else panel.scrollTop = top;
+    origin?.focus({ preventScroll: true });
+  }
+
+  function keys(event) {
+    if (event.key !== "Escape" || event.isComposing || !current.picked || event.defaultPrevented) return;
+    const key = `rf-node:${current.picked}`;
+    event.preventDefault();
+    go(Place.released(current));
+    stage.querySelector(`[data-key="${CSS.escape(key)}"]`)?.focus({ preventScroll: true });
+  }
+
+  const node = (id, attributes, ...children) => button({
+    ...attributes,
+    "data-key": "rf-node:" + id,
+    "data-node": id,
+    "aria-pressed": String(current.picked === id),
+    onclick: (event) => {
+      event.stopPropagation();
+      pick(id);
+    },
+    onpointerenter: (event) => { if (event.pointerType !== "touch") light(id); },
+    onpointerleave: () => light(null),
+    onfocus: () => light(id),
+    onblur: () => light(null),
+  }, ...children);
+
+  const tile = (side) => h("span", { class: side === "actor" ? "rf-tile person" : "rf-tile" }, colorIcon(side, 32));
+
+  function groupNode(group, spot) {
+    const connected = group.businesses.length;
+    return node(group.id, { class: connected ? "rf-group" : "rf-group off", style: at(spot.x, spot.y), "aria-label": described(group.name, count(group)) },
+      tile(group.side), h("span", {}, h("span", { class: "rf-name" }, group.name), connected ? null : h("small", {}, "接続が未登録")));
+  }
+
+  function groups(spots, connect) {
+    return figure.sides.flatMap((list, side) => list.map((group, index) => {
+      const spot = spots.spot(side, index);
+      connect?.(group, side, spot);
+      return groupNode(group, spot);
+    }));
+  }
+
+  const gate = (group, side, { x, y }, tall) => {
+    if (!tall) return { x: x + (side ? -38 : 38), y };
+    return { x, y: side ? y - 36 : y + 42 + 20 * nameLines(group.name, 116) };
+  };
+
+  const headings = (spots, width) => (spots.tall ? [] : ["アクター", "外部システム"].map((title, side) => {
+    const list = figure.sides[side];
+    if (!list.length) return null;
+    const first = spots.spot(side, 0);
+    return h("p", { class: "rf-heading", style: at(Math.max(60, Math.min(width - 60, first.x)), Math.max(0, first.y - 66)) }, title);
+  }));
+
+  function drawSystem(width, height) {
+    const spots = systemSpots(width, height, figure.sides.map((list) => list.length));
+    const total = count(null);
+    const wires = [];
+    const nodes = groups(spots, (group, side, spot) => {
+      if (!group.businesses.length) return;
+      const from = gate(group, side, spot, spots.tall);
+      wires.push(wire(`${group.id} system`, (spots.tall ? downward : sideways)(spot.edge, from), [spot.edge, from]));
+    });
+    const { radius, center } = spots;
+    return [drawing(width, height, wires.join("")),
+      node("system", { class: "rf-system", style: at(center.x - radius, center.y - radius, radius * 2, radius * 2), "aria-label": described(figure.project, total) },
+        h("strong", {}, figure.project),
+        figure.purpose && current.picked !== "system" ? h("span", { class: "rf-purpose" }, figure.purpose) : null,
+        h("span", { class: "rf-open" }, "未決", h("b", {}, String(total.open.length)))),
+      ...nodes, ...headings(spots, width)];
+  }
+
+  function drawBusinesses(width, height) {
+    const spots = businessSpots(width, height, figure.sides.map((list) => list.length));
+    const { radius, center } = spots;
+    const shown = [...figure.businesses.values()].filter((business) => !current.group || figure.groups.get(current.group).businesses.includes(business.id));
+    const items = shown.map((business) => ({ business, open: count(business).open.length })).sort((a, b) => b.open - a.open);
+    const most = items[0]?.open || 0;
+    const circles = pack(items, radius).map((circle) => ({ ...circle, x: circle.x + center.x, y: circle.y + center.y }));
+    const gates = new Map();
+    const nodes = groups(spots, (group, side, spot) => gates.set(group.id, { ...gate(group, side, spot, spots.tall), side }));
+    for (const circle of circles) {
+      for (const [id, from] of gates) {
+        if (!figure.groups.get(id).businesses.includes(circle.business.id)) continue;
+        const toward = spots.tall ? { x: circle.x, y: circle.y + (from.side ? circle.r : -circle.r) } : { x: circle.x + (from.side ? circle.r : -circle.r), y: circle.y };
+        links.set(`${id} ${circle.business.id}`, wire(`${id} ${circle.business.id}`, (spots.tall ? downward : sideways)(from, toward), [from, toward]));
+      }
+    }
+    const loose = rows.filter((row) => !row.businesses.length).length;
+    return [
+      h("div", { class: "rf-world", style: at(center.x - radius, center.y - radius, radius * 2, radius * 2) }),
+      ...circles.map(({ business, open, r, x, y }) => {
+        const rank = most && open >= most / 2 ? "first" : most && open >= most / 10 ? "second" : "third";
+        const font = rank === "first" ? Math.min(19, r / 5) : Math.min(13.5, Math.max(11, r / 5.2));
+        return node(business.id, { class: "rf-business " + rank, style: at(x - r, y - r, r * 2, r * 2) + `;padding:0 ${r * .14}px`, "aria-label": described(business.name, count(business)) },
+          r > 50 ? colorIcon("business", rank === "first" && r > 90 ? 40 : Math.min(26, r * .36)) : null,
+          h("span", { class: "rf-name", style: `font-size:${font}px` }, business.name),
+          open ? h("em", { style: `font-size:${rank === "first" ? Math.min(36, r / 2.6) : 15}px` }, rank === "first" ? h("small", {}, "未決") : null, String(open)) : null);
+      }),
+      ...nodes, ...headings(spots, width), h("div", { class: "rf-links" }),
+      loose ? h("p", { class: "rf-loose" }, `業務が未登録の要求 ${loose}件`) : null,
+    ];
+  }
+
+  const edgesOf = (usecase) => [...usecase.screens, ...usecase.events, ...usecase.timers];
+  const endsOf = (id) => {
+    const part = figure.parts.get(id);
+    return part ? [...part.actors, ...part.externals] : [];
+  };
+
+  function drawUsecase(available) {
+    const usecase = figure.usecases.get(current.usecase);
+    const edges = edgesOf(usecase);
+    const tops = [...new Set(edges.flatMap(endsOf))];
+    const narrow = available < 480;
+    const spots = usecaseSpots(available, tops.length, edges.length, narrow);
+    const { width, radius, center, top } = spots;
+    const wires = [];
+    const inspect = (kind, id) => () => choose({ kind, id }, "rf-part:" + id);
+    const part = (id, attributes, ...children) => button({ ...attributes, "data-key": "rf-part:" + id, "data-node": id, onclick: inspect("element", id),
+      onpointerenter: (event) => { if (event.pointerType !== "touch") light(id); }, onpointerleave: () => light(null), onfocus: () => light(id), onblur: () => light(null) }, ...children);
+    const people = tops.map((id, index) => {
+      const { name, kind } = figure.parts.get(id);
+      const x = spots.topX(index);
+      edges.forEach((edge, place_) => {
+        if (!endsOf(edge).includes(id)) return;
+        const from = { x, y: 92 + 20 * nameLines(name, spots.topWidth) };
+        const to = spots.card(place_);
+        wires.push(wire(`${id} ${edge}`, downward(from, to), [from, to]));
+      });
+      return part(id, { class: "rf-group", style: at(x, 46, spots.topWidth), "aria-label": `${KINDS[kind]}「${name}」の詳細` }, tile(kind), h("span", { class: "rf-name" }, name));
+    });
+    const cards = edges.map((id, index) => {
+      const { name, kind } = figure.parts.get(id);
+      const { x, y } = spots.card(index);
+      const from = { x, y: y + spots.cardHeight };
+      const to = spots.entry(index);
+      wires.push(wire(`${id} usecase`, downward(from, to), [from, to]));
+      return part(id, { class: "rf-card", style: at(x - spots.cardWidth / 2, y, spots.cardWidth, spots.cardHeight) }, narrow ? null : icon(MARKS[kind], 18), h("span", {}, h("small", {}, KINDS[kind]), name));
+    });
+    if (!edges.length) {
+      cards.push(h("div", { class: "rf-card none", style: at(center - spots.cardWidth / 2, spots.boundary, spots.cardWidth, spots.cardHeight) }, icon("screen", 18), h("span", {}, h("small", {}, KINDS.screen), "未登録")));
+    }
+    const writes = usecase.accesses.filter((access) => access.operations.some((operation) => operation !== "参照"));
+    const reads = usecase.accesses.filter((access) => !writes.includes(access));
+    const verbs = [...new Set(writes.flatMap((access) => access.operations))].filter((operation) => operation !== "参照").join("・");
+    const item = (id) => part(id, { class: "rf-item" }, figure.parts.get(id).name);
+    const block = (title, accesses) => (accesses.length ? [h("p", {}, title), h("div", { class: usecase.accesses.length > 6 ? "pair" : null }, ...accesses.map((access) => item(access.id)))] : []);
+    const sheet = (kind, total, left, sheetWidth, ...children) => h("section", { class: "rf-sheet", "data-kind": kind, style: at(left, spots.lists, sheetWidth) }, h("h3", {}, icon(MARKS[kind], 16), KINDS[kind], h("span", {}, total ? String(total) : "未登録")), ...children);
+    const leave = (side) => ({ x: center + side * radius * .5, y: top + radius + Math.sqrt(radius * radius * .75) });
+    const join = (kind, side, x) => {
+      const to = { x, y: spots.lists };
+      wires.push(wire(`${kind} usecase`, downward(leave(side), to), [leave(side), to]));
+    };
+    join("information", -1, narrow ? center - radius * .5 : spots.left + spots.information / 2);
+    if (!narrow) join("condition", 1, spots.left + spots.information + 12 + spots.conditions / 2);
+    const total = count(usecase);
+    return [h("div", { class: "rf-lift", style: `width:${width}px` },
+      h("div", { class: "rf-rim", style: at(center - spots.rim, spots.boundary + spots.cardHeight / 2, spots.rim * 2, spots.rim * 2) }),
+      drawing(width, spots.lists + 20, wires.join("")),
+      ...people, ...cards,
+      node(usecase.id, { class: "rf-usecase", style: at(center - radius, top, radius * 2, radius * 2), "aria-label": described(usecase.name, total) },
+        h("small", {}, "ユースケース"), h("span", { class: usecase.name.length > 22 ? "rf-name long" : "rf-name" }, usecase.name), total.open.length ? h("em", {}, "未決", h("b", {}, String(total.open.length))) : null),
+      sheet("information", usecase.accesses.length, spots.left, spots.information, ...block(verbs, writes), ...block("参照", reads)),
+      sheet("condition", usecase.conditions.length, narrow ? spots.left : spots.left + spots.information + 12, spots.conditions, ...usecase.conditions.map(item)))];
+  }
+
+  function settleUsecase(height) {
+    const lift = stage.querySelector(".rf-lift");
+    const [information, condition] = lift.querySelectorAll(".rf-sheet");
+    if (stage.clientWidth < 480) condition.style.top = `${information.offsetTop + information.offsetHeight + 10}px`;
+    const bottom = Math.max(information.offsetTop + information.offsetHeight, condition.offsetTop + condition.offsetHeight) + 20;
+    lift.style.height = `${Math.max(bottom, height)}px`;
+    lift.style.transform = `translateY(${Math.max(0, (height - bottom) / 2)}px)`;
+  }
+
+  function light(id) {
+    hovered = id;
+    const lit = hovered || (current.level !== "usecase" ? current.picked : null) || (current.level === "business" ? current.group : null);
+    if (current.level === "usecase") return lightUsecase(hovered === current.usecase ? null : hovered);
+    const group = figure.groups.get(lit);
+    const business = figure.businesses.get(lit);
+    const near = new Set([lit, ...(group ? group.businesses : []), ...(business ? [...figure.groups.values()].filter((one) => one.businesses.includes(lit)).map((one) => one.id) : [])]);
+    const focused = Boolean(group || business);
+    if (current.level === "business") {
+      for (const one of stage.querySelectorAll("[data-node]")) one.classList.toggle("dim", focused && !near.has(one.getAttribute("data-node")));
+      const shown = focused ? [...links].filter(([ends]) => ends.split(" ").includes(lit)).map(([, drawn]) => drawn).join("") : "";
+      stage.querySelector(".rf-links")?.replaceChildren(...(shown ? [drawing(stage.clientWidth, stage.clientHeight, shown)] : []));
+      return;
+    }
+    for (const line of stage.querySelectorAll("[data-ends]")) line.classList.toggle("hot", focused && line.getAttribute("data-ends").split(" ")[0] === lit);
+  }
+
+  function lightUsecase(id) {
+    const usecase = figure.usecases.get(current.usecase);
+    const part = figure.parts.get(id);
+    const edges = edgesOf(usecase);
+    const near = new Set([id, usecase.id]);
+    for (const edge of edges) {
+      if (edge === id) endsOf(edge).forEach((end) => near.add(end));
+      if (endsOf(edge).includes(id)) near.add(edge);
+    }
+    const origin = part && (part.kind === "information" || part.kind === "condition") ? part.kind : id;
+    for (const one of stage.querySelectorAll(".rf-group, .rf-card")) one.classList.toggle("dim", Boolean(part) && !near.has(one.getAttribute("data-node")));
+    for (const line of stage.querySelectorAll("[data-ends]")) {
+      const [from, to] = line.getAttribute("data-ends").split(" ");
+      line.classList.toggle("hot", Boolean(part) && (from === origin || to === origin || (edges.includes(from) && to === "usecase" && near.has(from) && from !== usecase.id)));
+    }
+  }
+
+  const title = (kind, name) => [
+    h("div", { class: "rf-kind" }, kind, button({ "data-key": "rf-close", class: "rf-close", "aria-label": "解説を閉じる", title: "閉じる", onclick: () => go(Place.released(current)) }, icon("close"))),
+    h("h2", { tabindex: "-1", "data-key": "rf-title" }, name),
+  ];
+  const prose = (text) => (text ? h("p", {}, text) : muted("説明は登録されていません"));
+  const section = (heading, total, ...children) => h("section", {}, h("h3", {}, heading, total === null ? null : h("small", {}, `${total}件`)), ...children);
+
+  function summary({ rows: found, open, deliveries }, action) {
+    return h("div", { class: "rf-summary" },
+      h("dl", {}, h("div", { class: "open" }, h("dt", {}, "未決の論点"), h("dd", {}, String(open.length))), h("div", {}, h("dt", {}, "要求"), h("dd", {}, String(found.length)))),
+      h("div", {},
+        h("div", { class: "rf-band", "aria-hidden": "true" }, ...DELIVERIES.filter(([key]) => deliveries[key]).map(([key]) => h("i", { "data-delivery": key, style: `flex:${deliveries[key]}` }))),
+        h("ul", {}, ...DELIVERIES.map(([key, label]) => h("li", {}, h("span", { class: "rt-delivery", "data-delivery": key }, label), h("b", {}, String(deliveries[key])))))),
+      action);
+  }
+
+  function cut(key, items, one) {
+    const whole = expanded.has(key) || items.length <= MANY + 1;
+    return [h("ul", { class: "rf-items" }, ...(whole ? items : items.slice(0, MANY)).map((item) => h("li", {}, one(item)))),
+      whole ? null : button({ class: "link", "data-key": "rf-more:" + key, onclick: () => {
+        expanded.add(key);
+        draw();
+      } }, `残り${items.length - MANY}件を表示`)];
+  }
+
+  const requirementButton = (id, key, heading, note) => button({ "data-key": key, onclick: () => choose({ kind: "requirement", id }, key) }, h("b", {}, heading), note ? h("small", {}, note) : null);
+  const nameOf = (id) => rows.find((row) => row.id === id)?.name || "";
+  const asks = ({ open }) => (open.length ? section("決定が必要な論点", open.length, ...cut("asks", open, (question) => requirementButton(question.requirement, "rf-ask:" + question.id, question.title, nameOf(question.requirement)))) : null);
+  function lacking({ rows: found }) {
+    const list = found.filter((row) => row.delivery.state === "partial" || row.delivery.state === "undelivered");
+    return list.length ? section("未提供・一部提供の要求", list.length, ...cut("lacking", list, (row) => requirementButton(row.id, "rf-lacking:" + row.id, row.name, row.delivery.name))) : null;
+  }
+  const partButton = (id, note) => {
+    const part = figure.parts.get(id);
+    return button({ "data-key": "rf-about:" + id, onclick: () => choose({ kind: "element", id }, "rf-about:" + id) }, h("b", {}, part.name), h("small", {}, note ?? (part.description || "説明は登録されていません")));
+  };
+  const members = (heading, ids) => (ids.length ? section(heading, null, h("ul", { class: "rf-items" }, ...ids.map((id) => h("li", {}, partButton(id))))) : null);
+
+  function swimlane(business, flow) {
+    if (!flow.steps.length) return muted("業務の流れは登録されていません");
+    const actors = new Set(flow.steps.map((step) => step.actors[0] || "")).size;
+    const width = Math.max(panel.clientWidth - 48, actors * LANE_MIN);
+    const plan = lanes(flow.steps, width);
+    const marker = `rf-arrow-${flow.id}`;
+    const lines = `<defs><marker id="${marker}" viewBox="0 0 8 8" refX="6" refY="4" markerWidth="7" markerHeight="7" orient="auto"><path d="M0 0L8 4L0 8z"/></marker></defs>`
+      + plan.paths.map(({ d, back }) => `<path class="${back ? "back" : "line"}" d="${d}" marker-end="url(#${marker})"/>`).join("")
+      + plan.starts.map(({ x, y }) => `<circle class="dot" cx="${x}" cy="${y}" r="5"/>`).join("")
+      + plan.ends.map(({ x, y }) => `<circle class="ring" cx="${x}" cy="${y}" r="7"/><circle class="dot" cx="${x}" cy="${y}" r="3.5"/>`).join("");
+    return h("div", { class: "rf-lanes-frame" }, h("div", { class: "rf-lanes", style: `width:${width}px;height:${plan.height}px` },
+      ...plan.lanes.map((lane) => h("div", { class: "rf-lane", style: `left:${lane.x}px;width:${lane.width}px` }, h("b", {}, lane.actor ? names([lane.actor]) : "未登録"))),
+      drawing(width, plan.height, lines),
+      ...plan.boxes.map(({ step, ...box }) => {
+        const note = [names(step.externals), step.usecases.length > 1 ? `ユースケース ${step.usecases.length}件` : ""].filter(Boolean).join("　");
+        const inside = [h("span", { class: "sr" }, `${step.actors.length ? names(step.actors) : "アクター未登録"}: `), step.name, note ? h("small", {}, note) : null];
+        const style = at(box.x, box.y, box.width, box.height);
+        return step.usecases.length
+          ? button({ class: "rf-step", "data-key": "rf-step:" + step.id, style, onclick: () => enterStep(business, step) }, ...inside)
+          : h("div", { class: "rf-step", style }, ...inside);
+      }),
+      ...plan.labels.map(({ x, y, text }) => h("em", { style: at(x, y) }, text))));
+  }
+
+  function businessPanel(business) {
+    const found = count(business);
+    return [...title("業務", business.name), prose(business.description), summary(found),
+      section("業務の流れ", null, ...(business.flows.length ? business.flows.flatMap((flow) => [h("h4", {}, flow.name), prose(flow.description), swimlane(business, flow)]) : [muted("業務の流れは登録されていません")])),
+      asks(found), lacking(found), members("関わるアクター", business.actors), members("接続する外部システム", business.externals)];
+  }
+
+  function groupPanel(group) {
+    const found = count(group);
+    const actor = group.side === "actor";
+    const does = (business) => (actor
+      ? business.flows.flatMap((flow) => flow.steps).filter((step) => step.actors.some((id) => group.members.includes(id))).map((step) => step.name).join("、")
+      : names(business.externals.filter((id) => group.members.includes(id))));
+    const related = group.businesses.map((id) => figure.businesses.get(id));
+    const action = current.level === "system" && related.length ? button({ class: "button primary", "data-key": "rf-enter", onclick: () => enter(group.id) }, "業務を表示") : null;
+    return [...title(KINDS[group.side], group.name), h("p", {}, related.length ? `業務${figure.businesses.size}件のうち${related.length}件に${actor ? "関わります" : "接続します"}。` : "業務との接続は登録されていません。"), summary(found, action),
+      members(actor ? "含まれるアクター" : "含まれる外部システム", group.members),
+      related.length ? section(actor ? "業務で行うこと" : "接続する業務", related.length, ...cut("does", related, (business) =>
+        button({ "data-key": "rf-does:" + business.id, onclick: () => go(Place.picked(Place.businesses(), business.id)) }, h("b", {}, business.name), h("small", {}, does(business))))) : null,
+      asks(found), lacking(found)];
+  }
+
+  function systemPanel() {
+    const found = count(null);
+    const busy = [...figure.businesses.values()].map((business) => ({ business, open: count(business).open.length })).filter(({ open }) => open).sort((a, b) => b.open - a.open).slice(0, 3);
+    return [...title("システム", figure.project), prose(figure.purpose), summary(found, button({ class: "button primary", "data-key": "rf-enter", onclick: () => enter("system") }, "業務を表示")),
+      busy.length ? section("未決の論点が多い業務", null, h("ul", { class: "rf-items" }, ...busy.map(({ business, open }) => h("li", {}, button({ "data-key": "rf-busy:" + business.id, onclick: () => go(Place.picked(Place.businesses(), business.id)) }, h("b", {}, business.name), h("small", {}, `未決 ${open}件`)))))) : null,
+      figure.scope.length ? section("スコープ", null, h("p", {}, figure.scope.join("、"))) : null, lacking(found)];
+  }
+
+  function usecasePanel(usecase) {
+    const { business, flow, step } = figure.places.get(usecase.id).find((one) => one.business.id === current.business && one.step.id === current.step);
+    const found = count(usecase);
+    const near = (heading, steps, none) => h("div", {}, h("small", {}, heading), ...(steps.length ? steps.map(([other, label]) => {
+      const inside = [label ? h("small", {}, label) : null, other.name];
+      return other.usecases.length ? button({ "data-key": `rf-near:${heading}:${other.id}`, onclick: () => enterStep(business, other) }, ...inside) : h("p", {}, ...inside);
+    }) : [muted(none)]));
+    const before = flow.steps.flatMap((other) => other.next.filter((branch) => branch.to === step.id).map((branch) => [other, branch.label]));
+    const after = step.next.map((branch) => [flow.steps.find((other) => other.id === branch.to), branch.label]).filter(([other]) => other);
+    const edges = edgesOf(usecase);
+    const missing = ["screens", "events", "timers"].filter((key) => !usecase[key].length).map((key) => KINDS[key.slice(0, -1)]);
+    const list = (ids, note) => h("ul", { class: "rf-items" }, ...ids.map((id) => h("li", {}, partButton(id, note?.(id)))));
+    return [...title("ユースケース", usecase.name), prose(usecase.description),
+      step.usecases.length > 1 ? h("div", { class: "rf-siblings", role: "group", "aria-label": "同じ作業のユースケース" }, ...step.usecases.map((id) =>
+        button({ "data-key": "rf-sibling:" + id, "aria-pressed": String(id === usecase.id), onclick: () => enterStep(business, step, id) }, figure.usecases.get(id).name))) : null,
+      section("業務の流れ", null, h("p", {}, step.name), muted(`${flow.name}。アクター: ${step.actors.length ? names(step.actors) : "未登録"}`),
+        h("div", { class: "rf-near" }, near("前の作業", before, "業務の流れの開始"), near("次の作業", after, "業務の流れの終了"))),
+      section("条件", usecase.conditions.length, list(usecase.conditions)),
+      section("画面・イベント・タイマー", edges.length, list(edges, (id) => [KINDS[figure.parts.get(id).kind], names(endsOf(id))].filter(Boolean).join("。")), missing.length ? muted(`${missing.join("、")}は登録されていません`) : null),
+      section(KINDS.information, usecase.accesses.length, ...cut("information", usecase.accesses, (access) => partButton(access.id, access.operations.join("・")))),
+      asks(found)];
+  }
+
+  function drawPanel() {
+    panel.hidden = !current.picked;
+    const top = panel.scrollTop;
+    const redrawn = render(panel, [content, read(), current, [...expanded], panel.clientWidth], () => {
+      if (!current.picked) return [];
+      if (current.picked === "system") return systemPanel();
+      if (figure.usecases.has(current.picked)) return usecasePanel(figure.usecases.get(current.picked));
+      const business = figure.businesses.get(current.picked);
+      return business ? businessPanel(business) : groupPanel(figure.groups.get(current.picked));
+    });
+    if (!redrawn) return;
+    panel.scrollTop = moved ? 0 : top;
+    if (moved && !element.contains(document.activeElement)) panel.querySelector("h2")?.focus({ preventScroll: true });
+    moved = false;
+  }
+
+  function drawStage() {
+    const width = stage.clientWidth;
+    const height = stage.clientHeight;
+    size = `${width}x${height}x${panel.clientWidth}`;
+    const redrawn = render(stage, [content, read(), current, size], () => {
+      links = new Map();
+      if (current.level === "system") return drawSystem(width, height);
+      return current.level === "business" ? drawBusinesses(width, height) : drawUsecase(width);
+    });
+    if (redrawn && current.level === "usecase") {
+      settleUsecase(height);
+      stage.scrollLeft = (stage.scrollWidth - width) / 2;
+    }
+    light(hovered);
+  }
+
+  function drawHead() {
+    const conditions = read();
+    const crumb = (label, next) => [button({ "data-key": "rf-crumb:" + label, onclick: next }, label), h("i", { "aria-hidden": "true" }, "/")];
+    render(crumbs, [figure.project, current], () => {
+      const here = (label) => h("span", { "aria-current": "true" }, label);
+      const later = (...labels) => labels.flatMap((label) => [h("i", { "aria-hidden": "true" }, "/"), h("span", { class: "later" }, label)]);
+      if (current.level === "system") return [here("システム"), ...later("業務", "ユースケース")];
+      const root = crumb(figure.project, () => go(Place.system));
+      if (current.level === "usecase") return [...root, ...crumb(figure.businesses.get(current.business).name, leaveUsecase), here("ユースケース")];
+      return current.group ? [...root, ...crumb("業務", () => go(Place.businesses())), here(figure.groups.get(current.group).name)] : [...root, here("業務"), ...later("ユースケース")];
+    });
+    const applied = rows.length !== content.rows.length;
+    render(filters, [conditions.filters.delivery, rows.length, content.rows.length], () => [
+      h("div", { role: "group", "aria-label": "提供の状態" }, ...DELIVERIES.map(([key, label]) => button({
+        "data-key": "rf-delivery:" + key, "aria-pressed": String(conditions.filters.delivery.includes(key)),
+        onclick: () => {
+          write(Conditions.toggled(read(), "delivery", key));
+          draw();
+        },
+      }, h("span", { class: "rt-delivery", "data-delivery": key }, label)))),
+      h("span", { role: "status" }, applied ? `要求 ${rows.length}件 / ${content.rows.length}件` : `要求 ${rows.length}件`),
+      applied ? button({ class: "link", "data-key": "rf-clear", onclick: () => {
+        write(Conditions.cleared(read()));
+        draw();
+      } }, "条件を解除") : null,
+    ]);
+  }
+
+  const exists = (next) => {
+    if (next.level === "usecase" && !(figure.places.get(next.usecase) || []).some((one) => one.business.id === next.business && one.step.id === next.step)) return false;
+    if (next.group && !figure.groups.has(next.group)) return false;
+    return !next.picked || next.picked === "system" || [figure.usecases, figure.businesses, figure.groups].some((known) => known.has(next.picked));
+  };
+
+  function draw() {
+    if (!exists(current)) current = Place.system;
+    rows = matching(content.requirements, read());
+    drawHead();
+    panel.hidden = !current.picked;
+    drawPanel();
+    drawStage();
+  }
+
+  stage.addEventListener("click", (event) => {
+    if (current.picked && !event.target.closest?.("button")) go(Place.released(current));
+  });
+  new ResizeObserver(() => {
+    if (element.isConnected && content && size !== `${stage.clientWidth}x${stage.clientHeight}x${panel.clientWidth}`) requestAnimationFrame(draw);
+  }).observe(work);
+
+  return Object.freeze({
+    element,
+    draw(next, chooser) {
+      if (next !== content) figure = readFigure(next);
+      content = next;
+      choose = chooser;
+      draw();
+    },
+  });
+}
+"##
