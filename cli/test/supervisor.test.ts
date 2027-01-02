@@ -4,6 +4,7 @@ import { Reason } from "../src/domain/agent-report.ts";
 import { Change, PullRequest } from "../src/domain/delivery.ts";
 import { FactoryConfig, SlotId } from "../src/domain/factory-config.ts";
 import { Factory, SessionId } from "../src/domain/factory.ts";
+import { FleetRecord } from "../src/domain/fleet-record.ts";
 import { Instant } from "../src/domain/instant.ts";
 import { Prompt } from "../src/domain/instructions.ts";
 import { Flag, Text } from "../src/domain/json.ts";
@@ -120,6 +121,7 @@ function supervising() {
     halt: () => {
       fleet = Fleet.halt(fleet, must(Flag.parse(true)));
     },
+    saved: () => JSON.stringify(Fleet.snapshot(fleet)),
   };
 }
 
@@ -360,31 +362,213 @@ describe("指示文", () => {
     assert.match(prompt("reviewer", grounds), /基準は4つです/);
   });
 
-  it("ブランチの実装が以前の仮の選択肢に従っていれば、実行者と検収者に以前の組を伝える", () => {
-    const chosen = { question: "delivery-days", title: "運ぶ曜日", option: "weekly", label: "週1回", status: "considering" };
-    const former = { question: "delivery-days", title: "運ぶ曜日", option: "daily", label: "毎日" };
-    const prompt = (role: "executor" | "reviewer", tentative: readonly unknown[], revised: boolean | undefined) => {
-      const event = claimed("execute", [], tentative, revised, revised ? [former] : undefined);
-      assert.ok(event.kind === "claimed");
-      return String(Prompt.of(role, event.holding, undefined, config.checks));
-    };
-    const stale = /今の仮の選択肢と異なる前提で書かれた可能性があります/;
-    const listed = /以前の仮の選択肢:\n- delivery-days 運ぶ曜日: daily 毎日/;
-    const removed = /タスクの仮の選択肢は削除されています/;
+  const weekly = { question: "delivery-days", title: "運ぶ曜日", option: "weekly", label: "週1回", status: "considering" };
+  const daily = { question: "delivery-days", title: "運ぶ曜日", option: "daily", label: "毎日" };
+  const night = { question: "pickup-hours", title: "受け取りの時間", option: "night", label: "夜間" };
+  const moved = (change: string, current: unknown) => {
+    const { question, title, option, label } = night;
+    return { question, title, option, label, change, current };
+  };
+  const renewed = (option: string, label: string, change: string, current: unknown) => {
+    const { question, title } = daily;
+    return { question, title, option, label, change, current };
+  };
+  const hours = (status: string, adopted: unknown) => ({ id: "pickup-hours", title: "受け取りの時間", status, adopted });
+  const told = (role: "executor" | "reviewer", event: SlotEvent) => {
+    assert.ok(event.kind === "claimed");
+    return String(Prompt.of(role, event.holding, undefined, config.checks));
+  };
+  const stale = "ブランチの実装は、今とは異なる前提で書かれた可能性があります。";
+  const avoid = "今の前提と異なる以前の選択肢だけを前提にした実装を残さないでください。";
+  const same = {
+    executor:
+      "選択肢が同じままか、同じ選択肢に決定した論点は、実装が今の内容に合っていれば作り直す必要はありません。内容が変わっている箇所は直してください。",
+    reviewer:
+      "選択肢が同じままか、同じ選択肢に決定した論点は、実装が今の内容に合うかを確認してください。今の内容に合う実装を、前提の変更だけを理由に不合格にしないでください。",
+  };
+  const notADecision = "決定済みでない根拠の論点は、以前の選択肢も直前に採用された選択肢も決定とみなさないでください。";
+  const unsettled = {
+    executor: `${notADecision}この論点が決定済みでないことだけを理由に、実装を取り除く必要はありません。`,
+    reviewer: `${notADecision}この論点が決定済みでないことだけを理由に、不合格にしないでください。`,
+  };
+  const unknown = "今の前提が不明の以前の選択肢を、決定とみなさないでください。";
+  const absent = "<依頼> の「仮の選択肢」にも「根拠の論点」にもない論点では、以前の選択肢だけを前提にした実装を";
+  const cases = [
+    {
+      name: "別の仮の選択肢に変わった",
+      basis: [],
+      tentative: [weekly],
+      previous: renewed("daily", "毎日", "switched", { option: "weekly", label: "週1回" }),
+      line: "- delivery-days 運ぶ曜日: daily 毎日 → 今の前提: 仮の選択肢は weekly 週1回 に変わりました",
+      follow: "今の仮の選択肢",
+      executor: "別の仮の選択肢に変わった以前の選択肢だけを前提にした実装は残さず、今の仮の選択肢に合わせて直してください。",
+      reviewer: "別の仮の選択肢に変わった以前の選択肢だけを前提にした実装は、合格にしないでください。",
+    },
+    {
+      name: "同じ仮の選択肢のままの",
+      basis: [],
+      tentative: [{ question: "delivery-days", title: "運ぶ曜日", option: "weekly", label: "週2回", status: "considering" }],
+      previous: renewed("weekly", "週1回", "kept", { option: "weekly", label: "週2回" }),
+      line: "- delivery-days 運ぶ曜日: weekly 週1回 → 今の前提: 同じ仮の選択肢のままで、今の内容は weekly 週2回 です",
+      follow: "今の仮の選択肢",
+      executor: same.executor,
+      reviewer: same.reviewer,
+    },
+    {
+      name: "根拠の論点で同じ選択肢に決定した",
+      basis: [hours("decided", { option: "night", label: "深夜" })],
+      tentative: [],
+      previous: moved("settled", { option: "night", label: "深夜" }),
+      line: "- pickup-hours 受け取りの時間: night 夜間 → 今の前提: 根拠の論点に移り、同じ選択肢に決定しました。今の内容は night 深夜 です",
+      follow: "根拠の論点の決定",
+      executor: same.executor,
+      reviewer: same.reviewer,
+    },
+    {
+      name: "根拠の論点で別の選択肢に決定した",
+      basis: [hours("decided", { option: "morning", label: "午前" })],
+      tentative: [],
+      previous: moved("overruled", { option: "morning", label: "午前" }),
+      line: "- pickup-hours 受け取りの時間: night 夜間 → 今の前提: 根拠の論点に移り、別の選択肢 morning 午前 に決定しました",
+      follow: "根拠の論点の決定",
+      executor: "別の選択肢に決定した以前の選択肢だけを前提にした実装は残さず、決定した選択肢に合わせて直してください。",
+      reviewer: "別の選択肢に決定した以前の選択肢だけを前提にした実装は、合格にしないでください。",
+    },
+    {
+      name: "根拠の論点に移ったが決定済みでない",
+      basis: [hours("considering", null)],
+      tentative: [],
+      previous: moved("unsettled", null),
+      line: "- pickup-hours 受け取りの時間: night 夜間 → 今の前提: 根拠の論点に移りましたが、決定済みではありません",
+      follow: "",
+      executor: unsettled.executor,
+      reviewer: unsettled.reviewer,
+    },
+    {
+      name: "仮の選択肢にも根拠の論点にもない",
+      basis: [],
+      tentative: [],
+      previous: moved("dropped", null),
+      line: "- pickup-hours 受け取りの時間: night 夜間 → 今の前提: 仮の選択肢にも根拠の論点にもありません",
+      follow: "",
+      executor: "仮の選択肢にも根拠の論点にもない以前の選択肢だけを前提にした実装は、残さないでください。",
+      reviewer: "仮の選択肢にも根拠の論点にもない以前の選択肢だけを前提にした実装は、合格にしないでください。",
+    },
+    {
+      name: "区分がない",
+      basis: [],
+      tentative: [],
+      previous: night,
+      line: "- pickup-hours 受け取りの時間: night 夜間 → 今の前提: 不明です",
+      follow: "",
+      executor: `${unknown}${absent}残さないでください。`,
+      reviewer: `${unknown}${absent}合格にしないでください。`,
+    },
+  ];
+  const sentences = (role: "executor" | "reviewer") => [...new Set(cases.map((found) => found[role]))];
+
+  for (const found of cases) {
+    it(`以前の仮の選択肢が${found.name}場合の、実行者と検収者への指示`, () => {
+      const event = claimed("execute", found.basis, found.tentative, true, [found.previous]);
+      for (const role of ["executor", "reviewer"] as const) {
+        const prompt = told(role, event);
+        assert.ok(prompt.includes(`以前の仮の選択肢:\n${found.line}\n\n`), prompt);
+        assert.deepEqual(
+          sentences(role).filter((sentence) => prompt.includes(`- ${sentence}\n`)),
+          [found[role]],
+        );
+        assert.equal(prompt.includes("今の仮の選択肢"), found.tentative.length > 0);
+        assert.doesNotMatch(prompt, /削除された仮の選択肢/);
+      }
+      const executing = found.follow === "" ? "" : `${found.follow}に従っていない箇所は直してください。`;
+      const reviewing = found.follow === "" ? "" : `${found.follow}に従っていない実装は合格にしないでください。`;
+      assert.ok(told("executor", event).includes(`- ${stale}${executing}\n`));
+      assert.ok(told("executor", event).includes(avoid));
+      assert.ok(told("reviewer", event).includes(`- ${stale}${reviewing}\n`));
+    });
+  }
+
+  it("同じ選択肢の区分が両方あっても、同じ指示を1回だけ出す", () => {
+    const both = [cases[1]?.previous, cases[2]?.previous];
+    const event = claimed("execute", [hours("decided", { option: "night", label: "深夜" })], [weekly], true, both);
     for (const role of ["executor", "reviewer"] as const) {
-      assert.match(prompt(role, [chosen], true), stale);
-      assert.match(prompt(role, [chosen], true), listed);
-      assert.doesNotMatch(prompt(role, [chosen], true), removed);
-      assert.match(prompt(role, [], true), removed);
-      assert.match(prompt(role, [], true), listed);
-      for (const unchanged of [false, undefined]) {
-        assert.doesNotMatch(prompt(role, [chosen], unchanged), stale);
-        assert.doesNotMatch(prompt(role, [chosen], unchanged), /以前の仮の選択肢/);
+      assert.equal(told(role, event).split(same[role]).length, 2);
+    }
+  });
+
+  it("決定済みの根拠の論点がなければ、根拠の論点の決定に従うことを求めない", () => {
+    const grounds = [hours("needs-review", { option: "morning", label: "午前" })];
+    const alone = claimed("execute", grounds, [], true, [moved("unsettled", null)]);
+    const chosen = claimed("execute", grounds, [weekly], true, [moved("unsettled", null)]);
+    for (const role of ["executor", "reviewer"] as const) {
+      assert.ok(told(role, alone).includes(`- ${stale}\n`));
+      assert.doesNotMatch(told(role, alone), /根拠の論点の決定に従っていない/);
+      assert.doesNotMatch(told(role, chosen), /根拠の論点の決定に従っていない/);
+      assert.match(told(role, chosen), /今の仮の選択肢に従っていない/);
+    }
+    assert.doesNotMatch(told("reviewer", alone), /変更が根拠の論点の決定に合うこと/);
+    assert.match(told("reviewer", alone), /基準は2つです/);
+    assert.doesNotMatch(told("reviewer", chosen), /変更が根拠の論点の決定に合うこと/);
+    assert.match(told("reviewer", chosen), /基準は3つです/);
+    const settled = claimed("execute", grounds.concat([hours("decided", { option: "night", label: "夜間" })]));
+    assert.match(told("reviewer", settled), /基準は3つです。[^\n]*変更が根拠の論点の決定に合うこと/);
+  });
+
+  it("決定済みでない根拠の論点の行は、直前に採用された選択肢として示す", () => {
+    const line =
+      "- pickup-hours [needs-review] 受け取りの時間: 直前に採用された選択肢は morning 午前（決定済みではありません）\n";
+    const event = claimed("execute", [hours("needs-review", { option: "morning", label: "午前" })]);
+    for (const role of ["executor", "reviewer"] as const) {
+      assert.ok(told(role, event).includes(line));
+      assert.doesNotMatch(told(role, event), /: 採用された選択肢は/);
+    }
+  });
+
+  it("根拠の論点の行に、採用された選択肢がある場合だけ選択肢を示す", () => {
+    const decided = claimed("execute", [hours("decided", { option: "morning", label: "午前" })]);
+    const open = claimed("execute", [hours("considering", null)]);
+    for (const role of ["executor", "reviewer"] as const) {
+      assert.ok(told(role, decided).includes("- pickup-hours [decided] 受け取りの時間: 採用された選択肢は morning 午前\n"));
+      assert.ok(told(role, open).includes("- pickup-hours [considering] 受け取りの時間\n"));
+      assert.doesNotMatch(told(role, open), /採用された選択肢/);
+    }
+  });
+
+  it("仮の選択肢が追加されただけでも、追加された前提に合わせる指示を出す", () => {
+    const event = claimed("execute", [], [weekly], true, []);
+    assert.ok(told("executor", event).includes(`- ${stale}今の仮の選択肢に従っていない箇所は直してください。\n`));
+    assert.ok(told("reviewer", event).includes(`- ${stale}今の仮の選択肢に従っていない実装は合格にしないでください。\n`));
+    for (const role of ["executor", "reviewer"] as const) assert.doesNotMatch(told(role, event), /以前の仮の選択肢/);
+    for (const unchanged of [false, undefined]) {
+      for (const role of ["executor", "reviewer"] as const) {
+        const prompt = told(role, claimed("execute", [], [weekly], unchanged));
+        assert.ok(!prompt.includes(stale));
+        assert.doesNotMatch(prompt, /以前の仮の選択肢/);
       }
     }
-    assert.match(prompt("executor", [chosen], true), /今の仮の選択肢に合わせて実装を直してください/);
-    assert.match(prompt("executor", [], true), /「以前の仮の選択肢」だけを前提にした実装を残さないでください/);
-    assert.match(prompt("reviewer", [chosen], true), /今の仮の選択肢に従っていない実装は不合格にしてください/);
-    assert.match(prompt("reviewer", [], true), /「以前の仮の選択肢」だけを前提にした実装は合格にしないでください/);
+  });
+
+  it("保存した記録は、区分と採用された選択肢の有無にかかわらず同じ内容で読める", () => {
+    const grounds = [hours("decided", { option: "morning", label: "午前" })];
+    const events = [
+      claimed("execute", [{ id: "pickup-hours", title: "受け取りの時間", status: "decided" }], undefined, true, [night]),
+      claimed("execute", grounds, [weekly], true, cases.slice(0, 6).map((found) => found.previous)),
+    ];
+    for (const event of events) {
+      assert.ok(event.kind === "claimed");
+      const factory = supervising();
+      factory.admit();
+      factory.send(event);
+      const saved = factory.saved();
+      const read = must(FleetRecord.parse(saved, config.repository));
+      assert.equal(JSON.stringify(read), saved);
+      const [slot] = read.slots;
+      assert.ok(slot !== undefined && "base" in slot);
+      assert.equal(told("executor", { kind: "claimed", holding: slot.base.holding }), told("executor", event));
+    }
+    const old = supervising();
+    old.admit();
+    old.send(events[0] ?? started);
+    assert.doesNotMatch(old.saved(), /"change"|"current"|"adopted"/);
   });
 });

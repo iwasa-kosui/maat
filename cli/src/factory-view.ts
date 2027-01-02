@@ -1,4 +1,5 @@
 import type { Holding, Intake, Run, RunList } from "./domain/factory.ts";
+import { adoptedNow, premiseNow } from "./domain/instructions.ts";
 import type { ProjectId } from "./domain/project-id.ts";
 import type { Origin } from "./domain/target.ts";
 import { cell, DECISION_STATUS, table, time, word } from "./view.ts";
@@ -47,12 +48,14 @@ function nextCommands(holding: Holding, project: ProjectId, origin: Origin | und
 export function claimText(holding: Holding | undefined, project: ProjectId, origin: Origin | undefined) {
   if (holding === undefined) return "割り当てはありません\n";
   const given = (label: string, value: string) => (value === "" ? [] : [`${label}: ${cell(value)}`]);
-  const basis = holding.basis.map((item) => `  ${cell(item.id)} [${word(DECISION_STATUS, item.status)}] ${cell(item.title)}`);
+  const basis = holding.basis.map(
+    (item) => `  ${cell(item.id)} [${word(DECISION_STATUS, item.status)}] ${cell(item.title)}${adoptedNow(item, cell)}`,
+  );
   const tentative = holding.tentative.map(
     (item) => `  ${cell(item.question)} [${word(DECISION_STATUS, item.status)}] ${cell(item.title)}: ${cell(item.option)} ${cell(item.label)}`,
   );
   const previous = holding.previous.map(
-    (item) => `  ${cell(item.question)} ${cell(item.title)}: ${cell(item.option)} ${cell(item.label)}`,
+    (item) => `  ${cell(item.question)} ${cell(item.title)}: ${cell(item.option)} ${cell(item.label)} → 今の前提: ${premiseNow(item, cell)}`,
   );
   const lines = [
     `割り当て: ${word(ASSIGNMENT, holding.role)}`,
@@ -70,7 +73,7 @@ export function claimText(holding: Holding | undefined, project: ProjectId, orig
     ...given("直前の検収か merge の失敗の理由", holding.setback),
     ...(basis.length === 0 ? ["根拠の論点: -"] : ["根拠の論点:", ...basis]),
     ...(tentative.length === 0 ? [] : ["仮の選択肢:", ...tentative]),
-    ...(holding.revised ? ["ブランチの実装は、今の仮の選択肢と異なる前提で書かれた可能性があります"] : []),
+    ...(holding.revised ? ["ブランチの実装は、今とは異なる前提で書かれた可能性があります"] : []),
     ...(previous.length === 0 ? [] : ["以前の仮の選択肢:", ...previous]),
     "次の操作:",
     ...nextCommands(holding, project, origin),
