@@ -1,0 +1,318 @@
+namespace maat.web
+
+priv const ROUTE_JS: str = r##"import { Sorting } from "./backlog.js";
+import { FIRST_CHAT } from "./chats.js";
+import { Conditions } from "./requirement-conditions.js";
+import { Place } from "./requirement-figure.js";
+import { Narrowing, PRIORITY } from "./roadmap.js";
+
+const ID = /^[a-z0-9]+(?:-[a-z0-9]+)*$/;
+const ITEM_ID = /^[a-z0-9]+(?:-[a-z0-9]+)*(?:\/[a-z0-9]+(?:-[a-z0-9]+)*){1,2}$/;
+const PAGES = Object.freeze(["history", "constraints", "models", "records"]);
+const PANED = Object.freeze(["roadmap", "backlog", "tasks"]);
+const DECISIONS = Object.freeze(["questions", "decided", "drafted", "held"]);
+const LISTS = Object.freeze(["requirements", "stakeholders", "events-timers", "external-systems", "conditions", "businesses"]);
+const PHASES = Object.freeze(["planning", "analysis", "definition", "design", "roadmap", "testing", "operation"]);
+const FIELDS = Object.freeze(["background", "purpose", "in_scope", "out_of_scope"]);
+const TABS = Object.freeze(["tree", "compare", "history", "impact"]);
+const UNITS = Object.freeze(["week", "month", "quarter"]);
+const FIGURES = Object.freeze(["figure", "impact", "inconsistencies", "business-flow", "usecase-composite", "information-model", "state-model", "system-context", "usecase-screens", "decision-tree", "option-comparison", "decision-history"]);
+const NAMED = Object.freeze(["id", "origin", "focus"]);
+const COUNTED = Object.freeze(["limit", "omitted"]);
+const RECORDS = Object.freeze(["element", "requirement", "constraint"]);
+const PLAN_DETAILS = Object.freeze(["task", "epic", "milestone", "task-concerns", "epic-concerns", "notices", "question", ...RECORDS]);
+const INFO_DETAILS = Object.freeze(["figure-item", ...RECORDS]);
+const DEPTH = 50;
+
+const id = (value) => (ID.test(value || "") ? value : "");
+const among = (allowed, value, fallback = "") => (allowed.includes(value) ? value : fallback);
+const given = (entries) => Object.fromEntries(Object.entries(entries).filter(([, value]) => value));
+
+function figureQuery(text) {
+  const pairs = [...new URLSearchParams(text || "")];
+  const [first, ...rest] = pairs;
+  if (first?.[0] !== "view" || !FIGURES.includes(first[1])) return "";
+  const valid = rest.every(([name, value]) => (NAMED.includes(name) ? ID.test(value) : COUNTED.includes(name) && /^\d{1,4}$/.test(value)));
+  return valid ? pairs.map(([name, value]) => `${name}=${value}`).join("&") : "";
+}
+
+const FOCUS = Object.freeze({ kind: "focus" });
+const plan = (screen, rest) => ({ kind: "plan", screen, ...rest });
+
+const VIEWS = Object.freeze({
+  roadmap: (params) => plan("roadmap", given({ milestone: id(params.get("milestone")) })),
+  backlog: () => plan("backlog"),
+  tasks: (params) => plan("tasks", given({ epic: id(params.get("epic")), question: id(params.get("question")), attention: params.get("attention") === "1" })),
+  task: (params) => (id(params.get("id")) ? plan("task", { id: params.get("id") }) : plan("tasks")),
+  epic: (params) => (id(params.get("id")) ? plan("epic", { id: params.get("id") }) : plan("roadmap")),
+  questions: (params) => ({ kind: "questions", ...given({ list: among(DECISIONS.slice(1), params.get("list")) }) }),
+  question: (params) => {
+    if (!id(params.get("id"))) return FOCUS;
+    const tab = among(TABS, params.get("tab"), "tree");
+    const limit = Number(params.get("limit"));
+    return { kind: "question", tab, ...given({ limit: tab === "impact" && Number.isInteger(limit) && limit >= 1 && limit <= 10 && limit }) };
+  },
+  phase: (params) => (PHASES.includes(params.get("phase")) ? { kind: "questions" } : FOCUS),
+  charter: (params) => ({ kind: "charter", ...given({ field: among(FIELDS, params.get("field")) }) }),
+  "info-list": (params) => (LISTS.includes(params.get("list")) ? { kind: "info-list", list: params.get("list") } : FOCUS),
+  figure: (params) => {
+    const query = figureQuery(params.get("query"));
+    return query ? { kind: "custom", query, title: "", ...given({ option: id(params.get("option")) }) } : FOCUS;
+  },
+  ...Object.fromEntries(PAGES.map((kind) => [kind, () => ({ kind })])),
+});
+
+const narrows = (view) => view.kind === "plan" && (view.screen === "roadmap" || view.screen === "backlog");
+const requires = (view) => view.kind === "info-list" && view.list === "requirements";
+
+function narrowingOf(params) {
+  return Object.freeze({
+    ...Narrowing.initial,
+    text: params.get("q") || "",
+    theme: id(params.get("theme")),
+    epic: id(params.get("epic")),
+    assignee: params.get("assignee") || "",
+    priority: among([...Object.keys(PRIORITY), "none"], params.get("priority")),
+    milestone: id(params.get("only-milestone")),
+  });
+}
+
+const defaultPick = (place) => (place.level === "usecase" ? place.usecase : null);
+
+function placeOf(params) {
+  const level = params.get("level");
+  const [business, step, usecase] = ["business", "step", "usecase"].map((name) => id(params.get(name)));
+  const base = level === "business" ? Place.businesses(id(params.get("group")))
+    : level === "usecase" && business && step && usecase ? Place.usecase(business, step, usecase) : Place.system;
+  if (!params.has("picked")) return base;
+  return id(params.get("picked")) ? Place.picked(base, params.get("picked")) : Place.released(base);
+}
+
+function detailOf(view, text) {
+  const [kind, ...rest] = (text || "").split(":");
+  const target = rest.join(":");
+  const allowed = view.kind === "plan" ? (PANED.includes(view.screen) ? PLAN_DETAILS : [])
+    : view.kind === "questions" ? ["question"]
+      : ["info-list", "constraints", "records", "custom"].includes(view.kind) ? INFO_DETAILS : [];
+  if (!allowed.includes(kind)) return null;
+  const valid = kind === "notices" ? !target : (kind === "figure-item" ? ITEM_ID : ID).test(target);
+  return valid ? Object.freeze({ kind, id: target }) : null;
+}
+
+const route = (found) => Object.freeze({
+  chat: "", view: FOCUS, question: "", detail: null, narrowing: Narrowing.initial, unfinishedOnly: false, unit: "month",
+  decisionPhase: "", audience: null, sort: null, conditions: Conditions.initial, shape: "figure", place: Place.system, ...found,
+});
+
+function writePlan({ view, narrowing, unfinishedOnly, unit, sort }, put) {
+  put("view", view.screen);
+  if (view.screen === "task" || view.screen === "epic") put("id", view.id);
+  if (view.screen === "tasks") {
+    put("epic", view.epic);
+    put("question", view.question);
+    put("attention", view.attention && "1");
+  }
+  if (view.screen === "roadmap") put("milestone", view.milestone);
+  if (!narrows(view)) return;
+  put("q", narrowing.text);
+  put("theme", narrowing.theme);
+  put("epic", narrowing.epic);
+  put("assignee", narrowing.assignee);
+  put("priority", narrowing.priority);
+  put("only-milestone", narrowing.milestone);
+  put("unfinished", unfinishedOnly && "1");
+  if (view.screen === "roadmap") put("unit", unit !== "month" && unit);
+  if (view.screen === "backlog") put("sort", Sorting.written(sort));
+}
+
+function writeRequirements({ conditions, shape, place }, put, params) {
+  put("cond", Conditions.encode(conditions));
+  put("shape", shape === "table" && shape);
+  if (place.level !== "system") put("level", place.level);
+  if (place.level === "business") put("group", place.group);
+  if (place.level === "usecase") for (const name of ["business", "step", "usecase"]) put(name, place[name]);
+  if (place.picked !== defaultPick(place)) params.set("picked", place.picked || "");
+}
+
+const WRITERS = Object.freeze({
+  focus: () => {},
+  plan: writePlan,
+  questions: ({ view, decisionPhase }, put) => {
+    put("view", "questions");
+    put("list", view.list !== "questions" && view.list);
+    put("phase", decisionPhase);
+  },
+  question: ({ view, question }, put) => {
+    put("view", "question");
+    put("id", question);
+    put("tab", view.tab !== "tree" && view.tab);
+    if (view.tab === "impact") put("limit", view.limit && String(view.limit));
+  },
+  charter: ({ view }, put) => {
+    put("view", "charter");
+    put("field", view.field);
+  },
+  "info-list": (found, put, params) => {
+    put("view", "info-list");
+    put("list", found.view.list);
+    if (requires(found.view)) writeRequirements(found, put, params);
+  },
+  custom: ({ view }, put) => {
+    put("view", "figure");
+    put("query", view.query);
+    put("option", view.option);
+  },
+  constraints: ({ audience }, put, params) => {
+    put("view", "constraints");
+    if (audience !== null) params.set("audience", audience);
+  },
+  history: (found, put) => put("view", "history"),
+  models: (found, put) => put("view", "models"),
+  records: (found, put) => put("view", "records"),
+});
+
+export const Route = Object.freeze({
+  home: route({}),
+  of: route,
+  parse(search) {
+    const params = new URLSearchParams(search);
+    const name = params.get("view");
+    const view = Object.freeze(Object.hasOwn(VIEWS, name) ? VIEWS[name](params) : FOCUS);
+    return route({
+      chat: id(params.get("chat")),
+      view,
+      question: view.kind === "question" ? params.get("id") : "",
+      detail: detailOf(view, params.get("detail")),
+      ...(narrows(view) ? { narrowing: narrowingOf(params), unfinishedOnly: params.get("unfinished") === "1" } : {}),
+      unit: view.screen === "roadmap" ? among(UNITS, params.get("unit"), "month") : "month",
+      sort: view.screen === "backlog" ? Sorting.read(params.get("sort")) : null,
+      decisionPhase: view.kind === "questions" ? among(PHASES, params.get("phase")) : "",
+      audience: view.kind === "constraints" ? params.get("audience") : null,
+      ...(requires(view) ? {
+        conditions: Conditions.decode(params.get("cond") || ""),
+        shape: among(["table"], params.get("shape"), "figure"),
+        place: placeOf(params),
+      } : {}),
+    });
+  },
+  query(found) {
+    const params = new URLSearchParams();
+    const put = (name, value) => { if (value) params.set(name, value); };
+    if (found.chat !== FIRST_CHAT) put("chat", found.chat);
+    WRITERS[found.view.kind]?.(found, put, params);
+    const { detail } = found;
+    if (detail) put("detail", detail.id ? `${detail.kind}:${detail.id}` : detail.kind);
+    const text = params.toString();
+    return text ? "?" + text : "";
+  },
+  keys(found) {
+    const { view, detail } = found;
+    const place = requires(view) ? found.place : Place.system;
+    const subject = view.kind === "question" ? found.question : view.id;
+    const base = JSON.stringify([
+      found.chat || FIRST_CHAT, view.kind, view.screen || "", subject || "", view.kind === "question" ? view.tab || "tree" : "",
+      view.kind === "questions" ? view.list || "questions" : view.list || "", view.field || "",
+      (view.query || "").replace(/&limit=\d+/, ""), place.level, place.group, place.business || "", place.step || "", place.usecase || "",
+    ]);
+    return Object.freeze({ base, detail: detail ? `${detail.kind}:${detail.id}` : "" });
+  },
+});
+
+export const Visit = Object.freeze({
+  same: (held, keys) => held.base === keys.base && held.detail === keys.detail,
+  below: (held) => (held ? [...held.below, [held.base, held.detail]].slice(-DEPTH) : []),
+  returns: (held, keys) => {
+    const last = held.below.at(-1);
+    return last && last[0] === keys.base && last[1] === keys.detail ? 1 : 0;
+  },
+  closes: (held, keys) => {
+    for (let at = held.below.length - 1; at >= 0 && held.below[at][0] === keys.base; at--) {
+      if (held.below[at][1] === keys.detail) return held.below.length - at;
+    }
+    return 0;
+  },
+});
+
+export function createRouter({ snapshot, extras }) {
+  let quiet = false;
+  let rewinding = false;
+  let retry = 0;
+  const held = () => (history.state?.maat ? history.state : null);
+  const address = (search) => location.pathname + search;
+  const blocked = () => quiet || rewinding;
+
+  function write(method, state, search) {
+    try {
+      history[method](state, "", address(search));
+    } catch {
+      clearTimeout(retry);
+      retry = setTimeout(settle, 1000);
+    }
+  }
+
+  const entry = (keys, below, scroll) => ({ maat: 1, base: keys.base, detail: keys.detail, below, scroll, extras: extras() });
+
+  function settle() {
+    if (blocked()) return;
+    const current = snapshot();
+    const keys = Route.keys(current);
+    const search = Route.query(current);
+    const found = held();
+    const next = entry(keys, found?.below || [], found?.base === keys.base ? found.scroll : null);
+    if (found && location.search === search && JSON.stringify(found) === JSON.stringify(next)) return;
+    write("replaceState", next, search);
+  }
+
+  function move() {
+    if (blocked()) return;
+    const current = snapshot();
+    const keys = Route.keys(current);
+    const found = held();
+    if (found && Visit.same(found, keys)) return settle();
+    write("pushState", entry(keys, Visit.below(found), null), Route.query(current));
+  }
+
+  function retreat(count) {
+    if (blocked()) return;
+    const keys = Route.keys(snapshot());
+    const found = held();
+    if (found && Visit.same(found, keys)) return settle();
+    const steps = found ? count(found, keys) : 0;
+    if (!steps) return move();
+    rewinding = true;
+    history.go(-steps);
+  }
+
+  return Object.freeze({
+    settle,
+    move,
+    back: () => retreat(Visit.returns),
+    close: () => retreat(Visit.closes),
+    quiet: () => quiet,
+    silently(run) {
+      quiet = true;
+      try {
+        run();
+      } finally {
+        quiet = false;
+      }
+    },
+    leaving(scroll) {
+      const found = held();
+      if (!blocked() && found) write("replaceState", { ...found, scroll }, location.search);
+    },
+    pop(state) {
+      if (rewinding) {
+        rewinding = false;
+        (held() ? move : settle)();
+        return null;
+      }
+      if (!state?.maat && location.hash) {
+        settle();
+        return null;
+      }
+      return { route: Route.parse(location.search), state: held() };
+    },
+  });
+}
+"##

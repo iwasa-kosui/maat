@@ -34,12 +34,29 @@ let revealed = null;
 
 const textOf = (node) => (typeof node === "string" ? node : node.children.map(textOf).join(""));
 
+const watchers = new Set();
+const mutated = () => { for (const run of watchers) queueMicrotask(run); };
+globalThis.MutationObserver = class {
+  constructor(run) { this.run = run; }
+  observe() { watchers.add(this.run); }
+  disconnect() { watchers.delete(this.run); }
+};
+const local = new Map();
+Object.defineProperty(globalThis, "localStorage", {
+  configurable: true,
+  get: () => {
+    if (NAME === "panelWidthUnstored") throw new Error("SecurityError");
+    return { getItem: (key) => local.get(key) ?? null, setItem: (key, value) => { local.set(key, String(value)); } };
+  },
+});
+
 function matchesOne(node, selector) {
   const parts = selector.match(/^[a-z0-9]+|\.[\w-]+|#[\w-]+|\[[^\]]+\]|:[\w-]+/g) || [];
   return parts.every((part) => {
     if (part.startsWith(".")) return node.classList.contains(part.slice(1));
     if (part.startsWith("#")) return node.id === part.slice(1);
     if (part === ":modal") return Boolean(node.modal);
+    if (part === ":focus-visible") return !node.pointerFocused;
     if (part.startsWith(":")) return true;
     if (part.startsWith("[")) {
       const [, name, op, value] = part.match(/^\[([\w-]+)(?:(\^?=)"?([^"\]]*)"?)?\]$/);
@@ -98,12 +115,14 @@ class Element {
     for (const child of this.elements) child.parentElement = null;
     this.children = [];
     this.append(...children);
+    mutated();
   }
   remove() {
     const parent = this.parentElement;
     if (!parent) return;
     parent.children.splice(parent.children.indexOf(this), 1);
     this.parentElement = null;
+    mutated();
   }
   contains(node) { return node === this || this.elements.some((child) => child.contains(node)); }
   matches(selector) { return selector.split(",").some((one) => matchesOne(this, one.trim())); }
@@ -202,14 +221,57 @@ let narrowNow = narrowed;
 const widthListeners = [];
 const widen = async () => { narrowNow = false; for (const run of widthListeners) run(); await flush(); };
 globalThis.window = {
+  innerWidth: 1280,
+  innerHeight: 800,
   matchMedia: (query) => ({
     get matches() { return query === "(min-width: 1100px)" ? !narrowNow : narrowNow; },
     addEventListener(name, listener) { if (query === "(max-width: 760px)") widthListeners.push(listener); },
   }),
   addEventListener: (name, listener) => windowListeners.addEventListener(name, listener),
 };
-globalThis.ResizeObserver = class { observe() {} };
-globalThis.location = { pathname: NAME.startsWith("prefixed") ? "/p/library/" : "/", reload: () => { server.reloads++; } };
+const sizeWatchers = [];
+globalThis.ResizeObserver = class {
+  constructor(run) { this.run = run; }
+  observe(target) { sizeWatchers.push({ run: this.run, target }); }
+};
+globalThis.location = { pathname: NAME.startsWith("prefixed") ? "/p/library/" : "/", search: "", hash: "", reload: () => { server.reloads++; } };
+const browser = { entries: [{ url: globalThis.location.pathname, state: null }], at: 0, pushes: 0, replaces: 0 };
+const located = (url) => {
+  const found = new URL(url, "http://maat.test");
+  Object.assign(globalThis.location, { pathname: found.pathname, search: found.search, hash: found.hash });
+};
+const urlOf = () => globalThis.location.pathname + globalThis.location.search + globalThis.location.hash;
+globalThis.history = {
+  get state() { return browser.entries[browser.at].state; },
+  get length() { return browser.entries.length; },
+  replaceState(state, title, url) {
+    browser.replaces++;
+    browser.entries[browser.at] = { url, state: structuredClone(state) };
+    located(url);
+  },
+  pushState(state, title, url) {
+    browser.entries.splice(browser.at + 1, browser.entries.length, { url, state: structuredClone(state) });
+    browser.at++;
+    browser.pushes++;
+    located(url);
+  },
+  go(steps) {
+    queueMicrotask(() => {
+      const to = browser.at + steps;
+      if (to < 0 || to >= browser.entries.length) return;
+      browser.at = to;
+      located(browser.entries[to].url);
+      windowListeners.fire("popstate", { state: structuredClone(browser.entries[to].state) });
+    });
+  },
+  back() { this.go(-1); },
+  forward() { this.go(1); },
+};
+const landAt = (url, state = null) => {
+  browser.entries = [{ url, state }];
+  browser.at = 0;
+  located(url);
+};
 globalThis.CSS = { escape: (text) => text };
 globalThis.requestAnimationFrame = (run) => run();
 globalThis.cancelAnimationFrame = () => {};
@@ -274,6 +336,65 @@ const LISTS = {
   businesses: [{ id: "all", label: "", items: [listItem("business", "lending-service", "貸出と返却", [
     listItem("buc", "extension-flow", "貸出を延長する", [listItem("activity", "request-extension", "延長を申し出る")]),
   ])] }],
+};
+const named = (...pairs) => pairs.map(([id, name]) => ({ id, name }));
+const requirementRow = (id, name, extra = {}) => ({
+  id, name, purpose: { kind: "unset", id: null }, questions: { state: "open", open: 1, total: 1 }, actors: [], businesses: [], externals: [], delivery: { state: "unset", name: "未登録" }, epics: [], unfinishedTasks: 0,
+  due: null, near: false, lacksEvidence: false, rank: null, sources: [], questionTitles: [], ...extra,
+});
+const MEMBER = ["member", "会員"];
+const COUNTER = ["counter-staff", "窓口担当"];
+const RESERVATION = ["reservation-service", "予約と受け取り"];
+const figurePart = (id, kind, name, extra = {}) => ({ id, kind, name, description: null, actors: [], externals: [], ...extra });
+const figureStep = (id, name, extra = {}) => ({ id, name, actors: ["member"], externals: [], usecases: [], next: [], ...extra });
+const FIGURE = { project: "図書館", purpose: "貸出の手続きを減らす", scope: [], groups: [], businesses: [], usecases: [], parts: [], questions: [] };
+const fillFigure = () => Object.assign(FIGURE, {
+  groups: [
+    { side: "actor", id: "residents", name: "利用する人", members: ["member"] },
+    { side: "actor", id: "guest", name: "見学者", members: ["guest"] },
+    { side: "external", id: "outside", name: "外部のサービス", members: ["mail-gateway"] },
+  ],
+  businesses: [
+    { id: "reservation-service", name: "予約と受け取り", description: "予約を受け付けて渡す", actors: ["member"], externals: ["mail-gateway"], flows: [
+      { id: "hold-flow", name: "本を予約する", description: null, steps: [
+        figureStep("place-hold", "予約を申し込む", { usecases: ["reserve", "cancel-hold"], externals: ["mail-gateway"], next: [{ to: "pick-up", label: null }] }),
+        figureStep("pick-up", "本を受け取る", { next: [{ to: "place-hold", label: "別の本も予約する場合" }] }),
+      ] },
+    ] },
+    { id: "lending-service", name: "貸出と返却", description: null, actors: [], externals: [], flows: [] },
+  ],
+  usecases: [
+    { id: "reserve", name: "予約を受け付ける", description: null, screens: ["my-page"], events: [], timers: [], conditions: [], accesses: [{ id: "hold", operations: ["作成"] }], questions: ["hold-limit-question"] },
+    { id: "cancel-hold", name: "予約を取り消す", description: null, screens: [], events: [], timers: [], conditions: [], accesses: [], questions: [] },
+  ],
+  parts: [figurePart("member", "actor", "会員"), figurePart("guest", "actor", "見学者"), figurePart("mail-gateway", "external", "メール配信サービス"),
+    figurePart("my-page", "screen", "会員のページ", { actors: ["member"] }), figurePart("hold", "information", "予約")],
+  questions: [{ id: "hold-limit-question", title: "予約できる冊数の上限を何冊にするか", requirement: "fair-turn", open: true }, { id: "pickup-question", title: "受け取りの場所をどこにするか", requirement: "pickup-outside-hours", open: false }],
+});
+const REQUIREMENTS = {
+  rows: [
+    requirementRow("extend-without-visit", "会員は、来館せずに貸出を延長したい", {
+      purpose: { kind: "serves", id: "less-desk-work" }, epics: named(["online-extension", "貸出の延長をオンラインで受け付ける"]), due: "2027-01-15", near: true, rank: 2,
+      sources: [{ name: "会員" }], questionTitles: ["延長をどこで受け付けるか"],
+    }),
+    requirementRow("fair-turn", "予約した会員は、見込みに近い時期に本を受け取りたい", {
+      questions: { state: "open", open: 1, total: 2 }, actors: named(MEMBER, COUNTER, ["system-staff", "システム担当"]),
+      businesses: named(["lending-service", "貸出と返却"], RESERVATION), externals: named(["mail-gateway", "メール配信サービス"]), delivery: { state: "partial", name: "一部提供" }, due: "2027-01-22", near: true, rank: 3,
+      sources: [{ name: "会員" }], questionTitles: ["予約できる冊数の上限を何冊にするか"],
+    }),
+    requirementRow("pickup-outside-hours", "平日に働く会員は、開館時間の外でも予約の本を受け取りたい", {
+      questions: { state: "settled", open: 0, total: 1 }, actors: named(MEMBER), businesses: named(RESERVATION), delivery: { state: "delivered", name: "提供済み" }, sources: [{ name: "会員" }],
+    }),
+    requirementRow("reach-every-member", "パソコンを使わない会員も、予約を続けられるようにしたい", {
+      actors: named(MEMBER, COUNTER), businesses: named(RESERVATION), lacksEvidence: true, rank: 4, sources: [{ name: "窓口担当" }],
+    }),
+    requirementRow("less-desk-work", "窓口の職員は、手作業の連絡を減らしたい", {
+      purpose: { kind: "topmost", id: null }, questions: { state: "open", open: 2, total: 3 }, actors: named(MEMBER, COUNTER), businesses: named(RESERVATION),
+      due: "2026-12-25", near: true, rank: 1, sources: [{ name: "窓口担当" }],
+    }),
+    requirementRow("look-back", "会員は、以前に借りた本をあとから確かめたい", { questions: { state: "none", open: 0, total: 0 }, sources: [{ name: "会員" }] }),
+  ],
+  purposes: named(["less-desk-work", "窓口の職員は、手作業の連絡を減らしたい"]),
 };
 const detailOf = (id, typeLabel, name, type, related) => ({
   kind: "element", id, type, typeLabel, name, description: null, attributes: [], questions: [], requirements: [], constraints: [], tasks: [],
@@ -347,6 +468,12 @@ globalThis.fetch = async (url, options) => {
     if (server.failing === id) return respond(503, { code: "store-busy", error: "読み取れません" });
     if (!chatOnServer(id)) return respond(404, { code: "conversation-not-found", error: "指定された会話が見つかりません" });
     const snapshot = workspace(id);
+    const asked = new URLSearchParams(path.split("?")[1]).get("question");
+    if (server.records) {
+      if (asked && !server.records[asked]) return respond(404, { code: "question-not-found", error: "指定された論点が見つかりません" });
+      snapshot.question = server.records[asked || Object.keys(server.records)[0]];
+      snapshot.questions = Object.values(server.records);
+    }
     if (server.holding) await new Promise((release) => server.held.push(release));
     return respond(200, snapshot);
   }
@@ -361,6 +488,8 @@ globalThis.fetch = async (url, options) => {
   if (route === "/api/agent") return respond(200, { partner: server.partner, label: "", destination: "", notice: "", hint: "" });
   if (route === "/api/charter") return respond(200, structuredClone(server.charter));
   if (route === "/api/info/outline") return respond(200, OUTLINE);
+  if (route === "/api/info/requirements") return respond(200, structuredClone(REQUIREMENTS));
+  if (route === "/api/info/requirement-figure") return respond(200, structuredClone(FIGURE));
   if (route === "/api/info/detail") {
     const answer = server.answers[route]?.shift();
     if (answer?.wait) await answer.wait;
@@ -887,6 +1016,26 @@ const backlogPlan = () => {
     })).reverse(),
   };
 };
+const sortPlan = () => {
+  const task = (id, rank, name, extra) => planned(id, name, null, { rank, ...extra });
+  const under = (id, name) => ({ epic: { id, name } });
+  return {
+    ...libraryPlan(),
+    sprints: [
+      { id: "s2", name: "スプリント 2", start: "2027-01-11", end: "2027-02-05", status: "active" },
+      { id: "s4", name: "スプリント 3", start: "2027-02-08", end: "2027-03-05", status: "planned" },
+    ],
+    tasks: [
+      task("a", 0, "か", { status: "done", disclosure: "settled", priority: "low", assignee: "さとう", ...under("online-extension", "う") }),
+      task("b", 1, "あ"),
+      task("c", 2, "う", { status: "in-progress", priority: "highest", assignee: "いとう", attentions: ["期限の1月10日を超過しています"], ...under("new-system", "あ") }),
+      task("d", 3, "い", { priority: "high", assignee: "さとう", ...under("self-loan", "い") }),
+      task("e", 4, "え", { priority: "medium" }),
+      task("f", 5, "き", { sprint: "s2" }),
+      task("g", 6, "お", { sprint: "s2" }),
+    ],
+  };
+};
 const openBacklog = async () => {
   await goTo("plan", "backlog");
 };
@@ -955,7 +1104,403 @@ const trialDrawer = async (name) => {
   return { drawer, open, redraw, opener, head: () => drawer.element.querySelector(".plan-detail-head") };
 };
 
+const window_popstate = () => windowListeners.fire("popstate", { state: history.state });
 const scenarios = {
+  async routeScroll() {
+    await openRoadmap();
+    await press("expand:online-extension");
+    pane().scrollLeft = 120;
+    pane().scrollTop = 40;
+    $("main").scrollTop = 15;
+    await goTo("plan", "backlog");
+    $("main").scrollTop = 0;
+    await goBack();
+    check("back restores the scroll positions", pane().scrollLeft === 120 && pane().scrollTop === 40 && $("main").scrollTop === 15);
+  },
+  async routeReload() {
+    check("a reload keeps what the history holds", byKey("back")?.textContent === "決定事項に戻る" && $("title").textContent === "予約が入っている本の延長を認めるか");
+    await press("back");
+    check("the way back of a reloaded entry rewinds to its list", address() === "?view=questions&list=decided" && browser.at === 0 && browser.pushes === 0);
+  },
+  async routeSharedRecord() {
+    check("a shared address opens a question in the panel of the plan", title() === "ロードマップ" && shownDetail() && panelTitle() === "次の予約者を待たせる日数に上限を設けるか");
+    check("restoring the panel sends nothing", server.posts.length === 0);
+  },
+  async routeSharedPhase() {
+    check("an address of the removed screen of a phase opens the list filtered by it", $("title").textContent === "論点一覧" && byKey("phase-filter").value === "design" && decisionsAsked().at(-1) === "/api/decisions?view=questions&phase=design");
+    check("the old address is rewritten without an entry", address() === "?view=questions&phase=design" && browser.pushes === 0 && server.posts.length === 0);
+  },
+  async routeSharedQuestionPanel() {
+    check("a shared address opens the panel of the list of questions", $("title").textContent === "決定事項" && shownDetail() && panelTitle() === "次の予約者を待たせる日数に上限を設けるか");
+    await press("question-detail-close");
+    await goBack();
+    check("back after closing a shared panel opens it again", shownDetail() && panelTitle() === "次の予約者を待たせる日数に上限を設けるか");
+  },
+  async routeSort() {
+    await openBacklog();
+    const pushed = browser.pushes;
+    const priority = () => byKey("sort::priority").getAttribute("aria-label");
+    await press("sort::priority");
+    check("sorting is written without an entry", address() === "?view=backlog&sort=priority.asc" && browser.pushes === pushed && inSection("") === "c,d,e,a,b");
+    await openRoadmap();
+    check("another screen does not write the sort", address() === "?view=roadmap");
+    await openBacklog();
+    await press("sort::priority");
+    check("the sidebar opens the backlog with its sort", address() === "?view=backlog&sort=priority.desc" && browser.pushes === pushed + 2);
+    await goBack();
+    await goBack();
+    check("back restores the sort of the entry", address() === "?view=backlog&sort=priority.asc" && priority() === "優先度（昇順）" && inSection("") === "c,d,e,a,b");
+    await goForward();
+    await goForward();
+    check("forward restores the later sort", address() === "?view=backlog&sort=priority.desc" && priority() === "優先度（降順）" && inSection("") === "a,e,d,c,b");
+    await press("sort::priority");
+    await goBack();
+    await goForward();
+    check("the order of the plan is restored as no parameter", address() === "?view=backlog" && priority() === "優先度で並べ替え" && inSection("") === "a,b,c,d,e");
+    check("sorting sends nothing", server.posts.length === 0);
+  },
+  async routeSharedSort() {
+    check("a reload or a shared address restores the sort", address() === "?view=backlog&sort=name.desc" && inSection("") === "a,e,c,d,b" && byKey("sort::name").getAttribute("aria-label") === "タスク（降順）" && browser.pushes === 0);
+  },
+  async routeInvalidSort() {
+    check("an unknown sort is the order of the plan", address() === "?view=backlog" && inSection("") === "a,b,c,d,e");
+  },
+  async routeHint() {
+    await openRoadmap();
+    const key = "warn:task:summarize-first-quarter";
+    const mark = () => byKey(key);
+    const bubble = () => body.querySelector(".rm-hint");
+    history.pushState(history.state, "", location.pathname + location.search);
+    const kept = mark();
+    mark().fire("pointerenter");
+    check("the reason is shown", Boolean(bubble()));
+    await goBack();
+    check("back closes the reason even where the mark stays", mark() === kept && !bubble());
+    mark().fire("pointerleave");
+    mark().fire("pointerenter");
+    await goForward();
+    check("forward closes the reason too", !bubble());
+    mark().fire("pointerleave");
+    await press(key);
+    mark().fire("pointerenter");
+    await goBack();
+    check("no reason stays after back closes the panel", !shownDetail() && !bubble());
+    mark().fire("pointerleave");
+    mark().fire("pointerenter");
+    await goForward();
+    check("nor after forward opens it again", shownDetail() && !bubble());
+  },
+  async routeWidth() {
+    $("stage").clientWidth = 1600;
+    await openRoadmap();
+    await press("epic:new-system");
+    const width = () => body.style["--detail-width"];
+    await arrow(byKey("detail-resize"), "Left");
+    check("changing the width changes no address", width() === "444px" && address() === "?view=roadmap&detail=epic:new-system" && browser.pushes === 2);
+    await goBack();
+    await goForward();
+    check("the width is kept through the history", shownDetail() && width() === "444px" && byKey("detail-resize").getAttribute("aria-valuenow") === "444");
+    await arrow(byKey("detail-resize"), "Left");
+    await press("detail-close");
+    await goForward();
+    check("and after closing and opening again", shownDetail() && width() === "468px" && localStorage.getItem("maat.detailWidth") === "468");
+  },
+  async routeKinds() {
+    const heading = () => ($("screen").hidden ? "" : $("title").textContent);
+    const visited = async (url) => {
+      history.pushState(null, "", url);
+      window_popstate();
+      await flush();
+      const written = browser.replaces;
+      await emit("applied");
+      check("painting again writes nothing for " + url, browser.replaces === written);
+    };
+    for (const [query, title] of [
+      ["view=history", "会話履歴"],
+      ["view=roadmap", "ロードマップ"],
+      ["view=backlog", "バックログ"],
+      ["view=tasks", "タスク一覧"],
+      ["view=task&id=simulate-extension", "延長の3案を過去の予約記録で試算する"],
+      ["view=epic&id=online-extension", "貸出の延長をオンラインで受け付ける"],
+      ["view=questions&list=held", "保留事項"],
+      ["view=question&id=renewal", "予約が入っている本の延長を認めるか"],
+      ["view=questions&phase=design", "論点一覧"],
+      ["view=charter&field=purpose", "プロジェクトのテーマ"],
+      ["view=info-list&list=businesses", "業務とBUC"],
+      ["view=constraints", "制約一覧"],
+      ["view=models", "図表一覧"],
+      ["view=records", "変更履歴"],
+      ["view=figure&query=view%3Dinconsistencies", "不整合"],
+    ]) {
+      await visited("/?" + query);
+      check("the address opens its screen: " + query, location.search === "?" + query && (!title || heading() === title) && !$("screen").hidden);
+    }
+    await visited("/");
+    check("the address without a query is the conversation", $("screen").hidden && !$("focus").hidden);
+    check("opening addresses sends nothing", server.posts.length === 0);
+  },
+  async routeSend() {
+    await goTo("plan", "roadmap");
+    await type("こんにちは");
+    await submit();
+    check("speaking from a screen moves to the conversation with an entry", $("screen").hidden && address() === "" && browser.pushes === 2);
+    await goBack();
+    check("back returns to the screen and sends nothing again", address() === "?view=roadmap" && posted().length === 1);
+  },
+  async routeScreens() {
+    const title = () => $("title").textContent;
+    check("the first screen has no query", address() === "" && browser.pushes === 0);
+    await press("section:plan");
+    check("the roadmap has its address", address() === "?view=roadmap" && browser.pushes === 1);
+    await press("side:roadmap");
+    check("moving to the same address adds nothing", browser.pushes === 1);
+    await press("side:backlog");
+    await press("section:info");
+    await press("side:changes");
+    check("each screen adds one entry", address() === "?view=records" && browser.pushes === 4);
+    await goBack();
+    check("back returns to the list of figures", address() === "?view=models" && title() === "図表一覧");
+    await goBack();
+    check("back returns to the backlog", address() === "?view=backlog" && title() === "バックログ");
+    await goBack();
+    check("back returns to the roadmap", address() === "?view=roadmap" && title() === "ロードマップ");
+    await goBack();
+    check("back returns to the conversation", address() === "" && $("screen").hidden && !$("focus").hidden);
+    await goForward();
+    check("forward opens the roadmap again", address() === "?view=roadmap" && title() === "ロードマップ" && !$("screen").hidden);
+    check("the browser adds no entry of its own", browser.pushes === 4 && browser.entries.length === 5);
+    check("the address is restored without sending anything", server.posts.length === 0);
+  },
+  async routeReturn() {
+    server.decisions = libraryDecisions();
+    server.details = { "reservation-limit": detailedQuestion("reservation-limit", "予約できる冊数の上限を何冊にするか") };
+    await goTo("plan", "decided");
+    await filterBy("definition");
+    check("the phase narrows without a new entry", address() === "?view=questions&list=decided&phase=definition" && browser.pushes === 2);
+    await press("question:reservation-limit");
+    check("the panel of a question is in the address", address() === "?view=questions&list=decided&phase=definition&detail=question:reservation-limit" && browser.pushes === 3);
+    await press("question-screen");
+    check("the screen of the question is in the address", address() === "?view=question&id=reservation-limit" && browser.pushes === 4);
+    await goBack();
+    check("back opens the list with its panel", $("title").textContent === "決定事項" && shownDetail() && panelTitle() === "予約できる冊数の上限を何冊にするか");
+    await press("question-detail-close");
+    check("closing rewinds to the list", browser.at === 2 && browser.pushes === 4 && address() === "?view=questions&list=decided&phase=definition" && !shownDetail());
+    await goBack();
+    check("back after closing leaves the list once", browser.at === 1 && address() === "?view=roadmap");
+  },
+  async routeInAppBack() {
+    await goTo("plan", "roadmap");
+    $("return").fire("click");
+    await flush();
+    check("the way back to the chat rewinds the history", browser.at === 0 && browser.pushes === 1 && address() === "" && $("screen").hidden);
+    await goForward();
+    check("forward returns to the screen left by the button", address() === "?view=roadmap" && !$("screen").hidden);
+    await goTo("plan", "backlog");
+    $("return").fire("click");
+    await flush();
+    check("a way back that is not the previous entry is added", browser.pushes === 3 && address() === "" && $("screen").hidden);
+  },
+  async routeFilters() {
+    await openRoadmap();
+    const pushed = browser.pushes;
+    await press("expand:online-extension");
+    await search("延長");
+    await press("unfinished-only");
+    await press("zoom:week");
+    check("filters are written to the address without entries", address() === "?view=roadmap&q=延長&unfinished=1&unit=week" && browser.pushes === pushed);
+    await goTo("plan", "backlog");
+    check("the backlog keeps the filters in its address", address() === "?view=backlog&q=延長&unfinished=1");
+    await press("clear-narrowing");
+    await press("unfinished-only");
+    check("clearing replaces the address", address() === "?view=backlog" && browser.pushes === pushed + 1);
+    await goBack();
+    check("back restores the filters of the roadmap", address() === "?view=roadmap&q=延長&unfinished=1&unit=week" && byKey("narrow-text").value === "延長" && pressed("unfinished-only") === "true" && pressed("zoom:week") === "true");
+    await goForward();
+    check("forward restores the cleared filters", address() === "?view=backlog" && byKey("narrow-text").value === "" && pressed("unfinished-only") === "false");
+  },
+  async routeDetail() {
+    await openRoadmap();
+    await press("expand:online-extension");
+    const board = browser.at;
+    await press("task:simulate-extension");
+    check("the panel of a task adds an entry", address() === "?view=roadmap&detail=task:simulate-extension" && browser.at === board + 1);
+    await goBack();
+    check("back closes the panel", address() === "?view=roadmap" && !shownDetail() && browser.at === board);
+    await goForward();
+    check("forward opens the panel again", shownDetail() && detailName() === "延長の3案を過去の予約記録で試算する" && browser.at === board + 1);
+    await press("detail-close");
+    check("closing rewinds the history", !shownDetail() && browser.at === board && address() === "?view=roadmap");
+    await goBack();
+    check("back after closing stays in the app and does not repeat the roadmap", browser.at === board - 1 && address() === "");
+    await goForward();
+    await press("task:simulate-extension");
+    await press("detail-epic:online-extension");
+    check("following an item adds an entry", address() === "?view=roadmap&detail=epic:online-extension" && browser.at === board + 2);
+    await press("detail-back");
+    check("the way back of the panel rewinds one entry", browser.at === board + 1 && detailName() === "延長の3案を過去の予約記録で試算する" && address() === "?view=roadmap&detail=task:simulate-extension");
+    await goForward();
+    check("forward follows the item with its way back", detailName() === "貸出の延長をオンラインで受け付ける" && Boolean(byKey("detail-back")));
+    await press("detail-close");
+    check("closing a chain of panels returns to the screen under it", !shownDetail() && browser.at === board && address() === "?view=roadmap");
+  },
+  async routeShared() {
+    check("a shared address opens the panel", title() === "ロードマップ" && shownDetail() && detailName() === "延長の3案を過去の予約記録で試算する" && browser.pushes === 0);
+    await press("detail-close");
+    check("closing without an earlier entry adds one", !shownDetail() && address() === "?view=roadmap" && browser.pushes === 1);
+    await goBack();
+    check("back stays in the app and opens the panel", browser.at === 0 && shownDetail() && address() === "?view=roadmap&detail=task:simulate-extension");
+  },
+  async routeEdit() {
+    await openRoadmap();
+    await press("expand:online-extension");
+    await press("task:simulate-extension");
+    const field = byKey(fieldKey("task", "assignee", "simulate-extension"));
+    field.value = "佐藤";
+    field.fire("input");
+    await flush();
+    check("typing sends nothing", server.posts.length === 0);
+    await goBack();
+    const sent = posted("/api/task/edit");
+    check("closing by back saves the typed value as closing does", sent.length === 1 && sent[0].assignee.next === "佐藤");
+    await goForward();
+    await goBack();
+    check("restoring the panel sends nothing more", posted("/api/task/edit").length === 1);
+  },
+  async routeMenus() {
+    await goTo("plan", "roadmap");
+    await press("project");
+    $("zoom").open = true;
+    check("the menu is open", byKey("charter") !== null);
+    await goBack();
+    check("back closes the menu and the enlarged figure", !byKey("charter") && !$("zoom").open);
+  },
+  async routeInvalid() {
+    check("an unknown screen is the conversation", $("screen").hidden && !$("focus").hidden && address() === "" && alerted() === "");
+  },
+  async routeMissingTask() {
+    check("a missing task shows that it is gone", $("stage").textContent.includes("この項目は削除されました") && address() === "?view=task&id=ghost");
+  },
+  async routeMissingQuestion() {
+    check("a missing question returns to the conversation", $("screen").hidden && alerted() === "指定された論点が見つかりません" && address() === "");
+  },
+  async routeMissingChat() {
+    check("a missing chat keeps the screen in the first chat", title() === "ロードマップ" && address() === "?view=roadmap" && alerted() === "指定された会話が見つかりません");
+  },
+  async routeMissingDetail() {
+    check("a missing item opens no panel", title() === "ロードマップ" && !shownDetail() && address() === "?view=roadmap");
+  },
+  async routeQuestionTab() {
+    check("the tab of the address is kept on the first load", $("title").textContent === "延滞の扱い" && questionTitles() === "compare" && address() === "?view=question&id=fee&tab=compare");
+  },
+  async routeQuestionInput() {
+    server.records = questionRecords();
+    server.decisions = { questions: [decisionGroup("undecided", "未決の論点", listedQuestion("renewal", "予約が入っている本の延長を認めるか", "considering"), listedQuestion("fee", "延滞の扱い", "needs-review"))] };
+    server.details = { renewal: detailedQuestion("renewal", "予約が入っている本の延長を認めるか") };
+    await goTo("plan", "questions");
+    await press("question:renewal");
+    await press("question-screen");
+    await press("option:y");
+    byKey("reason").value = "待つ人を優先する";
+    byKey("reason").fire("input");
+    await press("tab:compare");
+    check("a tab adds an entry", address() === "?view=question&id=renewal&tab=compare");
+    await goBack();
+    check("back returns to the earlier tab", questionTitles() === "tree" && address() === "?view=question&id=renewal");
+    await goBack();
+    await goBack();
+    await goForward();
+    await goForward();
+    check("the typed input survives moving through the history", byKey("reason")?.value === "待つ人を優先する" && byKey("option:y").getAttribute("aria-pressed") === "true");
+    history.pushState(null, "", "/?view=question&id=fee&tab=history");
+    window_popstate();
+    await flush();
+    check("another question keeps the tab of the address", $("title").textContent === "延滞の扱い" && questionTitles() === "history");
+    await goBack();
+    check("the input of each question is kept apart", $("title").textContent === "予約が入っている本の延長を認めるか" && byKey("reason")?.value === "待つ人を優先する");
+    check("moving through the history decides nothing", server.posts.length === 0);
+  },
+  async routeChats() {
+    addChat();
+    server.listing = [chatRow("main"), chatRow("b")];
+    await emit("applied");
+    await settled();
+    await press("chat:b");
+    check("another chat adds an entry", address() === "?chat=b" && browser.pushes === 1);
+    await goBack();
+    check("back returns to the first chat", address() === "" && byKey("chat:main").getAttribute("aria-current") === "true");
+    await goForward();
+    check("forward returns to the other chat", address() === "?chat=b" && byKey("chat:b").getAttribute("aria-current") === "true");
+    await goTo("plan", "roadmap");
+    check("the screen keeps the chat in its address", address() === "?chat=b&view=roadmap");
+    await goBack();
+    await goBack();
+    await goForward();
+    await goForward();
+    check("the chat and the screen are restored together", address() === "?chat=b&view=roadmap" && title() === "ロードマップ");
+  },
+  async routeStoredChat() {
+    await settled();
+    check("an address without a chat reopens the chat of the tab", address() === "?chat=b" && browser.pushes === 0 && byKey("chat:b").getAttribute("aria-current") === "true");
+  },
+  async routeNamedChat() {
+    await settled();
+    check("an address that names the first chat stays there", address() === "" && byKey("chat:main").getAttribute("aria-current") === "true");
+  },
+  async routeRace() {
+    await goTo("plan", "roadmap");
+    await goTo("plan", "backlog");
+    await goTo("info", "changes");
+    server.holding = true;
+    for (let i = 0; i < 3; i++) {
+      history.back();
+      await flush();
+    }
+    server.holding = false;
+    server.held.splice(0).reverse().forEach((release) => release());
+    await flush();
+    check("the last address wins over late answers", address() === "?view=roadmap" && title() === "ロードマップ" && !byKey("add-task:"));
+  },
+  async routeInfoDetail() {
+    await press("section:info");
+    await press("side:businesses");
+    const list = browser.at;
+    await press("row/all/lending-service/extension-flow/element:request-extension");
+    check("the detail of a row is in the address", address() === "?view=info-list&list=businesses&detail=element:request-extension" && browser.at === list + 1);
+    await press("info-link:element:member");
+    await press("info-back");
+    check("the way back of the detail rewinds the history", browser.at === list + 1 && recordName() === "延長を申し出る");
+    await goForward();
+    check("forward shows the related element with its way back", recordName() === "会員" && Boolean(byKey("info-back")));
+    await press("info-close");
+    check("closing returns to the list", browser.at === list && !shownDetail() && address() === "?view=info-list&list=businesses");
+    await goForward();
+    check("forward reopens the detail", shownDetail() && recordName() === "延長を申し出る");
+  },
+  async routeRequirements() {
+    fillFigure();
+    OUTLINE.sections.unshift({ id: "requirements", label: "要求", items: [outlined("requirements", "要求一覧")] });
+    await emit("applied");
+    await goTo("info", "requirements");
+    const path = () => $("stage").querySelector(".rf-crumbs").textContent;
+    const top = browser.at;
+    await press("rf-node:residents");
+    check("choosing a node adds no entry", browser.at === top && address() === "?view=info-list&list=requirements&picked=residents");
+    await press("rf-enter");
+    check("a level of the figure adds an entry", browser.at === top + 1 && address().startsWith("?view=info-list&list=requirements&level=business&group=residents"));
+    await press("rf-delivery:partial");
+    check("the condition is one parameter", browser.at === top + 1 && new URLSearchParams(location.search).get("cond") === "delivery=partial");
+    await goBack();
+    check("back returns to the upper level", path() === "システム/業務/ユースケース" && !new URLSearchParams(location.search).has("cond"));
+    await goForward();
+    check("forward returns to the level with its condition", path() === "図書館/業務/利用する人" && $("stage").querySelector(".rf-filters").textContent.includes("要求 1件 / 6件"));
+    await press("rf-crumb:図書館");
+    check("the path of the figure rewinds the history", browser.at === top && path() === "システム/業務/ユースケース");
+    await press("shape:table");
+    check("the table is written without an entry", browser.at === top && new URLSearchParams(location.search).get("shape") === "table");
+  },
+  async routeSharedRequirements() {
+    check("a shared address restores the table and its conditions", Boolean($("stage").querySelector(".rt")) && $("stage").textContent.includes("1件") && new URLSearchParams(location.search).get("cond") === "delivery=partial");
+  },
   async earlyPlan() {
     await press("section:plan");
     for (const item of ["roadmap", "backlog", "tasks"]) await press("side:" + item);
@@ -1497,13 +2042,259 @@ const scenarios = {
     check("an epic with its own attention is marked", marked("epic:branch-pickup") === "決定事項を実行するタスクがありません");
     check("an epic without attentions is not marked", !marks("epic:self-loan").length);
     check("a task outside epics is marked", marked("task:summarize-first-quarter") === "期限の1月10日を超過しています");
-    check("the mark shows its content on hover", marks("task:summarize-first-quarter")[0].getAttribute("title") === "期限の1月10日を超過しています");
+    marks("task:summarize-first-quarter")[0].fire("pointerenter");
+    check("the mark shows its content on hover without a native tooltip", body.querySelector(".rm-hint")?.textContent === "期限の1月10日を超過しています" && !marks("task:summarize-first-quarter")[0].getAttribute("title"));
+    marks("task:summarize-first-quarter")[0].fire("pointerleave");
     await press("unfinished-only");
     check("a hidden task is not gathered", !marked("epic:online-extension").includes("要見直し") && marked("epic:online-extension").includes("超過"));
     await press("unfinished-only");
     await press("expand-all");
     check("an opened epic leaves the attentions to the rows of its tasks", !marks("epic:online-extension").length && marked("epic:new-system") === "予定期間の外の日付のタスクがあります");
     check("the row of a task is marked", marked("task:simulate-extension") === "期限の1月10日を超過しています\n先行タスク「延長の受付の画面を用意する」が完了していません" && marked("task:count-refusals") === "決定事項「延長の範囲」は要見直しです" && !marks("task:extension-screen").length);
+  },
+  async roadmapAttentionHint() {
+    await openRoadmap();
+    const mark = () => marks("task:summarize-first-quarter")[0];
+    const gathered = () => marks("epic:online-extension")[0];
+    const bubble = () => body.querySelector(".rm-hint");
+    const reasons = () => bubble()?.querySelectorAll("span").map((node) => node.textContent).join("\n");
+    check("no reason is shown at first", !bubble());
+    gathered().fire("pointerenter");
+    check("every reason takes its own line on hover", reasons() === gathered().getAttribute("aria-label") && bubble().querySelectorAll("span").length === 3);
+    check("the bubble is outside the scrolled rows and hidden from assistive technology", bubble().parentElement === body && bubble().getAttribute("aria-hidden") === "true");
+    gathered().fire("pointerleave");
+    check("leaving the mark closes", !bubble());
+    gathered().fire("pointerenter", { buttons: 1 });
+    check("a drag over the mark shows nothing", !bubble());
+    mark().fire("focus");
+    check("the keyboard focus shows the reason", reasons() === "期限の1月10日を超過しています");
+    mark().fire("blur");
+    check("leaving the focus closes", !bubble());
+    mark().pointerFocused = true;
+    mark().fire("focus");
+    check("the focus given by a pointer shows nothing", !bubble());
+    mark().pointerFocused = false;
+    await press("epic:new-system");
+    mark().fire("pointerenter");
+    await escape();
+    check("Escape closes the reason and keeps the panel", !bubble() && shownDetail());
+    mark().fire("pointerenter");
+    check("a dismissed reason stays closed while the pointer stays", !bubble());
+    mark().fire("pointerleave");
+    mark().fire("pointerenter");
+    check("and opens again after the pointer left", Boolean(bubble()));
+    await escape();
+    await escape();
+    check("the next Escape closes the panel", !shownDetail());
+    mark().fire("pointerleave");
+    mark().fire("pointerenter");
+    await onDocument("click", { target: $("main") });
+    check("a click closes", !bubble());
+    mark().fire("pointerleave");
+    mark().fire("pointerenter");
+    await onDocument("scroll", {});
+    check("a scroll that leaves the mark in place keeps it", Boolean(bubble()));
+    mark().getBoundingClientRect = () => ({ top: -40, bottom: -26, left: 0, right: 14 });
+    await onDocument("scroll", {});
+    check("a scroll that moves the mark closes", !bubble());
+    gathered().fire("pointerenter");
+    await press("expand:online-extension");
+    check("a mark that is drawn again takes its reason away", !gathered() && !bubble());
+    const { Hint } = await import("./roadmap.js");
+    const at = (left, top) => JSON.stringify(Hint.placed({ left, right: left + 14, top, bottom: top + 14 }, { width: 320, height: 60 }, { width: 1000, height: 600 }));
+    check("the bubble opens under the mark and stays inside the window", at(500, 100) === '{"left":347,"top":120}' && at(0, 100) === '{"left":8,"top":120}' && at(980, 100) === '{"left":672,"top":120}');
+    check("and over the mark when there is no room below", at(500, 570) === '{"left":347,"top":504}');
+  },
+  async roadmapAttentionReturn() {
+    await openRoadmap();
+    const key = "warn:task:summarize-first-quarter";
+    const mark = () => byKey(key);
+    const bubble = () => body.querySelector(".rm-hint");
+    const moveOver = (target) => onDocument("pointermove", { target });
+    const clickMark = async () => {
+      mark().fire("pointerenter");
+      await onDocument("click", { target: mark() });
+      await press(key);
+    };
+    const first = mark();
+    await clickMark();
+    check("the click draws the row again without the pointer leaving", shownDetail() && mark() !== first && !bubble());
+    await moveOver(mark());
+    mark().fire("pointerenter");
+    check("the reason does not come back while the pointer rests on the mark", !bubble());
+    await moveOver($("main"));
+    mark().fire("pointerenter");
+    check("the reason opens at once after the pointer was off the mark", Boolean(bubble()));
+    mark().fire("pointerleave");
+    await clickMark();
+    await moveOver($("main"));
+    mark().fire("pointerenter");
+    check("also when the drawn mark never had the pointer", Boolean(bubble()));
+  },
+  async panelWidthShortcut() {
+    $("stage").clientWidth = 1600;
+    await openRoadmap();
+    await press("epic:new-system");
+    let prevented = 0;
+    for (const modifier of ["ctrlKey", "metaKey", "altKey", "shiftKey"]) {
+      for (const key of ["ArrowLeft", "ArrowRight"]) {
+        byKey("detail-resize").fire("keydown", { key, [modifier]: true, preventDefault: () => { prevented++; } });
+        check(modifier + " with " + key + " leaves the width", body.style["--detail-width"] === "420px" && localStorage.getItem("maat.detailWidth") === null);
+      }
+    }
+    check("the shortcuts of the browser are not taken", prevented === 0);
+    byKey("detail-resize").fire("keydown", { key: "ArrowLeft", preventDefault: () => { prevented++; } });
+    check("the arrow alone still widens", prevented === 1 && body.style["--detail-width"] === "444px");
+  },
+  async infoFigureResize() {
+    drawBoxes([["mt-node", "request-extension"]]);
+    await press("section:info");
+    await press("side:business-flow:extension-flow");
+    const canvas = () => $("stage").querySelector(".canvas");
+    const drawing = () => canvas().querySelector("svg");
+    const size = () => drawing().getAttribute("width") + "x" + drawing().getAttribute("height");
+    const hosted = $("stage").querySelector(".hosted-area");
+    const resized = async () => { for (const { run } of sizeWatchers.filter((found) => found.target === hosted)) run(); await flush(); };
+    await press("node:request-extension");
+    drawing().setAttribute("viewBox", "0 0 1000 500");
+    const shrunk = async (width) => {
+      hosted.clientWidth = canvas().clientWidth = width;
+      canvas().scrollWidth = Number(drawing().getAttribute("width") || 1000);
+      await resized();
+    };
+    await shrunk(1000);
+    check("the figure fills the room beside the panel", shownDetail() && size() === "1000x500");
+    await shrunk(900);
+    check("a narrower room beside the panel draws the figure smaller", size() === "900x450");
+    canvas().scrollWidth = 900;
+    await shrunk(400);
+    check("the figure that no longer fits can be scrolled by keys and is shaded", size() === "850x425" && canvas().getAttribute("tabindex") === "0" && canvas().parentElement.getAttribute("data-more-right") === "");
+    drawing().setAttribute("width", "1");
+    await resized();
+    check("the same width is not measured again", drawing().getAttribute("width") === "1");
+  },
+  async panelWidth() {
+    $("stage").clientWidth = 1600;
+    await openRoadmap();
+    await press("epic:new-system");
+    const grip = () => byKey("detail-resize");
+    const width = () => body.style["--detail-width"];
+    const said = () => ["aria-valuenow", "aria-valuemin", "aria-valuemax"].map((name) => grip().getAttribute(name)).join();
+    const stored = () => localStorage.getItem("maat.detailWidth");
+    const hold = (x) => grip().fire("pointerdown", pointer(x));
+    const pull = (x) => moveTo(x, { buttons: 1 });
+    check("the left edge of the panel is a separator with a name", detail().elements[0] === grip() && grip().getAttribute("role") === "separator" && grip().getAttribute("aria-orientation") === "vertical" && grip().getAttribute("aria-label") === "詳細パネルの幅" && grip().getAttribute("tabindex") === "0");
+    check("the width starts at the default inside its range", width() === "420px" && said() === "420,320,1240" && stored() === null);
+    hold(1000);
+    pull(900);
+    check("dragging to the left widens without selecting the text", width() === "520px" && body.classList.contains("plan-resizing"));
+    pull(2000);
+    check("the width stops at the least", width() === "320px");
+    pull(-2000);
+    check("and at the room left for the plan", width() === "1240px");
+    pull(900);
+    await letGo();
+    check("releasing keeps the width for next time", stored() === "520" && !body.classList.contains("plan-resizing"));
+    pull(100);
+    check("a released grip no longer follows", width() === "520px");
+    await arrow(grip(), "Left");
+    check("the left arrow widens by 24px", width() === "544px" && said() === "544,320,1240" && stored() === "544");
+    await arrow(grip(), "Right");
+    await arrow(grip(), "Right");
+    check("the right arrow narrows by 24px", width() === "496px" && stored() === "496");
+    grip().fire("dblclick");
+    check("a double click returns to the default", width() === "420px" && stored() === "420");
+    hold(1000);
+    pull(950);
+    documentListeners.fire("pointercancel", pointer(950));
+    pull(800);
+    check("a cancelled drag ends where it was", width() === "470px" && stored() === "470" && !body.classList.contains("plan-resizing"));
+    const held = grip();
+    hold(1000);
+    revise(2, (plan) => { epicIn(plan, "new-system").name = "図書館システムを更新する"; });
+    await emit("applied");
+    pull(900);
+    check("drawing the panel again keeps the grip and the drag", detailName() === "図書館システムを更新する" && grip() === held && width() === "570px");
+    await letGo();
+    $("stage").clientWidth = 900;
+    windowListeners.fire("resize");
+    check("a narrow window holds the shown width in its range", width() === "540px" && said() === "540,320,540" && stored() === "570");
+    $("stage").clientWidth = 600;
+    windowListeners.fire("resize");
+    check("the range never falls under the least", width() === "320px" && said() === "320,320,320");
+    $("stage").clientWidth = 1600;
+    windowListeners.fire("resize");
+    check("the chosen width returns with the room", width() === "570px");
+    hold(1000);
+    detail().remove();
+    windowListeners.fire("resize");
+    pull(900);
+    check("a panel taken off the screen is neither measured nor dragged", width() === "570px" && !body.classList.contains("plan-resizing"));
+  },
+  async panelWidthKept() {
+    $("stage").clientWidth = 1600;
+    await openRoadmap();
+    await press("epic:new-system");
+    check("the stored width is used again", body.style["--detail-width"] === "600px" && byKey("detail-resize").getAttribute("aria-valuenow") === "600");
+  },
+  async panelWidthInvalid() {
+    $("stage").clientWidth = 1600;
+    await openRoadmap();
+    await press("epic:new-system");
+    check("a stored value that is not a width is replaced by the default", body.style["--detail-width"] === "420px");
+    const { Breadth } = await import("./drawer.js");
+    check("only whole numbers from the least are read", [null, "", "-1", "200", "420px", "1e3", "NaN"].every((text) => Breadth.read(text) === 420) && Breadth.read("320") === 320 && Breadth.read("900") === 900);
+  },
+  async panelWidthUnstored() {
+    $("stage").clientWidth = 1600;
+    await openRoadmap();
+    await press("epic:new-system");
+    await arrow(byKey("detail-resize"), "Left");
+    check("the width changes where it cannot be stored", body.style["--detail-width"] === "444px");
+  },
+  async backlogSort() {
+    await openBacklog();
+    const heads = (section) => byKey("section:" + section).querySelector(".bl-columns");
+    const head = (key, section = "") => byKey(`sort:${section}:${key}`);
+    const order = () => inSection("");
+    const marked = () => heads("").querySelectorAll("button").filter((node) => node.querySelector("svg")).map((node) => node.getAttribute("data-column")).join();
+    check("a section with rows names its columns", heads("").querySelectorAll("button").map((node) => node.textContent).join() === "状態,タスク,エピック,優先度,担当者,要注意");
+    check("a section without rows has no headings", !heads("s4") && Boolean(heads("s2")));
+    check("the rows start in the order of the plan", order() === "a,b,c,d,e" && !marked() && head("priority").getAttribute("aria-label") === "優先度で並べ替え");
+    head("priority").focus();
+    await press("sort::priority");
+    check("the first press sorts ascending, with no priority last", order() === "c,d,e,a,b" && marked() === "priority" && head("priority").getAttribute("aria-label") === "優先度（昇順）");
+    check("the pressed heading keeps the focus", document.activeElement === head("priority"));
+    await press("sort::priority");
+    check("the second press sorts descending, with no priority still last", order() === "a,e,d,c,b" && head("priority").getAttribute("aria-label") === "優先度（降順）");
+    await press("sort::priority");
+    check("the third press returns to the order of the plan", order() === "a,b,c,d,e" && !marked() && head("priority").getAttribute("aria-label") === "優先度で並べ替え");
+    for (const [key, up, down] of [
+      ["status", "b,d,e,c,a", "a,c,b,d,e"],
+      ["name", "b,d,c,e,a", "a,e,c,d,b"],
+      ["epic", "c,d,a,b,e", "a,d,c,b,e"],
+      ["assignee", "c,a,d,b,e", "a,d,c,b,e"],
+      ["attention", "c,a,b,d,e", "a,b,d,e,c"],
+    ]) {
+      await press("sort::" + key);
+      check(key + " ascending", order() === up);
+      await press("sort::" + key);
+      check(key + " descending", order() === down);
+    }
+    await press("sort::name");
+    check("another column starts ascending and every section follows it", order() === "b,d,c,e,a" && marked() === "name" && inSection("s2") === "g,f" && head("name", "s2").getAttribute("aria-label") === "タスク（昇順）");
+    await press("fold:s2");
+    check("a folded section has no headings", !heads("s2"));
+    await openRoadmap();
+    await openBacklog();
+    check("the order is kept across the screens", order() === "b,d,c,e,a");
+    const { Backlog, Sorting } = await import("./backlog.js");
+    const down = Sorting.cycled(Sorting.cycled(null, "priority"), "priority");
+    check("a sort is one frozen value", Object.isFrozen(down) && Sorting.cycled(down, "priority") === null && Backlog.initial.sort === null && Backlog.arranged(Backlog.initial, down).sort === down);
+    check("a sort is written as one string and read back", Sorting.written(down) === "priority.desc" && Sorting.written(null) === "" && JSON.stringify(Sorting.read("priority.desc")) === JSON.stringify(down));
+    check("a string that names no sort reads as none", [null, "", "priority", "priority.up", "rank.asc", "priority.desc.x", "toString.asc", "priority.toString"].every((text) => Sorting.read(text) === null));
+    const given = Object.freeze(server.plan.tasks.slice(0, 5).reverse());
+    check("sorting leaves the given tasks as they were", Sorting.ordered(down, given).map((task) => task.id).join() === "a,e,d,c,b" && given.map((task) => task.id).join() === "e,d,c,b,a");
   },
   async roadmapNotices() {
     await openRoadmap();
@@ -3634,8 +4425,9 @@ const scenarios = {
       description: "閉館後は窓口に行けない\n電話もできない",
       goal: { id: "reduce-overdue", name: "返却の遅れを減らしたい" },
       citations: [{ label: "窓口の記録 12月" }, { label: "利用者の声", url: "https://example.com/voices" }],
+      delivery: { label: "一部提供", remaining: "電話での受付" },
     });
-    DETAILS["reduce-overdue"] = requirementDetail("reduce-overdue", "返却の遅れを減らしたい", { lower: [{ id: "renew", name: "延長したい" }] });
+    DETAILS["reduce-overdue"] = requirementDetail("reduce-overdue", "返却の遅れを減らしたい", { lower: [{ id: "renew", name: "延長したい" }], delivery: { label: "提供済み", deliveredOn: "2026-12-16" } });
     const heading = () => (shownDetail() ? detail().querySelector(".info-name").textContent : "");
     const titles = () => detail().querySelectorAll("h2").map((node) => node.textContent);
     const added = () => titles().filter((title) => ["上位の目的", "下位の要求", "出典"].includes(title)).join();
@@ -3643,18 +4435,258 @@ const scenarios = {
     await press("side:businesses");
     await press("row/all/lending-service/extension-flow/element:request-extension");
     check("the detail of an element has none of the items of a requirement", added() === "");
+    check("the detail of an element has no delivery", !titles().includes("提供の状態"));
     await press("info-link:requirement:renew");
     check("a requirement shows its goal and citations", heading() === "延長したい" && added() === "上位の目的,出典");
+    check("a requirement shows its delivery with the remaining scope", titles().includes("提供の状態") && detail().textContent.includes("一部提供") && detail().textContent.includes("残る範囲: 電話での受付"));
     check("the description keeps its line break", detail().textContent.includes("閉館後は窓口に行けない\n電話もできない"));
     const links = detail().querySelectorAll("a");
     check("only a citation with an address is a link", links.length === 1 && links[0].textContent === "利用者の声" && links[0].getAttribute("href") === "https://example.com/voices" && links[0].getAttribute("target") === "_blank" && links[0].getAttribute("rel") === "noreferrer" && detail().textContent.includes("窓口の記録 12月"));
     await press("info-link:requirement:reduce-overdue");
     check("the goal opens its detail with the requirements below it", heading() === "返却の遅れを減らしたい" && added() === "下位の要求");
+    check("a delivered requirement shows the date of the delivery", detail().textContent.includes("提供済み") && detail().textContent.includes("提供日: 2026-12-16"));
     await press("info-back");
     check("going back returns to the requirement", heading() === "延長したい");
     await press("info-link:requirement:reduce-overdue");
     await press("info-link:requirement:renew");
     check("a requirement below opens its detail", heading() === "延長したい");
+  },
+  async requirementConditions() {
+    const { arrange, Conditions, countedOptions, countedViews, groupRows, matching, readRequirements, sortRows, VIEWS } = await import("./requirement-conditions.js");
+    const data = readRequirements(REQUIREMENTS);
+    const ids = (rows) => rows.map((row) => row.id).join();
+    const picked = (...choices) => choices.reduce((conditions, [field, key]) => Conditions.toggled(conditions, field, key), Conditions.initial);
+    const found = (conditions) => ids(matching(data, conditions));
+    check("the choices of one kind are joined by OR", found(picked(["actor", "system-staff"], ["actor", "-"])) === "extend-without-visit,fair-turn,look-back");
+    check("the kinds are joined by AND", found(picked(["actor", "member"], ["status", "decided"])) === "pickup-outside-hours");
+    const counted = (conditions, field) => countedOptions(data, conditions, field).map((option) => `${option.key}:${option.count}`).join();
+    check("the count of a choice follows the other kinds", counted(picked(["status", "open"]), "actor") === "member:3,counter-staff:3,system-staff:1,-:1");
+    check("the count of a choice ignores its own kind", counted(picked(["status", "open"]), "status") === "open:4,none:1,decided:1");
+    check("each list counts its rows", countedViews(data).map((view) => view.count).join() === "6,4,1,3,1,0,1,4,2");
+    check("rows without a value come last in the ascending order", ids(sortRows(data.rows, { column: "due", direction: "asc" })) === "less-desk-work,extend-without-visit,fair-turn,reach-every-member,pickup-outside-hours,look-back");
+    check("rows without a value come last in the descending order", ids(sortRows(data.rows, { column: "due", direction: "desc" })) === "fair-turn,extend-without-visit,less-desk-work,reach-every-member,pickup-outside-hours,look-back");
+    const grouped = (by) => groupRows(sortRows(data.rows, null), by, data).map((group) => `${group.name}=${ids(group.rows)}`);
+    check("the purpose leads its group and the rows without one come last", grouped("goal").join("/") === "窓口の職員は、手作業の連絡を減らしたい=less-desk-work,extend-without-visit/上位の目的なし=fair-turn,reach-every-member,pickup-outside-hours,look-back");
+    check("a row with several actors is in each group", grouped("actor").join("/") === "会員=less-desk-work,fair-turn,reach-every-member,pickup-outside-hours/窓口担当=less-desk-work,fair-turn,reach-every-member/システム担当=fair-turn/未登録=extend-without-visit,look-back");
+    check("the total counts a requirement once", arrange(data, Conditions.grouped(Conditions.initial, "actor")).count === 6);
+    check("the search takes the width and the case as the same", found(Conditions.searched(Conditions.initial, "ＦＡＩＲ－ｔｕｒｎ")) === "fair-turn");
+    check("the words of the search are joined by AND", found(Conditions.searched(Conditions.initial, "予約\u3000上限")) === "fair-turn");
+    const kept = Conditions.displayed(Conditions.searched(Conditions.toggled(Conditions.viewed(Conditions.initial, VIEWS[3]), "actor", "member"), "予約"), "id", true);
+    const within = (column, text, from = Conditions.initial) => Conditions.searchedWithin(from, column, text);
+    check("a column searches its own values", found(within("external", "メール")) === "fair-turn" && found(within("actor", "メール")) === "");
+    check("a column finds the missing values by their label", found(within("delivery", "未登録")) === "extend-without-visit,reach-every-member,less-desk-work,look-back");
+    check("the questions are searched by their titles", found(within("open", "上限")) === "fair-turn");
+    check("the searches of the columns are joined by AND", found(within("delivery", "提供済み", within("business", "予約"))) === "pickup-outside-hours");
+    check("the delivery is ordered from delivered to undelivered", ids(sortRows(data.rows, { column: "delivery", direction: "asc" })).startsWith("pickup-outside-hours,fair-turn,"));
+    check("the searches of the columns are read back from the text", JSON.stringify(Conditions.decode(Conditions.encode(within("actor", "会員")))) === JSON.stringify(within("actor", "会員")));
+    check("the conditions are read back from the text", JSON.stringify(Conditions.decode(Conditions.encode(kept))) === JSON.stringify(kept));
+    check("unknown values of the text are dropped", JSON.stringify(Conditions.decode("g=nothing&sub=nothing&s=nothing.asc")) === JSON.stringify(Conditions.initial));
+  },
+  async requirementTable() {
+    OUTLINE.sections.unshift({ id: "requirements", label: "要求", items: [outlined("requirements", "要求一覧")] });
+    DETAILS["fair-turn"] = { kind: "requirement", id: "fair-turn", type: "requirement", typeLabel: "要求", name: "予約した会員は、見込みに近い時期に本を受け取りたい", description: null, attributes: [], questions: [], related: [], requirements: [], constraints: [], tasks: [] };
+    await emit("applied");
+    await press("section:info");
+    await press("side:requirements");
+    const items = () => $("stage").querySelectorAll(".rt-item");
+    const shown = () => items().map((row) => row.getAttribute("data-id")).join();
+    const columns = () => $("stage").querySelectorAll("th").map((cell) => cell.getAttribute("data-col")).filter(Boolean).join();
+    const table = () => $("stage").querySelector(".rt");
+    const search = async (value) => {
+      byKey("rt-search").value = value;
+      byKey("rt-search").fire("input");
+      await flush();
+    };
+    const ALL = "less-desk-work,extend-without-visit,fair-turn,reach-every-member,pickup-outside-hours,look-back";
+    const searchWithin = async (column, value, event = {}) => {
+      byKey("within:" + column).value = value;
+      byKey("within:" + column).fire("input", event);
+      await flush();
+    };
+    check("the list reads the table of the requirements", server.requested.includes("/api/info/requirements") && !server.requested.includes("/api/info/list?view=requirements"));
+    check("the rows are listed by the rank", $("title").textContent === "要求一覧" && shown() === ALL && byKey("view:all").textContent === "すべて6");
+    check("the table shows the purpose, the questions, the delivery and the related elements", columns() === "rank,title,goal,open,delivery,business,actor,external");
+
+    byKey("within:external").focus();
+    byKey("within:external").fire("compositionstart");
+    await searchWithin("external", "メ", { isComposing: true });
+    await emit("applied");
+    check("the search of a column waits for the composition", shown() === ALL && byKey("within:external").value === "メ");
+    byKey("within:external").value = "メール";
+    byKey("within:external").fire("compositionend");
+    await flush();
+    check("the search of a column narrows the rows and keeps the focus", shown() === "fair-turn" && document.activeElement === byKey("within:external") && Boolean(byKey("chip:within:external")));
+    await searchWithin("business", "該当なし");
+    check("the fields of the columns stay when nothing matches", !items().length && Boolean(byKey("within:business")));
+    await press("chip:within:business");
+    await press("chip:within:external");
+    check("a chip releases the search of a column", shown() === ALL && byKey("within:external").value === "");
+    await searchWithin("open", "上限");
+    check("the question that matched is shown", items()[0].textContent.includes("論点: 予約できる冊数の上限を何冊にするか"));
+    await press("clear-all");
+
+    byKey("rt-search").focus();
+    await search("上限");
+    check("the search narrows the rows and keeps the focus", shown() === "fair-turn" && document.activeElement === byKey("rt-search") && Boolean(byKey("chip:query")));
+    await press("clear-all");
+    check("clearing the conditions empties the search", shown() === ALL && byKey("rt-search").value === "" && !byKey("chip:query"));
+
+    await press("menu:filter");
+    check("the filter opens with the focus inside", document.activeElement === byKey("fm:actor"));
+    await press("opt:actor:system-staff");
+    await press("opt:actor:-");
+    check("the filter narrows the rows", shown() === "extend-without-visit,fair-turn,look-back" && byKey("menu:filter").textContent === "絞り込み2");
+    table().fire("keydown", { key: "Escape", target: document.activeElement });
+    await flush();
+    check("Escape closes the filter and returns to its button", !$("stage").querySelector(".rt-popup") && document.activeElement === byKey("menu:filter"));
+    await press("chip:actor:-");
+    check("a chip releases its condition", shown() === "fair-turn");
+    await press("clear-all");
+
+    await press("view:near");
+    check("a list sets the order and no group", shown() === "less-desk-work,extend-without-visit,fair-turn" && byKey("view:near").getAttribute("aria-pressed") === "true");
+    const ordered = () => byKey("sort:due").parentElement.getAttribute("aria-sort");
+    check("the header tells the order", ordered() === "ascending");
+    await press("sort:due");
+    check("the header reverses the order", ordered() === "descending" && shown() === "fair-turn,extend-without-visit,less-desk-work");
+    await press("sort:due");
+    check("the third press releases the order", ordered() === null && !byKey("chip:sort"));
+    await press("view:all");
+
+    await press("menu:group");
+    await press("group-by:goal");
+    await onDocument("pointerdown", {});
+    check("the column of the purpose is hidden while it groups", !columns().split(",").includes("goal") && shown() === ALL);
+    await press("toggle:goal:less-desk-work");
+    check("a group closes", shown() === "fair-turn,reach-every-member,pickup-outside-hours,look-back" && byKey("toggle:goal:less-desk-work").getAttribute("aria-expanded") === "false");
+    await press("all-groups");
+    check("all groups close", shown() === "" && byKey("all-groups").textContent === "すべて展開");
+    await press("all-groups");
+    check("all groups open", shown() === ALL);
+    await press("menu:group");
+    await press("group-by:none");
+    await onDocument("pointerdown", {});
+
+    await search("受け取り");
+    const narrowed = shown();
+    const key = () => items().find((row) => row.getAttribute("data-id") === "fair-turn").getAttribute("data-key");
+    await press(key());
+    check("a row opens its detail on the panel", recordName() === "予約した会員は、見込みに近い時期に本を受け取りたい" && byKey(key()).getAttribute("aria-current") === "true");
+    await escape();
+    await flush();
+    check("closing the detail keeps the conditions and returns to the row", !shownDetail() && shown() === narrowed && byKey("rt-search").value === "受け取り" && document.activeElement === byKey(key()));
+    await press("side:businesses");
+    check("the other lists stay as they are", !table() && Boolean($("stage").querySelector(".tree-business")) && $("stage").textContent.includes("延長を申し出る"));
+    await press("side:requirements");
+    check("the conditions are kept across screens", shown() === narrowed && byKey("rt-search").value === "受け取り");
+    await emit("applied");
+    check("the conditions are kept after reading again", shown() === narrowed);
+
+    await search("蔵書点検");
+    check("no match is told", !items().length && $("stage").textContent.includes("該当する要求はありません"));
+    await press("clear-empty");
+    check("the conditions are cleared from the empty list", shown() === ALL);
+
+    const focusedRow = () => document.activeElement.getAttribute("data-id");
+    check("only one row is in the tab order", items().filter((row) => row.getAttribute("tabindex") === "0").length === 1);
+    await keyIn(items()[0], "ArrowDown");
+    check("the arrow moves to the next row", focusedRow() === "extend-without-visit");
+    await keyIn(items()[1], "End");
+    check("End moves to the last row", focusedRow() === "look-back");
+    await keyIn(items()[5], "ArrowUp");
+    check("the arrow moves to the previous row", focusedRow() === "pickup-outside-hours");
+    await keyIn(items()[4], "Home");
+    check("Home moves to the first row", focusedRow() === "less-desk-work");
+    await keyIn(items()[2], "Enter");
+    check("Enter opens the detail", recordName() === "予約した会員は、見込みに近い時期に本を受け取りたい");
+    await escape();
+    await flush();
+    await onDocument("keydown", { key: "/" });
+    check("the slash moves to the search", document.activeElement === byKey("rt-search"));
+
+    await press("menu:cols");
+    await press("col:id");
+    check("a column is added", columns().split(",").includes("id"));
+    await press("menu:group");
+    await press("group-by:actor");
+    check("the rows are grouped by the actor", items().length === 10 && new Set(shown().split(",")).size === 6 && byKey("menu:group").textContent === "グループ: アクター");
+    check("the column of the group is hidden", !columns().split(",").includes("actor"));
+    await onDocument("pointerdown", {});
+    check("a press outside closes the menu", !$("stage").querySelector(".rt-popup"));
+  },
+  async requirementLayout() {
+    const { lanes, pack, usecaseSpots } = await import("./requirement-layout.js");
+    for (const count of [1, 2, 5, 10, 24]) {
+      const circles = pack(Array.from({ length: count }, (_, at) => ({ open: (at * 7) % 11 })), 260);
+      check(`${count} circles stay inside the system`, circles.every((circle) => Math.hypot(circle.x, circle.y) + circle.r <= 260));
+      check(`${count} circles do not overlap`, circles.every((a, i) => circles.every((b, j) => j <= i || Math.hypot(a.x - b.x, a.y - b.y) >= a.r + b.r - 2)));
+    }
+    const step = (id, next) => ({ id, name: id, actors: ["a"], next });
+    const plan = lanes([step("one", [{ to: "two", label: "次" }, { to: "three", label: "飛ばす" }]), step("two", [{ to: "one", label: "戻る" }]), step("three", [])], 500);
+    check("the distant branches are listed below their step with the destinations", plan.labels.map((label) => label.text).join() === "飛ばす → three,次,戻る → one");
+    const inside = ({ y }) => plan.boxes.some((box) => y > box.y - 6 && y < box.y + box.height + 6);
+    check("no label covers a step", !plan.labels.some(inside));
+    check("the flow starts once and ends at the last step", plan.starts.length === 0 && plan.ends.length === 2);
+    const reordered = lanes([step("first", [{ to: "middle", label: "" }]), step("last", []), step("middle", [{ to: "last", label: "" }])], 500);
+    check("a step that leads to one registered earlier is not an end", reordered.ends.length === 1 && reordered.ends[0].x === reordered.boxes[1].x + reordered.boxes[1].width / 2 && reordered.ends[0].y > reordered.boxes[1].y && reordered.ends[0].y < reordered.boxes[2].y);
+    const spots = usecaseSpots(560, 2, 7, false);
+    check("many screens widen the figure instead of narrowing the cards", spots.cardWidth >= 148 && spots.width > 560 && spots.information + spots.conditions < 560);
+  },
+  async requirementFigure() {
+    fillFigure();
+    OUTLINE.sections.unshift({ id: "requirements", label: "要求", items: [outlined("requirements", "要求一覧")] });
+    await emit("applied");
+    await press("section:info");
+    await press("side:requirements");
+    const figure = () => $("stage").querySelector(".rf");
+    const path = () => $("stage").querySelector(".rf-crumbs").textContent;
+    const panel = () => $("stage").querySelector(".rf-panel");
+    check("the requirements open as a figure of the system", Boolean(figure()) && path() === "システム/業務/ユースケース" && !$("stage").querySelector(".rt"));
+    await press("rf-node:system");
+    check("the system is explained on the panel", !panel().hidden && panel().querySelector("h2").textContent === "図書館");
+    await press("rf-node:guest");
+    await press("rf-node:guest");
+    check("a group without a business does not open the businesses", path() === "システム/業務/ユースケース");
+    await press("rf-node:residents");
+    await press("rf-enter");
+    check("a group narrows the businesses", path() === "図書館/業務/利用する人" && Boolean(byKey("rf-node:reservation-service")) && !byKey("rf-node:lending-service"));
+    await press("rf-crumb:業務");
+    check("the path returns to all the businesses", Boolean(byKey("rf-node:lending-service")));
+    await press("rf-node:reservation-service");
+    check("a business is explained with its flow", panel().textContent.includes("予約を受け付けて渡す") && panel().textContent.includes("別の本も予約する場合") && Boolean(byKey("rf-step:place-hold")));
+    check("a step without a usecase is not pressable", !byKey("rf-step:pick-up"));
+    await press("rf-step:place-hold");
+    check("a step opens its usecase", path() === "図書館/予約と受け取り/ユースケース" && panel().querySelector("h2").textContent === "予約を受け付ける" && panel().textContent.includes("予約できる冊数の上限を何冊にするか"));
+    await press("rf-sibling:cancel-hold");
+    check("another usecase of the step opens", panel().querySelector("h2").textContent === "予約を取り消す" && $("stage").textContent.includes("未登録"));
+    await press("rf-crumb:予約と受け取り");
+    check("the path returns to the step of the business", panel().querySelector("h2").textContent === "予約と受け取り" && document.activeElement === byKey("rf-step:place-hold"));
+    await press("rf-delivery:partial");
+    check("the delivery narrows the requirements of the figure", $("stage").querySelector(".rf-filters").textContent.includes("要求 1件 / 6件"));
+    await press("shape:table");
+    check("the table keeps the conditions of the figure", $("stage").querySelectorAll(".rt-item").length === 1);
+    await press("clear-all");
+    await press("shape:figure");
+    check("the figure keeps its place", panel().querySelector("h2").textContent === "予約と受け取り" && $("stage").querySelector(".rf-filters").textContent.includes("要求 6件"));
+    await press("rf-close");
+    check("closing hides the panel", panel().hidden);
+  },
+  async listNarrowRequirements() {
+    OUTLINE.sections.unshift({ id: "requirements", label: "要求", items: [outlined("requirements", "要求一覧")] });
+    await emit("applied");
+    await press("section:info");
+    await press("side:requirements");
+    const cards = () => $("stage").querySelectorAll(".rt-card").map((card) => card.getAttribute("data-id")).join();
+    const sheet = () => $("stage").querySelector("dialog.rt-sheet");
+    check("a narrow screen lists cards", cards().split(",").length === 6 && !$("stage").querySelector("table") && !byKey("menu:filter"));
+    await press("menu:panel");
+    check("the conditions open in a modal sheet", sheet().open && sheet().modal);
+    await press("opt:actor:system-staff");
+    check("the sheet tells the number of the results", byKey("panel-done").textContent === "結果を表示（1件）");
+    await press("panel-done");
+    check("closing the sheet shows the narrowed cards", !sheet().open && cards() === "fair-turn" && document.activeElement === byKey("menu:panel"));
+    await widen();
+    check("a wide screen shows the table with the same conditions", $("stage").querySelectorAll(".rt-item").length === 1 && Boolean(byKey("menu:filter")));
   },
   async infoFigureDetail() {
     drawBoxes([["mt-node", "request-extension"], ["mt-node", "request-extension"]]);
@@ -5554,6 +6586,19 @@ const unsettledMark = (id) => byKey("chat:" + id)?.querySelector(".open-dot")?.g
 const click = async (node) => { node.fire("click"); await flush(); };
 const keyIn = async (node, key, extra = {}) => { node.fire("keydown", { key, ...extra }); await flush(); };
 const onDocument = async (name, event) => { documentListeners.fire(name, event); await flush(); };
+const address = () => decodeURIComponent(location.search);
+const goBack = async () => { history.back(); await flush(); };
+const goForward = async () => { history.forward(); await flush(); };
+const recordOf = (id, title, extra = {}) => ({
+  id, title, status: "considering", phase: "analysis", origins: [], omitted: 0, draft: null, assumptions: [], cause: "", withdrawn: "", resolution: null,
+  options: ["x", "y"].map((option) => ({ id: option, label: "案" + option, assessments: [], affects: [], evidence: [], decidable: true })),
+  can: { withdraw: true, reopen: false, reaffirm: false }, ...extra,
+});
+const questionRecords = () => ({
+  renewal: recordOf("renewal", "予約が入っている本の延長を認めるか"),
+  fee: recordOf("fee", "延滞の扱い", { status: "needs-review", cause: "前提が変わった", resolution: { option: "a", label: "案a", reason: "理由", accepted: "代償" } }),
+});
+const questionTitles = () => ["tree", "compare", "impact", "history"].filter((tab) => byKey("tab:" + tab)?.getAttribute("aria-pressed") === "true").join();
 const opened = () => $("app").classList.contains("listed");
 const titleField = (id) => byKey("title:" + id);
 const retype = async (id, value) => { titleField(id).value = value; titleField(id).fire("input"); await flush(); };
@@ -5609,6 +6654,21 @@ const PRESETS = {
   },
   roadmapFar: () => { server.plan = farPlan(); },
   roadmapAttentions: () => { server.plan = attendedPlan(); },
+  roadmapAttentionHint: () => { server.plan = attendedPlan(); },
+  panelWidth: () => { server.plan = libraryPlan(); },
+  panelWidthKept: () => {
+    server.plan = libraryPlan();
+    localStorage.setItem("maat.detailWidth", "600");
+  },
+  panelWidthInvalid: () => {
+    server.plan = libraryPlan();
+    localStorage.setItem("maat.detailWidth", "wide");
+  },
+  panelWidthUnstored: () => { server.plan = libraryPlan(); },
+  panelWidthShortcut: () => { server.plan = libraryPlan(); },
+  roadmapAttentionReturn: () => { server.plan = attendedPlan(); },
+  infoFigureResize: () => { server.elements = [{ id: "request-extension", kind: "activity", name: "延長を申し出る" }]; },
+  backlogSort: () => { server.plan = sortPlan(); },
   roadmapUndated: () => { server.plan = undatedPlan(); },
   roadmapLarge: () => { server.plan = largePlan(); },
   roadmapEmpty: () => { server.plan = emptyPlan(); },
@@ -5671,6 +6731,55 @@ const PRESETS = {
     epicIn(server.plan, "online-extension").tasks = ["count-refusals", "extension-screen"];
     taskIn(server.plan, "extension-screen").milestone = { id: "online-release", name: "オンラインの手続きの公開" };
   },
+  routeDetail: () => { server.plan = libraryPlan(); },
+  routeFilters: () => { server.plan = libraryPlan(); },
+  routeEdit: () => { server.plan = libraryPlan(); },
+  routeShared: () => { server.plan = libraryPlan(); landAt("/?view=roadmap&detail=task%3Asimulate-extension"); },
+  routeInvalid: () => { landAt("/?view=bogus&chat=Not%20A%20Chat&tab=sideways&detail=task%3Ax"); },
+  routeMissingTask: () => { server.plan = libraryPlan(); landAt("/?view=task&id=ghost"); },
+  routeMissingQuestion: () => { server.records = questionRecords(); landAt("/?view=question&id=ghost"); },
+  routeMissingChat: () => { server.plan = libraryPlan(); landAt("/?chat=gone&view=roadmap"); },
+  routeMissingDetail: () => { server.plan = libraryPlan(); landAt("/?view=roadmap&detail=task%3Aghost"); },
+  routeQuestionTab: () => { server.records = questionRecords(); landAt("/?view=question&id=fee&tab=compare"); },
+  routeChats: () => { server.plan = libraryPlan(); },
+  routeStoredChat: () => { addChat(); server.listing = [chatRow("main"), chatRow("b")]; stored.set("maat.chat:p1", "b"); },
+  routeNamedChat: () => { addChat(); server.listing = [chatRow("main"), chatRow("b")]; stored.set("maat.chat:p1", "b"); landAt("/?chat=main"); },
+  routeRace: () => { server.plan = libraryPlan(); },
+  routeSort: () => { server.plan = sortPlan(); },
+  routeSharedSort: () => { server.plan = sortPlan(); landAt("/?view=backlog&sort=name.desc"); },
+  routeInvalidSort: () => { server.plan = sortPlan(); landAt("/?view=backlog&sort=priority.sideways"); },
+  routeHint: () => { server.plan = attendedPlan(); },
+  routeWidth: () => { server.plan = libraryPlan(); },
+  routeKinds: () => { server.plan = libraryPlan(); server.records = questionRecords(); server.decisions = libraryDecisions(); },
+  routeScroll: () => { server.plan = libraryPlan(); },
+  routeReload: () => {
+    server.records = questionRecords();
+    server.decisions = libraryDecisions();
+    landAt("/?view=question&id=renewal", {
+      maat: 1, base: "earlier", detail: "", scroll: null, extras: { from: { kind: "questions", list: "decided" }, trail: [] },
+      below: [[JSON.stringify(["main", "questions", "", "", "", "decided", "", "", "system", null, "", "", ""]), ""]],
+    });
+    browser.entries.unshift({ url: "/?view=questions&list=decided", state: null });
+    browser.at = 1;
+  },
+  routeSharedRecord: () => {
+    server.plan = libraryPlan();
+    server.details = { "hold-wait": detailedQuestion("hold-wait", "次の予約者を待たせる日数に上限を設けるか") };
+    landAt("/?view=roadmap&detail=question%3Ahold-wait");
+  },
+  routeSharedQuestionPanel: () => {
+    server.decisions = libraryDecisions();
+    server.details = { "hold-wait": detailedQuestion("hold-wait", "次の予約者を待たせる日数に上限を設けるか") };
+    landAt("/?view=questions&list=decided&detail=question%3Ahold-wait");
+  },
+  routeSharedPhase: () => {
+    server.decisions = libraryDecisions();
+    landAt("/?view=phase&phase=design");
+  },
+  routeSharedRequirements: () => {
+    fillFigure();
+    landAt("/?view=info-list&list=requirements&cond=delivery%3Dpartial&shape=table");
+  },
   ...Object.fromEntries(["backlogEntry", "backlogMenuCloses", "backlogAddHidden", "backlogAddWhileSaving", "backlogSections", "backlogStatus", "backlogCancel", "backlogClash", "backlogRefused", "backlogAdd", "backlogAddRefused", "backlogComposingRepaint", "backlogNarrowing", "backlogPanel"].map((name) => [name, () => { server.plan = backlogPlan(); }])),
   ...Object.fromEntries(["taskListPanel", "taskListEdit", "taskListStatus", "taskListFailure", "taskListScroll", "taskListNarrow"].map((name) => [name, () => { server.plan = backlogPlan(); }])),
   ...Object.fromEntries(["taskListNotices", "taskListFilter"].map((name) => [name, () => { server.plan = concernedPlan(); }])),
@@ -5696,6 +6805,7 @@ priv fn write_screen(root: str) needs { std.sys.Fs } fails { std.sys.IoError } {
     std.sys.write_text("$root/api.js", API_JS)?
     std.sys.write_text("$root/dom.js", DOM_JS)?
     std.sys.write_text("$root/main.js", MAIN_JS)?
+    std.sys.write_text("$root/route.js", ROUTE_JS)?
     std.sys.write_text("$root/delivery.js", DELIVERY_JS)?
     std.sys.write_text("$root/chats.js", CHATS_JS)?
     std.sys.write_text("$root/chatlist.js", CHATLIST_JS)?
@@ -5705,6 +6815,11 @@ priv fn write_screen(root: str) needs { std.sys.Fs } fails { std.sys.IoError } {
     std.sys.write_text("$root/side-plan.js", SIDE_PLAN_JS)?
     std.sys.write_text("$root/side-info.js", SIDE_INFO_JS)?
     std.sys.write_text("$root/info-list.js", INFO_LIST_JS)?
+    std.sys.write_text("$root/requirement-conditions.js", REQUIREMENT_CONDITIONS_JS)?
+    std.sys.write_text("$root/requirement-table.js", REQUIREMENT_TABLE_JS)?
+    std.sys.write_text("$root/requirement-layout.js", REQUIREMENT_LAYOUT_JS)?
+    std.sys.write_text("$root/requirement-icons.js", REQUIREMENT_ICONS_JS)?
+    std.sys.write_text("$root/requirement-figure.js", REQUIREMENT_FIGURE_JS)?
     std.sys.write_text("$root/decision-list.js", DECISION_LIST_JS)?
     std.sys.write_text("$root/info-detail.js", INFO_DETAIL_JS)?
     std.sys.write_text("$root/question-detail.js", QUESTION_DETAIL_JS)?
@@ -5852,6 +6967,18 @@ test "the screen opens the detail of an item from the information list and goes 
     }
 }
 
+test "the screen narrows, orders and groups the table of the requirements" {
+    provide { std.sys.Host } {
+        let temp = std.r#test.TempDir.with_prefix("maat-screen-requirements")?
+        let root = temp.path()
+        defer std.r#test.TempDir.close_quiet(move temp)
+        write_screen(root)?
+        for scenario in ["requirementConditions", "requirementTable", "listNarrowRequirements", "requirementLayout", "requirementFigure"] {
+            assert screen_output(root, scenario)? == "$scenario: passed\n"
+        }
+    }
+}
+
 test "the screen lists the questions and decisions from the sidebar and narrows them by phase" {
     provide { std.sys.Host } {
         let temp = std.r#test.TempDir.with_prefix("maat-screen-decisions")?
@@ -5870,7 +6997,7 @@ test "the screen opens the detail of a box of a figure opened from the sidebar" 
         let root = temp.path()
         defer std.r#test.TempDir.close_quiet(move temp)
         write_screen(root)?
-        for scenario in ["infoFigureDetail", "infoFigureItems", "figureItemsInTalk"] {
+        for scenario in ["infoFigureDetail", "infoFigureItems", "figureItemsInTalk", "infoFigureResize"] {
             assert screen_output(root, scenario)? == "$scenario: passed\n"
         }
     }
@@ -5906,7 +7033,7 @@ test "the screen shows the roadmap as rows of epics that open to their tasks" {
         let root = temp.path()
         defer std.r#test.TempDir.close_quiet(move temp)
         write_screen(root)?
-        for scenario in ["roadmapOutline", "roadmapToggles", "roadmapNarrowing", "roadmapSought", "roadmapLinked", "roadmapScale", "roadmapReturn", "roadmapNotices", "roadmapFar", "roadmapAttentions", "roadmapAttentionPanel", "roadmapAttentionUpdate", "roadmapAttentionNarrow", "roadmapAttentionLeave", "roadmapRecordDetail", "roadmapRecordRefresh", "roadmapQuestionPanel", "roadmapWarningPanel", "roadmapMilestonePanel", "roadmapMilestoneTiers", "roadmapMilestoneCancelled", "roadmapUndated", "roadmapLarge", "roadmapEmpty"] {
+        for scenario in ["roadmapOutline", "roadmapToggles", "roadmapNarrowing", "roadmapSought", "roadmapLinked", "roadmapScale", "roadmapReturn", "roadmapNotices", "roadmapFar", "roadmapAttentions", "roadmapAttentionHint", "roadmapAttentionReturn", "roadmapAttentionPanel", "roadmapAttentionUpdate", "roadmapAttentionNarrow", "roadmapAttentionLeave", "roadmapRecordDetail", "roadmapRecordRefresh", "roadmapQuestionPanel", "roadmapWarningPanel", "roadmapMilestonePanel", "roadmapMilestoneTiers", "roadmapMilestoneCancelled", "roadmapUndated", "roadmapLarge", "roadmapEmpty"] {
             assert screen_output(root, scenario)? == "$scenario: passed\n"
         }
     }
@@ -5918,13 +7045,26 @@ test "the screen changes the planned period of an epic by dragging and by keys" 
         let root = temp.path()
         defer std.r#test.TempDir.close_quiet(move temp)
         write_screen(root)?
-        assert !PLAN_CSS.contains("touch-action")
+        assert PLAN_CSS.contains("cursor: col-resize; touch-action: none; }")
+        assert !PLAN_CSS.replace("cursor: col-resize; touch-action: none; }", "").contains("touch-action")
         assert PLAN_CSS.contains("@media (pointer: coarse) {\n  .rm-epic-bar, .rm-unset li, .rm-drawable { cursor: auto; }")
         assert !PLAN_CSS.contains(".rm-handle { pointer-events: none; }")
         assert PLAN_CSS.contains("cursor: ew-resize; scroll-margin-left: calc(var(--label) + 8px); }")
         assert PLAN_CSS.contains(".rm-epic-bar.short .rm-handle.from { left: auto; right: calc(100% + 1px); }")
         assert PLAN_CSS.contains(".rm-epic-bar.short .rm-handle.to { right: auto; left: calc(100% + 1px); }")
         for scenario in ["roadmapDragMove", "roadmapDragStretch", "roadmapDragScroll", "roadmapDragScrollFromEdge", "roadmapPlace", "roadmapDraw", "roadmapTouch", "roadmapShortBar", "roadmapKeys", "roadmapDragCancel", "roadmapDragRefused", "roadmapDragQueued", "roadmapDragRepaint", "roadmapDragUnreflected", "roadmapDragWithdrawn", "roadmapKeptError", "roadmapPressRepaint"] {
+            assert screen_output(root, scenario)? == "$scenario: passed\n"
+        }
+    }
+}
+
+test "the screen gives each place an address and restores it through the history of the browser" {
+    provide { std.sys.Host } {
+        let temp = std.r#test.TempDir.with_prefix("maat-screen-route")?
+        let root = temp.path()
+        defer std.r#test.TempDir.close_quiet(move temp)
+        write_screen(root)?
+        for scenario in ["routeScreens", "routeReturn", "routeInAppBack", "routeFilters", "routeDetail", "routeShared", "routeEdit", "routeMenus", "routeInvalid", "routeMissingTask", "routeMissingQuestion", "routeMissingChat", "routeMissingDetail", "routeQuestionTab", "routeQuestionInput", "routeChats", "routeStoredChat", "routeNamedChat", "routeRace", "routeSort", "routeSharedSort", "routeInvalidSort", "routeHint", "routeWidth", "routeKinds", "routeSend", "routeScroll", "routeReload", "routeSharedRecord", "routeSharedQuestionPanel", "routeSharedPhase", "routeInfoDetail", "routeRequirements", "routeSharedRequirements"] {
             assert screen_output(root, scenario)? == "$scenario: passed\n"
         }
     }
@@ -5948,9 +7088,11 @@ test "the screen opens the epics and tasks of the roadmap in a side panel and sa
         let root = temp.path()
         defer std.r#test.TempDir.close_quiet(move temp)
         write_screen(root)?
-        assert PLAN_CSS.contains("@container stage (max-width: 1300px) {\n  .plan-detail { margin-left: -404px;")
+        assert PLAN_CSS.contains("@container stage (max-width: 1300px) {\n  .plan-detail { margin-left: calc(-8px - var(--detail-width, 420px));")
         assert PLAN_CSS.contains(".plan-detail:modal { position: fixed; inset: 0; width: 100%; height: 100dvh;")
-        for scenario in ["panelOpen", "panelMove", "panelEscape", "panelScroll", "panelUndated", "panelUnplan", "panelTask", "panelCancel", "panelClash", "panelRefused", "panelQueued", "panelHeld", "panelBar", "panelBandClash", "panelBandMoved", "panelPartialDate", "panelHiddenFailure", "panelReopen", "panelChoose", "panelBandAfterDate", "panelBandBeforeDate", "panelBandDuringRefusal", "panelBandAfterRefusal", "panelTyping", "panelTrim", "panelHalted", "panelOvertaken", "panelStalled", "panelDialog", "panelLabels", "panelBack", "panelFocus", "panelPair"] {
+        assert PLAN_CSS.contains("width: var(--detail-width, 420px);")
+        assert PLAN_CSS.contains(".plan-detail:modal > .plan-resize { display: none; }")
+        for scenario in ["panelOpen", "panelMove", "panelEscape", "panelScroll", "panelUndated", "panelUnplan", "panelTask", "panelCancel", "panelClash", "panelRefused", "panelQueued", "panelHeld", "panelBar", "panelBandClash", "panelBandMoved", "panelPartialDate", "panelHiddenFailure", "panelReopen", "panelChoose", "panelBandAfterDate", "panelBandBeforeDate", "panelBandDuringRefusal", "panelBandAfterRefusal", "panelTyping", "panelTrim", "panelHalted", "panelOvertaken", "panelStalled", "panelDialog", "panelLabels", "panelBack", "panelFocus", "panelPair", "panelWidth", "panelWidthKept", "panelWidthInvalid", "panelWidthUnstored", "panelWidthShortcut"] {
             assert screen_output(root, scenario)? == "$scenario: passed\n"
         }
     }
@@ -5976,7 +7118,7 @@ test "the screen lists the backlog by sprint and changes and adds tasks in it" {
         let root = temp.path()
         defer std.r#test.TempDir.close_quiet(move temp)
         write_screen(root)?
-        for scenario in ["backlogEntry", "backlogMenuCloses", "backlogAddHidden", "backlogAddWhileSaving", "backlogSections", "backlogAttention", "backlogUndated", "backlogEmpty", "backlogStatus", "backlogCancel", "backlogClash", "backlogRefused", "backlogAdd", "backlogAddRefused", "backlogComposingRepaint", "backlogNarrowing", "backlogPanel", "backlogWarningPanel"] {
+        for scenario in ["backlogEntry", "backlogMenuCloses", "backlogAddHidden", "backlogAddWhileSaving", "backlogSections", "backlogAttention", "backlogUndated", "backlogEmpty", "backlogStatus", "backlogCancel", "backlogClash", "backlogRefused", "backlogAdd", "backlogAddRefused", "backlogComposingRepaint", "backlogNarrowing", "backlogPanel", "backlogWarningPanel", "backlogSort"] {
             assert screen_output(root, scenario)? == "$scenario: passed\n"
         }
     }
