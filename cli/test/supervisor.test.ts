@@ -383,9 +383,9 @@ describe("指示文", () => {
       }
     }
     assert.match(prompt("executor", [chosen], true), /今の仮の選択肢に合わせて実装を直してください/);
-    assert.match(prompt("executor", [], true), /その選択肢を前提にした実装を残さないでください/);
+    assert.match(prompt("executor", [], true), /その選択肢だけを前提にした実装を残さないでください/);
     assert.match(prompt("reviewer", [chosen], true), /今の仮の選択肢に従っていない実装は不合格にしてください/);
-    assert.match(prompt("reviewer", [], true), /その選択肢を前提にした実装は合格にしないでください/);
+    assert.match(prompt("reviewer", [], true), /その選択肢だけを前提にした実装は合格にしないでください/);
   });
 
   it("仮の選択肢の一部だけが削除されていれば、削除された論点だけを挙げる", () => {
@@ -400,7 +400,22 @@ describe("指示文", () => {
     for (const role of ["executor", "reviewer"] as const) {
       assert.match(prompt(role), /削除された仮の選択肢:\n- pickup-hours 受け取りの時間: night 夜間\n\n/);
     }
-    assert.match(prompt("executor"), /その選択肢を前提にした実装を残さないでください/);
-    assert.match(prompt("reviewer"), /その選択肢を前提にした実装は合格にしないでください/);
+    assert.match(prompt("executor"), /その選択肢だけを前提にした実装を残さないでください/);
+    assert.match(prompt("reviewer"), /その選択肢だけを前提にした実装は合格にしないでください/);
+  });
+
+  it("根拠の論点に移した論点は、削除された仮の選択肢に挙げない", () => {
+    const chosen = { question: "delivery-days", title: "運ぶ曜日", option: "weekly", label: "週1回", status: "considering" };
+    const moved = { question: "pickup-hours", title: "受け取りの時間", option: "night", label: "夜間" };
+    const grounds = [{ id: "pickup-hours", title: "受け取りの時間", status: "decided" }];
+    const prompt = (role: "executor" | "reviewer") => {
+      const event = claimed("execute", grounds, [chosen], true, [moved]);
+      assert.ok(event.kind === "claimed");
+      return String(Prompt.of(role, event.holding, undefined, config.checks));
+    };
+    for (const role of ["executor", "reviewer"] as const) {
+      assert.match(prompt(role), /以前の仮の選択肢:\n- pickup-hours 受け取りの時間: night 夜間/);
+      assert.doesNotMatch(prompt(role), /削除された仮の選択肢/);
+    }
   });
 });

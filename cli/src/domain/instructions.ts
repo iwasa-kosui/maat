@@ -51,7 +51,11 @@ const limits = (checks: readonly CheckCommand[]) => [
 const grounded = (holding: Holding) => holding.basis.length > 0;
 const provisional = (holding: Holding) => holding.tentative.length > 0;
 const removed = (holding: Holding) =>
-  holding.previous.filter((former) => holding.tentative.every((current) => current.question !== former.question));
+  holding.previous.filter(
+    (former) =>
+      holding.tentative.every((current) => current.question !== former.question) &&
+      holding.basis.every((ground) => ground.id !== former.question),
+  );
 
 const STALE_IMPLEMENTATION = "ブランチの実装は、今の仮の選択肢と異なる前提で書かれた可能性があります。";
 
@@ -88,7 +92,7 @@ const ROLES: Readonly<Record<AgentRole, (holding: Holding, head: CommitSha | und
     ...(holding.revised ? [`- ${STALE_IMPLEMENTATION}今の仮の選択肢に合わせて実装を直してください。`] : []),
     ...(removed(holding).length === 0
       ? []
-      : ["- <依頼> の「削除された仮の選択肢」の論点は、仮の選択肢の記録が削除されています。その選択肢を前提にした実装を残さないでください。"]),
+      : ["- <依頼> の「削除された仮の選択肢」の論点は、仮の選択肢の記録が削除されています。その選択肢だけを前提にした実装を残さないでください。"]),
   ],
   reviewer: (holding, head) => [
     "あなたは検収者です。作業ディレクトリのファイルは変更せずに、実行者の変更を検収してください。",
@@ -105,7 +109,7 @@ const ROLES: Readonly<Record<AgentRole, (holding: Holding, head: CommitSha | und
     ...(holding.revised ? [`- ${STALE_IMPLEMENTATION}今の仮の選択肢に従っていない実装は不合格にしてください。`] : []),
     ...(removed(holding).length === 0
       ? []
-      : ["- <依頼> の「削除された仮の選択肢」の論点は、仮の選択肢の記録が削除されています。その選択肢を前提にした実装は合格にしないでください。"]),
+      : ["- <依頼> の「削除された仮の選択肢」の論点は、仮の選択肢の記録が削除されています。その選択肢だけを前提にした実装は合格にしないでください。"]),
     "- 合格は pass、不合格は fail で報告し、reason に理由を書いてください。",
   ],
 };
