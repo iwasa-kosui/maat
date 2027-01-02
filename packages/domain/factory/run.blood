@@ -126,6 +126,7 @@ pub enum MergingRelease {
 
 @derive(std.Eq, std.Show)
 pub enum SentBack {
+    AwaitingReview(AwaitingReview),
     AwaitingRerun(AwaitingRerun),
     HumanWaiting(HumanWaiting),
 }
@@ -133,6 +134,7 @@ pub enum SentBack {
 @derive(std.Eq, std.Show)
 pub enum Judged {
     Merging(Merging),
+    AwaitingReview(AwaitingReview),
     HumanWaiting(HumanWaiting),
 }
 
@@ -162,11 +164,12 @@ pub fn Running.claim(
     move task: maat.plan.TaskId,
     move repository: RepositoryUrl,
     move claimant: Claimant,
+    move premise: Premise,
     at: maat.core.Timestamp,
 ) -> Running {
     Running {
         log: RunLog { id: run, task, repository, past: [] },
-        occupancy: Occupancy.claim(move claimant, .Executor, at),
+        occupancy: Occupancy.claim(move claimant, .Executor, move premise, at),
     }
 }
 
@@ -247,12 +250,13 @@ pub fn AwaitingReview.review(
     move state: AwaitingReview,
     move claimant: Claimant,
     runs: Vec<Run>,
+    move premise: Premise,
     at: maat.core.Timestamp,
 ) -> Reviewing fails { Refusal } {
     require_independent(state.log, runs, claimant.session)?
     Reviewing {
         log: state.log.clone(),
-        occupancy: Occupancy.claim(move claimant, .Reviewer, at),
+        occupancy: Occupancy.claim(move claimant, .Reviewer, move premise, at),
         submission: state.submission.clone(),
     }
 }
@@ -277,9 +281,11 @@ pub fn Reviewing.send_back(
     id: OccupancyId,
     move reason: maat.core.Prose,
     attempts: Attempts,
+    current: Premise,
     at: maat.core.Timestamp,
 ) -> SentBack fails { Refusal } {
     state.occupancy.authorize(id, at)?
+    if !agreed(state.occupancy.premise, current) { return .AwaitingReview(judged_again(move state, at)) }
     sent_back(closed(state.log.clone(), state.occupancy.clone(), at, .Returned(reason)), attempts)
 }
 
@@ -289,16 +295,27 @@ pub fn Reviewing.accept(
     move head: CommitSha,
     checks: Checks,
     basis: Basis,
+    current: Premise,
     at: maat.core.Timestamp,
 ) -> Judged fails { Refusal } {
     state.occupancy.authorize(id, at)?
+    if basis == .Contradicted {
+        return .HumanWaiting(held_review(move state, .TentativeContradicted, .TentativeContradicted, at))
+    }
     if basis == .Undecided {
         return .HumanWaiting(held_review(move state, .BasisUndecided, .BasisUndecided, at))
     }
     if checks == .Missing {
         return .HumanWaiting(held_review(move state, .ChecksMissing, .ChecksMissing, at))
     }
-    let acceptance = Acceptance.by(state.submission.clone(), move head, state.occupancy.session().to_owned(), at)
+    if !agreed(state.occupancy.premise, current) { return .AwaitingReview(judged_again(move state, at)) }
+    let acceptance = Acceptance.by(
+        state.submission.clone(),
+        move head,
+        state.occupancy.session().to_owned(),
+        state.occupancy.premise.clone(),
+        at,
+    )
     .Merging(Merging { log: state.log.clone(), occupancy: state.occupancy.clone(), acceptance })
 }
 
@@ -436,6 +453,13 @@ pub fn Merging.report_failure(
     relinquished_merge(move state, .Failed(reason), attempts, at)
 }
 
+pub fn Merging.revoke(move state: Merging, at: maat.core.Timestamp) -> AwaitingReview {
+    AwaitingReview {
+        log: closed(state.log.clone(), state.occupancy.clone(), at, .TentativeRevised),
+        submission: state.acceptance.submission().to_owned(),
+    }
+}
+
 pub fn Merging.stop(move state: Merging, at: maat.core.Timestamp) -> Stopped {
     Stopped {
         log: closed(state.log.clone(), state.occupancy.clone(), at, .Stopped),
@@ -449,14 +473,19 @@ pub fn Unattended.claim(
     move state: Unattended,
     move claimant: Claimant,
     runs: Vec<Run>,
+    move premise: Premise,
     at: maat.core.Timestamp,
 ) -> Merging fails { Refusal } {
     require_independent(state.log, runs, claimant.session)?
     Merging {
         log: state.log.clone(),
-        occupancy: Occupancy.claim(move claimant, .Reviewer, at),
+        occupancy: Occupancy.claim(move claimant, .Reviewer, move premise, at),
         acceptance: state.acceptance.clone(),
     }
+}
+
+pub fn Unattended.revoke(move state: Unattended) -> AwaitingReview {
+    AwaitingReview { log: state.log.clone(), submission: state.acceptance.submission().to_owned() }
 }
 
 pub fn Unattended.stop(move state: Unattended) -> Stopped {
@@ -477,8 +506,13 @@ pub fn AwaitingMerge.stop(move state: AwaitingMerge, at: maat.core.Timestamp) ->
     }
 }
 
-pub fn AwaitingRerun.rerun(move state: AwaitingRerun, move claimant: Claimant, at: maat.core.Timestamp) -> Running {
-    Running { log: state.log.clone(), occupancy: Occupancy.claim(move claimant, .Executor, at) }
+pub fn AwaitingRerun.rerun(
+    move state: AwaitingRerun,
+    move claimant: Claimant,
+    move premise: Premise,
+    at: maat.core.Timestamp,
+) -> Running {
+    Running { log: state.log.clone(), occupancy: Occupancy.claim(move claimant, .Executor, move premise, at) }
 }
 
 pub fn AwaitingRerun.stop(move state: AwaitingRerun) -> Stopped {
@@ -490,6 +524,7 @@ pub fn HumanWaiting.cause(state: HumanWaiting) -> Cause { state.cause }
 pub fn HumanWaiting.stage(state: HumanWaiting) -> view Stage { state.stage }
 
 pub fn HumanWaiting.reason(state: HumanWaiting) -> Option<maat.core.Prose> {
+    if state.cause != .PermissionRequired && state.cause != .MergeFailed { return .None }
     if state.log.past.is_empty() { return .None }
     match state.log.past[state.log.past.len() - 1].outcome() {
         .PermissionRequired(text) | .MergeFailed(text) => .Some(text.clone()),
@@ -527,6 +562,39 @@ pub fn Open.complete(move open: Open, move on: maat.plan.Date, at: maat.core.Tim
 
 pub fn Open.cancel(move open: Open, at: maat.core.Timestamp) -> Ended {
     Ended { log: abandoned(open, .UserCancelled, at), at, ending: .Dropped }
+}
+
+pub fn Open.halt(move open: Open, at: maat.core.Timestamp) -> Option<HumanWaiting> {
+    match open {
+        .Running(state) => .Some(held_execution(state.clone(), .TentativeContradicted, .TentativeContradicted, at)),
+        .AwaitingReview(state) => .Some(HumanWaiting {
+            log: state.log.clone(),
+            cause: .TentativeContradicted,
+            stage: .Review(state.submission.clone()),
+        }),
+        .Reviewing(state) => .Some(held_review(state.clone(), .TentativeContradicted, .TentativeContradicted, at)),
+        .AwaitingMerge(.Merging(state)) => .Some(held_merge(state.clone(), .TentativeContradicted, .TentativeContradicted, at)),
+        .AwaitingMerge(.Unattended(state)) => .Some(HumanWaiting {
+            log: state.log.clone(),
+            cause: .TentativeContradicted,
+            stage: .Merge(state.acceptance.clone()),
+        }),
+        .AwaitingRerun(state) => .Some(HumanWaiting { log: state.log.clone(), cause: .TentativeContradicted, stage: .Start }),
+        .HumanWaiting(_) | .Stopped(_) => .None,
+    }
+}
+
+pub fn Open.revoke(move open: Open, at: maat.core.Timestamp) -> Option<AwaitingReview> {
+    match open {
+        .AwaitingMerge(.Merging(state)) => .Some(state.clone().revoke(at)),
+        .AwaitingMerge(.Unattended(state)) => .Some(state.clone().revoke()),
+        .Running(_) | .AwaitingReview(_) | .Reviewing(_) | .AwaitingRerun(_) | .HumanWaiting(_) | .Stopped(_) => .None,
+    }
+}
+
+pub fn Ended.halt(move state: Ended) -> Option<HumanWaiting> {
+    if state.ending != .Requeued || !ended_by_failure(state.log) { return .None }
+    .Some(HumanWaiting { log: state.log.clone(), cause: .TentativeContradicted, stage: .Start })
 }
 
 pub fn Open.remove(move open: Open, attempts: Attempts, at: maat.core.Timestamp) -> Removal {
@@ -686,6 +754,13 @@ priv fn held_execution(move state: Running, cause: Cause, move outcome: Outcome,
     HumanWaiting { log: closed(state.log.clone(), state.occupancy.clone(), at, move outcome), cause, stage: .Start }
 }
 
+priv fn judged_again(move state: Reviewing, at: maat.core.Timestamp) -> AwaitingReview {
+    AwaitingReview {
+        log: closed(state.log.clone(), state.occupancy.clone(), at, .TentativeRevised),
+        submission: state.submission.clone(),
+    }
+}
+
 priv fn held_review(move state: Reviewing, cause: Cause, move outcome: Outcome, at: maat.core.Timestamp) -> HumanWaiting {
     HumanWaiting {
         log: closed(state.log.clone(), state.occupancy.clone(), at, move outcome),
@@ -751,6 +826,12 @@ priv fn resumed(move log: RunLog, move stage: Stage, at: maat.core.Timestamp) ->
         .Review(submission) => .AwaitingReview(AwaitingReview { log, submission: submission.clone() }),
         .Merge(acceptance) => .AwaitingMerge(Unattended { log, acceptance: acceptance.clone() }),
     }
+}
+
+priv fn ended_by_failure(log: RunLog) -> bool {
+    if log.past.is_empty() { return false }
+    let last = log.past[log.past.len() - 1].clone()
+    last.occupancy().role() == .Executor && last.outcome() is .Failed(_)
 }
 
 priv fn executed_by(log: RunLog, session: SessionId) -> bool {
