@@ -34,15 +34,15 @@ export type SettingsChange = Readonly<
 type ChoiceShape = Readonly<{ option: Text; label: Text }>;
 type BasisShape = Readonly<{ id: Text; title: Text; status: Text; adopted: Choice | undefined }>;
 type TentativeShape = Readonly<{ question: Text; title: Text; option: Text; label: Text; status: Text }>;
-type Replaced = "switched" | "overruled";
-type Unreplaced = "kept" | "settled" | "unsettled" | "dropped";
-export type PremiseChange = Replaced | Unreplaced;
+type Chosen = "switched" | "kept" | "settled" | "overruled";
+type Unchosen = "unsettled" | "dropped";
+export type PremiseChange = Chosen | Unchosen;
 type FormerShape = Readonly<{ question: Text; title: Text; option: Text; label: Text }>;
 type ReadFormerShape = FormerShape & Readonly<{ change: PremiseChange | undefined; current: Choice | undefined }>;
 type PreviousTentativeShape = FormerShape &
   Readonly<
-    | { change: Replaced; current: Choice }
-    | { change: Unreplaced; current: undefined }
+    | { change: Chosen; current: Choice }
+    | { change: Unchosen; current: undefined }
     | { change: undefined; current: undefined }
   >;
 type ClaimedOccupancyShape = Readonly<{ id: OccupancyId; expires_at: Natural }>;
@@ -103,8 +103,8 @@ export type Intake = Brand<IntakeShape, "Intake">;
 
 const SLUG = /^[a-z0-9]+(?:-[a-z0-9]+)*$/;
 const ASSIGNMENTS = new Set<unknown>(["execute", "review", "merge"]);
-const REPLACED = new Set<unknown>(["switched", "overruled"]);
-const UNREPLACED = new Set<unknown>(["kept", "settled", "unsettled", "dropped"]);
+const CHOSEN = new Set<unknown>(["switched", "kept", "settled", "overruled"]);
+const UNCHOSEN = new Set<unknown>(["unsettled", "dropped"]);
 
 const slug = <T>(input: unknown): Result<T, Malformed> =>
   typeof input === "string" && SLUG.test(input) ? Result.ok(input as T) : Result.err("malformed");
@@ -127,7 +127,7 @@ const assignmentKind = (value: unknown): Result<AssignmentKind, Malformed> =>
   ASSIGNMENTS.has(value) ? Result.ok(value as AssignmentKind) : Result.err("malformed");
 
 const premiseChange = (value: unknown): Result<PremiseChange, Malformed> =>
-  REPLACED.has(value) || UNREPLACED.has(value) ? Result.ok(value as PremiseChange) : Result.err("malformed");
+  CHOSEN.has(value) || UNCHOSEN.has(value) ? Result.ok(value as PremiseChange) : Result.err("malformed");
 
 const choice = record<ChoiceShape, Choice>({ option: Text.parse, label: Text.parse });
 const basis = record<BasisShape, Basis>({ id: Text.parse, title: Text.parse, status: Text.parse, adopted: optional(choice) });
@@ -149,7 +149,7 @@ const former = record<ReadFormerShape, ReadFormerShape>({
 const previousTentative = (value: unknown): Result<PreviousTentative, Malformed> => {
   const parsed = former(value);
   if (!parsed.ok) return parsed;
-  return REPLACED.has(parsed.value.change) === (parsed.value.current !== undefined)
+  return CHOSEN.has(parsed.value.change) === (parsed.value.current !== undefined)
     ? Result.ok(parsed.value as PreviousTentative)
     : Result.err("malformed");
 };

@@ -160,10 +160,24 @@ describe("factory claim", () => {
     assert.match(claimed.stdout, /根拠の論点:\n  pickup-hours \[決定済み\] 受け取りの時間: 採用された選択肢は morning 午前\n/);
     assert.match(claimed.stdout, /night 夜間 → 今の前提: 根拠の論点に移り、別の選択肢 morning 午前 に決定しました\n/);
     assert.doesNotMatch(claimed.stdout, /今の仮の選択肢/);
+    for (const change of ["kept", "settled"]) {
+      answered(change, morning);
+      const same = await factory(["claim", "library", "--session", "exec-1"]);
+      assert.equal(same.code, 0, same.stderr);
+      assert.match(same.stdout, /今の内容は morning 午前 です\n/);
+    }
+    const reconsidered = holdingWith([]);
+    reconsidered.basis.push({ id: "pickup-hours", title: "受け取りの時間", status: "needs-review", adopted: morning });
+    answer(200, { holding: reconsidered });
+    const reviewing = await factory(["claim", "library", "--session", "exec-1"]);
+    assert.match(reviewing.stdout, /: 直前に採用された選択肢は morning 午前（決定済みではありません）\n/);
     const mismatched = [
       ["overruled", null],
       ["switched", undefined],
-      ["settled", morning],
+      ["settled", null],
+      ["kept", undefined],
+      ["unsettled", morning],
+      ["dropped", morning],
       [undefined, morning],
       ["moved", null],
     ];

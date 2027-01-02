@@ -1,5 +1,5 @@
 import type { Holding, Intake, Run, RunList } from "./domain/factory.ts";
-import { premiseNow } from "./domain/instructions.ts";
+import { adoptedNow, premiseNow } from "./domain/instructions.ts";
 import type { ProjectId } from "./domain/project-id.ts";
 import type { Origin } from "./domain/target.ts";
 import { cell, DECISION_STATUS, table, time, word } from "./view.ts";
@@ -48,10 +48,9 @@ function nextCommands(holding: Holding, project: ProjectId, origin: Origin | und
 export function claimText(holding: Holding | undefined, project: ProjectId, origin: Origin | undefined) {
   if (holding === undefined) return "割り当てはありません\n";
   const given = (label: string, value: string) => (value === "" ? [] : [`${label}: ${cell(value)}`]);
-  const basis = holding.basis.map((item) => {
-    const adopted = item.adopted === undefined ? "" : `: 採用された選択肢は ${cell(item.adopted.option)} ${cell(item.adopted.label)}`;
-    return `  ${cell(item.id)} [${word(DECISION_STATUS, item.status)}] ${cell(item.title)}${adopted}`;
-  });
+  const basis = holding.basis.map(
+    (item) => `  ${cell(item.id)} [${word(DECISION_STATUS, item.status)}] ${cell(item.title)}${adoptedNow(item, cell)}`,
+  );
   const tentative = holding.tentative.map(
     (item) => `  ${cell(item.question)} [${word(DECISION_STATUS, item.status)}] ${cell(item.title)}: ${cell(item.option)} ${cell(item.label)}`,
   );
